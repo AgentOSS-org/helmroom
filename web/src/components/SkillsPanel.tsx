@@ -38,6 +38,8 @@ interface Props {
   readonly onExpandLeftRail: () => void;
   readonly onRefreshSkills: () => Promise<void>;
   readonly onClose: () => void;
+  readonly mode?: "page" | "modal";
+  readonly onExpandToFullPage?: (() => void) | undefined;
 }
 
 const SKILL_FILE_MAX_BYTES = 1_048_576;
@@ -49,6 +51,17 @@ interface DiffLine {
   readonly kind: "context" | "add" | "remove";
   readonly text: string;
 }
+
+interface ProposalFileDiff {
+  readonly change: SkillProposalFileChange;
+  readonly isModified: boolean;
+  readonly existingContent: string | null;
+  readonly lines: readonly DiffLine[];
+  readonly added: number;
+  readonly removed: number;
+}
+
+const PROPOSAL_EXPAND_ALL_LIMIT = 4;
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1_048_576) {
@@ -178,6 +191,43 @@ function computeLineDiff(beforeText: string, afterText: string): readonly DiffLi
   return out;
 }
 
+function describeProposalFile(
+  proposal: SkillProposalSummary,
+  change: SkillProposalFileChange,
+  existingContent: string | null,
+): ProposalFileDiff {
+  const isModified =
+    !change.delete && proposal.kind === "update_skill" && existingContent !== null;
+  const newText = change.content ?? "";
+  const lines = isModified
+    ? computeLineDiff(existingContent, newText)
+    : change.delete && existingContent !== null
+      ? existingContent
+          .replace(/\r\n/g, "\n")
+          .split("\n")
+          .map((text): DiffLine => ({ kind: "remove", text }))
+      : newText
+          .replace(/\r\n/g, "\n")
+          .split("\n")
+          .map((text): DiffLine => ({ kind: "add", text }));
+  return {
+    change,
+    isModified,
+    existingContent,
+    lines,
+    added: lines.filter((l) => l.kind === "add").length,
+    removed: lines.filter((l) => l.kind === "remove").length,
+  };
+}
+
+function defaultExpandedPaths(files: readonly SkillProposalFileChange[]): ReadonlySet<string> {
+  if (files.length <= PROPOSAL_EXPAND_ALL_LIMIT) {
+    return new Set(files.map((f) => f.path));
+  }
+  const primary = files.find((f) => f.path === "SKILL.md") ?? files[0];
+  return new Set(primary ? [primary.path] : []);
+}
+
 export function SkillsPanel({
   client,
   skills,
@@ -191,7 +241,11 @@ export function SkillsPanel({
   onExpandLeftRail,
   onRefreshSkills,
   onClose,
+  mode = "page",
+  onExpandToFullPage,
 }: Props) {
+  const isModal = mode === "modal";
+  const modalShellRef = useRef<HTMLDivElement | null>(null);
   const [activeTab, setActiveTab] = useState<LeftTab>("skills");
   const [search, setSearch] = useState("");
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(
@@ -219,10 +273,13 @@ export function SkillsPanel({
   const [loadingProposals, setLoadingProposals] = useState(false);
   const [proposalFilter, setProposalFilter] = useState<ProposalFilter>("pending");
   const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null);
-  const [proposalBaseFiles, setProposalBaseFiles] = useState<
-    Readonly<Record<string, string | null>>
+  const [proposalBase, setProposalBase] = useState<{
+    readonly proposalId: string;
+    readonly files: Readonly<Record<string, string | null>>;
+  } | null>(null);
+  const [expandedByProposal, setExpandedByProposal] = useState<
+    Readonly<Record<string, ReadonlySet<string>>>
   >({});
-  const [loadingProposalDiff, setLoadingProposalDiff] = useState(false);
   const [proposalFileViewMode, setProposalFileViewMode] = useState<
     Readonly<Record<string, "diff" | "full">>
   >({});
@@ -326,13 +383,11 @@ export function SkillsPanel({
 
   useEffect(() => {
     if (!selectedProposal || selectedProposal.kind !== "update_skill") {
-      setProposalBaseFiles({});
-      setLoadingProposalDiff(false);
       return;
     }
+    const proposalId = selectedProposal.id;
     const targetKey = selectedProposal.target_skill_id ?? selectedProposal.slug;
     let cancelled = false;
-    setLoadingProposalDiff(true);
     void Promise.all(
       selectedProposal.files.map(async (fc) => {
         try {
@@ -350,13 +405,45 @@ export function SkillsPanel({
       for (const [path, content] of entries) {
         next[path] = content;
       }
-      setProposalBaseFiles(next);
-      setLoadingProposalDiff(false);
+      setProposalBase({ proposalId, files: next });
     });
     return () => {
       cancelled = true;
     };
   }, [client, selectedProposal]);
+
+  // why: keyed by proposal id so the 15s proposal poll refreshes diffs without flashing a loading state or resetting what is expanded
+  const baseFiles =
+    proposalBase && proposalBase.proposalId === selectedProposal?.id ? proposalBase.files : null;
+  const loadingProposalDiff = selectedProposal?.kind === "update_skill" && baseFiles === null;
+  const proposalDiffs = useMemo(
+    () =>
+      selectedProposal
+        ? selectedProposal.files.map((change) =>
+            describeProposalFile(selectedProposal, change, baseFiles?.[change.path] ?? null),
+          )
+        : [],
+    [selectedProposal, baseFiles],
+  );
+  const expandedPaths = useMemo(
+    () =>
+      selectedProposal
+        ? (expandedByProposal[selectedProposal.id] ?? defaultExpandedPaths(selectedProposal.files))
+        : new Set<string>(),
+    [selectedProposal, expandedByProposal],
+  );
+
+  function setExpandedPaths(proposalId: string, paths: ReadonlySet<string>) {
+    setExpandedByProposal((prev) => ({ ...prev, [proposalId]: paths }));
+  }
+
+  function toggleProposalFile(proposalId: string, path: string) {
+    const next = new Set(expandedPaths);
+    if (!next.delete(path)) {
+      next.add(path);
+    }
+    setExpandedPaths(proposalId, next);
+  }
 
   const filteredSkills = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -497,6 +584,47 @@ export function SkillsPanel({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeTab, isDirty, handleSaveCurrentFile]);
+
+  const hasNestedModal =
+    newSkillOpen || importOpen || newFileOpen || deleteSkillConfirm || deleteFileConfirm !== null;
+
+  // why: a stray Escape or backdrop click must not throw away editor text; the close button stays an explicit way out
+  const dismissModal = useCallback(() => {
+    if (isDirty) {
+      setActiveTab("skills");
+      setBannerErr("Unsaved changes. Save the file, or use × to close without saving.");
+      return;
+    }
+    onClose();
+  }, [isDirty, onClose]);
+
+  useEffect(() => {
+    if (!isModal || hasNestedModal) {
+      return;
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        dismissModal();
+      }
+    }
+    // why: capture runs before a nested Modal's own Escape handler, while this closure still sees that modal as open
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [isModal, hasNestedModal, dismissModal]);
+
+  useEffect(() => {
+    if (!isModal) {
+      return;
+    }
+    // why: leaving focus on the chat behind the dialog would send Enter and Ctrl+V into the room
+    const previous = document.activeElement;
+    modalShellRef.current?.focus();
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected) {
+        previous.focus();
+      }
+    };
+  }, [isModal]);
 
   const handleUploadFileList = useCallback(
     async (fileList: FileList | readonly File[]) => {
@@ -949,1297 +1077,1372 @@ export function SkillsPanel({
 
   function renderProposalFileCard(
     proposal: SkillProposalSummary,
-    change: SkillProposalFileChange,
+    diff: ProposalFileDiff,
   ) {
-    const existingContent =
-      proposal.kind === "update_skill" ? (proposalBaseFiles[change.path] ?? null) : null;
-    const isModified =
-      !change.delete && proposal.kind === "update_skill" && existingContent !== null;
+    const { change, isModified, existingContent, lines, added, removed } = diff;
     const isDeleted = change.delete;
     const viewMode = proposalFileViewMode[change.path] ?? "diff";
-    const newText = change.content ?? "";
-
-    const diffLines = isModified
-      ? computeLineDiff(existingContent, newText)
-      : isDeleted && existingContent !== null
-        ? existingContent
-            .replace(/\r\n/g, "\n")
-            .split("\n")
-            .map((text): DiffLine => ({ kind: "remove", text }))
-        : newText
-            .replace(/\r\n/g, "\n")
-            .split("\n")
-            .map((text): DiffLine => ({ kind: "add", text }));
-
-    const addedCount = diffLines.filter((l) => l.kind === "add").length;
-    const removedCount = diffLines.filter((l) => l.kind === "remove").length;
+    const expanded = expandedPaths.has(change.path);
 
     return (
-      <article key={change.path} className="proposal-file-card">
+      <article
+        key={`${proposal.id}:${change.path}`}
+        className={`proposal-file-card ${expanded ? "proposal-file-card-expanded" : ""}`}
+      >
         <header className="proposal-file-head">
-          <div className="proposal-file-head-left">
-            <span className="proposal-file-path">{change.path}</span>
-            {isDeleted ? (
-              <span className="proposal-change-badge proposal-change-delete">- Delete file</span>
-            ) : isModified ? (
-              <span className="proposal-change-badge proposal-change-modify">~ Modified</span>
-            ) : (
-              <span className="proposal-change-badge proposal-change-new">+ New file</span>
-            )}
-            {change.executable && !isDeleted && (
-              <span className="skill-exec-pill">+x</span>
-            )}
-            <span className="proposal-diff-stats">
-              {addedCount > 0 && <span className="proposal-stat-add">+{addedCount}</span>}
-              {removedCount > 0 && <span className="proposal-stat-del">-{removedCount}</span>}
+          <button
+            type="button"
+            className="proposal-file-toggle"
+            aria-expanded={expanded}
+            onClick={() => toggleProposalFile(proposal.id, change.path)}
+          >
+            <svg
+              className="proposal-file-chevron"
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M6 3.5 10.5 8 6 12.5" />
+            </svg>
+            <span className="proposal-file-summary">
+              <span className="proposal-file-path">{change.path}</span>
+              {isDeleted ? (
+                <span className="proposal-change-badge proposal-change-delete">- Delete file</span>
+              ) : loadingProposalDiff ? null : isModified ? (
+                <span className="proposal-change-badge proposal-change-modify">~ Modified</span>
+              ) : (
+                <span className="proposal-change-badge proposal-change-new">+ New file</span>
+              )}
+              {change.executable && !isDeleted && <span className="skill-exec-pill">+x</span>}
+              {!loadingProposalDiff && (
+                <span className="proposal-diff-stats">
+                  {added > 0 && <span className="proposal-stat-add">+{added}</span>}
+                  {removed > 0 && <span className="proposal-stat-del">-{removed}</span>}
+                </span>
+              )}
             </span>
-          </div>
-          {isModified && (
+          </button>
+          {isModified && expanded && (
             <div className="skills-seg-toggle" role="tablist">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === "diff"}
-                className={`skills-seg-btn ${viewMode === "diff" ? "skills-seg-btn-active" : ""}`}
-                onClick={() =>
-                  setProposalFileViewMode((prev) => ({ ...prev, [change.path]: "diff" }))
-                }
-              >
-                Diff
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === "full"}
-                className={`skills-seg-btn ${viewMode === "full" ? "skills-seg-btn-active" : ""}`}
-                onClick={() =>
-                  setProposalFileViewMode((prev) => ({ ...prev, [change.path]: "full" }))
-                }
-              >
-                Full
-              </button>
+              {(["diff", "full"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === mode}
+                  className={`skills-seg-btn ${viewMode === mode ? "skills-seg-btn-active" : ""}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setProposalFileViewMode((prev) => ({ ...prev, [change.path]: mode }));
+                  }}
+                >
+                  {mode === "diff" ? "Diff" : "Full"}
+                </button>
+              ))}
             </div>
           )}
         </header>
 
-        <div className="proposal-file-body">
-          {loadingProposalDiff && proposal.kind === "update_skill" ? (
-            <div className="proposal-file-loading">Loading diff against current file...</div>
-          ) : isDeleted && existingContent === null ? (
-            <div className="proposal-file-delete-note">
-              This file will be removed from <code>{proposal.slug}/</code> upon approval.
-            </div>
-          ) : isModified && viewMode === "full" ? (
-            <pre className="proposal-code-block">{newText}</pre>
-          ) : (
-            <div className="proposal-diff-lines" role="region" aria-label={`Diff for ${change.path}`}>
-              {diffLines.map((line, idx) => (
-                <div
-                  key={`${change.path}-${idx}`}
-                  className={`proposal-diff-line proposal-diff-${line.kind}`}
-                >
-                  <span className="proposal-diff-sign" aria-hidden="true">
-                    {line.kind === "add" ? "+" : line.kind === "remove" ? "-" : " "}
-                  </span>
-                  <span className="proposal-diff-text">
-                    {line.text.length > 0 ? line.text : " "}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </article>
-    );
-  }
-
-  return (
-    <section className="skills-workbench" aria-label="Helmroom Skills Library">
-      <header className="skills-topbar">
-        <div className="skills-topbar-left">
-          {leftRailCollapsed && (
-            <button
-              type="button"
-              className="rail-toggle-btn"
-              onClick={onExpandLeftRail}
-              aria-label="Expand sidebar"
-              title="Expand sidebar"
-            >
-              <PanelLeftIcon size={15} />
-            </button>
-          )}
-          <h1 className="skills-topbar-title">Skills Library</h1>
-          <span className="skills-topbar-count">{skills.length}</span>
-          {skillsDir && (
-            <span className="skills-topbar-dir" title={skillsDir}>
-              {skillsDir}
-            </span>
-          )}
-        </div>
-        <div className="skills-topbar-actions">
-          <button
-            type="button"
-            className="btn-pill btn-pill-ghost"
-            onClick={() => void openImportModal()}
-          >
-            Import Folder
-          </button>
-          <button
-            type="button"
-            className="btn-pill btn-pill-accent"
-            onClick={() => {
-              setCreateErr(null);
-              setCustomizeSlug(false);
-              setCustomSlug("");
-              setNewSkillOpen(true);
-            }}
-          >
-            + New Skill
-          </button>
-          <button
-            type="button"
-            className="btn-pill btn-pill-ghost"
-            onClick={onClose}
-            title="Return to workspace"
-          >
-            Back
-          </button>
-        </div>
-      </header>
-
-      <div className="skills-body">
-        <aside className="skills-list-pane" aria-label="Skills navigation">
-          <div className="skills-list-controls">
-            <div className="skills-left-tabs" role="tablist" aria-label="Skills sections">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "skills"}
-                className={`skills-left-tab ${activeTab === "skills" ? "skills-left-tab-active" : ""}`}
-                onClick={() => setActiveTab("skills")}
-              >
-                <span>Skills</span>
-                <span className="skills-tab-count">{skills.length}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "proposals"}
-                className={`skills-left-tab ${activeTab === "proposals" ? "skills-left-tab-active" : ""}`}
-                onClick={() => {
-                  setActiveTab("proposals");
-                  void loadProposals();
-                }}
-              >
-                <span>Proposals</span>
-                <span
-                  className={`skills-tab-count ${pendingProposalsCount > 0 ? "skills-tab-count-pending" : ""}`}
-                >
-                  {pendingProposalsCount}
-                </span>
-              </button>
-            </div>
-
-            {activeTab === "skills" ? (
-              <input
-                type="search"
-                className="skills-search-input"
-                placeholder="Search skills..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                aria-label="Search skills"
-              />
+        {expanded && (
+          <div className="proposal-file-body">
+            {loadingProposalDiff ? (
+              <div className="proposal-file-loading">Loading diff against current file...</div>
+            ) : isDeleted && existingContent === null ? (
+              <div className="proposal-file-delete-note">
+                This file will be removed from <code>{proposal.slug}/</code> upon approval.
+              </div>
+            ) : isModified && viewMode === "full" ? (
+              <pre className="proposal-code-block">{change.content ?? ""}</pre>
             ) : (
-              <div className="proposals-filter-bar">
-                <div className="proposals-filter-pills" role="group" aria-label="Filter proposals">
-                  {(
-                    [
-                      ["pending", `Pending (${pendingProposalsCount})`],
-                      ["all", `All (${proposals.length})`],
-                      ["approved", "Approved"],
-                      ["rejected", "Rejected"],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      className={`proposals-filter-pill ${proposalFilter === key ? "proposals-filter-pill-active" : ""}`}
-                      onClick={() => setProposalFilter(key)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  className="skills-copy-btn"
-                  disabled={loadingProposals}
-                  onClick={() => void loadProposals()}
-                >
-                  {loadingProposals ? "..." : "Refresh"}
-                </button>
-              </div>
-            )}
-          </div>
-
-          {activeTab === "skills" ? (
-            <div className="skills-list-scroll">
-              {filteredSkills.length === 0 ? (
-                <div className="skills-list-empty">
-                  {skills.length === 0 ? (
-                    <div>
-                      No skills yet. Create a reusable folder with <code>SKILL.md</code> and
-                      helper scripts, or import from <code>~/.agents/skills</code>.
-                    </div>
-                  ) : (
-                    <div>No skills match &ldquo;{search}&rdquo;.</div>
-                  )}
-                </div>
-              ) : (
-                filteredSkills.map((skill) => {
-                  const active = skill.id === selectedSkillId;
-                  const isGlobal = isAttachedTo(skill, "global");
-                  const scopedAttachments = skill.attachments.filter((a) => a.scope !== "global");
-                  const attachedToSelected =
-                    selectedMission !== null &&
-                    (isGlobal ||
-                      isAttachedTo(skill, "mission", selectedMission.id) ||
-                      (selectedMission.project_id !== null &&
-                        isAttachedTo(skill, "project", selectedMission.project_id)));
-                  return (
-                    <button
-                      key={skill.id}
-                      type="button"
-                      className={`skill-list-item ${active ? "skill-list-item-active" : ""}`}
-                      onClick={() => {
-                        setSelectedSkillId(skill.id);
-                        setBannerErr(null);
-                        setBannerOk(null);
-                      }}
-                    >
-                      <div className="skill-list-item-top">
-                        <span className="skill-list-name">{skill.name}</span>
-                        <span className="skill-list-files-pill">
-                          {skill.file_count} {skill.file_count === 1 ? "file" : "files"}
-                        </span>
-                      </div>
-                      <span className="skill-list-slug">{skill.slug}</span>
-                      {skill.description && (
-                        <span className="skill-list-desc">{skill.description}</span>
-                      )}
-                      <div className="skill-list-badges">
-                        {isGlobal && (
-                          <span className="skill-badge skill-badge-global">Global</span>
-                        )}
-                        {attachedToSelected && !isGlobal && selectedMission && (
-                          <span className="skill-badge skill-badge-attached">
-                            {selectedMission.captain_name}
-                          </span>
-                        )}
-                        {scopedAttachments.length > 0 && (
-                          <span className="skill-badge">
-                            {scopedAttachments.length} attached
-                          </span>
-                        )}
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          ) : (
-            <div className="skills-list-scroll">
-              {filteredProposals.length === 0 ? (
-                <div className="skills-list-empty">
-                  <div>
-                    {proposalFilter === "pending" ? (
-                      <>
-                        No pending skill proposals. Captains and crewmates can submit proposals
-                        with <code>helmroom skill propose</code>.
-                      </>
-                    ) : (
-                      "No proposals match this filter."
-                    )}
-                  </div>
-                  {proposalFilter === "pending" && proposals.length > 0 && (
-                    <button
-                      type="button"
-                      className="btn-pill btn-pill-ghost"
-                      onClick={() => setProposalFilter("all")}
-                    >
-                      Show all ({proposals.length})
-                    </button>
-                  )}
-                </div>
-              ) : (
-                filteredProposals.map((prop) => {
-                  const active = prop.id === selectedProposalId;
-                  return (
-                    <button
-                      key={prop.id}
-                      type="button"
-                      className={`skill-list-item ${active ? "skill-list-item-active" : ""}`}
-                      onClick={() => {
-                        setSelectedProposalId(prop.id);
-                        setReviewNote("");
-                        setProposalBannerErr(null);
-                        setProposalBannerOk(null);
-                      }}
-                    >
-                      <div className="skill-list-item-top">
-                        <span className="skill-list-name">{prop.name || prop.slug}</span>
-                        <span
-                          className={`proposal-status-pill proposal-status-${prop.status}`}
-                        >
-                          {prop.status}
-                        </span>
-                      </div>
-                      <span className="skill-list-slug">
-                        {prop.kind === "create_skill" ? "New skill" : "Update"} · {prop.slug}
-                      </span>
-                      {prop.rationale && (
-                        <span className="skill-list-desc">{prop.rationale}</span>
-                      )}
-                      <div className="skill-list-badges">
-                        {prop.default_global && (
-                          <span className="skill-badge skill-badge-global">Global</span>
-                        )}
-                        <span className="skill-badge">
-                          {prop.files.length} {prop.files.length === 1 ? "file" : "files"}
-                        </span>
-                        <span className="skill-badge">{prop.proposed_by}</span>
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          )}
-        </aside>
-
-        <main className="skills-detail-pane">
-          {activeTab === "proposals" ? (
-            !selectedProposal ? (
-              <div className="skills-detail-empty">
-                <h3>Agent Skill Proposals</h3>
-                <p>
-                  Captains and crewmates can propose new global or shared skills and updates to
-                  existing skills via <code>helmroom skill propose</code>. Review diffs here and
-                  approve or reject in one click.
-                </p>
-              </div>
-            ) : (
-              <div className="proposal-detail-shell">
-                <header className="proposal-detail-header">
-                  <div className="proposal-detail-top">
-                    <div className="proposal-detail-heading">
-                      <div className="skills-detail-name-line">
-                        <span
-                          className={`proposal-kind-badge ${selectedProposal.kind === "create_skill" ? "proposal-kind-create" : "proposal-kind-update"}`}
-                        >
-                          {selectedProposal.kind === "create_skill"
-                            ? "New Skill"
-                            : `Update to ${selectedProposal.slug}`}
-                        </span>
-                        <h2 className="skills-detail-name">
-                          {selectedProposal.name || selectedProposal.slug}
-                        </h2>
-                        <span className="skills-slug-pill">{selectedProposal.slug}</span>
-                        {selectedProposal.default_global && (
-                          <span className="skill-badge skill-badge-global">Global</span>
-                        )}
-                        <span
-                          className={`proposal-status-pill proposal-status-${selectedProposal.status}`}
-                        >
-                          {selectedProposal.status}
-                        </span>
-                      </div>
-                      {selectedProposal.description && (
-                        <p className="skills-detail-desc">{selectedProposal.description}</p>
-                      )}
-                      <div className="proposal-meta-line">
-                        <span>
-                          Proposed by <strong>{resolveProposerLabel(selectedProposal)}</strong>
-                        </span>
-                        <span>·</span>
-                        <span>{formatProposalTimestamp(selectedProposal.created_at)}</span>
-                        <span>·</span>
-                        <span className="mono">{selectedProposal.id}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {selectedProposal.rationale && (
-                    <div className="proposal-rationale-card">
-                      <span className="proposal-rationale-label">Rationale</span>
-                      <p className="proposal-rationale-text">{selectedProposal.rationale}</p>
-                    </div>
-                  )}
-
-                  {selectedProposal.status === "pending" ? (
-                    <div className="proposal-review-bar">
-                      <input
-                        type="text"
-                        className="m-input proposal-note-input"
-                        placeholder="Optional review note..."
-                        value={reviewNote}
-                        onChange={(e) => setReviewNote(e.target.value)}
-                        aria-label="Review note"
-                      />
-                      <button
-                        type="button"
-                        className="btn-pill btn-pill-accent"
-                        disabled={reviewingProposal}
-                        onClick={() => void handleApproveProposal(selectedProposal)}
-                      >
-                        {reviewingProposal ? "Applying..." : "Approve & Apply"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-pill btn-pill-danger"
-                        disabled={reviewingProposal}
-                        onClick={() => void handleRejectProposal(selectedProposal)}
-                      >
-                        Reject
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="proposal-reviewed-bar">
-                      <span>
-                        {selectedProposal.status === "approved" ? "Approved" : "Rejected"} by{" "}
-                        <strong>{selectedProposal.reviewed_by ?? "operator"}</strong>
-                        {selectedProposal.review_note
-                          ? ` - ${selectedProposal.review_note}`
-                          : ""}
-                      </span>
-                      {selectedProposal.status === "approved" &&
-                        selectedProposal.target_skill_id && (
-                          <button
-                            type="button"
-                            className="btn-pill btn-pill-ghost"
-                            onClick={() => {
-                              setSelectedSkillId(selectedProposal.target_skill_id);
-                              setActiveTab("skills");
-                            }}
-                          >
-                            Open skill
-                          </button>
-                        )}
-                    </div>
-                  )}
-                </header>
-
-                {proposalBannerErr && (
-                  <div className="m-banner m-banner-err skills-inline-banner">
-                    {proposalBannerErr}
-                  </div>
-                )}
-                {proposalBannerOk && (
-                  <div className="m-banner skills-inline-banner proposal-ok-banner">
-                    <span>{proposalBannerOk.text}</span>
-                    {proposalBannerOk.skillId && (
-                      <button
-                        type="button"
-                        className="skills-copy-btn"
-                        onClick={() => {
-                          if (proposalBannerOk.skillId) {
-                            setSelectedSkillId(proposalBannerOk.skillId);
-                            setActiveTab("skills");
-                          }
-                        }}
-                      >
-                        Open skill
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                <div className="proposal-files-scroll">
-                  <div className="proposal-section-heading">
-                    Proposed Changes ({selectedProposal.files.length}{" "}
-                    {selectedProposal.files.length === 1 ? "file" : "files"})
-                  </div>
-                  {selectedProposal.files.length === 0 ? (
-                    <div className="proposal-empty-files">
-                      Metadata-only update (no file content modifications).
-                    </div>
-                  ) : (
-                    selectedProposal.files.map((fc) =>
-                      renderProposalFileCard(selectedProposal, fc),
-                    )
-                  )}
-                </div>
-              </div>
-            )
-          ) : !selectedSkill ? (
-            <div className="skills-detail-empty">
-              <h3>Reusable Skills for Captains &amp; Crewmates</h3>
-              <p>
-                Store folders containing <code>SKILL.md</code> instructions, runnable scripts in{" "}
-                <code>scripts/</code>, and docs in <code>references/</code>. Attached skills are
-                compactly indexed into agent prompts for progressive disclosure.
-              </p>
-              <div className="skills-topbar-actions">
-                <button
-                  type="button"
-                  className="btn-pill btn-pill-accent"
-                  onClick={() => {
-                    setCreateErr(null);
-                    setCustomizeSlug(false);
-                    setCustomSlug("");
-                    setNewSkillOpen(true);
-                  }}
-                >
-                  + New Skill
-                </button>
-                <button
-                  type="button"
-                  className="btn-pill btn-pill-ghost"
-                  onClick={() => void openImportModal()}
-                >
-                  Import Local Folder
-                </button>
-              </div>
-            </div>
-          ) : (
-            <>
-              <div className="skills-detail-header">
-                <div className="skills-detail-title-row">
-                  <div className="skills-detail-heading">
-                    <div className="skills-detail-name-line">
-                      <h2 className="skills-detail-name">{selectedSkill.name}</h2>
-                      <span className="skills-slug-pill">{selectedSkill.slug}</span>
-                      <span className="skills-file-size">
-                        {selectedSkill.file_count}{" "}
-                        {selectedSkill.file_count === 1 ? "file" : "files"} ·{" "}
-                        {formatBytes(selectedSkill.total_bytes)}
-                      </span>
-                      <button
-                        type="button"
-                        className="skills-copy-btn"
-                        title={selectedSkill.disk_path}
-                        onClick={() => handleCopyDiskPath(selectedSkill.disk_path)}
-                      >
-                        {copiedPath ? "Path copied" : "Copy path"}
-                      </button>
-                    </div>
-                    {selectedSkill.description && (
-                      <p className="skills-detail-desc">{selectedSkill.description}</p>
-                    )}
-                  </div>
-
-                  <div className="skills-detail-header-actions">
-                    <button
-                      type="button"
-                      className={`skills-attach-toggle ${attachmentsOpen ? "skills-attach-toggle-open" : ""}`}
-                      aria-expanded={attachmentsOpen}
-                      onClick={() => setAttachmentsOpen((prev) => !prev)}
-                    >
-                      <span>
-                        Attachments
-                        {selectedSkillActiveAttachments.length > 0
-                          ? ` (${selectedSkillActiveAttachments.length})`
-                          : ""}
-                      </span>
-                      <span aria-hidden="true">{attachmentsOpen ? "▴" : "▾"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-pill btn-pill-danger"
-                      onClick={() => setDeleteSkillConfirm(true)}
-                    >
-                      Delete
-                    </button>
-                  </div>
-                </div>
-
-                {!attachmentsOpen && selectedSkillActiveAttachments.length > 0 && (
-                  <div className="skills-attach-summary-row">
-                    {selectedSkillActiveAttachments.map((label) => (
-                      <span
-                        key={label}
-                        className={`skill-badge ${label === "Global" ? "skill-badge-global" : "skill-badge-attached"}`}
-                      >
-                        {label}
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                {attachmentsOpen && (
-                  <div className="skills-attach-drawer">
-                    <div className="skills-path-row">
-                      <div className="skills-path-chip" title={selectedSkill.disk_path}>
-                        <span className="skills-path-text">{selectedSkill.disk_path}</span>
-                      </div>
-                    </div>
-                    <div className="skills-attach-bar" role="group" aria-label="Skill attachments">
-                      <span className="skills-attach-label">Attach to:</span>
-                      <button
-                        type="button"
-                        className={`skill-scope-chip ${isAttachedTo(selectedSkill, "global") ? "skill-scope-chip-global-active" : ""}`}
-                        disabled={mutatingScopeKey !== null}
-                        onClick={() => void handleToggleScope(selectedSkill, "global")}
-                      >
-                        {isAttachedTo(selectedSkill, "global") ? "✓ " : "+ "}Global (all Captains)
-                      </button>
-
-                      {selectedMission && (
-                        <button
-                          type="button"
-                          className={`skill-scope-chip ${isAttachedTo(selectedSkill, "mission", selectedMission.id) ? "skill-scope-chip-active" : ""}`}
-                          disabled={mutatingScopeKey !== null}
-                          onClick={() =>
-                            void handleToggleScope(selectedSkill, "mission", selectedMission.id)
-                          }
-                        >
-                          {isAttachedTo(selectedSkill, "mission", selectedMission.id)
-                            ? "✓ "
-                            : "+ "}
-                          Captain: {selectedMission.captain_name}
-                        </button>
-                      )}
-
-                      {projects.map((proj) => {
-                        const active = isAttachedTo(selectedSkill, "project", proj.id);
-                        return (
-                          <button
-                            key={proj.id}
-                            type="button"
-                            className={`skill-scope-chip ${active ? "skill-scope-chip-active" : ""}`}
-                            disabled={mutatingScopeKey !== null}
-                            onClick={() =>
-                              void handleToggleScope(selectedSkill, "project", proj.id)
-                            }
-                          >
-                            {active ? "✓ " : "+ "}Project: {proj.name}
-                          </button>
-                        );
-                      })}
-
-                      {otherMissions.slice(0, 6).map((m) => {
-                        const active = isAttachedTo(selectedSkill, "mission", m.id);
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            className={`skill-scope-chip ${active ? "skill-scope-chip-active" : ""}`}
-                            disabled={mutatingScopeKey !== null}
-                            onClick={() =>
-                              void handleToggleScope(selectedSkill, "mission", m.id)
-                            }
-                          >
-                            {active ? "✓ " : "+ "}Captain: {m.captain_name}
-                          </button>
-                        );
-                      })}
-
-                      {selectedMissionWorkers
-                        .filter((w) => w.state !== "aborted" && w.state !== "failed")
-                        .slice(0, 4)
-                        .map((w) => {
-                          const active = isAttachedTo(selectedSkill, "worker", w.id);
-                          return (
-                            <button
-                              key={w.id}
-                              type="button"
-                              className={`skill-scope-chip ${active ? "skill-scope-chip-active" : ""}`}
-                              disabled={mutatingScopeKey !== null}
-                              onClick={() =>
-                                void handleToggleScope(selectedSkill, "worker", w.id)
-                              }
-                            >
-                              {active ? "✓ " : "+ "}Crew: {w.name}
-                            </button>
-                          );
-                        })}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {bannerErr && (
-                <div className="m-banner m-banner-err skills-inline-banner">{bannerErr}</div>
-              )}
-              {bannerOk && (
-                <div className="m-banner skills-inline-banner">{bannerOk}</div>
-              )}
-
-              <div
-                className={`skills-editor-split ${dragActive ? "skills-editor-split-drag" : ""}`}
-                onDragEnter={handleWorkspaceDragEnter}
-                onDragOver={handleWorkspaceDragOver}
-                onDragLeave={handleWorkspaceDragLeave}
-                onDrop={handleWorkspaceDrop}
-              >
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  className="skills-hidden-file-input"
-                  onChange={handleFileInputChange}
-                  aria-label="Upload files into skill"
-                />
-
-                {dragActive && (
-                  <div className="skills-drop-overlay" aria-live="polite">
-                    <div className="skills-drop-overlay-card">
-                      <strong>Drop files to add to {selectedSkill.slug}/</strong>
-                      <span>
-                        Supports Markdown, text, JSON, YAML, scripts (.sh auto-marked +x), up to
-                        1 MiB per file.
-                      </span>
-                    </div>
-                  </div>
-                )}
-
-                <div className="skills-files-rail">
-                  <div className="skills-files-head">
-                    <span className="skills-files-title">Files</span>
-                    <div className="skills-files-head-actions">
-                      <button
-                        type="button"
-                        className="skills-rail-btn"
-                        disabled={uploadingFiles}
-                        onClick={() => fileInputRef.current?.click()}
-                        title="Upload text, markdown, or script files into this skill"
-                      >
-                        {uploadingFiles ? "Uploading..." : "Upload files"}
-                      </button>
-                      <button
-                        type="button"
-                        className="skills-rail-btn skills-rail-btn-primary"
-                        onClick={() => {
-                          setNewFileErr(null);
-                          setNewFilePath("");
-                          setNewFileExec(false);
-                          setNewFileContent("");
-                          setNewFileOpen(true);
-                        }}
-                      >
-                        + New File
-                      </button>
-                    </div>
-                  </div>
-                  <div className="skills-files-list">
-                    {files.length === 0 ? (
-                      <div className="skills-list-empty">
-                        No files yet. Drop files here or click + New File.
-                      </div>
-                    ) : (
-                      files.map((f) => (
-                        <button
-                          key={f.path}
-                          type="button"
-                          className={`skill-file-row ${selectedFilePath === f.path ? "skill-file-row-active" : ""}`}
-                          onClick={() => setSelectedFilePath(f.path)}
-                          title={`${f.path} (${formatBytes(f.size_bytes)})`}
-                        >
-                          <span className="skill-file-path">{f.path}</span>
-                          <span className="skill-file-meta-tags">
-                            {f.executable && <span className="skill-exec-pill">+x</span>}
-                          </span>
-                        </button>
-                      ))
-                    )}
-                  </div>
-                  <div className="skills-drop-hint">
-                    Drag &amp; drop files here to add (.sh auto +x)
-                  </div>
-                </div>
-
-                <div className="skills-file-editor-pane">
-                  {selectedFilePath ? (
-                    <>
-                      <div className="skills-file-toolbar">
-                        <div className="skills-file-toolbar-left">
-                          <span className="skills-file-current-path">{selectedFilePath}</span>
-                          {loadedFile && (
-                            <span className="skills-file-size">
-                              {formatBytes(loadedFile.size_bytes)}
-                            </span>
-                          )}
-                          {isDirty && <span className="skills-dirty-dot">● Unsaved</span>}
-                        </div>
-                        <div className="skills-file-toolbar-right">
-                          {isMarkdownPath(selectedFilePath) && !loadedFile?.is_binary && (
-                            <div className="skills-seg-toggle" role="tablist">
-                              <button
-                                type="button"
-                                role="tab"
-                                aria-selected={mdMode === "preview"}
-                                className={`skills-seg-btn ${mdMode === "preview" ? "skills-seg-btn-active" : ""}`}
-                                onClick={() => setMdMode("preview")}
-                              >
-                                Preview
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                aria-selected={mdMode === "edit"}
-                                className={`skills-seg-btn ${mdMode === "edit" ? "skills-seg-btn-active" : ""}`}
-                                onClick={() => setMdMode("edit")}
-                              >
-                                Edit
-                              </button>
-                            </div>
-                          )}
-                          {!loadedFile?.is_binary && (
-                            <label className="skills-exec-check">
-                              <input
-                                type="checkbox"
-                                checked={editorExec}
-                                onChange={(e) => setEditorExec(e.target.checked)}
-                              />
-                              <span>Executable (+x)</span>
-                            </label>
-                          )}
-                          {!loadedFile?.is_binary && (
-                            <button
-                              type="button"
-                              className="btn-pill btn-pill-accent"
-                              disabled={!isDirty || savingFile}
-                              onClick={() => void handleSaveCurrentFile()}
-                            >
-                              {savingFile ? "Saving..." : "Save"}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn-pill btn-pill-danger"
-                            onClick={() => setDeleteFileConfirm(selectedFilePath)}
-                          >
-                            Delete file
-                          </button>
-                        </div>
-                      </div>
-
-                      {loadingFile ? (
-                        <div className="skills-binary-notice">Loading {selectedFilePath}...</div>
-                      ) : loadedFile?.is_binary ? (
-                        <div className="skills-binary-notice">
-                          <strong>Binary asset ({formatBytes(loadedFile.size_bytes)})</strong>
-                          <span>Edit binary files directly at {selectedSkill.disk_path}.</span>
-                        </div>
-                      ) : isMarkdownPath(selectedFilePath) && mdMode === "preview" ? (
-                        <div className="skills-md-preview">
-                          <MarkdownBody text={editorContent} />
-                        </div>
-                      ) : (
-                        <textarea
-                          className="skills-code-textarea"
-                          value={editorContent}
-                          onChange={(e) => setEditorContent(e.target.value)}
-                          spellCheck={false}
-                          aria-label={`Edit ${selectedFilePath}`}
-                        />
-                      )}
-                    </>
-                  ) : (
-                    <div className="skills-binary-notice">
-                      Select a file, drop files onto this pane, or click{" "}
-                      <strong>+ New File</strong> to add scripts and references.
-                    </div>
-                  )}
-                </div>
-              </div>
-            </>
-          )}
-        </main>
-      </div>
-
-      <Modal
-        open={newSkillOpen}
-        title="Create New Skill"
-        subtitle="Creates a reusable folder with SKILL.md under Helmroom's Skills Library."
-        wide
-        onClose={() => {
-          if (!creatingSkill) {
-            setNewSkillOpen(false);
-          }
-        }}
-      >
-        <form className="skills-form-stack" onSubmit={(e) => void handleCreateSkill(e)}>
-          <div>
-            <label htmlFor="skill-new-name" className="m-label">
-              Skill name
-            </label>
-            <input
-              id="skill-new-name"
-              className="m-input"
-              placeholder="Release Checklist"
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              required
-              autoFocus
-            />
-            {!customizeSlug ? (
-              <div className="skills-slug-preview-row">
-                <span className="skills-slug-preview-text">
-                  Folder:{" "}
-                  <code>{derivedCreateSlug || "auto-generated"}</code>
-                </span>
-                <button
-                  type="button"
-                  className="skills-inline-link"
-                  onClick={() => {
-                    setCustomSlug(derivedCreateSlug);
-                    setCustomizeSlug(true);
-                  }}
-                >
-                  Customize
-                </button>
-              </div>
-            ) : (
-              <div className="skills-custom-slug-box">
-                <label htmlFor="skill-custom-slug" className="m-label">
-                  Custom folder slug
-                </label>
-                <div className="skills-custom-slug-row">
-                  <input
-                    id="skill-custom-slug"
-                    className="m-input"
-                    placeholder={derivedCreateSlug || "release-checklist"}
-                    value={customSlug}
-                    onChange={(e) => setCustomSlug(slugifyInput(e.target.value))}
-                  />
-                  <button
-                    type="button"
-                    className="skills-copy-btn"
-                    onClick={() => {
-                      setCustomizeSlug(false);
-                      setCustomSlug("");
-                    }}
+              <div className="proposal-diff-lines" role="region" aria-label={`Diff for ${change.path}`}>
+                {lines.map((line, idx) => (
+                  <div
+                    key={`${change.path}-${idx}`}
+                    className={`proposal-diff-line proposal-diff-${line.kind}`}
                   >
-                    Use auto
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-          <div>
-            <label htmlFor="skill-new-desc" className="m-label">
-              One-line description (shown in agent prompt index)
-            </label>
-            <input
-              id="skill-new-desc"
-              className="m-input"
-              placeholder="Preflight verification steps and deploy scripts before tagging a release."
-              value={newDesc}
-              onChange={(e) => setNewDesc(e.target.value)}
-            />
-          </div>
-          <div>
-            <label htmlFor="skill-new-md" className="m-label">
-              Initial SKILL.md (optional - clean template generated if blank)
-            </label>
-            <textarea
-              id="skill-new-md"
-              className="m-textarea skills-modal-editor"
-              rows={10}
-              spellCheck={false}
-              placeholder={
-                "---\nname: Release Checklist\ndescription: Preflight verification steps before tagging a release\n---\n\n# Release Checklist\n\n## Steps\n- Run workspace formatting, lints, and tests.\n- Verify changelog entries and release tag.\n- Run helper scripts in `scripts/` as needed."
-              }
-              value={newSkillMd}
-              onChange={(e) => setNewSkillMd(e.target.value)}
-            />
-          </div>
-          <label className="skills-checkbox-row">
-            <input
-              type="checkbox"
-              checked={newGlobal}
-              onChange={(e) => setNewGlobal(e.target.checked)}
-            />
-            <span>Attach globally to all Captains &amp; crewmates</span>
-          </label>
-          {createErr && <div className="m-banner m-banner-err">{createErr}</div>}
-          <div className="kill-modal-actions">
-            <button
-              type="button"
-              className="btn-pill btn-pill-ghost"
-              disabled={creatingSkill}
-              onClick={() => setNewSkillOpen(false)}
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="btn-pill btn-pill-accent"
-              disabled={
-                creatingSkill ||
-                (newName.trim().length === 0 &&
-                  (!customizeSlug || slugifyInput(customSlug).length === 0))
-              }
-            >
-              {creatingSkill ? "Creating..." : "Create Skill"}
-            </button>
-          </div>
-        </form>
-      </Modal>
-
-      <Modal
-        open={importOpen}
-        title="Import Local Skill Folder"
-        subtitle="Import discovered folders from ~/.agents/skills & ~/.claude/skills or any local directory."
-        wide
-        onClose={() => {
-          if (!importingKey) {
-            setImportOpen(false);
-          }
-        }}
-      >
-        <div className="skills-form-stack">
-          <div>
-            <div className="m-label">Discovered local skills</div>
-            {loadingDiscover ? (
-              <div className="skills-detail-desc">
-                Scanning ~/.agents/skills and ~/.claude/skills...
-              </div>
-            ) : discovered.length === 0 ? (
-              <div className="skills-detail-desc">
-                No local skill folders found in ~/.agents/skills or ~/.claude/skills.
-              </div>
-            ) : (
-              <div className="skills-discover-list">
-                {discovered.map((item) => (
-                  <div key={item.path} className="skills-discover-card">
-                    <div className="skills-discover-meta">
-                      <div className="skills-discover-name">
-                        <span>{item.name}</span>
-                        <span className="skills-slug-pill">{item.slug}</span>
-                        <span className="skills-file-size">{item.file_count} files</span>
-                      </div>
-                      {item.description && (
-                        <div className="skills-discover-desc">{item.description}</div>
-                      )}
-                      <div className="skills-discover-path" title={item.path}>
-                        {item.path}
-                      </div>
-                    </div>
-                    {item.already_imported ? (
-                      <span className="skill-badge skill-badge-attached">Imported</span>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn-pill btn-pill-accent"
-                        disabled={importingKey !== null}
-                        onClick={() => void handleImportDiscovered(item)}
-                      >
-                        {importingKey === item.path ? "Importing..." : "Import"}
-                      </button>
-                    )}
+                    <span className="proposal-diff-sign" aria-hidden="true">
+                      {line.kind === "add" ? "+" : line.kind === "remove" ? "-" : " "}
+                    </span>
+                    <span className="proposal-diff-text">
+                      {line.text.length > 0 ? line.text : " "}
+                    </span>
                   </div>
                 ))}
               </div>
             )}
           </div>
+        )}
+      </article>
+    );
+  }
 
-          <div className="skills-divider" />
+  return (
+    <>
+      <div
+        className={isModal ? "skills-modal-backdrop" : "skills-page-host"}
+        role="presentation"
+        onMouseDown={(e) => {
+          if (isModal && e.target === e.currentTarget) {
+            e.preventDefault();
+            dismissModal();
+          }
+        }}
+      >
+        <div
+          ref={modalShellRef}
+          className={isModal ? "skills-modal-shell" : "skills-page-host"}
+          {...(isModal
+            ? { role: "dialog", "aria-modal": true, "aria-label": "Skills Library", tabIndex: -1 }
+            : {})}
+        >
+          <section className="skills-workbench" aria-label="Helmroom Skills Library">
+          <header className="skills-topbar">
+            <div className="skills-topbar-left">
+              {!isModal && leftRailCollapsed && (
+                <button
+                  type="button"
+                  className="rail-toggle-btn"
+                  onClick={onExpandLeftRail}
+                  aria-label="Expand sidebar"
+                  title="Expand sidebar"
+                >
+                  <PanelLeftIcon size={15} />
+                </button>
+              )}
+              <h1 className="skills-topbar-title">Skills Library</h1>
+              <span className="skills-topbar-count">{skills.length}</span>
+              {skillsDir && (
+                <span className="skills-topbar-dir" title={skillsDir}>
+                  {skillsDir}
+                </span>
+              )}
+            </div>
+            <div className="skills-topbar-actions">
+              <button
+                type="button"
+                className="btn-pill btn-pill-ghost"
+                onClick={() => void openImportModal()}
+              >
+                Import Folder
+              </button>
+              <button
+                type="button"
+                className="btn-pill btn-pill-accent"
+                onClick={() => {
+                  setCreateErr(null);
+                  setCustomizeSlug(false);
+                  setCustomSlug("");
+                  setNewSkillOpen(true);
+                }}
+              >
+                + New Skill
+              </button>
+              {isModal && onExpandToFullPage && (
+                <button
+                  type="button"
+                  className="btn-pill btn-pill-ghost"
+                  data-action="skills-full-view"
+                  onClick={onExpandToFullPage}
+                  title="Open Skills as a full page"
+                >
+                  Full view
+                </button>
+              )}
+              {isModal ? (
+                <button
+                  type="button"
+                  className="skills-modal-close-btn"
+                  data-action="skills-modal-close"
+                  onClick={onClose}
+                  aria-label="Close Skills"
+                  title="Close (Esc)"
+                >
+                  ×
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-pill btn-pill-ghost"
+                  onClick={onClose}
+                  title="Return to workspace"
+                >
+                  Back
+                </button>
+              )}
+            </div>
+          </header>
 
-          <form className="skills-form-stack" onSubmit={(e) => void handleImportCustomPath(e)}>
+          <div className="skills-body">
+            <aside className="skills-list-pane" aria-label="Skills navigation">
+              <div className="skills-list-controls">
+                <div className="skills-left-tabs" role="tablist" aria-label="Skills sections">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "skills"}
+                    className={`skills-left-tab ${activeTab === "skills" ? "skills-left-tab-active" : ""}`}
+                    onClick={() => setActiveTab("skills")}
+                  >
+                    <span>Skills</span>
+                    <span className="skills-tab-count">{skills.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "proposals"}
+                    className={`skills-left-tab ${activeTab === "proposals" ? "skills-left-tab-active" : ""}`}
+                    onClick={() => {
+                      setActiveTab("proposals");
+                      void loadProposals();
+                    }}
+                  >
+                    <span>Proposals</span>
+                    <span
+                      className={`skills-tab-count ${pendingProposalsCount > 0 ? "skills-tab-count-pending" : ""}`}
+                    >
+                      {pendingProposalsCount}
+                    </span>
+                  </button>
+                </div>
+
+                {activeTab === "skills" ? (
+                  <input
+                    type="search"
+                    className="skills-search-input"
+                    placeholder="Search skills..."
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    aria-label="Search skills"
+                  />
+                ) : (
+                  <div className="proposals-filter-bar">
+                    <div className="proposals-filter-pills" role="group" aria-label="Filter proposals">
+                      {(
+                        [
+                          ["pending", `Pending (${pendingProposalsCount})`],
+                          ["all", `All (${proposals.length})`],
+                          ["approved", "Approved"],
+                          ["rejected", "Rejected"],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          className={`proposals-filter-pill ${proposalFilter === key ? "proposals-filter-pill-active" : ""}`}
+                          onClick={() => setProposalFilter(key)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      className="skills-copy-btn"
+                      disabled={loadingProposals}
+                      onClick={() => void loadProposals()}
+                    >
+                      {loadingProposals ? "..." : "Refresh"}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {activeTab === "skills" ? (
+                <div className="skills-list-scroll">
+                  {filteredSkills.length === 0 ? (
+                    <div className="skills-list-empty">
+                      {skills.length === 0 ? (
+                        <div>
+                          No skills yet. Create a reusable folder with <code>SKILL.md</code> and
+                          helper scripts, or import from <code>~/.agents/skills</code>.
+                        </div>
+                      ) : (
+                        <div>No skills match &ldquo;{search}&rdquo;.</div>
+                      )}
+                    </div>
+                  ) : (
+                    filteredSkills.map((skill) => {
+                      const active = skill.id === selectedSkillId;
+                      const isGlobal = isAttachedTo(skill, "global");
+                      const scopedAttachments = skill.attachments.filter((a) => a.scope !== "global");
+                      const attachedToSelected =
+                        selectedMission !== null &&
+                        (isGlobal ||
+                          isAttachedTo(skill, "mission", selectedMission.id) ||
+                          (selectedMission.project_id !== null &&
+                            isAttachedTo(skill, "project", selectedMission.project_id)));
+                      return (
+                        <button
+                          key={skill.id}
+                          type="button"
+                          className={`skill-list-item ${active ? "skill-list-item-active" : ""}`}
+                          onClick={() => {
+                            setSelectedSkillId(skill.id);
+                            setBannerErr(null);
+                            setBannerOk(null);
+                          }}
+                        >
+                          <div className="skill-list-item-top">
+                            <span className="skill-list-name">{skill.name}</span>
+                            <span className="skill-list-files-pill">
+                              {skill.file_count} {skill.file_count === 1 ? "file" : "files"}
+                            </span>
+                          </div>
+                          <span className="skill-list-slug">{skill.slug}</span>
+                          {skill.description && (
+                            <span className="skill-list-desc">{skill.description}</span>
+                          )}
+                          <div className="skill-list-badges">
+                            {isGlobal && (
+                              <span className="skill-badge skill-badge-global">Global</span>
+                            )}
+                            {attachedToSelected && !isGlobal && selectedMission && (
+                              <span className="skill-badge skill-badge-attached">
+                                {selectedMission.captain_name}
+                              </span>
+                            )}
+                            {scopedAttachments.length > 0 && (
+                              <span className="skill-badge">
+                                {scopedAttachments.length} attached
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              ) : (
+                <div className="skills-list-scroll">
+                  {filteredProposals.length === 0 ? (
+                    <div className="skills-list-empty">
+                      <div>
+                        {proposalFilter === "pending" ? (
+                          <>
+                            No pending skill proposals. Captains and crewmates can submit proposals
+                            with <code>helmroom skill propose</code>.
+                          </>
+                        ) : (
+                          "No proposals match this filter."
+                        )}
+                      </div>
+                      {proposalFilter === "pending" && proposals.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn-pill btn-pill-ghost"
+                          onClick={() => setProposalFilter("all")}
+                        >
+                          Show all ({proposals.length})
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    filteredProposals.map((prop) => {
+                      const active = prop.id === selectedProposalId;
+                      return (
+                        <button
+                          key={prop.id}
+                          type="button"
+                          className={`skill-list-item ${active ? "skill-list-item-active" : ""}`}
+                          onClick={() => {
+                            setSelectedProposalId(prop.id);
+                            setReviewNote("");
+                            setProposalBannerErr(null);
+                            setProposalBannerOk(null);
+                          }}
+                        >
+                          <div className="skill-list-item-top">
+                            <span className="skill-list-name">{prop.name || prop.slug}</span>
+                            <span
+                              className={`proposal-status-pill proposal-status-${prop.status}`}
+                            >
+                              {prop.status}
+                            </span>
+                          </div>
+                          <span className="skill-list-slug">
+                            {prop.kind === "create_skill" ? "New skill" : "Update"} · {prop.slug}
+                          </span>
+                          {prop.rationale && (
+                            <span className="skill-list-desc">{prop.rationale}</span>
+                          )}
+                          <div className="skill-list-badges">
+                            {prop.default_global && (
+                              <span className="skill-badge skill-badge-global">Global</span>
+                            )}
+                            <span className="skill-badge">
+                              {prop.files.length} {prop.files.length === 1 ? "file" : "files"}
+                            </span>
+                            <span className="skill-badge">{prop.proposed_by}</span>
+                          </div>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </aside>
+
+            <main className="skills-detail-pane">
+              {activeTab === "proposals" ? (
+                !selectedProposal ? (
+                  <div className="skills-detail-empty">
+                    <h3>Agent Skill Proposals</h3>
+                    <p>
+                      Captains and crewmates can propose new global or shared skills and updates to
+                      existing skills via <code>helmroom skill propose</code>. Review diffs here and
+                      approve or reject in one click.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="proposal-detail-shell">
+                    <header className="proposal-detail-header">
+                      <div className="proposal-detail-top">
+                        <div className="proposal-detail-heading">
+                          <div className="skills-detail-name-line">
+                            <span
+                              className={`proposal-kind-badge ${selectedProposal.kind === "create_skill" ? "proposal-kind-create" : "proposal-kind-update"}`}
+                            >
+                              {selectedProposal.kind === "create_skill"
+                                ? "New Skill"
+                                : `Update to ${selectedProposal.slug}`}
+                            </span>
+                            <h2 className="skills-detail-name">
+                              {selectedProposal.name || selectedProposal.slug}
+                            </h2>
+                            <span className="skills-slug-pill">{selectedProposal.slug}</span>
+                            {selectedProposal.default_global && (
+                              <span className="skill-badge skill-badge-global">Global</span>
+                            )}
+                            <span
+                              className={`proposal-status-pill proposal-status-${selectedProposal.status}`}
+                            >
+                              {selectedProposal.status}
+                            </span>
+                          </div>
+                          {selectedProposal.description && (
+                            <p className="skills-detail-desc">{selectedProposal.description}</p>
+                          )}
+                          <div className="proposal-meta-line">
+                            <span>
+                              Proposed by <strong>{resolveProposerLabel(selectedProposal)}</strong>
+                            </span>
+                            <span>·</span>
+                            <span>{formatProposalTimestamp(selectedProposal.created_at)}</span>
+                            <span>·</span>
+                            <span className="mono">{selectedProposal.id}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {selectedProposal.rationale && (
+                        <div className="proposal-rationale-card">
+                          <span className="proposal-rationale-label">Rationale</span>
+                          <p className="proposal-rationale-text">{selectedProposal.rationale}</p>
+                        </div>
+                      )}
+
+                      {selectedProposal.status === "pending" ? (
+                        <div className="proposal-review-bar">
+                          <input
+                            type="text"
+                            className="m-input proposal-note-input"
+                            placeholder="Optional review note..."
+                            value={reviewNote}
+                            onChange={(e) => setReviewNote(e.target.value)}
+                            aria-label="Review note"
+                          />
+                          <button
+                            type="button"
+                            className="btn-pill btn-pill-accent"
+                            disabled={reviewingProposal}
+                            onClick={() => void handleApproveProposal(selectedProposal)}
+                          >
+                            {reviewingProposal ? "Applying..." : "Approve & Apply"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-pill btn-pill-danger"
+                            disabled={reviewingProposal}
+                            onClick={() => void handleRejectProposal(selectedProposal)}
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="proposal-reviewed-bar">
+                          <span>
+                            {selectedProposal.status === "approved" ? "Approved" : "Rejected"} by{" "}
+                            <strong>{selectedProposal.reviewed_by ?? "operator"}</strong>
+                            {selectedProposal.review_note
+                              ? ` - ${selectedProposal.review_note}`
+                              : ""}
+                          </span>
+                          {selectedProposal.status === "approved" &&
+                            selectedProposal.target_skill_id && (
+                              <button
+                                type="button"
+                                className="btn-pill btn-pill-ghost"
+                                onClick={() => {
+                                  setSelectedSkillId(selectedProposal.target_skill_id);
+                                  setActiveTab("skills");
+                                }}
+                              >
+                                Open skill
+                              </button>
+                            )}
+                        </div>
+                      )}
+                    </header>
+
+                    {proposalBannerErr && (
+                      <div className="m-banner m-banner-err skills-inline-banner">
+                        {proposalBannerErr}
+                      </div>
+                    )}
+                    {proposalBannerOk && (
+                      <div className="m-banner skills-inline-banner proposal-ok-banner">
+                        <span>{proposalBannerOk.text}</span>
+                        {proposalBannerOk.skillId && (
+                          <button
+                            type="button"
+                            className="skills-copy-btn"
+                            onClick={() => {
+                              if (proposalBannerOk.skillId) {
+                                setSelectedSkillId(proposalBannerOk.skillId);
+                                setActiveTab("skills");
+                              }
+                            }}
+                          >
+                            Open skill
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="proposal-files-scroll">
+                      <div className="proposal-section-heading">
+                        <span>
+                          Proposed Changes ({selectedProposal.files.length}{" "}
+                          {selectedProposal.files.length === 1 ? "file" : "files"})
+                        </span>
+                        {selectedProposal.files.length > 1 && (
+                          <span className="proposal-bulk-actions">
+                            <button
+                              type="button"
+                              className="proposal-bulk-btn"
+                              data-action="expand-all-proposal-files"
+                              disabled={expandedPaths.size === selectedProposal.files.length}
+                              onClick={() =>
+                                setExpandedPaths(
+                                  selectedProposal.id,
+                                  new Set(selectedProposal.files.map((f) => f.path)),
+                                )
+                              }
+                            >
+                              Expand all
+                            </button>
+                            <button
+                              type="button"
+                              className="proposal-bulk-btn"
+                              data-action="collapse-all-proposal-files"
+                              disabled={expandedPaths.size === 0}
+                              onClick={() => setExpandedPaths(selectedProposal.id, new Set())}
+                            >
+                              Collapse all
+                            </button>
+                          </span>
+                        )}
+                      </div>
+                      {selectedProposal.files.length === 0 ? (
+                        <div className="proposal-empty-files">
+                          Metadata-only update (no file content modifications).
+                        </div>
+                      ) : (
+                        proposalDiffs.map((diff) => renderProposalFileCard(selectedProposal, diff))
+                      )}
+                    </div>
+                  </div>
+                )
+              ) : !selectedSkill ? (
+                <div className="skills-detail-empty">
+                  <h3>Reusable Skills for Captains &amp; Crewmates</h3>
+                  <p>
+                    Store folders containing <code>SKILL.md</code> instructions, runnable scripts in{" "}
+                    <code>scripts/</code>, and docs in <code>references/</code>. Attached skills are
+                    compactly indexed into agent prompts for progressive disclosure.
+                  </p>
+                  <div className="skills-topbar-actions">
+                    <button
+                      type="button"
+                      className="btn-pill btn-pill-accent"
+                      onClick={() => {
+                        setCreateErr(null);
+                        setCustomizeSlug(false);
+                        setCustomSlug("");
+                        setNewSkillOpen(true);
+                      }}
+                    >
+                      + New Skill
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-pill btn-pill-ghost"
+                      onClick={() => void openImportModal()}
+                    >
+                      Import Local Folder
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="skills-detail-header">
+                    <div className="skills-detail-title-row">
+                      <div className="skills-detail-heading">
+                        <div className="skills-detail-name-line">
+                          <h2 className="skills-detail-name">{selectedSkill.name}</h2>
+                          <span className="skills-slug-pill">{selectedSkill.slug}</span>
+                          <span className="skills-file-size">
+                            {selectedSkill.file_count}{" "}
+                            {selectedSkill.file_count === 1 ? "file" : "files"} ·{" "}
+                            {formatBytes(selectedSkill.total_bytes)}
+                          </span>
+                          <button
+                            type="button"
+                            className="skills-copy-btn"
+                            title={selectedSkill.disk_path}
+                            onClick={() => handleCopyDiskPath(selectedSkill.disk_path)}
+                          >
+                            {copiedPath ? "Path copied" : "Copy path"}
+                          </button>
+                        </div>
+                        {selectedSkill.description && (
+                          <p className="skills-detail-desc">{selectedSkill.description}</p>
+                        )}
+                      </div>
+
+                      <div className="skills-detail-header-actions">
+                        <button
+                          type="button"
+                          className={`skills-attach-toggle ${attachmentsOpen ? "skills-attach-toggle-open" : ""}`}
+                          aria-expanded={attachmentsOpen}
+                          onClick={() => setAttachmentsOpen((prev) => !prev)}
+                        >
+                          <span>
+                            Attachments
+                            {selectedSkillActiveAttachments.length > 0
+                              ? ` (${selectedSkillActiveAttachments.length})`
+                              : ""}
+                          </span>
+                          <span aria-hidden="true">{attachmentsOpen ? "▴" : "▾"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-pill btn-pill-danger"
+                          onClick={() => setDeleteSkillConfirm(true)}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+
+                    {!attachmentsOpen && selectedSkillActiveAttachments.length > 0 && (
+                      <div className="skills-attach-summary-row">
+                        {selectedSkillActiveAttachments.map((label) => (
+                          <span
+                            key={label}
+                            className={`skill-badge ${label === "Global" ? "skill-badge-global" : "skill-badge-attached"}`}
+                          >
+                            {label}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {attachmentsOpen && (
+                      <div className="skills-attach-drawer">
+                        <div className="skills-path-row">
+                          <div className="skills-path-chip" title={selectedSkill.disk_path}>
+                            <span className="skills-path-text">{selectedSkill.disk_path}</span>
+                          </div>
+                        </div>
+                        <div className="skills-attach-bar" role="group" aria-label="Skill attachments">
+                          <span className="skills-attach-label">Attach to:</span>
+                          <button
+                            type="button"
+                            className={`skill-scope-chip ${isAttachedTo(selectedSkill, "global") ? "skill-scope-chip-global-active" : ""}`}
+                            disabled={mutatingScopeKey !== null}
+                            onClick={() => void handleToggleScope(selectedSkill, "global")}
+                          >
+                            {isAttachedTo(selectedSkill, "global") ? "✓ " : "+ "}Global (all Captains)
+                          </button>
+
+                          {selectedMission && (
+                            <button
+                              type="button"
+                              className={`skill-scope-chip ${isAttachedTo(selectedSkill, "mission", selectedMission.id) ? "skill-scope-chip-active" : ""}`}
+                              disabled={mutatingScopeKey !== null}
+                              onClick={() =>
+                                void handleToggleScope(selectedSkill, "mission", selectedMission.id)
+                              }
+                            >
+                              {isAttachedTo(selectedSkill, "mission", selectedMission.id)
+                                ? "✓ "
+                                : "+ "}
+                              Captain: {selectedMission.captain_name}
+                            </button>
+                          )}
+
+                          {projects.map((proj) => {
+                            const active = isAttachedTo(selectedSkill, "project", proj.id);
+                            return (
+                              <button
+                                key={proj.id}
+                                type="button"
+                                className={`skill-scope-chip ${active ? "skill-scope-chip-active" : ""}`}
+                                disabled={mutatingScopeKey !== null}
+                                onClick={() =>
+                                  void handleToggleScope(selectedSkill, "project", proj.id)
+                                }
+                              >
+                                {active ? "✓ " : "+ "}Project: {proj.name}
+                              </button>
+                            );
+                          })}
+
+                          {otherMissions.slice(0, 6).map((m) => {
+                            const active = isAttachedTo(selectedSkill, "mission", m.id);
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                className={`skill-scope-chip ${active ? "skill-scope-chip-active" : ""}`}
+                                disabled={mutatingScopeKey !== null}
+                                onClick={() =>
+                                  void handleToggleScope(selectedSkill, "mission", m.id)
+                                }
+                              >
+                                {active ? "✓ " : "+ "}Captain: {m.captain_name}
+                              </button>
+                            );
+                          })}
+
+                          {selectedMissionWorkers
+                            .filter((w) => w.state !== "aborted" && w.state !== "failed")
+                            .slice(0, 4)
+                            .map((w) => {
+                              const active = isAttachedTo(selectedSkill, "worker", w.id);
+                              return (
+                                <button
+                                  key={w.id}
+                                  type="button"
+                                  className={`skill-scope-chip ${active ? "skill-scope-chip-active" : ""}`}
+                                  disabled={mutatingScopeKey !== null}
+                                  onClick={() =>
+                                    void handleToggleScope(selectedSkill, "worker", w.id)
+                                  }
+                                >
+                                  {active ? "✓ " : "+ "}Crew: {w.name}
+                                </button>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {bannerErr && (
+                    <div className="m-banner m-banner-err skills-inline-banner">{bannerErr}</div>
+                  )}
+                  {bannerOk && (
+                    <div className="m-banner skills-inline-banner">{bannerOk}</div>
+                  )}
+
+                  <div
+                    className={`skills-editor-split ${dragActive ? "skills-editor-split-drag" : ""}`}
+                    onDragEnter={handleWorkspaceDragEnter}
+                    onDragOver={handleWorkspaceDragOver}
+                    onDragLeave={handleWorkspaceDragLeave}
+                    onDrop={handleWorkspaceDrop}
+                  >
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      className="skills-hidden-file-input"
+                      onChange={handleFileInputChange}
+                      aria-label="Upload files into skill"
+                    />
+
+                    {dragActive && (
+                      <div className="skills-drop-overlay" aria-live="polite">
+                        <div className="skills-drop-overlay-card">
+                          <strong>Drop files to add to {selectedSkill.slug}/</strong>
+                          <span>
+                            Supports Markdown, text, JSON, YAML, scripts (.sh auto-marked +x), up to
+                            1 MiB per file.
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="skills-files-rail">
+                      <div className="skills-files-head">
+                        <span className="skills-files-title">Files</span>
+                        <div className="skills-files-head-actions">
+                          <button
+                            type="button"
+                            className="skills-rail-btn"
+                            disabled={uploadingFiles}
+                            onClick={() => fileInputRef.current?.click()}
+                            title="Upload text, markdown, or script files into this skill"
+                          >
+                            {uploadingFiles ? "Uploading..." : "Upload files"}
+                          </button>
+                          <button
+                            type="button"
+                            className="skills-rail-btn skills-rail-btn-primary"
+                            onClick={() => {
+                              setNewFileErr(null);
+                              setNewFilePath("");
+                              setNewFileExec(false);
+                              setNewFileContent("");
+                              setNewFileOpen(true);
+                            }}
+                          >
+                            + New File
+                          </button>
+                        </div>
+                      </div>
+                      <div className="skills-files-list">
+                        {files.length === 0 ? (
+                          <div className="skills-list-empty">
+                            No files yet. Drop files here or click + New File.
+                          </div>
+                        ) : (
+                          files.map((f) => (
+                            <button
+                              key={f.path}
+                              type="button"
+                              className={`skill-file-row ${selectedFilePath === f.path ? "skill-file-row-active" : ""}`}
+                              onClick={() => setSelectedFilePath(f.path)}
+                              title={`${f.path} (${formatBytes(f.size_bytes)})`}
+                            >
+                              <span className="skill-file-path">{f.path}</span>
+                              <span className="skill-file-meta-tags">
+                                {f.executable && <span className="skill-exec-pill">+x</span>}
+                              </span>
+                            </button>
+                          ))
+                        )}
+                      </div>
+                      <div className="skills-drop-hint">
+                        Drag &amp; drop files here to add (.sh auto +x)
+                      </div>
+                    </div>
+
+                    <div className="skills-file-editor-pane">
+                      {selectedFilePath ? (
+                        <>
+                          <div className="skills-file-toolbar">
+                            <div className="skills-file-toolbar-left">
+                              <span className="skills-file-current-path">{selectedFilePath}</span>
+                              {loadedFile && (
+                                <span className="skills-file-size">
+                                  {formatBytes(loadedFile.size_bytes)}
+                                </span>
+                              )}
+                              {isDirty && <span className="skills-dirty-dot">● Unsaved</span>}
+                            </div>
+                            <div className="skills-file-toolbar-right">
+                              {isMarkdownPath(selectedFilePath) && !loadedFile?.is_binary && (
+                                <div className="skills-seg-toggle" role="tablist">
+                                  <button
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={mdMode === "preview"}
+                                    className={`skills-seg-btn ${mdMode === "preview" ? "skills-seg-btn-active" : ""}`}
+                                    onClick={() => setMdMode("preview")}
+                                  >
+                                    Preview
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={mdMode === "edit"}
+                                    className={`skills-seg-btn ${mdMode === "edit" ? "skills-seg-btn-active" : ""}`}
+                                    onClick={() => setMdMode("edit")}
+                                  >
+                                    Edit
+                                  </button>
+                                </div>
+                              )}
+                              {!loadedFile?.is_binary && (
+                                <label className="skills-exec-check">
+                                  <input
+                                    type="checkbox"
+                                    checked={editorExec}
+                                    onChange={(e) => setEditorExec(e.target.checked)}
+                                  />
+                                  <span>Executable (+x)</span>
+                                </label>
+                              )}
+                              {!loadedFile?.is_binary && (
+                                <button
+                                  type="button"
+                                  className="btn-pill btn-pill-accent"
+                                  disabled={!isDirty || savingFile}
+                                  onClick={() => void handleSaveCurrentFile()}
+                                >
+                                  {savingFile ? "Saving..." : "Save"}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn-pill btn-pill-danger"
+                                onClick={() => setDeleteFileConfirm(selectedFilePath)}
+                              >
+                                Delete file
+                              </button>
+                            </div>
+                          </div>
+
+                          {loadingFile ? (
+                            <div className="skills-binary-notice">Loading {selectedFilePath}...</div>
+                          ) : loadedFile?.is_binary ? (
+                            <div className="skills-binary-notice">
+                              <strong>Binary asset ({formatBytes(loadedFile.size_bytes)})</strong>
+                              <span>Edit binary files directly at {selectedSkill.disk_path}.</span>
+                            </div>
+                          ) : isMarkdownPath(selectedFilePath) && mdMode === "preview" ? (
+                            <div className="skills-md-preview">
+                              <MarkdownBody text={editorContent} />
+                            </div>
+                          ) : (
+                            <textarea
+                              className="skills-code-textarea"
+                              value={editorContent}
+                              onChange={(e) => setEditorContent(e.target.value)}
+                              spellCheck={false}
+                              aria-label={`Edit ${selectedFilePath}`}
+                            />
+                          )}
+                        </>
+                      ) : (
+                        <div className="skills-binary-notice">
+                          Select a file, drop files onto this pane, or click{" "}
+                          <strong>+ New File</strong> to add scripts and references.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+            </main>
+          </div>
+          </section>
+        </div>
+      </div>
+
+      <div className={`skills-nested-layer ${isModal ? "skills-nested-layer-modal" : ""}`}>
+        <Modal
+          open={newSkillOpen}
+          title="Create New Skill"
+          subtitle="Creates a reusable folder with SKILL.md under Helmroom's Skills Library."
+          wide
+          onClose={() => {
+            if (!creatingSkill) {
+              setNewSkillOpen(false);
+            }
+          }}
+        >
+          <form className="skills-form-stack" onSubmit={(e) => void handleCreateSkill(e)}>
             <div>
-              <label htmlFor="skill-import-path" className="m-label">
-                Custom local folder path
+              <label htmlFor="skill-new-name" className="m-label">
+                Skill name
               </label>
               <input
-                id="skill-import-path"
+                id="skill-new-name"
                 className="m-input"
-                placeholder="~/.agents/skills/my-skill or /path/to/skill"
-                value={importPath}
-                onChange={(e) => setImportPath(e.target.value)}
+                placeholder="Release Checklist"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
                 required
+                autoFocus
+              />
+              {!customizeSlug ? (
+                <div className="skills-slug-preview-row">
+                  <span className="skills-slug-preview-text">
+                    Folder:{" "}
+                    <code>{derivedCreateSlug || "auto-generated"}</code>
+                  </span>
+                  <button
+                    type="button"
+                    className="skills-inline-link"
+                    onClick={() => {
+                      setCustomSlug(derivedCreateSlug);
+                      setCustomizeSlug(true);
+                    }}
+                  >
+                    Customize
+                  </button>
+                </div>
+              ) : (
+                <div className="skills-custom-slug-box">
+                  <label htmlFor="skill-custom-slug" className="m-label">
+                    Custom folder slug
+                  </label>
+                  <div className="skills-custom-slug-row">
+                    <input
+                      id="skill-custom-slug"
+                      className="m-input"
+                      placeholder={derivedCreateSlug || "release-checklist"}
+                      value={customSlug}
+                      onChange={(e) => setCustomSlug(slugifyInput(e.target.value))}
+                    />
+                    <button
+                      type="button"
+                      className="skills-copy-btn"
+                      onClick={() => {
+                        setCustomizeSlug(false);
+                        setCustomSlug("");
+                      }}
+                    >
+                      Use auto
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+            <div>
+              <label htmlFor="skill-new-desc" className="m-label">
+                One-line description (shown in agent prompt index)
+              </label>
+              <input
+                id="skill-new-desc"
+                className="m-input"
+                placeholder="Preflight verification steps and deploy scripts before tagging a release."
+                value={newDesc}
+                onChange={(e) => setNewDesc(e.target.value)}
               />
             </div>
             <div>
-              <label htmlFor="skill-import-slug" className="m-label">
-                Custom slug (optional)
+              <label htmlFor="skill-new-md" className="m-label">
+                Initial SKILL.md (optional - clean template generated if blank)
               </label>
-              <input
-                id="skill-import-slug"
-                className="m-input"
-                placeholder="Auto-derived from folder name"
-                value={importSlug}
-                onChange={(e) => setImportSlug(slugifyInput(e.target.value))}
+              <textarea
+                id="skill-new-md"
+                className="m-textarea skills-modal-editor"
+                rows={10}
+                spellCheck={false}
+                placeholder={
+                  "---\nname: Release Checklist\ndescription: Preflight verification steps before tagging a release\n---\n\n# Release Checklist\n\n## Steps\n- Run workspace formatting, lints, and tests.\n- Verify changelog entries and release tag.\n- Run helper scripts in `scripts/` as needed."
+                }
+                value={newSkillMd}
+                onChange={(e) => setNewSkillMd(e.target.value)}
               />
             </div>
             <label className="skills-checkbox-row">
               <input
                 type="checkbox"
-                checked={importGlobal}
-                onChange={(e) => setImportGlobal(e.target.checked)}
+                checked={newGlobal}
+                onChange={(e) => setNewGlobal(e.target.checked)}
               />
-              <span>Attach imported skill globally to all Captains</span>
+              <span>Attach globally to all Captains &amp; crewmates</span>
             </label>
-            {importErr && <div className="m-banner m-banner-err">{importErr}</div>}
+            {createErr && <div className="m-banner m-banner-err">{createErr}</div>}
             <div className="kill-modal-actions">
               <button
                 type="button"
                 className="btn-pill btn-pill-ghost"
-                disabled={importingKey !== null}
-                onClick={() => setImportOpen(false)}
+                disabled={creatingSkill}
+                onClick={() => setNewSkillOpen(false)}
               >
-                Close
+                Cancel
               </button>
               <button
                 type="submit"
                 className="btn-pill btn-pill-accent"
-                disabled={importingKey !== null || importPath.trim().length === 0}
+                disabled={
+                  creatingSkill ||
+                  (newName.trim().length === 0 &&
+                    (!customizeSlug || slugifyInput(customSlug).length === 0))
+                }
               >
-                {importingKey === "__custom__" ? "Importing..." : "Import Folder"}
+                {creatingSkill ? "Creating..." : "Create Skill"}
               </button>
             </div>
           </form>
-        </div>
-      </Modal>
+        </Modal>
 
-      <Modal
-        open={newFileOpen}
-        title="Add File to Skill"
-        subtitle={
-          selectedSkill
-            ? `Creates a file inside ${selectedSkill.slug}/ (nested paths like scripts/run.sh are supported).`
-            : "Creates a file inside the selected skill folder."
-        }
-        wide
-        onClose={() => {
-          if (!creatingFile) {
-            setNewFileOpen(false);
+        <Modal
+          open={importOpen}
+          title="Import Local Skill Folder"
+          subtitle="Import discovered folders from ~/.agents/skills & ~/.claude/skills or any local directory."
+          wide
+          onClose={() => {
+            if (!importingKey) {
+              setImportOpen(false);
+            }
+          }}
+        >
+          <div className="skills-form-stack">
+            <div>
+              <div className="m-label">Discovered local skills</div>
+              {loadingDiscover ? (
+                <div className="skills-detail-desc">
+                  Scanning ~/.agents/skills and ~/.claude/skills...
+                </div>
+              ) : discovered.length === 0 ? (
+                <div className="skills-detail-desc">
+                  No local skill folders found in ~/.agents/skills or ~/.claude/skills.
+                </div>
+              ) : (
+                <div className="skills-discover-list">
+                  {discovered.map((item) => (
+                    <div key={item.path} className="skills-discover-card">
+                      <div className="skills-discover-meta">
+                        <div className="skills-discover-name">
+                          <span>{item.name}</span>
+                          <span className="skills-slug-pill">{item.slug}</span>
+                          <span className="skills-file-size">{item.file_count} files</span>
+                        </div>
+                        {item.description && (
+                          <div className="skills-discover-desc">{item.description}</div>
+                        )}
+                        <div className="skills-discover-path" title={item.path}>
+                          {item.path}
+                        </div>
+                      </div>
+                      {item.already_imported ? (
+                        <span className="skill-badge skill-badge-attached">Imported</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-pill btn-pill-accent"
+                          disabled={importingKey !== null}
+                          onClick={() => void handleImportDiscovered(item)}
+                        >
+                          {importingKey === item.path ? "Importing..." : "Import"}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="skills-divider" />
+
+            <form className="skills-form-stack" onSubmit={(e) => void handleImportCustomPath(e)}>
+              <div>
+                <label htmlFor="skill-import-path" className="m-label">
+                  Custom local folder path
+                </label>
+                <input
+                  id="skill-import-path"
+                  className="m-input"
+                  placeholder="~/.agents/skills/my-skill or /path/to/skill"
+                  value={importPath}
+                  onChange={(e) => setImportPath(e.target.value)}
+                  required
+                />
+              </div>
+              <div>
+                <label htmlFor="skill-import-slug" className="m-label">
+                  Custom slug (optional)
+                </label>
+                <input
+                  id="skill-import-slug"
+                  className="m-input"
+                  placeholder="Auto-derived from folder name"
+                  value={importSlug}
+                  onChange={(e) => setImportSlug(slugifyInput(e.target.value))}
+                />
+              </div>
+              <label className="skills-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={importGlobal}
+                  onChange={(e) => setImportGlobal(e.target.checked)}
+                />
+                <span>Attach imported skill globally to all Captains</span>
+              </label>
+              {importErr && <div className="m-banner m-banner-err">{importErr}</div>}
+              <div className="kill-modal-actions">
+                <button
+                  type="button"
+                  className="btn-pill btn-pill-ghost"
+                  disabled={importingKey !== null}
+                  onClick={() => setImportOpen(false)}
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  className="btn-pill btn-pill-accent"
+                  disabled={importingKey !== null || importPath.trim().length === 0}
+                >
+                  {importingKey === "__custom__" ? "Importing..." : "Import Folder"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </Modal>
+
+        <Modal
+          open={newFileOpen}
+          title="Add File to Skill"
+          subtitle={
+            selectedSkill
+              ? `Creates a file inside ${selectedSkill.slug}/ (nested paths like scripts/run.sh are supported).`
+              : "Creates a file inside the selected skill folder."
           }
-        }}
-      >
-        <form className="skills-form-stack" onSubmit={(e) => void handleCreateFile(e)}>
-          <div>
-            <label htmlFor="skill-new-file-path" className="m-label">
-              Relative file path
+          wide
+          onClose={() => {
+            if (!creatingFile) {
+              setNewFileOpen(false);
+            }
+          }}
+        >
+          <form className="skills-form-stack" onSubmit={(e) => void handleCreateFile(e)}>
+            <div>
+              <label htmlFor="skill-new-file-path" className="m-label">
+                Relative file path
+              </label>
+              <input
+                id="skill-new-file-path"
+                className="m-input"
+                placeholder="scripts/run.sh or references/api.md"
+                value={newFilePath}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setNewFilePath(val);
+                  if (val.startsWith("scripts/") || val.endsWith(".sh")) {
+                    setNewFileExec(true);
+                  }
+                }}
+                required
+                autoFocus
+              />
+            </div>
+            <label className="skills-checkbox-row">
+              <input
+                type="checkbox"
+                checked={newFileExec}
+                onChange={(e) => setNewFileExec(e.target.checked)}
+              />
+              <span>Executable (+x, chmod 0755)</span>
             </label>
-            <input
-              id="skill-new-file-path"
-              className="m-input"
-              placeholder="scripts/run.sh or references/api.md"
-              value={newFilePath}
-              onChange={(e) => {
-                const val = e.target.value;
-                setNewFilePath(val);
-                if (val.startsWith("scripts/") || val.endsWith(".sh")) {
-                  setNewFileExec(true);
-                }
-              }}
-              required
-              autoFocus
-            />
-          </div>
-          <label className="skills-checkbox-row">
-            <input
-              type="checkbox"
-              checked={newFileExec}
-              onChange={(e) => setNewFileExec(e.target.checked)}
-            />
-            <span>Executable (+x, chmod 0755)</span>
-          </label>
-          <div>
-            <label htmlFor="skill-new-file-body" className="m-label">
-              File content
-            </label>
-            <textarea
-              id="skill-new-file-body"
-              className="m-textarea skills-modal-code-editor"
-              rows={12}
-              spellCheck={false}
-              placeholder="#!/usr/bin/env bash&#10;set -euo pipefail&#10;"
-              value={newFileContent}
-              onChange={(e) => setNewFileContent(e.target.value)}
-            />
-          </div>
-          {newFileErr && <div className="m-banner m-banner-err">{newFileErr}</div>}
+            <div>
+              <label htmlFor="skill-new-file-body" className="m-label">
+                File content
+              </label>
+              <textarea
+                id="skill-new-file-body"
+                className="m-textarea skills-modal-code-editor"
+                rows={12}
+                spellCheck={false}
+                placeholder="#!/usr/bin/env bash&#10;set -euo pipefail&#10;"
+                value={newFileContent}
+                onChange={(e) => setNewFileContent(e.target.value)}
+              />
+            </div>
+            {newFileErr && <div className="m-banner m-banner-err">{newFileErr}</div>}
+            <div className="kill-modal-actions">
+              <button
+                type="button"
+                className="btn-pill btn-pill-ghost"
+                disabled={creatingFile}
+                onClick={() => setNewFileOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn-pill btn-pill-accent"
+                disabled={creatingFile || newFilePath.trim().length === 0}
+              >
+                {creatingFile ? "Creating..." : "Create File"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+
+        <Modal
+          open={deleteSkillConfirm && selectedSkill !== null}
+          title={selectedSkill ? `Delete skill "${selectedSkill.name}"?` : "Delete skill?"}
+          subtitle="Removes the skill record, attachments, and its canonical folder on disk."
+          onClose={() => {
+            if (!deletingSkill) {
+              setDeleteSkillConfirm(false);
+            }
+          }}
+        >
+          <p className="kill-modal-copy">
+            Are you sure you want to permanently delete{" "}
+            <strong>{selectedSkill?.slug}</strong> and all{" "}
+            <strong>{selectedSkill?.file_count ?? 0}</strong> files inside its folder?
+          </p>
           <div className="kill-modal-actions">
             <button
               type="button"
               className="btn-pill btn-pill-ghost"
-              disabled={creatingFile}
-              onClick={() => setNewFileOpen(false)}
+              disabled={deletingSkill}
+              onClick={() => setDeleteSkillConfirm(false)}
             >
               Cancel
             </button>
             <button
-              type="submit"
-              className="btn-pill btn-pill-accent"
-              disabled={creatingFile || newFilePath.trim().length === 0}
+              type="button"
+              className="btn-pill btn-pill-danger"
+              disabled={deletingSkill}
+              onClick={() => void handleConfirmDeleteSkill()}
             >
-              {creatingFile ? "Creating..." : "Create File"}
+              {deletingSkill ? "Deleting..." : "Delete Skill"}
             </button>
           </div>
-        </form>
-      </Modal>
+        </Modal>
 
-      <Modal
-        open={deleteSkillConfirm && selectedSkill !== null}
-        title={selectedSkill ? `Delete skill "${selectedSkill.name}"?` : "Delete skill?"}
-        subtitle="Removes the skill record, attachments, and its canonical folder on disk."
-        onClose={() => {
-          if (!deletingSkill) {
-            setDeleteSkillConfirm(false);
-          }
-        }}
-      >
-        <p className="kill-modal-copy">
-          Are you sure you want to permanently delete{" "}
-          <strong>{selectedSkill?.slug}</strong> and all{" "}
-          <strong>{selectedSkill?.file_count ?? 0}</strong> files inside its folder?
-        </p>
-        <div className="kill-modal-actions">
-          <button
-            type="button"
-            className="btn-pill btn-pill-ghost"
-            disabled={deletingSkill}
-            onClick={() => setDeleteSkillConfirm(false)}
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            className="btn-pill btn-pill-danger"
-            disabled={deletingSkill}
-            onClick={() => void handleConfirmDeleteSkill()}
-          >
-            {deletingSkill ? "Deleting..." : "Delete Skill"}
-          </button>
-        </div>
-      </Modal>
-
-      <Modal
-        open={deleteFileConfirm !== null}
-        title={`Delete file "${deleteFileConfirm ?? ""}"?`}
-        subtitle="Removes this file from the skill folder on disk."
-        onClose={() => {
-          if (!deletingFile) {
-            setDeleteFileConfirm(null);
-          }
-        }}
-      >
-        <p className="kill-modal-copy">
-          Delete <code>{deleteFileConfirm}</code> from{" "}
-          <strong>{selectedSkill?.slug}</strong>?
-        </p>
-        <div className="kill-modal-actions">
-          <button
-            type="button"
-            className="btn-pill btn-pill-ghost"
-            disabled={deletingFile}
-            onClick={() => setDeleteFileConfirm(null)}
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            className="btn-pill btn-pill-danger"
-            disabled={deletingFile}
-            onClick={() => void handleConfirmDeleteFile()}
-          >
-            {deletingFile ? "Deleting..." : "Delete File"}
-          </button>
-        </div>
-      </Modal>
-    </section>
+        <Modal
+          open={deleteFileConfirm !== null}
+          title={`Delete file "${deleteFileConfirm ?? ""}"?`}
+          subtitle="Removes this file from the skill folder on disk."
+          onClose={() => {
+            if (!deletingFile) {
+              setDeleteFileConfirm(null);
+            }
+          }}
+        >
+          <p className="kill-modal-copy">
+            Delete <code>{deleteFileConfirm}</code> from{" "}
+            <strong>{selectedSkill?.slug}</strong>?
+          </p>
+          <div className="kill-modal-actions">
+            <button
+              type="button"
+              className="btn-pill btn-pill-ghost"
+              disabled={deletingFile}
+              onClick={() => setDeleteFileConfirm(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn-pill btn-pill-danger"
+              disabled={deletingFile}
+              onClick={() => void handleConfirmDeleteFile()}
+            >
+              {deletingFile ? "Deleting..." : "Delete File"}
+            </button>
+          </div>
+        </Modal>
+      </div>
+    </>
   );
 }

@@ -74,6 +74,97 @@
   overflow: hidden;
 }
 
+.skills-page-host,
+.skills-nested-layer {
+  display: contents;
+}
+
+.skills-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 65;
+  padding: 20px;
+  background: var(--backdrop);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  animation: skills-fade-in 120ms ease-out;
+}
+
+.skills-modal-shell {
+  width: min(1040px, 94vw);
+  height: min(84vh, 800px);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  animation: skills-modal-in 140ms ease-out;
+}
+
+.skills-modal-shell:focus {
+  outline: none;
+}
+
+.skills-modal-shell .skills-workbench {
+  flex: 1 1 0;
+}
+
+/* why: a long rationale in a fixed-height dialog would otherwise squeeze the file list to nothing */
+.skills-modal-shell .proposal-rationale-card {
+  max-height: 110px;
+  overflow-y: auto;
+}
+
+.skills-nested-layer-modal .modal-backdrop {
+  z-index: 70;
+}
+
+.skills-modal-close-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 17px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.skills-modal-close-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+@keyframes skills-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes skills-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 .skills-topbar {
   height: 50px;
   padding: 0 20px;
@@ -1232,6 +1323,12 @@
 }
 
 .proposal-section-heading {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
   font-size: 11.5px;
   font-weight: 700;
   text-transform: uppercase;
@@ -1239,7 +1336,35 @@
   color: var(--ink-muted);
 }
 
+.proposal-bulk-actions {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.proposal-bulk-btn {
+  padding: 3px 8px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.proposal-bulk-btn:hover:not(:disabled) {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.proposal-bulk-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .proposal-empty-files {
+  flex-shrink: 0;
   padding: 20px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line);
@@ -1249,6 +1374,8 @@
 }
 
 .proposal-file-card {
+  /* why: cards are flex items with overflow hidden, so without this a long list squashes them into slivers */
+  flex-shrink: 0;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line-strong);
   background: var(--surface);
@@ -1256,24 +1383,71 @@
 }
 
 .proposal-file-head {
-  padding: 9px 14px;
-  border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
+  min-height: 42px;
 }
 
-.proposal-file-head-left {
+.proposal-file-card-expanded .proposal-file-head {
+  border-bottom: 1px solid var(--line);
+}
+
+.proposal-file-card-expanded .skills-seg-toggle {
+  flex-shrink: 0;
+  margin-right: 10px;
+}
+
+.proposal-file-toggle {
+  flex: 1 1 0;
+  min-width: 0;
+  align-self: stretch;
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  padding: 8px 14px;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.proposal-file-toggle:hover {
+  background: var(--bg);
+}
+
+.proposal-file-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.proposal-file-chevron {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+}
+
+.proposal-file-card-expanded .proposal-file-chevron {
+  transform: rotate(90deg);
+}
+
+.proposal-file-summary {
+  flex: 1 1 0;
   min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.proposal-file-summary > .proposal-change-badge,
+.proposal-file-summary > .skill-exec-pill,
+.proposal-file-summary > .proposal-diff-stats {
+  white-space: nowrap;
 }
 
 .proposal-file-path {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-size: 12.5px;
   font-weight: 600;

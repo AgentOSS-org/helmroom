@@ -7,11 +7,12 @@ import {
   useRef,
   useState,
   type ChangeEvent,
-  type ClipboardEvent,
+  type Dispatch,
   type DragEvent,
   type FormEvent,
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
+  type SetStateAction,
 } from "react";
 import { AvatarPortrait, PanelLeftIcon, PanelRightIcon } from "./Avatars";
 import {
@@ -21,7 +22,8 @@ import {
   MessageAttachmentGrid,
   PaperclipIcon,
   PendingAttachmentBar,
-  extractClipboardFiles,
+  isRoomPasteTarget,
+  useClipboardImagePaste,
   hasDraggedFiles,
   isImageAttachment,
   revokePendingPreview,
@@ -109,6 +111,14 @@ interface Props {
   readonly onUploadAttachment?:
     | ((missionId: string, file: File) => Promise<ChatAttachment>)
     | undefined;
+  readonly draftsByRoom: Readonly<Record<string, string>>;
+  readonly setDraftsByRoom: Dispatch<SetStateAction<Readonly<Record<string, string>>>>;
+  readonly sendingByRoom: Readonly<Record<string, boolean>>;
+  readonly setSendingByRoom: Dispatch<SetStateAction<Readonly<Record<string, boolean>>>>;
+  readonly pendingAttachmentsByRoom: Readonly<Record<string, readonly PendingAttachment[]>>;
+  readonly setPendingAttachmentsByRoom: Dispatch<
+    SetStateAction<Readonly<Record<string, readonly PendingAttachment[]>>>
+  >;
   readonly leftRailCollapsed?: boolean;
   readonly rightRailCollapsed?: boolean;
   readonly onExpandLeftRail?: (() => void) | undefined;
@@ -503,6 +513,12 @@ export function ChatRoom({
   onCancelTurn,
   onSendChat,
   onUploadAttachment,
+  draftsByRoom,
+  setDraftsByRoom,
+  sendingByRoom,
+  setSendingByRoom,
+  pendingAttachmentsByRoom,
+  setPendingAttachmentsByRoom,
   leftRailCollapsed = false,
   rightRailCollapsed = false,
   onExpandLeftRail,
@@ -526,11 +542,6 @@ export function ChatRoom({
   onOpenRoomTimers,
   onOpenRoomSkills,
 }: Props) {
-  const [draftsByRoom, setDraftsByRoom] = useState<Readonly<Record<string, string>>>({});
-  const [sendingByRoom, setSendingByRoom] = useState<Readonly<Record<string, boolean>>>({});
-  const [pendingAttachmentsByRoom, setPendingAttachmentsByRoom] = useState<
-    Readonly<Record<string, readonly PendingAttachment[]>>
-  >({});
   const pendingAttachmentsRef = useRef(pendingAttachmentsByRoom);
   pendingAttachmentsRef.current = pendingAttachmentsByRoom;
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -712,21 +723,16 @@ export function ChatRoom({
     (item) => item.status === "ready" && item.uploaded !== null,
   );
   const hasUploadingAttachments = pendingAttachments.some((item) => item.status === "uploading");
+  const isTerminalWorker =
+    activeWorker !== null &&
+    (activeWorker.state === "aborted" ||
+      activeWorker.state === "failed" ||
+      activeWorker.state === "merged");
 
   useEffect(() => {
     dragDepthRef.current = 0;
     setIsDraggingFiles(false);
   }, [currentRoomKey]);
-
-  useEffect(() => {
-    return () => {
-      for (const list of Object.values(pendingAttachmentsRef.current)) {
-        for (const item of list) {
-          revokePendingPreview(item);
-        }
-      }
-    };
-  }, []);
 
   function removePendingAttachment(roomKey: string, localId: string) {
     setPendingAttachmentsByRoom((prev) => {
@@ -872,17 +878,6 @@ export function ChatRoom({
     }
   }
 
-  function handleComposerPaste(e: ClipboardEvent<HTMLTextAreaElement>) {
-    if (isTerminalWorker || !onUploadAttachment) {
-      return;
-    }
-    const files = extractClipboardFiles(e.clipboardData);
-    if (files.length > 0) {
-      e.preventDefault();
-      handleAttachFiles(files);
-    }
-  }
-
   function handlePaneDragEnter(e: DragEvent<HTMLElement>) {
     if (isTerminalWorker || !onUploadAttachment || !hasDraggedFiles(e.dataTransfer)) {
       return;
@@ -951,6 +946,10 @@ export function ChatRoom({
       return { ...prev, [roomKey]: true };
     });
   }
+  const clipboardPaste = useClipboardImagePaste(
+    mission && onUploadAttachment && !isTerminalWorker ? handleAttachFiles : null,
+  );
+
   const agentReplyCount = useMemo(
     () => directMessages.filter((m) => m.relation === "agent_reply").length,
     [directMessages],
@@ -1545,11 +1544,6 @@ export function ChatRoom({
   const isClearedState = lastCheckpoint?.sender_name === "Context cleared" && !hasMessagesAfterCheckpoint;
   const hasPriorHistory = isCompactedState || hasMessagesAfterCheckpoint;
   const activeModelLabel = activeSpec?.label ?? activeModelId;
-  const isTerminalWorker =
-    activeWorker !== null &&
-    (activeWorker.state === "aborted" ||
-      activeWorker.state === "failed" ||
-      activeWorker.state === "merged");
   const modelStateInfo = (() => {
     if (lifecycleBusy === "spindown") {
       return {
@@ -1941,6 +1935,7 @@ export function ChatRoom({
   }
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    clipboardPaste.onKeyDown(e);
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void submitMessage();
@@ -2064,6 +2059,16 @@ export function ChatRoom({
       onDragOver={handlePaneDragOver}
       onDragLeave={handlePaneDragLeave}
       onDrop={handlePaneDrop}
+      onPaste={(e) => {
+        if (isRoomPasteTarget(e)) {
+          clipboardPaste.onPaste(e);
+        }
+      }}
+      onKeyDown={(e) => {
+        if (isRoomPasteTarget(e)) {
+          clipboardPaste.onKeyDown(e);
+        }
+      }}
     >
       <DropzoneOverlay visible={isDraggingFiles && !isTerminalWorker} targetName={activeName} />
       <header className="chat-header">
@@ -3116,7 +3121,7 @@ export function ChatRoom({
                 disabled={isTerminalWorker}
                 onChange={(e) => setRoomDraft(currentRoomKey, e.target.value)}
                 onKeyDown={handleKeyDown}
-                onPaste={handleComposerPaste}
+                onPaste={clipboardPaste.onPaste}
                 placeholder={
                   isTerminalWorker
                     ? `${activeName} has been spun down. Review handoff notes above or spawn a new crewmate.`

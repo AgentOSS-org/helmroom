@@ -2463,22 +2463,43 @@ impl CaptainStore {
         })
     }
 
+    const MAX_WORKERS_LIST: usize = 10_000;
+
     pub fn list_workers(
         &self,
         principal: &Principal,
         mission_id: Option<&MissionId>,
     ) -> Result<Vec<Worker>, CaptainError> {
+        self.list_workers_with_limit(principal, mission_id, Self::MAX_WORKERS_LIST)
+    }
+
+    fn list_workers_with_limit(
+        &self,
+        principal: &Principal,
+        mission_id: Option<&MissionId>,
+        limit: usize,
+    ) -> Result<Vec<Worker>, CaptainError> {
         principal.require_scope(Scope::WorkerRead)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.conn.lock();
         let mut out = Vec::new();
         if let Some(mid) = mission_id {
             let sql = format!(
-                "SELECT {WORKER_SELECT_COLS} FROM workers WHERE workspace_id = ?1 AND mission_id = ?2 ORDER BY depth ASC, created_at ASC, id ASC LIMIT 500"
+                "SELECT {WORKER_SELECT_COLS} FROM ( \
+                    SELECT {WORKER_SELECT_COLS} FROM workers \
+                    WHERE workspace_id = ?1 AND mission_id = ?2 \
+                    ORDER BY \
+                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN 1 ELSE 0 END ASC, \
+                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN -updated_at ELSE depth END ASC, \
+                        created_at ASC, \
+                        id ASC \
+                    LIMIT ?3 \
+                ) ORDER BY depth ASC, created_at ASC, id ASC"
             );
             let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
             let rows = stmt
                 .query_map(
-                    params![principal.workspace_id.as_str(), mid.as_str()],
+                    params![principal.workspace_id.as_str(), mid.as_str(), limit_i64],
                     map_worker_row,
                 )
                 .map_err(map_sql_err)?;
@@ -2487,11 +2508,23 @@ impl CaptainStore {
             }
         } else {
             let sql = format!(
-                "SELECT {WORKER_SELECT_COLS} FROM workers WHERE workspace_id = ?1 ORDER BY depth ASC, created_at ASC, id ASC LIMIT 500"
+                "SELECT {WORKER_SELECT_COLS} FROM ( \
+                    SELECT {WORKER_SELECT_COLS} FROM workers \
+                    WHERE workspace_id = ?1 \
+                    ORDER BY \
+                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN 1 ELSE 0 END ASC, \
+                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN -updated_at ELSE depth END ASC, \
+                        created_at ASC, \
+                        id ASC \
+                    LIMIT ?2 \
+                ) ORDER BY depth ASC, created_at ASC, id ASC"
             );
             let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
             let rows = stmt
-                .query_map(params![principal.workspace_id.as_str()], map_worker_row)
+                .query_map(
+                    params![principal.workspace_id.as_str(), limit_i64],
+                    map_worker_row,
+                )
                 .map_err(map_sql_err)?;
             for r in rows {
                 out.push(r.map_err(map_sql_err)??);
@@ -10834,6 +10867,177 @@ mod mission_update_tests {
             .map(|p| p.id.as_str())
             .collect();
         assert_eq!(top_ids, vec![c2.id.as_str(), p2.id.as_str()]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn list_workers_global_does_not_truncate_multi_depth_fleets_above_500()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("captain.db");
+        let store = CaptainStore::open(&db_path)?;
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws.clone(), "operator");
+
+        let proj = store.create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "Fleet".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+                parent_project_id: None,
+            },
+        )?;
+        let m_a = store.create_mission_full(
+            &op,
+            Some(&proj.id),
+            None,
+            Some("Swarm"),
+            Some("nova"),
+            "",
+            "",
+            "",
+            "",
+            ProviderPlan::Claude,
+            None,
+            None,
+        )?;
+        let m_b = store.create_mission_full(
+            &op,
+            Some(&proj.id),
+            None,
+            Some("Remnant"),
+            Some("atlas"),
+            "",
+            "",
+            "",
+            "",
+            ProviderPlan::Claude,
+            None,
+            None,
+        )?;
+
+        {
+            let conn = store.conn.lock();
+            for i in 0..450 {
+                let wid = format!("w-a{i:04}");
+                conn.execute(
+                    "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, NULL, 1, ?4, 'orb', ?4, 'task', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'ready_for_review', ?5, ?5)",
+                    params![wid, ws.as_str(), m_a.id.as_str(), format!("A-{i}"), 1_700_000_000_i64 + i64::from(i)],
+                )?;
+            }
+            for i in 0..30 {
+                let wid = format!("w-b1-{i:02}");
+                conn.execute(
+                    "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, NULL, 1, ?4, 'orb', ?4, 'task', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'ready_for_review', ?5, ?5)",
+                    params![wid, ws.as_str(), m_b.id.as_str(), format!("B1-{i}"), 1_700_001_000_i64 + i64::from(i)],
+                )?;
+            }
+            for i in 0..40 {
+                let wid = format!("w-b2-{i:02}");
+                conn.execute(
+                    "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, 'w-b1-00', 2, ?4, 'orb', ?4, 'task', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'running', ?5, ?5)",
+                    params![wid, ws.as_str(), m_b.id.as_str(), format!("B2-{i}"), 1_700_002_000_i64 + i64::from(i)],
+                )?;
+            }
+            for i in 0..20 {
+                let wid = format!("w-b3-{i:02}");
+                conn.execute(
+                    "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, 'w-b2-00', 3, ?4, 'orb', ?4, 'task', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'ready_for_review', ?5, ?5)",
+                    params![wid, ws.as_str(), m_b.id.as_str(), format!("B3-{i}"), 1_700_003_000_i64 + i64::from(i)],
+                )?;
+            }
+        }
+
+        let all_workers = store.list_workers(&op, None)?;
+        let m_b_workers = store.list_workers(&op, Some(&m_b.id))?;
+        let m_b_from_global: Vec<&Worker> = all_workers
+            .iter()
+            .filter(|w| w.mission_id == m_b.id)
+            .collect();
+
+        assert_eq!(all_workers.len(), 540);
+        assert_eq!(m_b_workers.len(), 90);
+        assert_eq!(m_b_from_global.len(), m_b_workers.len());
+        assert_eq!(
+            m_b_from_global.iter().filter(|w| w.depth == 3).count(),
+            20,
+            "all depth-3 crewmates must appear in global /v1/workers"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn list_workers_prioritizes_active_over_terminal_when_capped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("captain.db");
+        let store = CaptainStore::open(&db_path)?;
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws.clone(), "operator");
+
+        let proj = store.create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "CapTest".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+                parent_project_id: None,
+            },
+        )?;
+        let mission = store.create_mission_full(
+            &op,
+            Some(&proj.id),
+            None,
+            Some("Cap"),
+            Some("nova"),
+            "",
+            "",
+            "",
+            "",
+            ProviderPlan::Claude,
+            None,
+            None,
+        )?;
+
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                 VALUES ('w-term-old', ?1, ?2, NULL, 1, 'TermOld', 'orb', 't', 'p', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'aborted', 100, 100)",
+                params![ws.as_str(), mission.id.as_str()],
+            )?;
+            conn.execute(
+                "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                 VALUES ('w-term-new', ?1, ?2, NULL, 1, 'TermNew', 'orb', 't', 'p', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'failed', 101, 900)",
+                params![ws.as_str(), mission.id.as_str()],
+            )?;
+            conn.execute(
+                "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                 VALUES ('w-act-1', ?1, ?2, NULL, 1, 'Act1', 'orb', 't', 'p', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'running', 200, 200)",
+                params![ws.as_str(), mission.id.as_str()],
+            )?;
+            conn.execute(
+                "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                 VALUES ('w-act-2', ?1, ?2, 'w-act-1', 2, 'Act2', 'orb', 't', 'p', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'ready_for_review', 201, 201)",
+                params![ws.as_str(), mission.id.as_str()],
+            )?;
+            conn.execute(
+                "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                 VALUES ('w-act-3', ?1, ?2, 'w-act-2', 3, 'Act3', 'orb', 't', 'p', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'queued', 202, 202)",
+                params![ws.as_str(), mission.id.as_str()],
+            )?;
+        }
+
+        let capped = store.list_workers_with_limit(&op, None, 4)?;
+        let ids: Vec<&str> = capped.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, vec!["w-term-new", "w-act-1", "w-act-2", "w-act-3"]);
 
         Ok(())
     }

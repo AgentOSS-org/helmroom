@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.5] - 2026-12-23
+
+### Added
+- **Chatbox Modals for Timers & Skills:** Clicking `Timers` or `Skills` in the chat header strip now opens a centered modal right over the active chatroom (matching `Pins`, with backdrop/`Esc` dismiss and a `Full view` toggle) while keeping sidebar navigation full-page.
+- **Timers Full-Width Redesign, 24h Audit Console & Permanent Auto-Purge:** Redesigned the Timers workspace to span full width with a 3-tile summary strip, filtered the default `Scheduled` tab to active/paused recurring or future timers only, moved completed and past-due one-shot timers into a monospace `Audit (24h)` console with `Clear all`, and added automatic permanent deletion after 24 hours in `helmroomd` (`purge_expired_schedules`).
+- **Native Clipboard Image Paste (`Ctrl+V`) Across Browser & Desktop:** Added Tauri `read_clipboard_image` IPC (`wl-paste`/`xclip` on Linux, plus macOS/Windows), `navigator.clipboard.read()` fallback, and fixed `extractClipboardFiles` so pasting screenshots with `Ctrl+V` works reliably in both browsers and Linux WebKitGTK desktop.
+
+### Fixed
+- **Crew Count Jumping Above 500 Workspace Workers:** Raised `list_workers` limit from `500` to `10,000` (prioritizing active crewmates over terminal history in canonical tree order) and guarded global refreshes in `App.tsx` so slower workspace syncs never overwrite fresher per-mission crew lists.
+- **Draft Message & Attachment Persistence Across Tabs:** Lifted per-room drafts (`sessionStorage`-backed) and pending attachments into `App.tsx` so switching to Timers, Skills, Map, or Settings never wipes an unsent message.
+- **Skills "Proposed changes" Multi-File Layout:** Added `flex-shrink: 0` on `.proposal-file-card` so large proposals no longer squash into thin slivers, plus collapsible per-file rows with `Expand all` / `Collapse all`.
+- **Native Desktop Workspace Downloads:** Added `allow-save-download-to-downloads` to Tauri desktop capabilities so workspace file downloads save cleanly to Downloads in the native desktop window.
+- **Responsive Full-Width Layout (`<=1240px`):** Fixed `.app-columns-map` media queries so full-page Skills, Timers, and Map views never leave an empty right column on medium viewports.
+- **Security Hardening:** Sandboxed raw workspace file previews so scripts never execute on the console origin, and fail-closed MCP session generation if the OS random source fails.
+
 ## [1.0.4] - 2026-12-23
 
 ### Added

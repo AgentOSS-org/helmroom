@@ -72,7 +72,7 @@ const MAX_AUTH_INFLIGHT: usize = 8;
 const UPDATE_CHECK_CACHE_TTL_SECS: u64 = 60;
 const STRICT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; font-src 'self'; connect-src 'self'; frame-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'";
 const HTML_PREVIEW_CSP: &str = "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline' data: http: https:; script-src 'unsafe-inline'; img-src data: https: http:; font-src data: https: http:; media-src data: https: http:; frame-ancestors 'self' http://tauri.localhost https://tauri.localhost tauri://localhost";
-const SVG_PREVIEW_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self' http://tauri.localhost https://tauri.localhost tauri://localhost";
+const INERT_FILE_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self' http://tauri.localhost https://tauri.localhost tauri://localhost";
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -3561,6 +3561,13 @@ fn sanitize_content_disposition_filename(raw_path: &str) -> (String, String) {
     (safe_ascii, rfc5987)
 }
 
+fn is_passive_media(mime_type: &str) -> bool {
+    !mime_type.contains("xml")
+        && ["image/", "video/", "audio/"]
+            .iter()
+            .any(|kind| mime_type.starts_with(kind))
+}
+
 fn build_range_chunk_response(
     mut chunk: SharedFileRangeChunk,
     download: bool,
@@ -3604,17 +3611,18 @@ fn build_range_chunk_response(
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(HTML_PREVIEW_CSP),
             );
-        } else if chunk.mime_type == "image/svg+xml" {
-            resp_headers.insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(SVG_PREVIEW_CSP),
-            );
         } else if chunk.mime_type == "application/pdf" {
             let (safe_ascii, _) = sanitize_content_disposition_filename(rel_path);
             let disp = format!("inline; filename=\"{safe_ascii}\"");
             if let Ok(hv) = HeaderValue::from_str(&disp) {
                 resp_headers.insert(header::CONTENT_DISPOSITION, hv);
             }
+        } else if !is_passive_media(&chunk.mime_type) {
+            // why: a browser runs scripts in any XML it opens, and an agent can write these files on the operator's own origin
+            resp_headers.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(INERT_FILE_CSP),
+            );
         }
     }
     if let Ok(hv) = HeaderValue::from_str(&chunk.bytes.len().to_string()) {

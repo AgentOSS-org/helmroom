@@ -11,6 +11,8 @@
     "core:default",
     "notification:default",
     "allow-daemon-health-probe",
-    "allow-open-external-url"
+    "allow-open-external-url",
+    "allow-read-clipboard-image",
+    "allow-save-download-to-downloads"
   ]
 }

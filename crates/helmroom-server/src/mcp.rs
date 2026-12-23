@@ -109,8 +109,10 @@ pub async fn handle_mcp(
     out_headers.insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL_VERSION));
 
     if req.method == "initialize" {
-        let nonce = helmroom_store::random_hex(12)
-            .unwrap_or_else(|_| "000000000000000000000000".to_string());
+        let nonce = match helmroom_store::random_hex(12) {
+            Ok(n) => n,
+            Err(err) => return mcp_http_err(err),
+        };
         let sid = derive_session_id(&state.mcp_hmac_key, &binding, &nonce);
         if let Ok(hv) = HeaderValue::from_str(&sid) {
             out_headers.insert(MCP_SESSION_HEADER, hv);

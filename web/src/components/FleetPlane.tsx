@@ -5,7 +5,6 @@ import {
   useRef,
   useState,
   type ChangeEvent,
-  type ClipboardEvent,
   type DragEvent,
   type FormEvent,
   type KeyboardEvent,
@@ -39,7 +38,8 @@ import {
   MessageAttachmentGrid,
   PaperclipIcon,
   PendingAttachmentBar,
-  extractClipboardFiles,
+  isRoomPasteTarget,
+  useClipboardImagePaste,
   hasDraggedFiles,
   isImageAttachment,
   revokePendingPreview,
@@ -683,17 +683,6 @@ export function FleetPlane({
     const files = e.target.files ? Array.from(e.target.files) : [];
     e.target.value = "";
     if (files.length > 0) {
-      handlePopAttachFiles(files);
-    }
-  }
-
-  function handlePopPaste(e: ClipboardEvent<HTMLTextAreaElement>) {
-    if (poppedIsTerminal) {
-      return;
-    }
-    const files = extractClipboardFiles(e.clipboardData);
-    if (files.length > 0) {
-      e.preventDefault();
       handlePopAttachFiles(files);
     }
   }
@@ -2191,7 +2180,12 @@ export function FleetPlane({
     void submitPopChat();
   }
 
+  const popClipboardPaste = useClipboardImagePaste(
+    !poppedNode || poppedIsTerminal ? null : handlePopAttachFiles,
+  );
+
   function handlePopKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    popClipboardPaste.onKeyDown(e);
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void submitPopChat();
@@ -2882,6 +2876,16 @@ export function FleetPlane({
             onDragOver={handlePopDragOver}
             onDragLeave={handlePopDragLeave}
             onDrop={handlePopDrop}
+            onPaste={(e) => {
+              if (isRoomPasteTarget(e)) {
+                popClipboardPaste.onPaste(e);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (isRoomPasteTarget(e)) {
+                popClipboardPaste.onKeyDown(e);
+              }
+            }}
           >
             <DropzoneOverlay
               visible={popDraggingFiles && !poppedIsTerminal}
@@ -3296,7 +3300,7 @@ export function FleetPlane({
                     disabled={poppedIsTerminal}
                     onChange={(e) => setPopDraft(activePopKey, e.target.value)}
                     onKeyDown={handlePopKeyDown}
-                    onPaste={handlePopPaste}
+                    onPaste={popClipboardPaste.onPaste}
                     placeholder={
                       poppedIsTerminal
                         ? "This crewmate has been spun down."
