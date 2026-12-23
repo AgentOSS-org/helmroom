@@ -23,6 +23,7 @@ use helmroom_core::auth::{ActorType, Principal, Scope};
 use helmroom_core::clock::{Clock, SystemClock};
 use helmroom_core::contract::{
     AdminInterjectRequest, ApplySystemUpdateRequest, ApplySystemUpdateResponse, AskInboxRequest,
+    BroadcastChatRequest, BroadcastChatResponse, BroadcastDeliveryResult,
     CompleteProviderAuthRequest, CreateAccountRequest, CreateMissionRequest, CreateProjectRequest,
     CreateWorkspaceFolderRequest, DetectLocalProfilesResponse, DoctorCheck, DoctorReport,
     HealthResponse, InboxReplyResponse, LEGACY_PROTOCOL_HEADER, ListAccountsResponse,
@@ -40,9 +41,9 @@ use helmroom_core::contract::{
 };
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::provider::{LiveModelInfo, ProviderPlan, ReasoningEffort, catalog_live_models};
-use helmroom_core::security::MAX_ATTACHMENT_UPLOAD_BYTES;
+use helmroom_core::security::{MAX_ATTACHMENT_UPLOAD_BYTES, sanitize_user_text};
 use helmroom_core::types::{
-    AccountId, InboxId, InboxKind, MissionId, ProjectId, WorkerId, WorkspaceId,
+    AccountId, InboxId, InboxKind, MissionId, MissionStatus, ProjectId, WorkerId, WorkspaceId,
 };
 use helmroom_store::{
     AccountProbeUpdate, CaptainStore, SharedFileRangeChunk, read_disk_file_range,
@@ -277,6 +278,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(asset_workspace_file),
         )
         .route("/v1/chat", get(list_chat).post(send_chat))
+        .route("/v1/chat/broadcast", post(broadcast_chat))
         .route("/v1/chat/pair", get(list_pair_chat))
         .route("/v1/chat/pair/interject", post(interject_pair_chat))
         .route("/v1/workers", get(list_workers).post(spawn_worker))
@@ -774,6 +776,10 @@ async fn openapi_json() -> Response {
         (
             "/v1/missions/{id}/workspace/pdf-page",
             json!({ "get": { "summary": "Render a single workspace PDF page to a cached PNG image" } }),
+        ),
+        (
+            "/v1/chat/broadcast",
+            json!({ "post": { "summary": "Broadcast an operator chat message to all active Captains (or a selected subset/project)" } }),
         ),
         (
             "/v1/workers",
@@ -3074,6 +3080,382 @@ async fn send_chat(
     }
     state.supervisor.publish_latest_events(&principal, 0);
     ok_json(msg)
+}
+
+enum BroadcastTarget {
+    Active(Box<helmroom_core::types::Mission>),
+    Unavailable {
+        mission_id: MissionId,
+        captain_name: String,
+        error: String,
+    },
+}
+
+#[allow(clippy::too_many_lines)]
+async fn broadcast_chat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<BroadcastChatRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    if principal.actor_type != ActorType::Operator {
+        return err_response(CaptainError::new(
+            ErrorCode::Forbidden,
+            "Only the human operator may broadcast to all Captains.",
+            "Run this action as the human operator in the Helmroom UI or with an operator token.",
+        ));
+    }
+    if let Err(err) = principal.require_scope(Scope::MissionRead) {
+        return err_response(err);
+    }
+    if let Err(err) = principal.require_scope(Scope::ChatSend) {
+        return err_response(err);
+    }
+    if req.include_crewmates
+        && let Err(err) = principal.require_scope(Scope::WorkerRead)
+    {
+        return err_response(err);
+    }
+    let body = match sanitize_user_text("body", &req.body, 8192) {
+        Ok(b) => b,
+        Err(err) => return err_response(err),
+    };
+    let all_missions = match state.store.list_missions(&principal) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let active_missions: Vec<helmroom_core::types::Mission> = all_missions
+        .iter()
+        .filter(|m| m.status == MissionStatus::Active)
+        .cloned()
+        .collect();
+
+    let mut targets: Vec<BroadcastTarget> = Vec::new();
+    let audit_target: String;
+
+    if let Some(requested_ids) = req.mission_ids {
+        let mut seen = BTreeSet::new();
+        let mut deduped = Vec::new();
+        for mid in requested_ids {
+            if seen.insert(mid.clone()) {
+                deduped.push(mid);
+            }
+        }
+        if deduped.is_empty() {
+            return err_response(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "Select at least one active Captain to broadcast to.",
+                "Pass one or more active mission IDs, or omit mission_ids to target all active Captains.",
+            ));
+        }
+        for mid in deduped {
+            match all_missions.iter().find(|m| m.id == mid) {
+                Some(m) if m.status == MissionStatus::Active => {
+                    targets.push(BroadcastTarget::Active(Box::new(m.clone())));
+                }
+                Some(m) => {
+                    targets.push(BroadcastTarget::Unavailable {
+                        mission_id: mid,
+                        captain_name: m.captain_name.clone(),
+                        error: "Target Captain is archived and cannot receive chat messages."
+                            .to_string(),
+                    });
+                }
+                None => {
+                    let id_str = mid.as_str().to_string();
+                    targets.push(BroadcastTarget::Unavailable {
+                        mission_id: mid,
+                        captain_name: id_str.clone(),
+                        error: format!("Captain '{id_str}' not found."),
+                    });
+                }
+            }
+        }
+        if !targets
+            .iter()
+            .any(|t| matches!(t, BroadcastTarget::Active(_)))
+        {
+            return err_response(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "No active Captains matched the requested mission IDs.",
+                "Select one or more active Captains and try again.",
+            ));
+        }
+        audit_target = "selection".to_string();
+    } else if let Some(ref project_id) = req.project_id {
+        let projects = match state.store.list_projects(&principal) {
+            Ok(p) => p,
+            Err(err) => return err_response(err),
+        };
+        if !projects.iter().any(|p| &p.id == project_id) {
+            return err_response(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Project '{}' not found.", project_id.as_str()),
+                "Check active projects before broadcasting by project.",
+            ));
+        }
+        for mission in active_missions
+            .into_iter()
+            .filter(|m| m.project_id.as_ref() == Some(project_id))
+        {
+            targets.push(BroadcastTarget::Active(Box::new(mission)));
+        }
+        if targets.is_empty() {
+            return err_response(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "No active Captains found in the selected project.",
+                "Choose a project with at least one active Captain or broadcast to all Captains.",
+            ));
+        }
+        audit_target = project_id.as_str().to_string();
+    } else {
+        for mission in active_missions {
+            targets.push(BroadcastTarget::Active(Box::new(mission)));
+        }
+        if targets.is_empty() {
+            return err_response(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "No active Captains are available to broadcast to.",
+                "Create at least one Captain before sending a broadcast.",
+            ));
+        }
+        audit_target = "workspace".to_string();
+    }
+
+    let mut results = Vec::with_capacity(targets.len());
+    let mut delivered_count = 0usize;
+    let mut failed_count = 0usize;
+
+    for target in targets {
+        match target {
+            BroadcastTarget::Unavailable {
+                mission_id,
+                captain_name,
+                error,
+            } => {
+                failed_count += 1;
+                results.push(BroadcastDeliveryResult {
+                    mission_id,
+                    captain_name,
+                    worker_id: None,
+                    worker_name: None,
+                    delivered: false,
+                    message_id: None,
+                    error: Some(error),
+                });
+            }
+            BroadcastTarget::Active(mission) => {
+                if let Err(err) = state
+                    .supervisor
+                    .preflight_live_chat(&principal.workspace_id, mission.captain_provider)
+                {
+                    failed_count += 1;
+                    results.push(BroadcastDeliveryResult {
+                        mission_id: mission.id.clone(),
+                        captain_name: mission.captain_name.clone(),
+                        worker_id: None,
+                        worker_name: None,
+                        delivered: false,
+                        message_id: None,
+                        error: Some(err.message),
+                    });
+                } else {
+                    match state.store.send_chat_message_with_attachments(
+                        &principal,
+                        &mission.id,
+                        None,
+                        None,
+                        None,
+                        &body,
+                        &[],
+                    ) {
+                        Err(err) => {
+                            failed_count += 1;
+                            results.push(BroadcastDeliveryResult {
+                                mission_id: mission.id.clone(),
+                                captain_name: mission.captain_name.clone(),
+                                worker_id: None,
+                                worker_name: None,
+                                delivered: false,
+                                message_id: None,
+                                error: Some(err.message),
+                            });
+                        }
+                        Ok(msg) => {
+                            match state
+                                .supervisor
+                                .reply_to_human_chat(
+                                    &principal,
+                                    &mission,
+                                    None,
+                                    &body,
+                                    &msg.attachments,
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    delivered_count += 1;
+                                    results.push(BroadcastDeliveryResult {
+                                        mission_id: mission.id.clone(),
+                                        captain_name: mission.captain_name.clone(),
+                                        worker_id: None,
+                                        worker_name: None,
+                                        delivered: true,
+                                        message_id: Some(msg.id),
+                                        error: None,
+                                    });
+                                }
+                                Err(err) => {
+                                    failed_count += 1;
+                                    results.push(BroadcastDeliveryResult {
+                                        mission_id: mission.id.clone(),
+                                        captain_name: mission.captain_name.clone(),
+                                        worker_id: None,
+                                        worker_name: None,
+                                        delivered: false,
+                                        message_id: Some(msg.id),
+                                        error: Some(err.message),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if req.include_crewmates {
+                    let workers = match state.store.list_workers(&principal, Some(&mission.id)) {
+                        Ok(list) => list,
+                        Err(err) => {
+                            failed_count += 1;
+                            results.push(BroadcastDeliveryResult {
+                                mission_id: mission.id.clone(),
+                                captain_name: mission.captain_name.clone(),
+                                worker_id: None,
+                                worker_name: Some("crewmates".to_string()),
+                                delivered: false,
+                                message_id: None,
+                                error: Some(err.message),
+                            });
+                            continue;
+                        }
+                    };
+                    for worker in workers.into_iter().filter(|w| !w.state.is_terminal()) {
+                        if let Err(err) = state
+                            .supervisor
+                            .preflight_live_chat(&principal.workspace_id, worker.provider)
+                        {
+                            failed_count += 1;
+                            results.push(BroadcastDeliveryResult {
+                                mission_id: mission.id.clone(),
+                                captain_name: mission.captain_name.clone(),
+                                worker_id: Some(worker.id),
+                                worker_name: Some(worker.name),
+                                delivered: false,
+                                message_id: None,
+                                error: Some(err.message),
+                            });
+                            continue;
+                        }
+                        let msg = match state.store.send_chat_message_with_attachments(
+                            &principal,
+                            &mission.id,
+                            Some(&worker.id),
+                            None,
+                            None,
+                            &body,
+                            &[],
+                        ) {
+                            Ok(m) => m,
+                            Err(err) => {
+                                failed_count += 1;
+                                results.push(BroadcastDeliveryResult {
+                                    mission_id: mission.id.clone(),
+                                    captain_name: mission.captain_name.clone(),
+                                    worker_id: Some(worker.id),
+                                    worker_name: Some(worker.name),
+                                    delivered: false,
+                                    message_id: None,
+                                    error: Some(err.message),
+                                });
+                                continue;
+                            }
+                        };
+                        match state
+                            .supervisor
+                            .reply_to_human_chat(
+                                &principal,
+                                &mission,
+                                Some(&worker),
+                                &body,
+                                &msg.attachments,
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                delivered_count += 1;
+                                results.push(BroadcastDeliveryResult {
+                                    mission_id: mission.id.clone(),
+                                    captain_name: mission.captain_name.clone(),
+                                    worker_id: Some(worker.id),
+                                    worker_name: Some(worker.name),
+                                    delivered: true,
+                                    message_id: Some(msg.id),
+                                    error: None,
+                                });
+                            }
+                            Err(err) => {
+                                failed_count += 1;
+                                results.push(BroadcastDeliveryResult {
+                                    mission_id: mission.id.clone(),
+                                    captain_name: mission.captain_name.clone(),
+                                    worker_id: Some(worker.id),
+                                    worker_name: Some(worker.name),
+                                    delivered: false,
+                                    message_id: Some(msg.id),
+                                    error: Some(err.message),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let total_targeted = results.len();
+    let target_noun = if req.include_crewmates {
+        "recipients"
+    } else {
+        "Captains"
+    };
+    let _ = state.store.record_audit(
+        &principal.workspace_id,
+        principal.actor_type,
+        &principal.actor_id,
+        "chat.broadcast",
+        &audit_target,
+        &format!(
+            "Broadcast delivered to {delivered_count}/{total_targeted} {target_noun} ({failed_count} failed)"
+        ),
+    );
+    state.supervisor.publish_latest_events(&principal, 0);
+
+    ok_json(BroadcastChatResponse {
+        total_targeted,
+        delivered_count,
+        failed_count,
+        results,
+    })
 }
 
 #[derive(Debug, Deserialize)]

@@ -327,6 +327,40 @@ pub struct SendChatRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BroadcastChatRequest {
+    pub body: String,
+    #[serde(default)]
+    pub mission_ids: Option<Vec<MissionId>>,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub include_crewmates: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastDeliveryResult {
+    pub mission_id: MissionId,
+    pub captain_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<WorkerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_name: Option<String>,
+    pub delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastChatResponse {
+    pub total_targeted: usize,
+    pub delivered_count: usize,
+    pub failed_count: usize,
+    pub results: Vec<BroadcastDeliveryResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListChatResponse {
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
@@ -727,6 +761,64 @@ mod tests {
         assert!(validate_avatar_value("nova\nnext").is_err());
         assert!(validate_avatar_value("nova\u{202E}").is_err());
         assert!(validate_avatar_value(&"a".repeat(33)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn broadcast_chat_contract_roundtrips_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+        let minimal: BroadcastChatRequest = serde_json::from_str(r#"{"body":"Hello fleet"}"#)?;
+        assert_eq!(minimal.body, "Hello fleet");
+        assert!(minimal.mission_ids.is_none());
+        assert!(minimal.project_id.is_none());
+        assert!(!minimal.include_crewmates);
+
+        let with_crew: BroadcastChatRequest =
+            serde_json::from_str(r#"{"body":"Hello everyone","include_crewmates":true}"#)?;
+        assert!(with_crew.include_crewmates);
+
+        let resp = BroadcastChatResponse {
+            total_targeted: 3,
+            delivered_count: 2,
+            failed_count: 1,
+            results: vec![
+                BroadcastDeliveryResult {
+                    mission_id: MissionId::parse("m-1")?,
+                    captain_name: "Alpha".to_string(),
+                    worker_id: None,
+                    worker_name: None,
+                    delivered: true,
+                    message_id: Some("chat-abc".to_string()),
+                    error: None,
+                },
+                BroadcastDeliveryResult {
+                    mission_id: MissionId::parse("m-1")?,
+                    captain_name: "Alpha".to_string(),
+                    worker_id: Some(WorkerId::parse("w-1")?),
+                    worker_name: Some("Scout".to_string()),
+                    delivered: true,
+                    message_id: Some("chat-def".to_string()),
+                    error: None,
+                },
+                BroadcastDeliveryResult {
+                    mission_id: MissionId::parse("m-2")?,
+                    captain_name: "Bravo".to_string(),
+                    worker_id: None,
+                    worker_name: None,
+                    delivered: false,
+                    message_id: None,
+                    error: Some("No Codex plan is connected yet.".to_string()),
+                },
+            ],
+        };
+        let encoded = serde_json::to_string(&resp)?;
+        assert!(!encoded.contains("\"error\":null"));
+        assert!(!encoded.contains("\"message_id\":null"));
+        assert!(!encoded.contains("\"worker_id\":null"));
+        assert!(!encoded.contains("\"worker_name\":null"));
+        assert!(encoded.contains("\"worker_id\":\"w-1\""));
+        assert!(encoded.contains("\"worker_name\":\"Scout\""));
+        let decoded: BroadcastChatResponse = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, resp);
         Ok(())
     }
 }

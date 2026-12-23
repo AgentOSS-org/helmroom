@@ -18,15 +18,16 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use helmroom_core::contract::{
-    AskInboxRequest, CreateMissionRequest, CreateProjectRequest, DEFAULT_APP_PORT,
-    DestroyWorkerResponse, DoctorReport, HealthResponse, InboxReplyResponse, ListChatResponse,
-    ListInboxResponse, ListMissionsResponse, ListProjectsResponse, ListWorkersResponse,
-    ListWorkspaceResponse, MissionDetailResponse, ModelsResponse, PROTOCOL_VERSION,
-    PlanUsageResponse, ProvidersResponse, ReassignWorkerRequest, ReassignWorkerResponse,
-    ReorderMissionsRequest, ReorderMissionsResponse, ReorderProjectsRequest,
-    ReorderProjectsResponse, ReplyInboxRequest, SendChatRequest, SendMissionMessageRequest,
-    SpawnWorkerRequest, SpindownWorkerRequest, SpindownWorkerResponse, SteerWorkerRequest,
-    UpdateMissionRequest, UpdateProjectRequest, WorkerDiffResponse, WriteWorkspaceFileRequest,
+    AskInboxRequest, BroadcastChatRequest, BroadcastChatResponse, CreateMissionRequest,
+    CreateProjectRequest, DEFAULT_APP_PORT, DestroyWorkerResponse, DoctorReport, HealthResponse,
+    InboxReplyResponse, ListChatResponse, ListInboxResponse, ListMissionsResponse,
+    ListProjectsResponse, ListWorkersResponse, ListWorkspaceResponse, MissionDetailResponse,
+    ModelsResponse, PROTOCOL_VERSION, PlanUsageResponse, ProvidersResponse, ReassignWorkerRequest,
+    ReassignWorkerResponse, ReorderMissionsRequest, ReorderMissionsResponse,
+    ReorderProjectsRequest, ReorderProjectsResponse, ReplyInboxRequest, SendChatRequest,
+    SendMissionMessageRequest, SpawnWorkerRequest, SpindownWorkerRequest, SpindownWorkerResponse,
+    SteerWorkerRequest, UpdateMissionRequest, UpdateProjectRequest, WorkerDiffResponse,
+    WriteWorkspaceFileRequest,
 };
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::provider::{ProviderPlan, ReasoningEffort};
@@ -629,6 +630,32 @@ enum ChatCmd {
         attach: Vec<PathBuf>,
         #[arg(help = "Message text (optional when --attach is provided)")]
         body: Option<String>,
+    },
+    #[command(
+        about = "Broadcast a message to all active Captains (or a project/subset; operator only)"
+    )]
+    Broadcast {
+        #[arg(help = "Message text to broadcast")]
+        message: String,
+        #[arg(
+            long,
+            conflicts_with = "missions",
+            help = "Optional project ID to target active Captains in that project"
+        )]
+        project: Option<String>,
+        #[arg(
+            long = "mission",
+            value_name = "MISSION_ID",
+            help = "Optional Captain mission ID to target (repeatable)"
+        )]
+        missions: Vec<String>,
+        #[arg(
+            long = "include-crewmates",
+            visible_alias = "all-agents",
+            default_value_t = false,
+            help = "Also deliver to all active (non-terminal) crewmates under targeted Captains"
+        )]
+        include_crewmates: bool,
     },
 }
 
@@ -2113,6 +2140,96 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                 }
                 Ok(())
             }
+            ChatCmd::Broadcast {
+                message,
+                project,
+                missions,
+                include_crewmates,
+            } => {
+                let project_id = project.as_deref().map(ProjectId::parse).transpose()?;
+                let mission_ids = if missions.is_empty() {
+                    None
+                } else {
+                    let mut parsed = Vec::with_capacity(missions.len());
+                    for raw in missions {
+                        parsed.push(MissionId::parse(&raw)?);
+                    }
+                    Some(parsed)
+                };
+                let payload = BroadcastChatRequest {
+                    body: message,
+                    mission_ids,
+                    project_id,
+                    include_crewmates,
+                };
+                let resp: BroadcastChatResponse = api
+                    .request_json(Method::POST, "/v1/chat/broadcast", Some(&payload))
+                    .await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else {
+                    let crew_total = resp
+                        .results
+                        .iter()
+                        .filter(|r| r.worker_id.is_some())
+                        .count();
+                    if include_crewmates || crew_total > 0 {
+                        let cap_total = resp.total_targeted.saturating_sub(crew_total);
+                        let cap_delivered = resp
+                            .results
+                            .iter()
+                            .filter(|r| r.worker_id.is_none() && r.delivered)
+                            .count();
+                        let crew_delivered = resp
+                            .results
+                            .iter()
+                            .filter(|r| r.worker_id.is_some() && r.delivered)
+                            .count();
+                        let cap_noun = if cap_total == 1 {
+                            "Captain"
+                        } else {
+                            "Captains"
+                        };
+                        let crew_noun = if crew_total == 1 {
+                            "Crewmate"
+                        } else {
+                            "Crewmates"
+                        };
+                        print_out(&format!(
+                            "Broadcast delivered to {}/{} active recipients ({cap_delivered}/{cap_total} {cap_noun}, {crew_delivered}/{crew_total} {crew_noun}).",
+                            resp.delivered_count, resp.total_targeted
+                        ));
+                    } else {
+                        let noun = if resp.total_targeted == 1 {
+                            "Captain"
+                        } else {
+                            "Captains"
+                        };
+                        print_out(&format!(
+                            "Broadcast delivered to {}/{} active {noun}.",
+                            resp.delivered_count, resp.total_targeted
+                        ));
+                    }
+                    for item in resp.results.iter().filter(|r| !r.delivered) {
+                        let reason = item.error.as_deref().unwrap_or("delivery failed");
+                        if let Some(ref wid) = item.worker_id {
+                            let wname = item.worker_name.as_deref().unwrap_or(wid.as_str());
+                            print_out(&format!(
+                                "  FAILED  {wname} (crewmate under {}, {}): {reason}",
+                                item.captain_name,
+                                wid.as_str()
+                            ));
+                        } else {
+                            print_out(&format!(
+                                "  FAILED  {} ({}): {reason}",
+                                item.captain_name,
+                                item.mission_id.as_str()
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
         },
         Commands::Skill { action } => handle_skill_cmd(&api, action, cli.json).await,
         Commands::Workspace { action } => match action {
@@ -2517,7 +2634,7 @@ async fn handle_demo(port: u16, once: bool, json_mode: bool) -> Result<(), Capta
 mod tests {
     use clap::Parser;
 
-    use super::{Cli, Commands, PinCmd, resolve_active_url};
+    use super::{ChatCmd, Cli, Commands, PinCmd, resolve_active_url};
 
     #[test]
     fn pin_cli_subcommands_parse_cleanly() {
@@ -2768,5 +2885,100 @@ mod tests {
             resolve_active_url(None, None, "http://127.0.0.1:7710"),
             "http://127.0.0.1:7710"
         );
+    }
+
+    #[test]
+    fn chat_broadcast_cli_subcommand_parses_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+        let all = Cli::try_parse_from(["helmroom", "chat", "broadcast", "Standup in 5m"])?;
+        match all.command {
+            Some(Commands::Chat {
+                action:
+                    ChatCmd::Broadcast {
+                        message,
+                        project,
+                        missions,
+                        include_crewmates,
+                    },
+            }) => {
+                assert_eq!(message, "Standup in 5m");
+                assert!(project.is_none());
+                assert!(missions.is_empty());
+                assert!(!include_crewmates);
+            }
+            _ => return Err("expected chat broadcast command".into()),
+        }
+
+        let by_project = Cli::try_parse_from([
+            "helmroom",
+            "chat",
+            "broadcast",
+            "Freeze release",
+            "--project",
+            "p-core",
+            "--include-crewmates",
+            "--json",
+        ])?;
+        assert!(by_project.json);
+        match by_project.command {
+            Some(Commands::Chat {
+                action:
+                    ChatCmd::Broadcast {
+                        message,
+                        project,
+                        missions,
+                        include_crewmates,
+                    },
+            }) => {
+                assert_eq!(message, "Freeze release");
+                assert_eq!(project.as_deref(), Some("p-core"));
+                assert!(missions.is_empty());
+                assert!(include_crewmates);
+            }
+            _ => return Err("expected chat broadcast command".into()),
+        }
+
+        let by_missions = Cli::try_parse_from([
+            "helmroom",
+            "chat",
+            "broadcast",
+            "Ping subset",
+            "--mission",
+            "m-alpha",
+            "--mission",
+            "m-beta",
+            "--all-agents",
+        ])?;
+        match by_missions.command {
+            Some(Commands::Chat {
+                action:
+                    ChatCmd::Broadcast {
+                        message,
+                        project,
+                        missions,
+                        include_crewmates,
+                    },
+            }) => {
+                assert_eq!(message, "Ping subset");
+                assert!(project.is_none());
+                assert_eq!(missions, vec!["m-alpha", "m-beta"]);
+                assert!(include_crewmates);
+            }
+            _ => return Err("expected chat broadcast command".into()),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "helmroom",
+                "chat",
+                "broadcast",
+                "Conflict",
+                "--project",
+                "p-1",
+                "--mission",
+                "m-1",
+            ])
+            .is_err()
+        );
+        Ok(())
     }
 }

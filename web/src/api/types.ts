@@ -1702,3 +1702,27 @@ export interface RestartDaemonResponse {
   readonly version: string;
   readonly restarting: boolean;
 }
+
+export interface BroadcastChatRequest {
+  readonly body: string;
+  readonly mission_ids?: readonly string[] | null;
+  readonly project_id?: string | null;
+  readonly include_crewmates?: boolean;
+}
+
+export interface BroadcastDeliveryResult {
+  readonly mission_id: string;
+  readonly captain_name: string;
+  readonly worker_id?: string;
+  readonly worker_name?: string;
+  readonly delivered: boolean;
+  readonly message_id?: string;
+  readonly error?: string;
+}
+
+export interface BroadcastChatResponse {
+  readonly total_targeted: number;
+  readonly delivered_count: number;
+  readonly failed_count: number;
+  readonly results: readonly BroadcastDeliveryResult[];
+}

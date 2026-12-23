@@ -36,6 +36,7 @@ import type {
   WorkerDefaults,
 } from "./api/types";
 import { HelmroomLogo } from "./components/Avatars";
+import { BroadcastModal } from "./components/BroadcastModal";
 import { CaptainSidebar } from "./components/CaptainSidebar";
 import { revokePendingPreview, type PendingAttachment } from "./components/ChatAttachments";
 import { ChatRoom } from "./components/ChatRoom";
@@ -300,6 +301,7 @@ export function App() {
   const [pinsOpenScope, setPinsOpenScope] = useState<PinScopeTab>("all");
   const [pinsOpenSeq, setPinsOpenSeq] = useState(0);
   const [pinDraft, setPinDraft] = useState<PinDraft | null>(null);
+  const [broadcastOpen, setBroadcastOpen] = useState(false);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
   const [schedulesDisplayMode, setSchedulesDisplayMode] = useState<"page" | "modal">("page");
   const [schedulesOpenSeq, setSchedulesOpenSeq] = useState(0);
@@ -973,6 +975,22 @@ export function App() {
         e.preventDefault();
         setSettingsOpen(false);
         setViewMode((prev) => (prev === "map" ? "chat" : "map"));
+        return;
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "b" || e.key === "B")) {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          target?.isContentEditable
+        ) {
+          return;
+        }
+        e.preventDefault();
+        setSettingsOpen(false);
+        setBroadcastOpen(true);
       }
     }
     window.addEventListener("keydown", onViewShortcut);
@@ -1991,6 +2009,11 @@ export function App() {
                   }
                   openPinsModal(selectedMissionId ? "all" : "global");
                 }}
+                broadcastOpen={broadcastOpen}
+                onOpenBroadcast={() => {
+                  setSettingsOpen(false);
+                  setBroadcastOpen(true);
+                }}
               />
             )}
 
@@ -2661,6 +2684,39 @@ export function App() {
           onDeletePin={async (pinId) => {
             await client.deletePin(pinId);
             setPins((prev) => prev.filter((p) => p.id !== pinId));
+          }}
+        />
+
+        <BroadcastModal
+          open={broadcastOpen}
+          missions={missions}
+          projects={projects}
+          workersByMission={workersByMission}
+          captainRunStates={captainRunStatesByMission}
+          selectedProjectId={selectedMission?.project_id ?? null}
+          onClose={() => setBroadcastOpen(false)}
+          onBroadcast={async (payload) => {
+            const res = await client.broadcastChat(payload);
+            setChatRevision((r) => r + 1);
+            if (selectedMissionId) {
+              void refreshActiveRoom(selectedMissionId, activeWorkerId);
+            }
+            void refreshWorkspace();
+            if (viewMode === "map") {
+              void refreshTopology();
+            }
+            return res;
+          }}
+          onSelectRecipient={(missionId, workerId) => {
+            setSchedulesOpen(false);
+            setSkillsOpen(false);
+            setSettingsOpen(false);
+            setActivePeerConvo(null);
+            setSelectedMissionId(missionId);
+            setActiveWorkerId(workerId);
+            if (viewMode === "map") {
+              setPlaneFocusMissionId(missionId);
+            }
           }}
         />
       </div>
