@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-23
+
+### Added
+- **Broadcast to All Captains (and Optional Active Crewmates):**
+  - Added human-operator-only `POST /v1/chat/broadcast` (fail-closed `403 Forbidden` for Captain and Crewmate tokens) targeting all active Captains by default, with optional `project_id`, deduplicated `mission_ids`, and `include_crewmates` (delivers to every non-terminal crewmate under targeted Captains while skipping spun-down/failed/merged crewmates), partial-failure resilience, and `chat.broadcast` audit logging.
+  - Added CLI parity via `helmroom chat broadcast <message> [--project <id>] [--mission <id>...] [--include-crewmates|--all-agents] [--json]`.
+  - Added a balanced 2x2 sidebar tools bar (`Pins | Timers / Skills | Broadcast`, `Alt+B` shortcut) opening a centered **Broadcast** modal over the active chatroom with `All Captains`, `By Project`, and `Pick Captains` targeting, an unchecked-by-default `Also include active crewmates (+N)` toggle, `sessionStorage` draft persistence, `Ctrl+Enter` submit, and a clickable per-Captain/Crewmate delivery receipt.
+
+### Changed
+- Updated `CONTRIBUTING.md`, `CLA.md`, `NOTICE`, and PR template to reflect closed external contributions while keeping the DCO workflow intact.
+
 ## [1.0.5] - 2026-12-23
 
 ### Added

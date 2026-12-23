@@ -6,6 +6,7 @@ import "./styles/pins.css";
 import "./styles/schedules.css";
 import "./styles/skills.css";
 import "./styles/attachments.css";
+import "./styles/broadcast.css";
 import { installExternalLinkHandler } from "./api/externalLink";
 import { App } from "./App";
 

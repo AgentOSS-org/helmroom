@@ -17,8 +17,9 @@ pub mod update;
 pub use auth::{ActorType, Principal, Scope};
 pub use clock::{Clock, FixedClock, SystemClock, Timestamp};
 pub use contract::{
-    LEGACY_PROTOCOL_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION, ReorderMissionsRequest,
-    ReorderMissionsResponse, ReorderProjectsRequest, ReorderProjectsResponse, UpdateProjectRequest,
+    BroadcastChatRequest, BroadcastChatResponse, BroadcastDeliveryResult, LEGACY_PROTOCOL_HEADER,
+    PROTOCOL_HEADER, PROTOCOL_VERSION, ReorderMissionsRequest, ReorderMissionsResponse,
+    ReorderProjectsRequest, ReorderProjectsResponse, UpdateProjectRequest,
 };
 pub use error::{CaptainError, ErrorCode, ErrorDetail, ErrorEnvelope};
 pub use pins::{

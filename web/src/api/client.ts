@@ -6,6 +6,8 @@ import type {
   ApproveSkillProposalResponse,
   AuthFlowStatus,
   AuthStatus,
+  BroadcastChatRequest,
+  BroadcastChatResponse,
   ChatAttachment,
   ChatMessage,
   CreatePinPayload,
@@ -721,6 +723,19 @@ export class CaptainClient {
     readonly attachments?: readonly string[];
   }): Promise<ChatMessage> {
     return this.request("POST", "/v1/chat", payload);
+  }
+
+  async broadcastChat(payload: BroadcastChatRequest): Promise<BroadcastChatResponse> {
+    try {
+      return await this.request("POST", "/v1/chat/broadcast", payload, 45_000);
+    } catch (err) {
+      if (err instanceof CaptainApiError && (err.status === 404 || err.status === 405)) {
+        throw new Error(
+          "Your running helmroomd daemon is from an older build that doesn't support broadcasting to all Captains yet. Restart helmroomd to pick up the updated binary.",
+        );
+      }
+      throw err;
+    }
   }
 
   async uploadWorkspaceAttachment(missionId: string, file: File): Promise<ChatAttachment> {

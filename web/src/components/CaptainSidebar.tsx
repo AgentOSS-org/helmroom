@@ -1,5 +1,6 @@
 import { useState, type DragEvent, type KeyboardEvent } from "react";
 import { AvatarPortrait, EditPencilIcon, HelmroomLogo, PanelLeftIcon } from "./Avatars";
+import { BroadcastIcon } from "./BroadcastModal";
 import { Modal } from "./Modal";
 import { PinIcon } from "./PinsPanel";
 import {
@@ -66,6 +67,8 @@ interface Props {
   readonly pinsCount?: number;
   readonly pinsOpen?: boolean;
   readonly onTogglePins?: (() => void) | undefined;
+  readonly broadcastOpen?: boolean;
+  readonly onOpenBroadcast?: (() => void) | undefined;
 }
 
 type SidebarStatusTone = "busy" | "attention" | "error" | "working" | "review" | "prompt" | "ready" | "muted";
@@ -233,6 +236,8 @@ export function CaptainSidebar({
   pinsCount = 0,
   pinsOpen = false,
   onTogglePins,
+  broadcastOpen = false,
+  onOpenBroadcast,
 }: Props) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [draggingMissionId, setDraggingMissionId] = useState<string | null>(null);
@@ -1061,7 +1066,7 @@ export function CaptainSidebar({
         </button>
       </div>
 
-      {(onTogglePins || onToggleSchedules || onToggleSkills) && (
+      {(onTogglePins || onToggleSchedules || onToggleSkills || onOpenBroadcast) && (
         <div className="sidebar-tools-bar" role="navigation" aria-label="Workspace tools">
           {onTogglePins && (
             <button
@@ -1105,6 +1110,19 @@ export function CaptainSidebar({
               <span className="sidebar-tool-glyph" aria-hidden="true">✦</span>
               <span>Skills</span>
               {skillsCount > 0 && <span className="sidebar-tool-badge">{skillsCount}</span>}
+            </button>
+          )}
+          {onOpenBroadcast && (
+            <button
+              type="button"
+              data-tool-btn="broadcast"
+              aria-pressed={broadcastOpen}
+              className={`sidebar-tool-btn ${broadcastOpen ? "sidebar-tool-btn-active" : ""}`}
+              onClick={onOpenBroadcast}
+              title="Broadcast a message to all Captains (Alt+B)"
+            >
+              <BroadcastIcon size={12} className="sidebar-tool-icon" />
+              <span>Broadcast</span>
             </button>
           )}
         </div>
