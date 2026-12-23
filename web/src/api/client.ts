@@ -1,0 +1,1114 @@
+import type {
+  AdminInterjectResponse,
+  AgentRunStatus,
+  ApplySystemUpdateRequest,
+  ApplySystemUpdateResponse,
+  ApproveSkillProposalResponse,
+  AuthFlowStatus,
+  AuthStatus,
+  ChatAttachment,
+  ChatMessage,
+  CreatePinPayload,
+  CreateSkillProposalPayload,
+  DaemonConnectionConfig,
+  DeletePinResponse,
+  DeleteSkillFileResponse,
+  DeleteSkillResponse,
+  DestroyWorkerResponse,
+  DiscoverSkillsResponse,
+  DoctorReport,
+  HealthResponse,
+  ListPinsResponse,
+  ListSkillFilesResponse,
+  ListSkillProposalsResponse,
+  ListSkillsResponse,
+  LiveModelInfo,
+  LocalProfileCandidate,
+  Mission,
+  MissionDetail,
+  OverlapPolicy,
+  PinItem,
+  PinScope,
+  PlanUsageResponse,
+  PreviewScheduleResponse,
+  Project,
+  ProviderAccount,
+  ProviderPlan,
+  ProviderStatus,
+  ReasoningEffort,
+  RestartDaemonResponse,
+  RunNowScheduleResponse,
+  ScheduleKind,
+  ScheduleRun,
+  ScheduleStatus,
+  ScheduleWithPreviewResponse,
+  ScheduledPrompt,
+  SharedFile,
+  SharedFileMeta,
+  SkillAttachmentResponse,
+  SkillAttachmentScope,
+  SkillDetailResponse,
+  SkillFileContent,
+  SkillProposalStatus,
+  SkillProposalSummary,
+  SkillSummary,
+  SpindownWorkerResponse,
+  SystemUpdateCheckResponse,
+  TopologyResponse,
+  UpdateMissionRequest,
+  UpdatePinPayload,
+  Worker,
+  WorkerDefaults,
+} from "./types";
+
+const PROTOCOL_VERSION = "1";
+const STORAGE_KEY = "helmroom.daemon.config.v1";
+const LEGACY_STORAGE_KEY = "captain.daemon.config.v1";
+
+export const DEFAULT_LOCAL_DAEMON_URL = "http://127.0.0.1:7710";
+
+export function loadDaemonConfig(): DaemonConnectionConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<DaemonConnectionConfig>;
+      const kind = parsed.kind === "remote" ? "remote" : "local";
+      const url = typeof parsed.url === "string" ? parsed.url.trim() : "";
+      return { kind, url, bearerToken: "" };
+    }
+  } catch {
+    return { kind: "local", url: "", bearerToken: "" };
+  }
+  return { kind: "local", url: "", bearerToken: "" };
+}
+
+export function saveDaemonConfig(cfg: DaemonConnectionConfig): void {
+  try {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ kind: cfg.kind, url: cfg.url.trim() }),
+    );
+  } catch {
+    return;
+  }
+}
+
+export function validateDaemonUrl(kind: "local" | "remote", rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (kind === "local" && trimmed === "") {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return "Enter a valid URL such as http://127.0.0.1:7710 or https://devbox.internal:7710.";
+  }
+  if (parsed.username || parsed.password) {
+    return "Embedded credentials in URL are not allowed.";
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+  if (parsed.protocol === "http:" && !isLoopback) {
+    return "Remote daemons require https://. Plain http:// is allowed strictly on loopback.";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return "Only http:// (loopback) and https:// URLs are supported.";
+  }
+  return null;
+}
+
+export class CaptainApiError extends Error {
+  readonly code: string;
+  readonly hint: string;
+  readonly status: number;
+
+  constructor(code: string, message: string, hint: string, status: number) {
+    super(message);
+    this.code = code;
+    this.hint = hint;
+    this.status = status;
+  }
+}
+
+export class CaptainClient {
+  private readonly baseUrl: string;
+  private readonly bearerToken: string;
+
+  constructor(cfg: DaemonConnectionConfig) {
+    const inTauri =
+      typeof window !== "undefined" &&
+      (window.location.protocol === "tauri:" ||
+        window.location.hostname === "tauri.localhost" ||
+        "__TAURI_INTERNALS__" in window);
+    if (cfg.kind === "local" && cfg.url.trim() === "") {
+      this.baseUrl = inTauri ? DEFAULT_LOCAL_DAEMON_URL : "";
+    } else {
+      this.baseUrl = cfg.url.trim().replace(/\/+$/, "");
+    }
+    this.bearerToken = cfg.bearerToken.trim();
+  }
+
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    timeoutMs = 25_000,
+  ): Promise<T> {
+    const headers: Record<string, string> = {
+      "X-Helmroom-Protocol": PROTOCOL_VERSION,
+      Accept: "application/json",
+    };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (this.bearerToken.length > 0) {
+      headers.Authorization = `Bearer ${this.bearerToken}`;
+    }
+
+    const controller = new AbortController();
+    const timer =
+      typeof window !== "undefined"
+        ? window.setTimeout(() => controller.abort(), timeoutMs)
+        : null;
+    const init: RequestInit = {
+      method,
+      headers,
+      credentials: this.baseUrl === "" ? "same-origin" : "include",
+      signal: controller.signal,
+    };
+    if (body !== undefined) {
+      init.body = JSON.stringify(body);
+    }
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, init);
+    } catch (eObj) {
+      if (eObj instanceof Error && eObj.name === "AbortError") {
+        throw new CaptainApiError(
+          "E_TIMEOUT",
+          "Request timed out while waiting on the Helmroom daemon.",
+          "The host or daemon may be under heavy load. Retry in a moment or check Settings.",
+          504,
+        );
+      }
+      throw eObj;
+    } finally {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    }
+
+    const text = await res.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (!res.ok) {
+      const env = parsed as { error?: { code?: string; message?: string; hint?: string } } | null;
+      throw new CaptainApiError(
+        env?.error?.code ?? "E_INTERNAL",
+        env?.error?.message ?? `Request failed with HTTP ${res.status}`,
+        env?.error?.hint ?? "Check daemon connectivity in Settings.",
+        res.status,
+      );
+    }
+    return parsed as T;
+  }
+
+  authStatus(): Promise<AuthStatus> {
+    return this.request<AuthStatus>("GET", "/v1/auth/status");
+  }
+
+  bootstrap(handle: string, password: string): Promise<unknown> {
+    return this.request("POST", "/v1/auth/bootstrap", { handle, password });
+  }
+
+  login(handle: string, password: string): Promise<unknown> {
+    return this.request("POST", "/v1/auth/login", { handle, password });
+  }
+
+  logout(): Promise<unknown> {
+    return this.request("POST", "/v1/auth/logout");
+  }
+
+  providers(): Promise<{ readonly mode: string; readonly providers: readonly ProviderStatus[] }> {
+    return this.request("GET", "/v1/providers");
+  }
+
+  listModels(refresh = false): Promise<{ readonly models: readonly LiveModelInfo[] }> {
+    return this.request("GET", refresh ? "/v1/models?refresh=true" : "/v1/models");
+  }
+
+  planUsage(): Promise<PlanUsageResponse> {
+    return this.request("GET", "/v1/usage");
+  }
+
+  refreshUsage(): Promise<PlanUsageResponse> {
+    return this.request("POST", "/v1/usage/refresh", undefined, 35_000);
+  }
+
+  listProjects(): Promise<{ readonly projects: readonly Project[] }> {
+    return this.request("GET", "/v1/projects");
+  }
+
+  createProject(payload: {
+    readonly name: string;
+    readonly description?: string;
+    readonly workspace_dir?: string;
+  }): Promise<Project> {
+    return this.request("POST", "/v1/projects", {
+      name: payload.name,
+      description: payload.description ?? "",
+      workspace_dir: payload.workspace_dir ?? "",
+    });
+  }
+
+  deleteProject(projectId: string): Promise<unknown> {
+    return this.request("DELETE", `/v1/projects/${encodeURIComponent(projectId)}`);
+  }
+
+  updateProjectWorkerDefaults(
+    projectId: string,
+    payload: {
+      readonly default_provider: ProviderPlan;
+      readonly default_model: string;
+      readonly default_reasoning: ReasoningEffort;
+      readonly allow_agent_override: boolean;
+      readonly max_concurrent_workers?: number;
+    },
+  ): Promise<Project> {
+    return this.request(
+      "PUT",
+      `/v1/projects/${encodeURIComponent(projectId)}/worker-defaults`,
+      payload,
+    );
+  }
+
+  resetProjectWorkerDefaults(projectId: string): Promise<Project> {
+    return this.request(
+      "DELETE",
+      `/v1/projects/${encodeURIComponent(projectId)}/worker-defaults`,
+    );
+  }
+
+  listAccounts(provider?: ProviderPlan): Promise<{ readonly accounts: readonly ProviderAccount[] }> {
+    const q = provider ? `?provider=${encodeURIComponent(provider)}` : "";
+    return this.request("GET", `/v1/accounts${q}`);
+  }
+
+  createAccount(payload: {
+    readonly provider: ProviderPlan;
+    readonly label: string;
+    readonly auth_method?: string;
+    readonly workspace_ref?: string;
+    readonly cli_command?: string;
+    readonly config_dir?: string;
+    readonly env_var_name?: string;
+    readonly secret_value?: string;
+    readonly is_default?: boolean;
+  }): Promise<ProviderAccount> {
+    return this.request("POST", "/v1/accounts", {
+      provider: payload.provider,
+      label: payload.label,
+      auth_method: payload.auth_method ?? "",
+      workspace_ref: payload.workspace_ref ?? "",
+      cli_command: payload.cli_command ?? "",
+      config_dir: payload.config_dir ?? "",
+      env_var_name: payload.env_var_name ?? "",
+      secret_value: payload.secret_value ?? "",
+      is_default: payload.is_default ?? false,
+    });
+  }
+
+  updateAccount(
+    accountId: string,
+    payload: {
+      readonly label?: string;
+      readonly cli_command?: string;
+      readonly config_dir?: string;
+      readonly enabled?: boolean;
+      readonly is_default?: boolean;
+    },
+  ): Promise<ProviderAccount> {
+    return this.request("PATCH", `/v1/accounts/${encodeURIComponent(accountId)}`, payload);
+  }
+
+  detectLocalAccounts(): Promise<{ readonly candidates: readonly LocalProfileCandidate[] }> {
+    return this.request("GET", "/v1/accounts/detect");
+  }
+
+  startAccountAuth(payload: {
+    readonly provider: ProviderPlan;
+    readonly method: string;
+    readonly label?: string;
+    readonly workspace_ref?: string;
+    readonly cli_command?: string;
+  }): Promise<AuthFlowStatus> {
+    return this.request("POST", "/v1/accounts/auth/start", {
+      provider: payload.provider,
+      method: payload.method,
+      label: payload.label ?? "",
+      workspace_ref: payload.workspace_ref ?? "",
+      cli_command: payload.cli_command ?? "",
+    });
+  }
+
+  pollAccountAuth(flowId: string): Promise<AuthFlowStatus> {
+    return this.request("GET", `/v1/accounts/auth/${encodeURIComponent(flowId)}`);
+  }
+
+  cancelAccountAuth(flowId: string): Promise<unknown> {
+    return this.request("DELETE", `/v1/accounts/auth/${encodeURIComponent(flowId)}`);
+  }
+
+  completeAccountAuth(
+    flowId: string,
+    payload: {
+      readonly token_or_url?: string;
+      readonly label?: string;
+    },
+  ): Promise<AuthFlowStatus> {
+    return this.request("POST", `/v1/accounts/auth/${encodeURIComponent(flowId)}/complete`, {
+      token_or_url: payload.token_or_url ?? "",
+      label: payload.label ?? "",
+    });
+  }
+
+  deleteAccount(accountId: string): Promise<unknown> {
+    return this.request("DELETE", `/v1/accounts/${encodeURIComponent(accountId)}`);
+  }
+
+  updateWorkerDefaults(payload: {
+    readonly default_provider: ProviderPlan;
+    readonly default_model: string;
+    readonly default_reasoning: ReasoningEffort;
+    readonly allow_agent_override: boolean;
+    readonly max_concurrent_workers?: number;
+  }): Promise<WorkerDefaults> {
+    return this.request("PUT", "/v1/settings/worker-defaults", payload);
+  }
+
+  doctor(): Promise<DoctorReport> {
+    return this.request("GET", "/v1/doctor");
+  }
+
+  healthz(): Promise<HealthResponse> {
+    return this.request("GET", "/healthz", undefined, 5_000);
+  }
+
+  checkSystemUpdate(opts?: { readonly refresh?: boolean }): Promise<SystemUpdateCheckResponse> {
+    const qs = opts?.refresh ? "?refresh=1" : "";
+    return this.request("GET", `/v1/system/update${qs}`, undefined, 30_000);
+  }
+
+  applySystemUpdate(payload?: ApplySystemUpdateRequest): Promise<ApplySystemUpdateResponse> {
+    return this.request(
+      "POST",
+      "/v1/system/update/apply",
+      payload ?? { restart: true },
+      180_000,
+    );
+  }
+
+  restartDaemon(): Promise<RestartDaemonResponse> {
+    return this.request("POST", "/v1/system/restart", undefined, 15_000);
+  }
+
+  listMissions(): Promise<{
+    readonly missions: readonly Mission[];
+    readonly run_states?: Readonly<Record<string, AgentRunStatus>>;
+    readonly open_inbox_counts?: Readonly<Record<string, number>>;
+  }> {
+    return this.request("GET", "/v1/missions");
+  }
+
+  topology(): Promise<TopologyResponse> {
+    return this.request("GET", "/v1/topology");
+  }
+
+  listWorkers(missionId?: string): Promise<{ readonly workers: readonly Worker[] }> {
+    const q = missionId ? `?mission_id=${encodeURIComponent(missionId)}` : "";
+    return this.request("GET", `/v1/workers${q}`);
+  }
+
+  createMission(payload: {
+    readonly captain_name: string;
+    readonly captain_avatar: string;
+    readonly project_id?: string | null;
+    readonly title?: string;
+    readonly goal?: string;
+    readonly captain_provider?: ProviderPlan;
+    readonly captain_model?: string;
+    readonly captain_reasoning?: ReasoningEffort;
+  }): Promise<Mission> {
+    return this.request("POST", "/v1/missions", {
+      captain_name: payload.captain_name,
+      captain_avatar: payload.captain_avatar,
+      project_id: payload.project_id ?? null,
+      title: payload.title ?? "",
+      goal: payload.goal ?? "",
+      captain_provider: payload.captain_provider ?? "claude",
+      captain_model: payload.captain_model ?? null,
+      captain_reasoning: payload.captain_reasoning ?? null,
+      repo_path: "",
+      target_branch: "",
+    });
+  }
+
+  getMission(id: string, opts?: { readonly lite?: boolean }): Promise<MissionDetail> {
+    const q = opts?.lite ? "?lite=true" : "";
+    return this.request("GET", `/v1/missions/${encodeURIComponent(id)}${q}`);
+  }
+
+  async updateMission(missionId: string, payload: UpdateMissionRequest): Promise<Mission> {
+    try {
+      return await this.request(
+        "PATCH",
+        `/v1/missions/${encodeURIComponent(missionId)}`,
+        payload,
+      );
+    } catch (err) {
+      if (err instanceof CaptainApiError && err.status === 405) {
+        throw new Error(
+          "Your running helmroomd daemon is from an older build that doesn't support editing or moving Captains yet. Restart helmroomd to pick up the updated binary.",
+        );
+      }
+      throw err;
+    }
+  }
+
+  updateMissionProfile(
+    missionId: string,
+    payload: {
+      readonly provider: ProviderPlan;
+      readonly model: string;
+      readonly reasoning_effort: ReasoningEffort;
+      readonly account_id?: string | null;
+    },
+  ): Promise<Mission> {
+    return this.request("PATCH", `/v1/missions/${encodeURIComponent(missionId)}/profile`, payload);
+  }
+
+  compactMissionContext(missionId: string): Promise<ChatMessage> {
+    return this.request("POST", `/v1/missions/${encodeURIComponent(missionId)}/compact`, undefined, 120_000);
+  }
+
+  clearMissionContext(missionId: string): Promise<ChatMessage> {
+    return this.request("POST", `/v1/missions/${encodeURIComponent(missionId)}/clear-context`);
+  }
+
+  cancelMissionTurn(
+    missionId: string,
+    mode?: import("./types").CancelTurnMode,
+  ): Promise<{ readonly cancelled: boolean; readonly run_state: AgentRunStatus }> {
+    return this.request(
+      "POST",
+      `/v1/missions/${encodeURIComponent(missionId)}/cancel-turn`,
+      mode ? { mode } : {},
+    );
+  }
+
+  async deleteMission(
+    missionId: string,
+  ): Promise<{ readonly deleted: boolean; readonly id: string; readonly deleted_crewmates: number }> {
+    try {
+      return await this.request("DELETE", `/v1/missions/${encodeURIComponent(missionId)}`);
+    } catch (err) {
+      if (err instanceof CaptainApiError && err.status === 405) {
+        throw new Error(
+          "Your running helmroomd daemon is from an older build that doesn't support removing Captains yet. Restart helmroomd to pick up the updated binary (active subagents will re-attach automatically).",
+        );
+      }
+      throw err;
+    }
+  }
+
+  spawnWorker(payload: {
+    readonly mission_id: string;
+    readonly parent_worker_id?: string | null;
+    readonly name: string;
+    readonly avatar: string;
+    readonly title: string;
+    readonly prompt: string;
+    readonly provider?: ProviderPlan;
+    readonly model?: string;
+    readonly reasoning_effort?: ReasoningEffort;
+    readonly account_id?: string | null;
+  }): Promise<Worker> {
+    return this.request("POST", "/v1/workers", payload);
+  }
+
+  updateWorkerProfile(
+    workerId: string,
+    payload: {
+      readonly provider: ProviderPlan;
+      readonly model: string;
+      readonly reasoning_effort: ReasoningEffort;
+      readonly account_id?: string | null;
+    },
+  ): Promise<Worker> {
+    return this.request("PATCH", `/v1/workers/${encodeURIComponent(workerId)}/profile`, payload);
+  }
+
+  compactWorkerContext(workerId: string): Promise<ChatMessage> {
+    return this.request(
+      "POST",
+      `/v1/workers/${encodeURIComponent(workerId)}/compact`,
+      undefined,
+      120_000,
+    );
+  }
+
+  clearWorkerContext(workerId: string): Promise<ChatMessage> {
+    return this.request("POST", `/v1/workers/${encodeURIComponent(workerId)}/clear-context`);
+  }
+
+  spindownWorker(workerId: string, reason?: string): Promise<SpindownWorkerResponse> {
+    return this.request(
+      "POST",
+      `/v1/workers/${encodeURIComponent(workerId)}/spindown`,
+      reason ? { reason } : {},
+      120_000,
+    );
+  }
+
+  stopWorker(workerId: string): Promise<Worker> {
+    return this.request("POST", `/v1/workers/${encodeURIComponent(workerId)}/stop`);
+  }
+
+  cancelWorkerTurn(
+    workerId: string,
+    mode?: import("./types").CancelTurnMode,
+  ): Promise<{ readonly cancelled: boolean; readonly run_state: AgentRunStatus }> {
+    return this.request(
+      "POST",
+      `/v1/workers/${encodeURIComponent(workerId)}/cancel-turn`,
+      mode ? { mode } : {},
+    );
+  }
+
+  destroyWorker(workerId: string): Promise<DestroyWorkerResponse> {
+    return this.request("DELETE", `/v1/workers/${encodeURIComponent(workerId)}`);
+  }
+
+  listChat(
+    missionId: string,
+    workerId: string | null,
+    opts?: { readonly limit?: number; readonly beforeId?: string },
+  ): Promise<{ readonly messages: readonly ChatMessage[]; readonly has_more?: boolean }> {
+    const parts = [`mission_id=${encodeURIComponent(missionId)}`];
+    if (workerId) {
+      parts.push(`worker_id=${encodeURIComponent(workerId)}`);
+    }
+    if (opts?.limit && opts.limit > 0) {
+      parts.push(`limit=${encodeURIComponent(String(opts.limit))}`);
+    }
+    if (opts?.beforeId) {
+      parts.push(`before_id=${encodeURIComponent(opts.beforeId)}`);
+    }
+    return this.request("GET", `/v1/chat?${parts.join("&")}`);
+  }
+
+  listPairChat(
+    missionA: string,
+    workerA: string | null,
+    missionB: string,
+    workerB: string | null,
+  ): Promise<{ readonly messages: readonly ChatMessage[] }> {
+    const parts = [
+      `mission_a=${encodeURIComponent(missionA)}`,
+      `mission_b=${encodeURIComponent(missionB)}`,
+    ];
+    if (workerA) {
+      parts.push(`worker_a=${encodeURIComponent(workerA)}`);
+    }
+    if (workerB) {
+      parts.push(`worker_b=${encodeURIComponent(workerB)}`);
+    }
+    return this.request("GET", `/v1/chat/pair?${parts.join("&")}`);
+  }
+
+  interjectPairChat(payload: {
+    readonly mission_a: string;
+    readonly worker_a?: string | null;
+    readonly mission_b: string;
+    readonly worker_b?: string | null;
+    readonly body: string;
+  }): Promise<AdminInterjectResponse> {
+    return this.request("POST", "/v1/chat/pair/interject", {
+      mission_a: payload.mission_a,
+      worker_a: payload.worker_a ?? null,
+      mission_b: payload.mission_b,
+      worker_b: payload.worker_b ?? null,
+      body: payload.body,
+    });
+  }
+
+  sendChat(payload: {
+    readonly mission_id: string;
+    readonly target_worker_id?: string | null;
+    readonly from_worker_id?: string | null;
+    readonly from_mission_id?: string | null;
+    readonly body: string;
+    readonly attachments?: readonly string[];
+  }): Promise<ChatMessage> {
+    return this.request("POST", "/v1/chat", payload);
+  }
+
+  async uploadWorkspaceAttachment(missionId: string, file: File): Promise<ChatAttachment> {
+    const headers: Record<string, string> = {
+      "X-Helmroom-Protocol": PROTOCOL_VERSION,
+      Accept: "application/json",
+      "Content-Type": file.type && file.type.trim().length > 0 ? file.type : "application/octet-stream",
+    };
+    if (this.bearerToken.length > 0) {
+      headers.Authorization = `Bearer ${this.bearerToken}`;
+    }
+
+    const controller = new AbortController();
+    const timer =
+      typeof window !== "undefined"
+        ? window.setTimeout(() => controller.abort(), 120_000)
+        : null;
+    const qs = new URLSearchParams({ name: file.name || "attachment.bin" });
+    let res: Response;
+    try {
+      res = await fetch(
+        `${this.baseUrl}/v1/missions/${encodeURIComponent(missionId)}/workspace/upload?${qs.toString()}`,
+        {
+          method: "POST",
+          headers,
+          credentials: this.baseUrl === "" ? "same-origin" : "include",
+          body: file,
+          signal: controller.signal,
+        },
+      );
+    } catch (eObj) {
+      if (eObj instanceof Error && eObj.name === "AbortError") {
+        throw new CaptainApiError(
+          "E_TIMEOUT",
+          "Attachment upload timed out while waiting on the Helmroom daemon.",
+          "Retry uploading the file or attach a smaller file.",
+          504,
+        );
+      }
+      throw eObj;
+    } finally {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    }
+
+    const text = await res.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!res.ok) {
+      const env = parsed as { error?: { code?: string; message?: string; hint?: string } } | null;
+      throw new CaptainApiError(
+        env?.error?.code ?? "E_INTERNAL",
+        env?.error?.message ?? `Attachment upload failed with HTTP ${res.status}`,
+        env?.error?.hint ?? "Verify file size (<= 25 MiB) and daemon connectivity.",
+        res.status,
+      );
+    }
+    return parsed as ChatAttachment;
+  }
+
+  listWorkspace(
+    missionId: string,
+    opts?: { readonly mode?: "browse"; readonly dir?: string; readonly q?: string },
+  ): Promise<{
+    readonly mission_id: string;
+    readonly shared_dir: string;
+    readonly files: readonly SharedFileMeta[];
+    readonly folders?: readonly string[];
+    readonly total_files?: number;
+    readonly truncated?: boolean;
+    readonly lazy?: boolean;
+  }> {
+    const params = new URLSearchParams();
+    if (opts?.dir !== undefined) {
+      params.set("dir", opts.dir);
+    } else if (opts?.q !== undefined && opts.q.trim().length > 0) {
+      params.set("q", opts.q.trim());
+    } else if (opts?.mode) {
+      params.set("mode", opts.mode);
+    }
+    const qs = params.toString();
+    return this.request(
+      "GET",
+      `/v1/missions/${encodeURIComponent(missionId)}/workspace${qs ? `?${qs}` : ""}`,
+    );
+  }
+
+  createWorkspaceFolder(
+    missionId: string,
+    path: string,
+  ): Promise<{
+    readonly mission_id: string;
+    readonly shared_dir: string;
+    readonly files: readonly SharedFileMeta[];
+    readonly folders?: readonly string[];
+    readonly total_files?: number;
+    readonly truncated?: boolean;
+    readonly lazy?: boolean;
+  }> {
+    return this.request("POST", `/v1/missions/${encodeURIComponent(missionId)}/workspace/folder`, {
+      path,
+    });
+  }
+
+  readWorkspaceFile(missionId: string, path: string): Promise<SharedFile> {
+    return this.request(
+      "GET",
+      `/v1/missions/${encodeURIComponent(missionId)}/workspace/file?path=${encodeURIComponent(path)}`,
+    );
+  }
+
+  workspaceFilePreviewUrl(missionId: string, path: string, rev?: string | number): string {
+    const qs = new URLSearchParams({ path });
+    if (rev !== undefined) {
+      qs.set("v", String(rev));
+    }
+    return `${this.baseUrl}/v1/missions/${encodeURIComponent(missionId)}/workspace/preview?${qs.toString()}`;
+  }
+
+  workspaceFileRawUrl(missionId: string, path: string, rev?: string | number): string {
+    const qs = new URLSearchParams({ path });
+    if (rev !== undefined) {
+      qs.set("v", String(rev));
+    }
+    return `${this.baseUrl}/v1/missions/${encodeURIComponent(missionId)}/workspace/raw?${qs.toString()}`;
+  }
+
+  workspaceFileAssetUrl(missionId: string, path: string, rev?: string | number): string {
+    const encodedPath = path
+      .replace(/^\/+/, "")
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    const qs = rev !== undefined ? `?v=${encodeURIComponent(String(rev))}` : "";
+    return `${this.baseUrl}/v1/missions/${encodeURIComponent(missionId)}/workspace/asset/${encodedPath}${qs}`;
+  }
+
+  writeWorkspaceFile(missionId: string, path: string, content: string): Promise<SharedFile> {
+    return this.request("PUT", `/v1/missions/${encodeURIComponent(missionId)}/workspace/file`, {
+      path,
+      content,
+    });
+  }
+
+  listPins(filter?: {
+    readonly scope?: PinScope;
+    readonly project_id?: string;
+    readonly mission_id?: string;
+    readonly worker_id?: string;
+    readonly tag?: string;
+    readonly q?: string;
+  }): Promise<ListPinsResponse> {
+    const params = new URLSearchParams();
+    if (filter?.scope) {
+      params.set("scope", filter.scope);
+    }
+    if (filter?.project_id) {
+      params.set("project_id", filter.project_id);
+    }
+    if (filter?.mission_id) {
+      params.set("mission_id", filter.mission_id);
+    }
+    if (filter?.worker_id) {
+      params.set("worker_id", filter.worker_id);
+    }
+    if (filter?.tag) {
+      params.set("tag", filter.tag);
+    }
+    if (filter?.q && filter.q.trim().length > 0) {
+      params.set("q", filter.q.trim());
+    }
+    const qs = params.toString();
+    return this.request("GET", `/v1/pins${qs ? `?${qs}` : ""}`);
+  }
+
+  getPin(pinId: string): Promise<PinItem> {
+    return this.request("GET", `/v1/pins/${encodeURIComponent(pinId)}`);
+  }
+
+  createPin(payload: CreatePinPayload): Promise<PinItem> {
+    return this.request("POST", "/v1/pins", payload);
+  }
+
+  updatePin(pinId: string, payload: UpdatePinPayload): Promise<PinItem> {
+    return this.request("PATCH", `/v1/pins/${encodeURIComponent(pinId)}`, payload);
+  }
+
+  deletePin(pinId: string): Promise<DeletePinResponse> {
+    return this.request("DELETE", `/v1/pins/${encodeURIComponent(pinId)}`);
+  }
+
+  listSchedules(opts?: {
+    readonly mission_id?: string;
+    readonly status?: ScheduleStatus;
+  }): Promise<{ readonly schedules: readonly ScheduledPrompt[] }> {
+    const params = new URLSearchParams();
+    if (opts?.mission_id) {
+      params.set("mission_id", opts.mission_id);
+    }
+    if (opts?.status) {
+      params.set("status", opts.status);
+    }
+    const qs = params.toString();
+    return this.request("GET", `/v1/schedules${qs ? `?${qs}` : ""}`);
+  }
+
+  createSchedule(payload: {
+    readonly mission_id: string;
+    readonly worker_id?: string | null;
+    readonly name: string;
+    readonly prompt: string;
+    readonly kind: ScheduleKind;
+    readonly interval_secs?: number | null;
+    readonly cron_expr?: string | null;
+    readonly tz_offset_mins?: number;
+    readonly tz_label?: string;
+    readonly run_at?: number | null;
+    readonly overlap_policy?: OverlapPolicy;
+  }): Promise<ScheduleWithPreviewResponse> {
+    return this.request("POST", "/v1/schedules", payload);
+  }
+
+  updateSchedule(
+    scheduleId: string,
+    payload: {
+      readonly worker_id?: string | null;
+      readonly name?: string;
+      readonly prompt?: string;
+      readonly kind?: ScheduleKind;
+      readonly interval_secs?: number | null;
+      readonly cron_expr?: string | null;
+      readonly tz_offset_mins?: number;
+      readonly tz_label?: string;
+      readonly run_at?: number | null;
+      readonly overlap_policy?: OverlapPolicy;
+    },
+  ): Promise<ScheduleWithPreviewResponse> {
+    return this.request("PATCH", `/v1/schedules/${encodeURIComponent(scheduleId)}`, payload);
+  }
+
+  deleteSchedule(
+    scheduleId: string,
+  ): Promise<{ readonly deleted: boolean; readonly schedule: ScheduledPrompt }> {
+    return this.request("DELETE", `/v1/schedules/${encodeURIComponent(scheduleId)}`);
+  }
+
+  pauseSchedule(scheduleId: string): Promise<ScheduleWithPreviewResponse> {
+    return this.request("POST", `/v1/schedules/${encodeURIComponent(scheduleId)}/pause`);
+  }
+
+  resumeSchedule(scheduleId: string): Promise<ScheduleWithPreviewResponse> {
+    return this.request("POST", `/v1/schedules/${encodeURIComponent(scheduleId)}/resume`);
+  }
+
+  runNowSchedule(scheduleId: string): Promise<RunNowScheduleResponse> {
+    return this.request("POST", `/v1/schedules/${encodeURIComponent(scheduleId)}/run-now`);
+  }
+
+  listScheduleRuns(
+    scheduleId: string,
+    limit = 30,
+  ): Promise<{ readonly runs: readonly ScheduleRun[] }> {
+    return this.request(
+      "GET",
+      `/v1/schedules/${encodeURIComponent(scheduleId)}/runs?limit=${encodeURIComponent(String(limit))}`,
+    );
+  }
+
+  previewSchedule(payload: {
+    readonly kind: ScheduleKind;
+    readonly interval_secs?: number | null;
+    readonly cron_expr?: string | null;
+    readonly tz_offset_mins?: number;
+    readonly tz_label?: string;
+    readonly run_at?: number | null;
+    readonly count?: number;
+  }): Promise<PreviewScheduleResponse> {
+    return this.request("POST", "/v1/schedules/preview", payload);
+  }
+
+  listSkills(opts?: {
+    readonly projectId?: string;
+    readonly missionId?: string;
+    readonly workerId?: string;
+    readonly q?: string;
+  }): Promise<ListSkillsResponse> {
+    const params = new URLSearchParams();
+    if (opts?.projectId) {
+      params.set("project_id", opts.projectId);
+    }
+    if (opts?.missionId) {
+      params.set("mission_id", opts.missionId);
+    }
+    if (opts?.workerId) {
+      params.set("worker_id", opts.workerId);
+    }
+    if (opts?.q && opts.q.trim().length > 0) {
+      params.set("q", opts.q.trim());
+    }
+    const qs = params.toString();
+    return this.request("GET", `/v1/skills${qs ? `?${qs}` : ""}`);
+  }
+
+  discoverSkills(): Promise<DiscoverSkillsResponse> {
+    return this.request("GET", "/v1/skills/discover");
+  }
+
+  createSkill(payload: {
+    readonly slug?: string;
+    readonly name?: string;
+    readonly description?: string;
+    readonly skill_md?: string;
+    readonly default_global?: boolean;
+  }): Promise<SkillSummary> {
+    const cleanSlug =
+      payload.slug && payload.slug.trim().length > 0 ? payload.slug.trim() : null;
+    return this.request("POST", "/v1/skills", {
+      slug: cleanSlug,
+      name: payload.name ?? null,
+      description: payload.description ?? null,
+      skill_md: payload.skill_md ?? null,
+      default_global: payload.default_global ?? false,
+      files: [],
+    });
+  }
+
+  importSkill(payload: {
+    readonly path: string;
+    readonly slug?: string;
+    readonly default_global?: boolean;
+  }): Promise<SkillSummary> {
+    return this.request("POST", "/v1/skills/import", {
+      path: payload.path,
+      slug: payload.slug && payload.slug.trim().length > 0 ? payload.slug.trim() : null,
+      default_global: payload.default_global ?? false,
+    });
+  }
+
+  getSkill(idOrSlug: string): Promise<SkillDetailResponse> {
+    return this.request("GET", `/v1/skills/${encodeURIComponent(idOrSlug)}`);
+  }
+
+  updateSkill(
+    idOrSlug: string,
+    payload: {
+      readonly name?: string;
+      readonly description?: string;
+      readonly default_global?: boolean;
+    },
+  ): Promise<SkillSummary> {
+    return this.request("PATCH", `/v1/skills/${encodeURIComponent(idOrSlug)}`, payload);
+  }
+
+  deleteSkill(idOrSlug: string): Promise<DeleteSkillResponse> {
+    return this.request("DELETE", `/v1/skills/${encodeURIComponent(idOrSlug)}`);
+  }
+
+  listSkillFiles(idOrSlug: string): Promise<ListSkillFilesResponse> {
+    return this.request("GET", `/v1/skills/${encodeURIComponent(idOrSlug)}/files`);
+  }
+
+  private encodeSkillFilePath(relPath: string): string {
+    return relPath
+      .replace(/^\/+/, "")
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+  }
+
+  readSkillFile(idOrSlug: string, relPath: string): Promise<SkillFileContent> {
+    return this.request(
+      "GET",
+      `/v1/skills/${encodeURIComponent(idOrSlug)}/files/${this.encodeSkillFilePath(relPath)}`,
+    );
+  }
+
+  writeSkillFile(
+    idOrSlug: string,
+    relPath: string,
+    payload: { readonly content: string; readonly executable?: boolean },
+  ): Promise<SkillFileContent> {
+    return this.request(
+      "PUT",
+      `/v1/skills/${encodeURIComponent(idOrSlug)}/files/${this.encodeSkillFilePath(relPath)}`,
+      payload,
+    );
+  }
+
+  deleteSkillFile(idOrSlug: string, relPath: string): Promise<DeleteSkillFileResponse> {
+    return this.request(
+      "DELETE",
+      `/v1/skills/${encodeURIComponent(idOrSlug)}/files/${this.encodeSkillFilePath(relPath)}`,
+    );
+  }
+
+  attachSkill(
+    idOrSlug: string,
+    scope: SkillAttachmentScope,
+    targetId?: string | null,
+  ): Promise<SkillAttachmentResponse> {
+    return this.request("POST", `/v1/skills/${encodeURIComponent(idOrSlug)}/attach`, {
+      scope,
+      target_id: targetId ?? null,
+    });
+  }
+
+  detachSkill(
+    idOrSlug: string,
+    scope: SkillAttachmentScope,
+    targetId?: string | null,
+  ): Promise<SkillAttachmentResponse> {
+    return this.request("DELETE", `/v1/skills/${encodeURIComponent(idOrSlug)}/attach`, {
+      scope,
+      target_id: targetId ?? null,
+    });
+  }
+
+  listSkillProposals(status?: SkillProposalStatus): Promise<ListSkillProposalsResponse> {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+    return this.request("GET", `/v1/skills/proposals${qs}`);
+  }
+
+  createSkillProposal(payload: CreateSkillProposalPayload): Promise<SkillProposalSummary> {
+    return this.request("POST", "/v1/skills/proposals", payload);
+  }
+
+  approveSkillProposal(id: string, note?: string): Promise<ApproveSkillProposalResponse> {
+    return this.request(
+      "POST",
+      `/v1/skills/proposals/${encodeURIComponent(id)}/approve`,
+      note && note.trim().length > 0 ? { note: note.trim() } : {},
+    );
+  }
+
+  rejectSkillProposal(id: string, note?: string): Promise<SkillProposalSummary> {
+    return this.request(
+      "POST",
+      `/v1/skills/proposals/${encodeURIComponent(id)}/reject`,
+      note && note.trim().length > 0 ? { note: note.trim() } : {},
+    );
+  }
+
+  eventsUrl(): string {
+    return `${this.baseUrl}/v1/events`;
+  }
+}

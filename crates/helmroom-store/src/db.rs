@@ -1,0 +1,9718 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use helmroom_core::auth::{ActorType, Principal, Scope};
+use helmroom_core::clock::{Clock, SystemClock, Timestamp};
+use helmroom_core::contract::{
+    CreateAccountRequest, CreateProjectRequest, UpdateAccountRequest, UpdateWorkerDefaultsRequest,
+    validate_avatar_value,
+};
+use helmroom_core::error::{CaptainError, ErrorCode};
+use helmroom_core::provider::{
+    ProviderPlan, ProviderStatus, ReasoningEffort, default_model_for, estimate_cost_micros,
+    lookup_model,
+};
+use helmroom_core::security::{
+    MAX_ATTACHMENT_UPLOAD_BYTES, MAX_CHAT_ATTACHMENTS, extract_attachment_display_name,
+    sanitize_attachment_filename, sanitize_chat_body, sanitize_user_text, validate_shared_rel_path,
+    validate_worktree_rel_path,
+};
+use helmroom_core::state::{
+    ChatNodeRef, WorkerState, WorkerTransition, apply_worker_transition, detect_file_overlaps,
+    validate_mission_message, validate_node_chat_route,
+};
+use helmroom_core::types::{
+    AccountId, AuditEntry, ChatAttachment, ChatMessage, ChatRelation, Event, InboxId, InboxItem,
+    InboxKind, InboxStatus, Mission, MissionId, MissionMessage, MissionStatus, PlanUsageSummary,
+    Project, ProjectId, ProviderAccount, SharedFile, SharedFileMeta, TokenUsage, UsageBucket,
+    Worker, WorkerDefaults, WorkerId, WorkspaceId,
+};
+use parking_lot::Mutex;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::auth::{
+    RATE_BASE_LOCKOUT_SECS, RATE_MAX_FAILURES, RATE_MAX_LOCKOUT_SECS, RATE_WINDOW_SECS,
+    SESSION_TTL_SECS, hash_password, hash_token, random_hex, verify_decoy_password,
+    verify_password,
+};
+
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/001_init.sql")),
+    (2, include_str!("../migrations/002_tree_chat_workspace.sql")),
+    (
+        3,
+        include_str!("../migrations/003_models_usage_defaults.sql"),
+    ),
+    (
+        4,
+        include_str!("../migrations/004_projects_and_accounts.sql"),
+    ),
+    (
+        5,
+        include_str!("../migrations/005_account_auth_metadata.sql"),
+    ),
+    (
+        6,
+        include_str!("../migrations/006_clean_placeholder_accounts.sql"),
+    ),
+    (
+        7,
+        include_str!("../migrations/007_remove_local_folder_accounts.sql"),
+    ),
+    (
+        8,
+        include_str!("../migrations/008_migrate_gemini_to_agy.sql"),
+    ),
+    (9, include_str!("../migrations/009_briefing_version.sql")),
+    (10, include_str!("../migrations/010_context_tokens.sql")),
+    (11, include_str!("../migrations/011_usage_buckets.sql")),
+    (
+        12,
+        include_str!("../migrations/012_chat_routing_targets.sql"),
+    ),
+    (
+        13,
+        include_str!("../migrations/013_max_concurrent_workers.sql"),
+    ),
+    (
+        14,
+        include_str!("../migrations/014_shared_file_activity.sql"),
+    ),
+    (
+        15,
+        include_str!("../migrations/015_project_worker_defaults.sql"),
+    ),
+    (
+        16,
+        include_str!("../migrations/016_persistent_agent_runs.sql"),
+    ),
+    (
+        17,
+        include_str!("../migrations/017_account_cli_command.sql"),
+    ),
+    (
+        18,
+        include_str!("../migrations/018_repair_corrupt_context_tokens.sql"),
+    ),
+    (19, include_str!("../migrations/019_pins.sql")),
+    (20, include_str!("../migrations/020_schedules.sql")),
+    (21, include_str!("../migrations/021_skills.sql")),
+    (22, include_str!("../migrations/022_chat_attachments.sql")),
+    (23, include_str!("../migrations/023_skill_proposals.sql")),
+];
+
+pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
+
+const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens";
+
+const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens";
+
+const ACCOUNT_SELECT_COLS: &str = "id, workspace_id, provider, label, config_dir, env_var_name, secret_value, enabled, is_default, five_hour_left_pct, five_hour_resets_at, weekly_left_pct, weekly_resets_at, credit_balance_micros, local_tokens_5h, local_tokens_7d, cache_hit_pct, estimated_cost_micros, status_note, last_probed_at, created_at, updated_at, auth_method, workspace_ref, usage_buckets_json, cli_command";
+
+#[derive(Debug, Clone)]
+pub struct AccountProbeUpdate {
+    pub five_hour_left_pct: Option<u8>,
+    pub five_hour_resets_at: String,
+    pub weekly_left_pct: Option<u8>,
+    pub weekly_resets_at: String,
+    pub credit_balance_micros: Option<i64>,
+    pub local_tokens_5h: u64,
+    pub local_tokens_7d: u64,
+    pub cache_hit_pct: u8,
+    pub estimated_cost_micros: u64,
+    pub status_note: String,
+    pub usage_buckets: Vec<UsageBucket>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperatorRecord {
+    pub id: String,
+    pub workspace_id: WorkspaceId,
+    pub handle: String,
+    pub role: String,
+    pub created_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenMetadata {
+    pub id: String,
+    pub workspace_id: WorkspaceId,
+    pub label: String,
+    pub actor_type: ActorType,
+    pub actor_id: String,
+    pub mission_scope: Option<MissionId>,
+    pub worker_scope: Option<WorkerId>,
+    pub scopes: Vec<Scope>,
+    pub created_at: Timestamp,
+    pub revoked_at: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricsSnapshot {
+    pub missions_active: i64,
+    pub workers_active: i64,
+    pub inbox_open: i64,
+    pub audit_entries: i64,
+    pub db_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewAgentRun {
+    pub workspace_id: WorkspaceId,
+    pub mission_id: MissionId,
+    pub worker_id: Option<WorkerId>,
+    pub actor_name: String,
+    pub provider: ProviderPlan,
+    pub model: String,
+    pub program: String,
+    pub workdir: String,
+    pub reply_dest_json: String,
+    pub had_session: bool,
+    pub steer_message: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PersistentAgentRun {
+    pub id: String,
+    pub workspace_id: WorkspaceId,
+    pub mission_id: MissionId,
+    pub worker_id: Option<WorkerId>,
+    pub actor_name: String,
+    pub provider: ProviderPlan,
+    pub model: String,
+    pub program: String,
+    pub workdir: String,
+    pub reply_dest_json: String,
+    pub had_session: bool,
+    pub steer_message: Option<String>,
+    pub status: String,
+    pub pid: Option<u32>,
+    pub stdout_path: String,
+    pub stderr_path: String,
+    pub exit_path: String,
+    pub started_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+pub struct CaptainStore {
+    pub(crate) conn: Mutex<Connection>,
+    pub(crate) db_path: PathBuf,
+    pub(crate) clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for CaptainStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaptainStore")
+            .field("db_path", &self.db_path)
+            .finish()
+    }
+}
+
+impl CaptainStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, CaptainError> {
+        Self::open_with_clock(path, Arc::new(SystemClock))
+    }
+
+    pub fn open_with_clock(
+        path: impl AsRef<Path>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, CaptainError> {
+        let db_path = path.as_ref().to_path_buf();
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("Failed to create store directory: {err}"),
+                    "Check directory permissions for --data-dir.",
+                )
+            })?;
+            set_dir_mode_0700(parent)?;
+        }
+
+        let conn = Connection::open(&db_path).map_err(map_sql_err)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(map_sql_err)?;
+        // why: WAL mode with synchronous=NORMAL stays crash-consistent without stalling the SQLite mutex on per-commit ext4 fsync barriers during heavy concurrent agent builds
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(map_sql_err)?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(map_sql_err)?;
+        conn.pragma_update(None, "busy_timeout", 5000i64)
+            .map_err(map_sql_err)?;
+        set_file_mode_0600(&db_path)?;
+
+        let store = Self {
+            conn: Mutex::new(conn),
+            db_path,
+            clock,
+        };
+        store.run_migrations()?;
+        Ok(store)
+    }
+
+    #[must_use]
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    #[must_use]
+    pub fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    pub(crate) fn lock_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.conn.lock()
+    }
+
+    pub(crate) fn clock_now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    fn run_migrations(&self) -> Result<(), CaptainError> {
+        let mut conn = self.conn.lock();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+        )
+        .map_err(map_sql_err)?;
+
+        let current_version: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+
+        let now = self.clock.now().unix_secs();
+        for &(target_version, sql) in MIGRATIONS {
+            if target_version <= current_version {
+                continue;
+            }
+            if current_version > 0 {
+                let backup_path = PathBuf::from(format!(
+                    "{}.pre-v{target_version}.bak",
+                    self.db_path.display()
+                ));
+                vacuum_into_locked(&conn, &backup_path)?;
+            }
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let skip_sql =
+                target_version == 22 && table_has_column(&tx, "chat_messages", "attachments_json")?;
+            if !skip_sql {
+                tx.execute_batch(sql).map_err(map_sql_err)?;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![target_version, now],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+        }
+        Ok(())
+    }
+
+    pub fn create_pre_migration_backup(
+        &self,
+        target_version: u32,
+    ) -> Result<PathBuf, CaptainError> {
+        let conn = self.conn.lock();
+        let backup_path = PathBuf::from(format!(
+            "{}.pre-v{target_version}.bak",
+            self.db_path.display()
+        ));
+        vacuum_into_locked(&conn, &backup_path)?;
+        Ok(backup_path)
+    }
+
+    pub fn backup_to(&self, dest: impl AsRef<Path>) -> Result<(), CaptainError> {
+        let conn = self.conn.lock();
+        vacuum_into_locked(&conn, dest.as_ref())
+    }
+
+    pub fn restore_from(src: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<(), CaptainError> {
+        let src_path = src.as_ref();
+        let dest_path = dest.as_ref();
+        let probe = Connection::open(src_path).map_err(map_sql_err)?;
+        let check: String = probe
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(map_sql_err)?;
+        drop(probe);
+        if check != "ok" {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("Backup failed SQLite integrity_check: {check}"),
+                "Select a healthy backup created by `helmroomd backup`.",
+            ));
+        }
+        if let Some(parent) = dest_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("Failed to prepare restore directory: {err}"),
+                    "Verify write permissions on target data directory.",
+                )
+            })?;
+            set_dir_mode_0700(parent)?;
+        }
+        let tmp = dest_path.with_extension("restore.tmp");
+        fs::copy(src_path, &tmp).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed copying backup file: {err}"),
+                "Verify source backup path and free disk space.",
+            )
+        })?;
+        set_file_mode_0600(&tmp)?;
+        let _ = fs::remove_file(format!("{}-wal", dest_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", dest_path.display()));
+        fs::rename(&tmp, dest_path).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed replacing database during restore: {err}"),
+                "Stop running `helmroomd` instances before restoring.",
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn integrity_check(&self) -> Result<String, CaptainError> {
+        let conn = self.conn.lock();
+        conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(map_sql_err)
+    }
+
+    pub fn metrics_snapshot(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<MetricsSnapshot, CaptainError> {
+        let conn = self.conn.lock();
+        let ws = workspace_id.as_str();
+        let missions_active: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM missions WHERE workspace_id = ?1 AND status = 'active'",
+                params![ws],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        let workers_active: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM workers WHERE workspace_id = ?1 AND state NOT IN ('merged','aborted','failed')",
+                params![ws],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        let inbox_open: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM inbox_items WHERE workspace_id = ?1 AND status = 'open'",
+                params![ws],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        let audit_entries: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE workspace_id = ?1",
+                params![ws],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        let db_bytes = fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0);
+        Ok(MetricsSnapshot {
+            missions_active,
+            workers_active,
+            inbox_open,
+            audit_entries,
+            db_bytes,
+        })
+    }
+
+    pub fn has_any_operator(&self, workspace_id: &WorkspaceId) -> Result<bool, CaptainError> {
+        let conn = self.conn.lock();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM operators WHERE workspace_id = ?1 AND disabled_at IS NULL",
+                params![workspace_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        Ok(count > 0)
+    }
+
+    pub fn create_operator(
+        &self,
+        workspace_id: &WorkspaceId,
+        handle: &str,
+        password: &str,
+    ) -> Result<OperatorRecord, CaptainError> {
+        let clean_handle = sanitize_handle(handle)?;
+        let pw_hash = hash_password(password)?;
+        let id = format!("op-{}", Uuid::now_v7().simple());
+        let now = self.clock.now();
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        tx.execute(
+            "INSERT INTO operators (id, workspace_id, handle, password_hash, role, created_at) VALUES (?1, ?2, ?3, ?4, 'owner', ?5)",
+            params![id, workspace_id.as_str(), clean_handle, pw_hash, now.unix_secs()],
+        )
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                CaptainError::new(
+                    ErrorCode::Conflict,
+                    format!("Operator '{clean_handle}' already exists."),
+                    "Use `helmroomd reset-password --handle <name>` to rotate an existing password.",
+                )
+            } else {
+                map_sql_err(err)
+            }
+        })?;
+        insert_audit_tx(
+            &tx,
+            workspace_id,
+            ActorType::System,
+            "system:init",
+            "operator.create",
+            &id,
+            &format!("created operator {clean_handle}"),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(OperatorRecord {
+            id,
+            workspace_id: workspace_id.clone(),
+            handle: clean_handle,
+            role: "owner".to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn reset_operator_password(
+        &self,
+        workspace_id: &WorkspaceId,
+        handle: &str,
+        new_password: &str,
+    ) -> Result<(), CaptainError> {
+        let clean_handle = sanitize_handle(handle)?;
+        let pw_hash = hash_password(new_password)?;
+        let now = self.clock.now();
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let updated = tx
+            .execute(
+                "UPDATE operators SET password_hash = ?1, disabled_at = NULL WHERE workspace_id = ?2 AND handle = ?3",
+                params![pw_hash, workspace_id.as_str(), clean_handle],
+            )
+            .map_err(map_sql_err)?;
+        if updated == 0 {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Operator '{clean_handle}' not found."),
+                "Run `helmroomd init` to bootstrap the initial operator.",
+            ));
+        }
+        tx.execute(
+            "UPDATE operator_sessions SET revoked_at = ?1 WHERE workspace_id = ?2 AND handle = ?3 AND revoked_at IS NULL",
+            params![now.unix_secs(), workspace_id.as_str(), clean_handle],
+        )
+        .map_err(map_sql_err)?;
+        insert_audit_tx(
+            &tx,
+            workspace_id,
+            ActorType::System,
+            "system:ssh-recovery",
+            "operator.reset_password",
+            &clean_handle,
+            "reset operator password and revoked active sessions",
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn check_login_rate_limit(
+        &self,
+        ip_key: &str,
+        handle: &str,
+    ) -> Result<(), (CaptainError, i64)> {
+        let now = self.clock.now().unix_secs();
+        let conn = self.conn.lock();
+        for key in [format!("ip:{ip_key}"), format!("handle:{handle}")] {
+            let locked: Option<i64> = conn
+                .query_row(
+                    "SELECT locked_until FROM login_rate_limits WHERE bucket_key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| (map_sql_err(e), 60))?;
+            if let Some(until) = locked
+                && until > now
+            {
+                let retry_after = until.saturating_sub(now).max(1);
+                return Err((
+                    CaptainError::new(
+                        ErrorCode::RateLimited,
+                        "Too many failed sign-in attempts.",
+                        format!(
+                            "Wait {retry_after}s before retrying or use `helmroomd reset-password` over SSH."
+                        ),
+                    ),
+                    retry_after,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn lookup_operator_hash(
+        &self,
+        workspace_id: &WorkspaceId,
+        handle: &str,
+    ) -> Result<Option<(String, String)>, CaptainError> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT id, password_hash FROM operators WHERE workspace_id = ?1 AND handle = ?2 AND disabled_at IS NULL",
+            params![workspace_id.as_str(), handle],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(map_sql_err)
+    }
+
+    pub fn complete_operator_login(
+        &self,
+        workspace_id: &WorkspaceId,
+        ip_key: &str,
+        handle: &str,
+        operator_id: Option<&str>,
+        password_ok: bool,
+    ) -> Result<String, CaptainError> {
+        let now = self.clock.now();
+        let now_secs = now.unix_secs();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        if !password_ok {
+            for key in [format!("ip:{ip_key}"), format!("handle:{handle}")] {
+                record_rate_failure_tx(&tx, &key, now_secs)?;
+            }
+            insert_audit_tx(
+                &tx,
+                workspace_id,
+                ActorType::Operator,
+                handle,
+                "auth.login_denied",
+                handle,
+                "invalid handle or password",
+                now,
+            )?;
+            tx.commit().map_err(map_sql_err)?;
+            return Err(CaptainError::new(
+                ErrorCode::Unauthorized,
+                "Invalid handle or password.",
+                "Verify credentials or run `helmroomd reset-password --handle <name>` over SSH.",
+            ));
+        }
+
+        let op_id = operator_id.ok_or_else(|| {
+            CaptainError::new(
+                ErrorCode::Unauthorized,
+                "Invalid handle or password.",
+                "Verify credentials.",
+            )
+        })?;
+        for key in [format!("ip:{ip_key}"), format!("handle:{handle}")] {
+            tx.execute(
+                "DELETE FROM login_rate_limits WHERE bucket_key = ?1",
+                params![key],
+            )
+            .map_err(map_sql_err)?;
+        }
+        let raw_cookie = format!("hlm_sess_{}", random_hex(24)?);
+        let token_hash = hash_token(&raw_cookie);
+        let session_id = format!("sess-{}", Uuid::now_v7().simple());
+        let expires_at = now_secs.saturating_add(SESSION_TTL_SECS);
+        tx.execute(
+            "INSERT INTO operator_sessions (session_id, workspace_id, operator_id, handle, token_hash, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![session_id, workspace_id.as_str(), op_id, handle, token_hash, now_secs, expires_at],
+        )
+        .map_err(map_sql_err)?;
+        insert_audit_tx(
+            &tx,
+            workspace_id,
+            ActorType::Operator,
+            handle,
+            "auth.login",
+            &session_id,
+            "operator signed in",
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(raw_cookie)
+    }
+
+    pub fn verify_login_sync(
+        &self,
+        workspace_id: &WorkspaceId,
+        ip_key: &str,
+        handle: &str,
+        password: &str,
+    ) -> Result<String, CaptainError> {
+        if let Err((err, _)) = self.check_login_rate_limit(ip_key, handle) {
+            return Err(err);
+        }
+        let found = self.lookup_operator_hash(workspace_id, handle)?;
+        let (op_id, ok) = match found {
+            Some((id, hash)) => {
+                let valid = verify_password(password, &hash);
+                (Some(id), valid)
+            }
+            None => {
+                verify_decoy_password(password);
+                (None, false)
+            }
+        };
+        self.complete_operator_login(workspace_id, ip_key, handle, op_id.as_deref(), ok)
+    }
+
+    pub fn resolve_session_cookie(
+        &self,
+        raw_cookie: &str,
+    ) -> Result<Option<Principal>, CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let token_hash = hash_token(raw_cookie);
+        let conn = self.conn.lock();
+        let row: Option<(String, String, i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT workspace_id, handle, expires_at, revoked_at FROM operator_sessions WHERE token_hash = ?1",
+                params![token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some((ws_raw, handle, expires_at, revoked_at)) = row else {
+            return Ok(None);
+        };
+        if revoked_at.is_some() || expires_at <= now {
+            return Ok(None);
+        }
+        let ws = WorkspaceId::parse(&ws_raw)?;
+        Ok(Some(Principal::operator(ws, handle)))
+    }
+
+    pub fn revoke_session_cookie(&self, raw_cookie: &str) -> Result<(), CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let token_hash = hash_token(raw_cookie);
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE operator_sessions SET revoked_at = ?1 WHERE token_hash = ?2 AND revoked_at IS NULL",
+            params![now, token_hash],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_token(
+        &self,
+        principal: &Principal,
+        label: &str,
+        actor_type: ActorType,
+        actor_id: &str,
+        mission_scope: Option<&MissionId>,
+        worker_scope: Option<&WorkerId>,
+        mut scopes: BTreeSet<Scope>,
+        ttl_secs: Option<i64>,
+    ) -> Result<(String, String), CaptainError> {
+        if principal.actor_type != ActorType::System {
+            principal.require_scope(Scope::AdminTokens)?;
+        }
+        let clean_label = sanitize_user_text("label", label, 80)?;
+        if actor_type != ActorType::Operator {
+            scopes.remove(&Scope::WorkerMerge);
+            scopes.remove(&Scope::AdminTokens);
+        }
+        if actor_type == ActorType::Worker {
+            scopes.remove(&Scope::WorkerSteer);
+        }
+
+        let prefix = match actor_type {
+            ActorType::Captain => "hlm_cap_",
+            ActorType::Worker => "hlm_wrk_",
+            ActorType::Operator | ActorType::ExternalAgent | ActorType::System => "hlm_tok_",
+        };
+        let raw_token = format!("{prefix}{}", random_hex(24)?);
+        let token_hash = hash_token(&raw_token);
+        let token_id = format!("tok-{}", Uuid::now_v7().simple());
+        let now = self.clock.now();
+        let expires_at = ttl_secs.and_then(|d| now.unix_secs().checked_add(d));
+        let scopes_vec: Vec<&str> = scopes.iter().map(|s| s.as_str()).collect();
+        let scopes_json = serde_json::to_string(&scopes_vec).map_err(map_json_err)?;
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        tx.execute(
+            "INSERT INTO auth_tokens (id, workspace_id, label, actor_type, actor_id, mission_scope, worker_scope, scopes_json, token_hash, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                token_id,
+                principal.workspace_id.as_str(),
+                clean_label,
+                actor_type.as_str(),
+                actor_id,
+                mission_scope.map(MissionId::as_str),
+                worker_scope.map(WorkerId::as_str),
+                scopes_json,
+                token_hash,
+                now.unix_secs(),
+                expires_at,
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "token.mint",
+            &token_id,
+            &format!("minted {} token '{clean_label}'", actor_type.as_str()),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok((token_id, raw_token))
+    }
+
+    pub fn resolve_bearer_token(&self, raw_token: &str) -> Result<Option<Principal>, CaptainError> {
+        struct RawTokenRow {
+            id: String,
+            ws_raw: String,
+            at_raw: String,
+            actor_id: String,
+            ms_raw: Option<String>,
+            ws_scope_raw: Option<String>,
+            scopes_json: String,
+            exp: Option<i64>,
+            rev: Option<i64>,
+        }
+
+        let now = self.clock.now().unix_secs();
+        let token_hash = hash_token(raw_token);
+        let conn = self.conn.lock();
+        let row = conn
+            .query_row(
+                "SELECT id, workspace_id, actor_type, actor_id, mission_scope, worker_scope, scopes_json, expires_at, revoked_at FROM auth_tokens WHERE token_hash = ?1",
+                params![token_hash],
+                |r| {
+                    Ok(RawTokenRow {
+                        id: r.get(0)?,
+                        ws_raw: r.get(1)?,
+                        at_raw: r.get(2)?,
+                        actor_id: r.get(3)?,
+                        ms_raw: r.get(4)?,
+                        ws_scope_raw: r.get(5)?,
+                        scopes_json: r.get(6)?,
+                        exp: r.get(7)?,
+                        rev: r.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if row.rev.is_some() || row.exp.is_some_and(|e| e <= now) {
+            return Ok(None);
+        }
+        let ws = WorkspaceId::parse(&row.ws_raw)?;
+        let actor_type = ActorType::parse(&row.at_raw)?;
+        let mission_scope = row.ms_raw.as_deref().map(MissionId::parse).transpose()?;
+        let worker_scope = row
+            .ws_scope_raw
+            .as_deref()
+            .map(WorkerId::parse)
+            .transpose()?;
+        let scope_strs: Vec<String> =
+            serde_json::from_str(&row.scopes_json).map_err(map_json_err)?;
+        let mut scopes = BTreeSet::new();
+        for s in scope_strs {
+            scopes.insert(Scope::parse(&s)?);
+        }
+        Ok(Some(Principal {
+            workspace_id: ws,
+            actor_type,
+            actor_id: row.actor_id,
+            token_id: Some(row.id),
+            mission_scope,
+            worker_scope,
+            scopes,
+        }))
+    }
+
+    pub fn is_token_alive(&self, token_id: &str) -> Result<bool, CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let conn = self.conn.lock();
+        let row: Option<(Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT expires_at, revoked_at FROM auth_tokens WHERE id = ?1",
+                params![token_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        Ok(matches!(row, Some((exp, None)) if exp.is_none_or(|e| e > now)))
+    }
+
+    pub fn revoke_token(&self, principal: &Principal, token_id: &str) -> Result<(), CaptainError> {
+        principal.require_scope(Scope::AdminTokens)?;
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        let updated = tx
+            .execute(
+                "UPDATE auth_tokens SET revoked_at = ?1 WHERE id = ?2 AND workspace_id = ?3 AND revoked_at IS NULL",
+                params![now.unix_secs(), token_id, principal.workspace_id.as_str()],
+            )
+            .map_err(map_sql_err)?;
+        if updated == 0 {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Token '{token_id}' not found or already revoked."),
+                "List tokens to check active token IDs.",
+            ));
+        }
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "token.revoke",
+            token_id,
+            "revoked scoped token",
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn list_tokens(&self, principal: &Principal) -> Result<Vec<TokenMetadata>, CaptainError> {
+        principal.require_scope(Scope::AdminTokens)?;
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, workspace_id, label, actor_type, actor_id, mission_scope, worker_scope, scopes_json, created_at, revoked_at FROM auth_tokens WHERE workspace_id = ?1 ORDER BY created_at DESC LIMIT 200",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![principal.workspace_id.as_str()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
+                ))
+            })
+            .map_err(map_sql_err)?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, ws_raw, label, at_raw, actor_id, ms_raw, ws_s_raw, sc_json, created, rev) =
+                row.map_err(map_sql_err)?;
+            let scope_strs: Vec<String> = serde_json::from_str(&sc_json).map_err(map_json_err)?;
+            let mut scopes = Vec::with_capacity(scope_strs.len());
+            for s in scope_strs {
+                scopes.push(Scope::parse(&s)?);
+            }
+            out.push(TokenMetadata {
+                id,
+                workspace_id: WorkspaceId::parse(&ws_raw)?,
+                label,
+                actor_type: ActorType::parse(&at_raw)?,
+                actor_id,
+                mission_scope: ms_raw.as_deref().map(MissionId::parse).transpose()?,
+                worker_scope: ws_s_raw.as_deref().map(WorkerId::parse).transpose()?,
+                scopes,
+                created_at: Timestamp::from_unix_secs(created),
+                revoked_at: rev.map(Timestamp::from_unix_secs),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn create_mission(
+        &self,
+        principal: &Principal,
+        title: &str,
+        goal: &str,
+        repo_path: &str,
+        target_branch: &str,
+        captain_provider: ProviderPlan,
+    ) -> Result<Mission, CaptainError> {
+        self.create_mission_named(
+            principal,
+            None,
+            None,
+            title,
+            goal,
+            repo_path,
+            target_branch,
+            captain_provider,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_mission_named(
+        &self,
+        principal: &Principal,
+        captain_name: Option<&str>,
+        captain_avatar: Option<&str>,
+        title: &str,
+        goal: &str,
+        repo_path: &str,
+        target_branch: &str,
+        captain_provider: ProviderPlan,
+    ) -> Result<Mission, CaptainError> {
+        self.create_mission_with_profile(
+            principal,
+            captain_name,
+            captain_avatar,
+            title,
+            goal,
+            repo_path,
+            target_branch,
+            captain_provider,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_mission_with_profile(
+        &self,
+        principal: &Principal,
+        captain_name: Option<&str>,
+        captain_avatar: Option<&str>,
+        title: &str,
+        goal: &str,
+        repo_path: &str,
+        target_branch: &str,
+        captain_provider: ProviderPlan,
+        captain_model: Option<&str>,
+        captain_reasoning: Option<ReasoningEffort>,
+    ) -> Result<Mission, CaptainError> {
+        self.create_mission_full(
+            principal,
+            None,
+            None,
+            captain_name,
+            captain_avatar,
+            title,
+            goal,
+            repo_path,
+            target_branch,
+            captain_provider,
+            captain_model,
+            captain_reasoning,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_mission_full(
+        &self,
+        principal: &Principal,
+        project_id: Option<&ProjectId>,
+        account_id: Option<&AccountId>,
+        captain_name: Option<&str>,
+        captain_avatar: Option<&str>,
+        title: &str,
+        goal: &str,
+        repo_path: &str,
+        target_branch: &str,
+        captain_provider: ProviderPlan,
+        captain_model: Option<&str>,
+        captain_reasoning: Option<ReasoningEffort>,
+    ) -> Result<Mission, CaptainError> {
+        principal.require_scope(Scope::MissionCreate)?;
+        let raw_name = captain_name.unwrap_or("").trim();
+        let raw_title = title.trim();
+        let (clean_name, clean_title) = if !raw_name.is_empty() {
+            let cn = sanitize_user_text("captain_name", raw_name, 64)?;
+            let ct = if raw_title.is_empty() {
+                cn.clone()
+            } else {
+                sanitize_user_text("title", raw_title, 160)?
+            };
+            (cn, ct)
+        } else {
+            let ct = sanitize_user_text("title", raw_title, 160)?;
+            (truncate_chars(&ct, 40), ct)
+        };
+        let clean_avatar = match captain_avatar {
+            Some(raw) if !raw.trim().is_empty() => validate_avatar_value(raw)?,
+            _ => "nova".to_string(),
+        };
+        let clean_goal = if goal.trim().is_empty() {
+            String::new()
+        } else {
+            sanitize_user_text("goal", goal, 8192)?
+        };
+        let clean_repo = if repo_path.trim().is_empty() {
+            String::new()
+        } else {
+            let r = sanitize_user_text("repo_path", repo_path, 1024)?;
+            if r.contains("..") {
+                return Err(CaptainError::new(
+                    ErrorCode::WorktreeEscape,
+                    "repo_path must not contain '..' segments.",
+                    "Pass a clean absolute path or leave it blank to use the shared workspace.",
+                ));
+            }
+            r
+        };
+        let clean_branch = if target_branch.trim().is_empty() {
+            String::new()
+        } else {
+            sanitize_user_text("target_branch", target_branch, 128)?
+        };
+        let eff_model = match captain_model {
+            Some(raw) if !raw.trim().is_empty() => sanitize_user_text("captain_model", raw, 128)?,
+            _ => default_model_for(captain_provider).id.to_string(),
+        };
+        let spec = lookup_model(captain_provider, &eff_model);
+        let eff_reasoning = captain_reasoning.unwrap_or(spec.default_effort);
+
+        let id = MissionId::parse(&format!("m-{}", &Uuid::new_v4().simple().to_string()[..10]))?;
+        let now = self.clock.now();
+
+        let shared_dir = self.shared_workspace_dir(&id);
+        fs::create_dir_all(&shared_dir).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed creating shared workspace directory: {err}"),
+                "Verify write permissions on --data-dir.",
+            )
+        })?;
+        set_dir_mode_0700(&shared_dir)?;
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        tx.execute(
+            "INSERT INTO missions (id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'active', ?14, ?14)",
+            params![
+                id.as_str(),
+                principal.workspace_id.as_str(),
+                project_id.map(ProjectId::as_str),
+                account_id.map(AccountId::as_str),
+                clean_name,
+                clean_avatar,
+                clean_title,
+                clean_goal,
+                clean_repo,
+                clean_branch,
+                captain_provider.id(),
+                eff_model,
+                eff_reasoning.as_str(),
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(&id),
+            None,
+            principal.actor_type,
+            &principal.actor_id,
+            "mission.created",
+            &format!(
+                "captain '{}' created on {} ({})",
+                clean_name,
+                captain_provider.display_name(),
+                eff_model
+            ),
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "mission.create",
+            id.as_str(),
+            &clean_name,
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(Mission {
+            id,
+            workspace_id: principal.workspace_id.clone(),
+            project_id: project_id.cloned(),
+            account_id: account_id.cloned(),
+            captain_name: clean_name,
+            captain_avatar: clean_avatar,
+            title: clean_title,
+            goal: clean_goal,
+            repo_path: clean_repo,
+            target_branch: clean_branch,
+            captain_provider,
+            captain_model: eff_model,
+            captain_reasoning: eff_reasoning,
+            usage: TokenUsage {
+                context_limit: spec.context_window,
+                ..TokenUsage::default()
+            },
+            captain_session_id: None,
+            briefing_version: 0,
+            status: MissionStatus::Active,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn list_missions(&self, principal: &Principal) -> Result<Vec<Mission>, CaptainError> {
+        principal.require_scope(Scope::MissionRead)?;
+        let conn = self.conn.lock();
+        let sql = format!(
+            "SELECT {MISSION_SELECT_COLS} FROM missions WHERE workspace_id = ?1 ORDER BY created_at ASC, rowid ASC LIMIT 200"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![principal.workspace_id.as_str()], map_mission_row)
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sql_err)??);
+        }
+        Ok(out)
+    }
+
+    pub fn get_mission(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+    ) -> Result<Mission, CaptainError> {
+        principal.require_scope(Scope::MissionRead)?;
+        let conn = self.conn.lock();
+        let sql = format!(
+            "SELECT {MISSION_SELECT_COLS} FROM missions WHERE workspace_id = ?1 AND id = ?2"
+        );
+        conn.query_row(
+            &sql,
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
+            map_mission_row,
+        )
+        .optional()
+        .map_err(map_sql_err)?
+        .transpose()?
+        .ok_or_else(|| {
+            CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Captain '{}' not found.", mission_id.as_str()),
+                "Run `helmroom mission list` to see available Captains.",
+            )
+        })
+    }
+
+    pub fn update_mission_profile(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        provider: ProviderPlan,
+        model: &str,
+        reasoning: ReasoningEffort,
+        account_id: Option<&AccountId>,
+    ) -> Result<Mission, CaptainError> {
+        let clean_model = if model.trim().is_empty() {
+            default_model_for(provider).id.to_string()
+        } else {
+            sanitize_user_text("model", model, 128)?
+        };
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        if principal.actor_type != ActorType::Operator && principal.actor_type != ActorType::System
+        {
+            principal.require_mission_access(mission_id)?;
+            let defaults =
+                load_mission_worker_defaults_tx(&tx, &principal.workspace_id, mission_id)?;
+            if !defaults.allow_agent_override {
+                return Err(CaptainError::new(
+                    ErrorCode::Forbidden,
+                    "Agent model overrides are disabled in workspace settings.",
+                    "Ask an operator to enable autonomous agent model selection in Settings.",
+                ));
+            }
+        }
+        let prev_profile: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT captain_provider, account_id FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some((prev_provider, prev_account_id)) = prev_profile else {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Captain '{}' not found.", mission_id.as_str()),
+                "Run `helmroom mission list` to see available Captains.",
+            ));
+        };
+        let next_account_str = account_id.map(AccountId::as_str);
+        let reset_session =
+            prev_provider != provider.id() || prev_account_id.as_deref() != next_account_str;
+        if reset_session {
+            tx.execute(
+                "UPDATE missions SET captain_provider = ?1, captain_model = ?2, captain_reasoning = ?3, account_id = ?4, captain_session_id = NULL, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = 0, estimated_cost_micros = 0, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
+                params![
+                    provider.id(),
+                    clean_model,
+                    reasoning.as_str(),
+                    next_account_str,
+                    now.unix_secs(),
+                    principal.workspace_id.as_str(),
+                    mission_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        } else {
+            tx.execute(
+                "UPDATE missions SET captain_provider = ?1, captain_model = ?2, captain_reasoning = ?3, account_id = ?4, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
+                params![
+                    provider.id(),
+                    clean_model,
+                    reasoning.as_str(),
+                    next_account_str,
+                    now.unix_secs(),
+                    principal.workspace_id.as_str(),
+                    mission_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(mission_id),
+            None,
+            principal.actor_type,
+            &principal.actor_id,
+            "mission.profile_updated",
+            &format!(
+                "switched to {} / {} (reasoning: {})",
+                provider.display_name(),
+                clean_model,
+                reasoning.as_str()
+            ),
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "mission.profile_update",
+            mission_id.as_str(),
+            &format!("{} {} {}", provider.id(), clean_model, reasoning.as_str()),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        drop(conn);
+        self.get_mission(principal, mission_id)
+    }
+
+    pub fn update_mission(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        project_id: Option<Option<&ProjectId>>,
+        captain_name: Option<&str>,
+        captain_avatar: Option<&str>,
+    ) -> Result<Mission, CaptainError> {
+        if principal.actor_type != ActorType::System {
+            principal.require_scope(Scope::MissionCreate)?;
+            principal.require_mission_access(mission_id)?;
+        }
+        let clean_project_id = match project_id {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(pid)) => Some(Some(ProjectId::parse(pid.as_str())?)),
+        };
+        let clean_name = match captain_name {
+            Some(raw) => Some(sanitize_user_text("captain_name", raw, 64)?),
+            None => None,
+        };
+        let clean_avatar = match captain_avatar {
+            Some(raw) => Some(validate_avatar_value(raw)?),
+            None => None,
+        };
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        let existing: Option<(Option<String>, String, String, String)> = tx
+            .query_row(
+                "SELECT project_id, captain_name, title, captain_avatar FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some((prev_project_id, prev_captain_name, prev_title, prev_captain_avatar)) = existing
+        else {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Captain '{}' not found.", mission_id.as_str()),
+                "Run `helmroom mission list` to see available Captains.",
+            ));
+        };
+        if let Some(Some(ref pid)) = clean_project_id {
+            let project_exists: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM projects WHERE workspace_id = ?1 AND id = ?2",
+                    params![principal.workspace_id.as_str(), pid.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            if project_exists.is_none() {
+                return Err(CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Project '{}' not found.", pid.as_str()),
+                    "Create the project first or pick an existing project.",
+                ));
+            }
+        }
+        let next_project_id: Option<String> = match &clean_project_id {
+            None => prev_project_id,
+            Some(None) => None,
+            Some(Some(pid)) => Some(pid.as_str().to_string()),
+        };
+        let next_title = match &clean_name {
+            Some(new_name) if prev_title == prev_captain_name => new_name.clone(),
+            _ => prev_title,
+        };
+        let next_captain_name = clean_name.unwrap_or(prev_captain_name);
+        let next_captain_avatar = clean_avatar.unwrap_or(prev_captain_avatar);
+        tx.execute(
+            "UPDATE missions SET project_id = ?1, captain_name = ?2, title = ?3, captain_avatar = ?4, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
+            params![
+                next_project_id.as_deref(),
+                &next_captain_name,
+                &next_title,
+                &next_captain_avatar,
+                now.unix_secs(),
+                principal.workspace_id.as_str(),
+                mission_id.as_str(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        let project_label = next_project_id.as_deref().unwrap_or("unassigned");
+        let detail = format!(
+            "updated captain '{}' (project={}, avatar={})",
+            next_captain_name, project_label, next_captain_avatar
+        );
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(mission_id),
+            None,
+            principal.actor_type,
+            &principal.actor_id,
+            "mission.updated",
+            &detail,
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "mission.update",
+            mission_id.as_str(),
+            &detail,
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        drop(conn);
+        self.get_mission(principal, mission_id)
+    }
+
+    pub fn set_captain_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        session_id: &str,
+    ) -> Result<(), CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE missions SET captain_session_id = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+            params![session_id, now, workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn clear_captain_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+    ) -> Result<(), CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE missions SET captain_session_id = NULL, briefing_version = 0, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            params![now, workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn mark_mission_briefed(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        version: i64,
+    ) -> Result<(), CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE missions SET briefing_version = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+            params![version, now, workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn clear_worker_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        worker_id: &WorkerId,
+    ) -> Result<(), CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE workers SET session_id = NULL, briefing_version = 0, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            params![now, workspace_id.as_str(), worker_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn mark_worker_briefed(
+        &self,
+        workspace_id: &WorkspaceId,
+        worker_id: &WorkerId,
+        version: i64,
+    ) -> Result<(), CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE workers SET briefing_version = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+            params![version, now, workspace_id.as_str(), worker_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn archive_mission(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+    ) -> Result<Mission, CaptainError> {
+        principal.require_scope(Scope::MissionArchive)?;
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        let updated = tx
+            .execute(
+                "UPDATE missions SET status = 'archived', updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+                params![now.unix_secs(), principal.workspace_id.as_str(), mission_id.as_str()],
+            )
+            .map_err(map_sql_err)?;
+        if updated == 0 {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Mission '{}' not found.", mission_id.as_str()),
+                "Run `helmroom mission list` to see active missions.",
+            ));
+        }
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "mission.archive",
+            mission_id.as_str(),
+            "archived mission",
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        drop(conn);
+        self.get_mission(principal, mission_id)
+    }
+
+    pub fn delete_mission(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+    ) -> Result<(String, usize), CaptainError> {
+        if principal.actor_type != ActorType::System {
+            principal.require_scope(Scope::MissionArchive)?;
+        }
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        let captain_name: String = tx
+            .query_row(
+                "SELECT captain_name FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|_| {
+                CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Captain '{}' not found.", mission_id.as_str()),
+                    "Verify the Captain still exists.",
+                )
+            })?;
+        let crew_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM workers WHERE workspace_id = ?1 AND mission_id = ?2",
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        tx.execute(
+            "UPDATE auth_tokens SET revoked_at = ?1 WHERE workspace_id = ?2 AND mission_scope = ?3 AND revoked_at IS NULL",
+            params![now.unix_secs(), principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM agent_runs WHERE workspace_id = ?1 AND mission_id = ?2",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM shared_file_reads WHERE workspace_id = ?1 AND mission_id = ?2",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM shared_files WHERE workspace_id = ?1 AND mission_id = ?2",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM chat_messages WHERE workspace_id = ?1 AND (mission_id = ?2 OR from_mission_id = ?2 OR to_mission_id = ?2)",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM inbox_items WHERE workspace_id = ?1 AND mission_id = ?2",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM mission_messages WHERE workspace_id = ?1 AND (to_mission_id = ?2 OR from_mission_id = ?2)",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM workers WHERE workspace_id = ?1 AND mission_id = ?2",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM missions WHERE workspace_id = ?1 AND id = ?2",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            None,
+            None,
+            principal.actor_type,
+            &principal.actor_id,
+            "mission.deleted",
+            &format!("Removed Captain {captain_name} and {crew_count} crewmate(s)"),
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "mission.delete",
+            mission_id.as_str(),
+            &format!("deleted Captain {captain_name}"),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok((
+            captain_name,
+            usize::try_from(crew_count.max(0)).unwrap_or(0),
+        ))
+    }
+
+    pub fn send_mission_message(
+        &self,
+        principal: &Principal,
+        to_mission_id: &MissionId,
+        from_mission_id: Option<&MissionId>,
+        correlation_id: Option<&str>,
+        hop_depth: u8,
+        body: &str,
+    ) -> Result<MissionMessage, CaptainError> {
+        let clean_body = sanitize_user_text("body", body, 8192)?;
+        let effective_from = from_mission_id.or(principal.mission_scope.as_ref());
+        let corr = match correlation_id {
+            Some(raw) if !raw.trim().is_empty() => sanitize_user_text("correlation_id", raw, 96)?,
+            _ => format!("corr-{}", &Uuid::new_v4().simple().to_string()[..12]),
+        };
+        let msg_id = format!("msg-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let now = self.clock.now();
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+
+        let status_raw: Option<String> = tx
+            .query_row(
+                "SELECT status FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), to_mission_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some(status_str) = status_raw else {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Target mission '{}' not found.", to_mission_id.as_str()),
+                "Run `helmroom mission list` to find the target mission ID.",
+            ));
+        };
+        let to_status = MissionStatus::parse(&status_str)?;
+
+        let mut visited = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT from_mission_id, to_mission_id FROM mission_messages WHERE workspace_id = ?1 AND correlation_id = ?2",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![principal.workspace_id.as_str(), corr], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(map_sql_err)?;
+            for r in rows {
+                let (from_s, to_s) = r.map_err(map_sql_err)?;
+                if let Some(fs) = from_s {
+                    visited.push(MissionId::parse(&fs)?);
+                }
+                visited.push(MissionId::parse(&to_s)?);
+            }
+        }
+
+        let next_hop = match validate_mission_message(
+            to_status,
+            effective_from,
+            to_mission_id,
+            hop_depth,
+            &visited,
+            principal,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                insert_audit_tx(
+                    &tx,
+                    &principal.workspace_id,
+                    principal.actor_type,
+                    &principal.actor_id,
+                    "mission.message_denied",
+                    to_mission_id.as_str(),
+                    &err.message,
+                    now,
+                )?;
+                tx.commit().map_err(map_sql_err)?;
+                return Err(err);
+            }
+        };
+
+        tx.execute(
+            "INSERT INTO mission_messages (id, workspace_id, from_mission_id, to_mission_id, sender_actor, correlation_id, hop_depth, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                msg_id,
+                principal.workspace_id.as_str(),
+                effective_from.map(MissionId::as_str),
+                to_mission_id.as_str(),
+                principal.actor_id,
+                corr,
+                i64::from(next_hop),
+                clean_body,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "UPDATE missions SET updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            params![
+                now.unix_secs(),
+                principal.workspace_id.as_str(),
+                to_mission_id.as_str()
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(to_mission_id),
+            None,
+            principal.actor_type,
+            &principal.actor_id,
+            "mission.message",
+            &format!(
+                "message from {} (hop {next_hop}): {}",
+                principal.actor_id,
+                truncate_chars(&clean_body, 120)
+            ),
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "mission.message",
+            to_mission_id.as_str(),
+            &format!("corr={corr} hop={next_hop}"),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(MissionMessage {
+            id: msg_id,
+            workspace_id: principal.workspace_id.clone(),
+            from_mission_id: effective_from.cloned(),
+            to_mission_id: to_mission_id.clone(),
+            sender_actor: principal.actor_id.clone(),
+            correlation_id: corr,
+            hop_depth: next_hop,
+            body: clean_body,
+            created_at: now,
+        })
+    }
+
+    pub fn list_mission_messages(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+    ) -> Result<Vec<MissionMessage>, CaptainError> {
+        principal.require_scope(Scope::MissionRead)?;
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, workspace_id, from_mission_id, to_mission_id, sender_actor, correlation_id, hop_depth, body, created_at FROM mission_messages WHERE workspace_id = ?1 AND (to_mission_id = ?2 OR from_mission_id = ?2) ORDER BY created_at ASC LIMIT 200",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, ws_raw, from_raw, to_raw, sender, corr, hop, body, created) =
+                row.map_err(map_sql_err)?;
+            let hop_depth = u8::try_from(hop).unwrap_or(u8::MAX);
+            out.push(MissionMessage {
+                id,
+                workspace_id: WorkspaceId::parse(&ws_raw)?,
+                from_mission_id: from_raw.as_deref().map(MissionId::parse).transpose()?,
+                to_mission_id: MissionId::parse(&to_raw)?,
+                sender_actor: sender,
+                correlation_id: corr,
+                hop_depth,
+                body,
+                created_at: Timestamp::from_unix_secs(created),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn spawn_worker(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        title: &str,
+        prompt: &str,
+        provider: ProviderPlan,
+    ) -> Result<Worker, CaptainError> {
+        self.spawn_worker_nested(
+            principal, mission_id, None, None, None, title, prompt, provider,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_worker_nested(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        parent_worker_id: Option<&WorkerId>,
+        name: Option<&str>,
+        avatar: Option<&str>,
+        title: &str,
+        prompt: &str,
+        provider: ProviderPlan,
+    ) -> Result<Worker, CaptainError> {
+        self.spawn_worker_with_profile(
+            principal,
+            mission_id,
+            parent_worker_id,
+            name,
+            avatar,
+            title,
+            prompt,
+            Some(provider),
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_worker_with_profile(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        parent_worker_id: Option<&WorkerId>,
+        name: Option<&str>,
+        avatar: Option<&str>,
+        title: &str,
+        prompt: &str,
+        provider: Option<ProviderPlan>,
+        model: Option<&str>,
+        reasoning_effort: Option<ReasoningEffort>,
+        account_id: Option<&AccountId>,
+    ) -> Result<Worker, CaptainError> {
+        principal.require_scope(Scope::WorkerSpawn)?;
+        principal.require_mission_access(mission_id)?;
+        if parent_worker_id.is_none() {
+            principal.require_waterfall_spawn_parent(mission_id, None, &[])?;
+        }
+        let clean_title = sanitize_user_text("title", title, 160)?;
+        let clean_name = match name {
+            Some(raw) if !raw.trim().is_empty() => sanitize_user_text("name", raw, 64)?,
+            _ => truncate_chars(&clean_title, 40),
+        };
+        let clean_avatar = match avatar {
+            Some(raw) if !raw.trim().is_empty() => validate_avatar_value(raw)?,
+            _ => "orb".to_string(),
+        };
+        let clean_prompt = sanitize_user_text("prompt", prompt, 16_384)?;
+        let requested_model = match model {
+            Some(raw) if !raw.trim().is_empty() => Some(sanitize_user_text("model", raw, 128)?),
+            _ => None,
+        };
+        let worker_id =
+            WorkerId::parse(&format!("w-{}", &Uuid::new_v4().simple().to_string()[..8]))?;
+        let rel_worktree = validate_worktree_rel_path(mission_id, &worker_id)?;
+        let branch = format!("captain/{}/{}", mission_id.as_str(), worker_id.as_str());
+        let now = self.clock.now();
+        let shared_dir = self.shared_workspace_dir(mission_id);
+        let _ = fs::create_dir_all(&shared_dir);
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+
+        let defaults = load_mission_worker_defaults_tx(&tx, &principal.workspace_id, mission_id)?;
+        let can_choose_profile = matches!(
+            principal.actor_type,
+            ActorType::Operator | ActorType::System
+        ) || defaults.allow_agent_override;
+        let (eff_provider, eff_model, eff_reasoning) = if can_choose_profile {
+            let p = provider.unwrap_or(defaults.default_provider);
+            let m = match requested_model {
+                Some(ref chosen) => chosen.clone(),
+                None if provider.is_none() || p == defaults.default_provider => {
+                    defaults.default_model.clone()
+                }
+                None => default_model_for(p).id.to_string(),
+            };
+            let spec = lookup_model(p, &m);
+            let r = reasoning_effort.unwrap_or_else(|| {
+                if provider.is_none() && requested_model.is_none() {
+                    defaults.default_reasoning
+                } else {
+                    spec.default_effort
+                }
+            });
+            (p, m, r)
+        } else {
+            (
+                defaults.default_provider,
+                defaults.default_model.clone(),
+                defaults.default_reasoning,
+            )
+        };
+        let eff_spec = lookup_model(eff_provider, &eff_model);
+
+        let mission_row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT repo_path, status FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some((repo_path, status_str)) = mission_row else {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Captain '{}' not found.", mission_id.as_str()),
+                "Create a Captain first with `helmroom mission create`.",
+            ));
+        };
+        if MissionStatus::parse(&status_str)? != MissionStatus::Active {
+            return Err(CaptainError::new(
+                ErrorCode::Conflict,
+                "Cannot spawn a worker under an archived or completed Captain.",
+                "Start a new active Captain.",
+            ));
+        }
+
+        let depth: u32 = if let Some(parent_id) = parent_worker_id {
+            let sql_all = format!(
+                "SELECT {WORKER_SELECT_COLS} FROM workers WHERE workspace_id = ?1 AND mission_id = ?2"
+            );
+            let mut stmt = tx.prepare(&sql_all).map_err(map_sql_err)?;
+            let mut by_id: BTreeMap<WorkerId, Worker> = BTreeMap::new();
+            let rows = stmt
+                .query_map(
+                    params![principal.workspace_id.as_str(), mission_id.as_str()],
+                    map_worker_row,
+                )
+                .map_err(map_sql_err)?;
+            for r in rows {
+                let w = r.map_err(map_sql_err)??;
+                by_id.insert(w.id.clone(), w);
+            }
+            drop(stmt);
+
+            let Some(parent_worker) = by_id.get(parent_id) else {
+                return Err(CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!(
+                        "Parent crewmate '{}' not found in mission '{}'.",
+                        parent_id.as_str(),
+                        mission_id.as_str()
+                    ),
+                    "Pass a valid parent crewmate ID belonging to the same Captain.",
+                ));
+            };
+            if parent_worker.state.is_terminal() {
+                return Err(CaptainError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "Cannot spawn a crewmate under '{}' because it is '{}'.",
+                        parent_worker.name,
+                        parent_worker.state.as_str()
+                    ),
+                    "Choose an active crewmate or omit --parent to spawn under the Captain.",
+                ));
+            }
+            let mut parent_ancestors = Vec::new();
+            let mut seen_anc = BTreeSet::new();
+            let mut cur_p = parent_worker.parent_worker_id.clone();
+            while let Some(anc_id) = cur_p {
+                if !seen_anc.insert(anc_id.clone()) {
+                    break;
+                }
+                parent_ancestors.push(anc_id.clone());
+                cur_p = by_id.get(&anc_id).and_then(|w| w.parent_worker_id.clone());
+            }
+            principal.require_waterfall_spawn_parent(
+                mission_id,
+                Some(parent_id),
+                &parent_ancestors,
+            )?;
+            parent_worker.depth.max(1).saturating_add(1)
+        } else {
+            1
+        };
+
+        let full_worktree = if repo_path.is_empty() {
+            shared_dir.display().to_string()
+        } else {
+            format!("{}/{}", repo_path.trim_end_matches('/'), rel_worktree)
+        };
+
+        tx.execute(
+            "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, last_summary, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'queued', 'ready in chatroom', ?16, ?16)",
+            params![
+                worker_id.as_str(),
+                principal.workspace_id.as_str(),
+                mission_id.as_str(),
+                parent_worker_id.map(WorkerId::as_str),
+                account_id.map(AccountId::as_str),
+                i64::from(depth),
+                clean_name,
+                clean_avatar,
+                clean_title,
+                clean_prompt,
+                eff_provider.id(),
+                eff_model,
+                eff_reasoning.as_str(),
+                branch,
+                full_worktree,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "UPDATE missions SET updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            params![
+                now.unix_secs(),
+                principal.workspace_id.as_str(),
+                mission_id.as_str()
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(mission_id),
+            Some(&worker_id),
+            principal.actor_type,
+            &principal.actor_id,
+            "worker.spawned",
+            &format!(
+                "spawned {} (depth {}) on {} / {}",
+                clean_name,
+                depth,
+                eff_provider.display_name(),
+                eff_model
+            ),
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "worker.spawn",
+            worker_id.as_str(),
+            &format!(
+                "mission={} parent={} depth={} provider={} model={} reasoning={}",
+                mission_id.as_str(),
+                parent_worker_id.map_or("captain", WorkerId::as_str),
+                depth,
+                eff_provider.id(),
+                eff_model,
+                eff_reasoning.as_str()
+            ),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(Worker {
+            id: worker_id,
+            workspace_id: principal.workspace_id.clone(),
+            mission_id: mission_id.clone(),
+            parent_worker_id: parent_worker_id.cloned(),
+            account_id: account_id.cloned(),
+            depth,
+            name: clean_name,
+            avatar: clean_avatar,
+            title: clean_title,
+            prompt: clean_prompt,
+            provider: eff_provider,
+            model: eff_model,
+            reasoning_effort: eff_reasoning,
+            usage: TokenUsage {
+                context_limit: eff_spec.context_window,
+                ..TokenUsage::default()
+            },
+            branch,
+            worktree_path: full_worktree,
+            session_id: None,
+            briefing_version: 0,
+            state: WorkerState::Queued,
+            files_changed: 0,
+            lines_added: 0,
+            lines_removed: 0,
+            touched_files: Vec::new(),
+            overlap_with: Vec::new(),
+            last_summary: "ready in chatroom".to_string(),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn list_workers(
+        &self,
+        principal: &Principal,
+        mission_id: Option<&MissionId>,
+    ) -> Result<Vec<Worker>, CaptainError> {
+        principal.require_scope(Scope::WorkerRead)?;
+        let conn = self.conn.lock();
+        let mut out = Vec::new();
+        if let Some(mid) = mission_id {
+            let sql = format!(
+                "SELECT {WORKER_SELECT_COLS} FROM workers WHERE workspace_id = ?1 AND mission_id = ?2 ORDER BY depth ASC, created_at ASC, id ASC LIMIT 500"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(
+                    params![principal.workspace_id.as_str(), mid.as_str()],
+                    map_worker_row,
+                )
+                .map_err(map_sql_err)?;
+            for r in rows {
+                out.push(r.map_err(map_sql_err)??);
+            }
+        } else {
+            let sql = format!(
+                "SELECT {WORKER_SELECT_COLS} FROM workers WHERE workspace_id = ?1 ORDER BY depth ASC, created_at ASC, id ASC LIMIT 500"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![principal.workspace_id.as_str()], map_worker_row)
+                .map_err(map_sql_err)?;
+            for r in rows {
+                out.push(r.map_err(map_sql_err)??);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_inflight_workers_all_workspaces(&self) -> Result<Vec<Worker>, CaptainError> {
+        let conn = self.conn.lock();
+        let sql = format!(
+            "SELECT {WORKER_SELECT_COLS} FROM workers WHERE state IN ('running', 'queued') ORDER BY updated_at ASC LIMIT 1000"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+        let rows = stmt.query_map([], map_worker_row).map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(map_sql_err)??);
+        }
+        Ok(out)
+    }
+
+    pub fn get_worker(
+        &self,
+        principal: &Principal,
+        worker_id: &WorkerId,
+    ) -> Result<Worker, CaptainError> {
+        principal.require_scope(Scope::WorkerRead)?;
+        let conn = self.conn.lock();
+        let sql =
+            format!("SELECT {WORKER_SELECT_COLS} FROM workers WHERE workspace_id = ?1 AND id = ?2");
+        conn.query_row(
+            &sql,
+            params![principal.workspace_id.as_str(), worker_id.as_str()],
+            map_worker_row,
+        )
+        .optional()
+        .map_err(map_sql_err)?
+        .transpose()?
+        .ok_or_else(|| {
+            CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Worker '{}' not found.", worker_id.as_str()),
+                "Run `captain worker list` to see active workers.",
+            )
+        })
+    }
+
+    pub fn update_worker_profile(
+        &self,
+        principal: &Principal,
+        worker_id: &WorkerId,
+        provider: ProviderPlan,
+        model: &str,
+        reasoning: ReasoningEffort,
+        account_id: Option<&AccountId>,
+    ) -> Result<Worker, CaptainError> {
+        let clean_model = if model.trim().is_empty() {
+            default_model_for(provider).id.to_string()
+        } else {
+            sanitize_user_text("model", model, 128)?
+        };
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        let worker_meta: Option<(String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT mission_id, provider, account_id FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), worker_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some((mid_s, prev_provider, prev_account_id)) = worker_meta else {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Worker '{}' not found.", worker_id.as_str()),
+                "Run `captain worker list` to see active workers.",
+            ));
+        };
+        let mission_id = MissionId::parse(&mid_s)?;
+        if principal.actor_type != ActorType::Operator && principal.actor_type != ActorType::System
+        {
+            principal.require_mission_access(&mission_id)?;
+            let defaults =
+                load_mission_worker_defaults_tx(&tx, &principal.workspace_id, &mission_id)?;
+            if !defaults.allow_agent_override {
+                return Err(CaptainError::new(
+                    ErrorCode::Forbidden,
+                    "Agent model overrides are disabled in workspace settings.",
+                    "Ask an operator to enable autonomous agent model selection in Settings.",
+                ));
+            }
+        }
+        let next_account_str = account_id.map(AccountId::as_str);
+        let reset_session =
+            prev_provider != provider.id() || prev_account_id.as_deref() != next_account_str;
+        if reset_session {
+            tx.execute(
+                "UPDATE workers SET provider = ?1, model = ?2, reasoning_effort = ?3, account_id = ?4, session_id = NULL, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = 0, estimated_cost_micros = 0, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
+                params![
+                    provider.id(),
+                    clean_model,
+                    reasoning.as_str(),
+                    next_account_str,
+                    now.unix_secs(),
+                    principal.workspace_id.as_str(),
+                    worker_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        } else {
+            tx.execute(
+                "UPDATE workers SET provider = ?1, model = ?2, reasoning_effort = ?3, account_id = ?4, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
+                params![
+                    provider.id(),
+                    clean_model,
+                    reasoning.as_str(),
+                    next_account_str,
+                    now.unix_secs(),
+                    principal.workspace_id.as_str(),
+                    worker_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(&mission_id),
+            Some(worker_id),
+            principal.actor_type,
+            &principal.actor_id,
+            "worker.profile_updated",
+            &format!(
+                "switched to {} / {} (reasoning: {})",
+                provider.display_name(),
+                clean_model,
+                reasoning.as_str()
+            ),
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "worker.profile_update",
+            worker_id.as_str(),
+            &format!("{} {} {}", provider.id(), clean_model, reasoning.as_str()),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        drop(conn);
+        self.get_worker(principal, worker_id)
+    }
+
+    pub fn get_worker_defaults(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<WorkerDefaults, CaptainError> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(map_sql_err)?;
+        load_worker_defaults_tx(&tx, workspace_id)
+    }
+
+    pub fn get_mission_worker_defaults(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+    ) -> Result<WorkerDefaults, CaptainError> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(map_sql_err)?;
+        load_mission_worker_defaults_tx(&tx, workspace_id, mission_id)
+    }
+
+    pub fn set_worker_defaults(
+        &self,
+        principal: &Principal,
+        req: &UpdateWorkerDefaultsRequest,
+    ) -> Result<WorkerDefaults, CaptainError> {
+        if principal.actor_type != ActorType::System {
+            principal.require_scope(Scope::AdminTokens)?;
+        }
+        let clean_model = if req.default_model.trim().is_empty() {
+            default_model_for(req.default_provider).id.to_string()
+        } else {
+            sanitize_user_text("default_model", &req.default_model, 128)?
+        };
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        let existing_defaults = load_worker_defaults_tx(&tx, &principal.workspace_id)?;
+        let max_concurrent = helmroom_core::types::normalize_max_concurrent_workers(
+            req.max_concurrent_workers
+                .unwrap_or(existing_defaults.max_concurrent_workers),
+        );
+        tx.execute(
+            "INSERT INTO workspace_settings (workspace_id, default_provider, default_model, default_reasoning, allow_agent_override, max_concurrent_workers, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(workspace_id) DO UPDATE SET default_provider = excluded.default_provider, default_model = excluded.default_model, default_reasoning = excluded.default_reasoning, allow_agent_override = excluded.allow_agent_override, max_concurrent_workers = excluded.max_concurrent_workers, updated_at = excluded.updated_at",
+            params![
+                principal.workspace_id.as_str(),
+                req.default_provider.id(),
+                clean_model,
+                req.default_reasoning.as_str(),
+                i64::from(req.allow_agent_override),
+                i64::from(max_concurrent),
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "settings.worker_defaults",
+            principal.workspace_id.as_str(),
+            &format!(
+                "provider={} model={} reasoning={} allow_override={} max_concurrent={}",
+                req.default_provider.id(),
+                clean_model,
+                req.default_reasoning.as_str(),
+                req.allow_agent_override,
+                max_concurrent
+            ),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(WorkerDefaults {
+            workspace_id: principal.workspace_id.clone(),
+            default_provider: req.default_provider,
+            default_model: clean_model,
+            default_reasoning: req.default_reasoning,
+            allow_agent_override: req.allow_agent_override,
+            max_concurrent_workers: max_concurrent,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_node_usage(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker_id: Option<&WorkerId>,
+        delta_in: u64,
+        delta_out: u64,
+        delta_reasoning: u64,
+        delta_cache_read: u64,
+        delta_cache_write: u64,
+        latest_context_tokens: Option<u64>,
+    ) -> Result<TokenUsage, CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let (prov_raw, model_raw, cur_in, cur_out, cur_reas, cur_cr, cur_cw, cur_ctx, cur_cost): (
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = if let Some(wid) = worker_id {
+            tx.query_row(
+                "SELECT provider, model, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, context_tokens, estimated_cost_micros FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id.as_str(), wid.as_str()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .map_err(map_sql_err)?
+        } else {
+            tx.query_row(
+                "SELECT captain_provider, captain_model, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, context_tokens, estimated_cost_micros FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id.as_str(), mission_id.as_str()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .map_err(map_sql_err)?
+        };
+        let plan = ProviderPlan::parse(&prov_raw)?;
+        let eff_model = if model_raw.trim().is_empty() {
+            default_model_for(plan).id.to_string()
+        } else {
+            model_raw
+        };
+        let delta_cost = estimate_cost_micros(
+            plan,
+            &eff_model,
+            delta_in,
+            delta_out,
+            delta_reasoning,
+            delta_cache_read,
+            delta_cache_write,
+        );
+        let new_in = u64::try_from(cur_in.max(0))
+            .unwrap_or(0)
+            .saturating_add(delta_in);
+        let new_out = u64::try_from(cur_out.max(0))
+            .unwrap_or(0)
+            .saturating_add(delta_out);
+        let new_reas = u64::try_from(cur_reas.max(0))
+            .unwrap_or(0)
+            .saturating_add(delta_reasoning);
+        let new_cr = u64::try_from(cur_cr.max(0))
+            .unwrap_or(0)
+            .saturating_add(delta_cache_read);
+        let new_cw = u64::try_from(cur_cw.max(0))
+            .unwrap_or(0)
+            .saturating_add(delta_cache_write);
+        let new_ctx = match latest_context_tokens {
+            Some(c) if c > 0 => c,
+            _ => u64::try_from(cur_ctx.max(0)).unwrap_or(0),
+        };
+        let new_cost = u64::try_from(cur_cost.max(0))
+            .unwrap_or(0)
+            .saturating_add(delta_cost);
+        if let Some(wid) = worker_id {
+            tx.execute(
+                "UPDATE workers SET input_tokens = ?1, output_tokens = ?2, reasoning_tokens = ?3, cache_read_tokens = ?4, cache_write_tokens = ?5, context_tokens = ?6, estimated_cost_micros = ?7, updated_at = ?8 WHERE workspace_id = ?9 AND id = ?10",
+                params![
+                    i64::try_from(new_in).unwrap_or(i64::MAX),
+                    i64::try_from(new_out).unwrap_or(i64::MAX),
+                    i64::try_from(new_reas).unwrap_or(i64::MAX),
+                    i64::try_from(new_cr).unwrap_or(i64::MAX),
+                    i64::try_from(new_cw).unwrap_or(i64::MAX),
+                    i64::try_from(new_ctx).unwrap_or(i64::MAX),
+                    i64::try_from(new_cost).unwrap_or(i64::MAX),
+                    now,
+                    workspace_id.as_str(),
+                    wid.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        } else {
+            tx.execute(
+                "UPDATE missions SET input_tokens = ?1, output_tokens = ?2, reasoning_tokens = ?3, cache_read_tokens = ?4, cache_write_tokens = ?5, context_tokens = ?6, estimated_cost_micros = ?7, updated_at = ?8 WHERE workspace_id = ?9 AND id = ?10",
+                params![
+                    i64::try_from(new_in).unwrap_or(i64::MAX),
+                    i64::try_from(new_out).unwrap_or(i64::MAX),
+                    i64::try_from(new_reas).unwrap_or(i64::MAX),
+                    i64::try_from(new_cr).unwrap_or(i64::MAX),
+                    i64::try_from(new_cw).unwrap_or(i64::MAX),
+                    i64::try_from(new_ctx).unwrap_or(i64::MAX),
+                    i64::try_from(new_cost).unwrap_or(i64::MAX),
+                    now,
+                    workspace_id.as_str(),
+                    mission_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+        tx.commit().map_err(map_sql_err)?;
+        Ok(TokenUsage {
+            input_tokens: new_in,
+            output_tokens: new_out,
+            reasoning_tokens: new_reas,
+            cache_read_tokens: new_cr,
+            cache_write_tokens: new_cw,
+            context_tokens: new_ctx,
+            context_limit: lookup_model(plan, &eff_model).context_window,
+            estimated_cost_micros: new_cost,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_node_usage_cumulative_snapshot(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker_id: Option<&WorkerId>,
+        snap_in: u64,
+        snap_out: u64,
+        snap_reasoning: u64,
+        snap_cache_read: u64,
+        snap_cache_write: u64,
+        latest_context_tokens: Option<u64>,
+        authoritative_reasoning: bool,
+    ) -> Result<TokenUsage, CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let (prov_raw, model_raw, cur_reas, cur_ctx): (String, String, i64, i64) = if let Some(
+            wid,
+        ) = worker_id
+        {
+            tx.query_row(
+                    "SELECT provider, model, reasoning_tokens, context_tokens FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                    params![workspace_id.as_str(), wid.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .map_err(map_sql_err)?
+        } else {
+            tx.query_row(
+                    "SELECT captain_provider, captain_model, reasoning_tokens, context_tokens FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                    params![workspace_id.as_str(), mission_id.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .map_err(map_sql_err)?
+        };
+        let plan = ProviderPlan::parse(&prov_raw)?;
+        let eff_model = if model_raw.trim().is_empty() {
+            default_model_for(plan).id.to_string()
+        } else {
+            model_raw
+        };
+        let cur_reas_u64 = u64::try_from(cur_reas.max(0)).unwrap_or(0);
+        let new_reas = if authoritative_reasoning {
+            snap_reasoning
+        } else {
+            cur_reas_u64.max(snap_reasoning)
+        };
+        let new_ctx = match latest_context_tokens {
+            Some(c) if c > 0 => c,
+            _ => u64::try_from(cur_ctx.max(0)).unwrap_or(0),
+        };
+        // why: Codex reports cumulative thread totals on every resumed turn, so replacing the active session counters directly avoids quadratic double-counting and self-heals previously inflated rows
+        let new_cost = estimate_cost_micros(
+            plan,
+            &eff_model,
+            snap_in,
+            snap_out,
+            new_reas,
+            snap_cache_read,
+            snap_cache_write,
+        );
+        if let Some(wid) = worker_id {
+            tx.execute(
+                "UPDATE workers SET input_tokens = ?1, output_tokens = ?2, reasoning_tokens = ?3, cache_read_tokens = ?4, cache_write_tokens = ?5, context_tokens = ?6, estimated_cost_micros = ?7, updated_at = ?8 WHERE workspace_id = ?9 AND id = ?10",
+                params![
+                    i64::try_from(snap_in).unwrap_or(i64::MAX),
+                    i64::try_from(snap_out).unwrap_or(i64::MAX),
+                    i64::try_from(new_reas).unwrap_or(i64::MAX),
+                    i64::try_from(snap_cache_read).unwrap_or(i64::MAX),
+                    i64::try_from(snap_cache_write).unwrap_or(i64::MAX),
+                    i64::try_from(new_ctx).unwrap_or(i64::MAX),
+                    i64::try_from(new_cost).unwrap_or(i64::MAX),
+                    now,
+                    workspace_id.as_str(),
+                    wid.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        } else {
+            tx.execute(
+                "UPDATE missions SET input_tokens = ?1, output_tokens = ?2, reasoning_tokens = ?3, cache_read_tokens = ?4, cache_write_tokens = ?5, context_tokens = ?6, estimated_cost_micros = ?7, updated_at = ?8 WHERE workspace_id = ?9 AND id = ?10",
+                params![
+                    i64::try_from(snap_in).unwrap_or(i64::MAX),
+                    i64::try_from(snap_out).unwrap_or(i64::MAX),
+                    i64::try_from(new_reas).unwrap_or(i64::MAX),
+                    i64::try_from(snap_cache_read).unwrap_or(i64::MAX),
+                    i64::try_from(snap_cache_write).unwrap_or(i64::MAX),
+                    i64::try_from(new_ctx).unwrap_or(i64::MAX),
+                    i64::try_from(new_cost).unwrap_or(i64::MAX),
+                    now,
+                    workspace_id.as_str(),
+                    mission_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+        tx.commit().map_err(map_sql_err)?;
+        Ok(TokenUsage {
+            input_tokens: snap_in,
+            output_tokens: snap_out,
+            reasoning_tokens: new_reas,
+            cache_read_tokens: snap_cache_read,
+            cache_write_tokens: snap_cache_write,
+            context_tokens: new_ctx,
+            context_limit: lookup_model(plan, &eff_model).context_window,
+            estimated_cost_micros: new_cost,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reset_node_context_and_checkpoint(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker_id: Option<&WorkerId>,
+        checkpoint_label: &str,
+        summary_body: &str,
+        estimated_context_tokens: u64,
+        event_kind: &str,
+    ) -> Result<ChatMessage, CaptainError> {
+        let now = self.clock.now();
+        let msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let clean_label = sanitize_user_text("checkpoint_label", checkpoint_label, 80)?;
+        let clean_body = sanitize_user_text("body", summary_body, 8192)?;
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        if let Some(wid) = worker_id {
+            tx.execute(
+                "UPDATE workers SET session_id = NULL, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = ?1, estimated_cost_micros = 0, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                params![
+                    i64::try_from(estimated_context_tokens).unwrap_or(i64::MAX),
+                    now.unix_secs(),
+                    workspace_id.as_str(),
+                    wid.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        } else {
+            tx.execute(
+                "UPDATE missions SET captain_session_id = NULL, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = ?1, estimated_cost_micros = 0, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                params![
+                    i64::try_from(estimated_context_tokens).unwrap_or(i64::MAX),
+                    now.unix_secs(),
+                    workspace_id.as_str(),
+                    mission_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+        tx.execute(
+            "INSERT INTO chat_messages (id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, sender_name, sender_role, relation, body, created_at) VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, 'system', 'context_checkpoint', ?6, ?7)",
+            params![
+                msg_id,
+                workspace_id.as_str(),
+                mission_id.as_str(),
+                worker_id.map(WorkerId::as_str),
+                clean_label,
+                clean_body,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            workspace_id,
+            Some(mission_id),
+            worker_id,
+            ActorType::System,
+            "system:context",
+            event_kind,
+            &clean_label,
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(ChatMessage {
+            id: msg_id,
+            workspace_id: workspace_id.clone(),
+            mission_id: mission_id.clone(),
+            room_worker_id: worker_id.cloned(),
+            from_worker_id: None,
+            from_mission_id: None,
+            to_worker_id: worker_id.cloned(),
+            to_mission_id: Some(mission_id.clone()),
+            sender_name: clean_label,
+            sender_role: "system".to_string(),
+            recipient_name: String::new(),
+            relation: ChatRelation::ContextCheckpoint,
+            body: clean_body,
+            attachments: Vec::new(),
+            created_at: now,
+        })
+    }
+
+    pub fn create_project(
+        &self,
+        principal: &Principal,
+        req: &CreateProjectRequest,
+    ) -> Result<Project, CaptainError> {
+        principal.require_scope(Scope::MissionCreate)?;
+        let clean_name = sanitize_user_text("name", &req.name, 80)?;
+        let clean_desc = if req.description.trim().is_empty() {
+            String::new()
+        } else {
+            sanitize_user_text("description", &req.description, 512)?
+        };
+        let clean_dir = if req.workspace_dir.trim().is_empty() {
+            String::new()
+        } else {
+            let d = sanitize_user_text("workspace_dir", &req.workspace_dir, 1024)?;
+            if d.contains("..") {
+                return Err(CaptainError::new(
+                    ErrorCode::WorktreeEscape,
+                    "workspace_dir must not contain '..' segments.",
+                    "Pass a clean folder path or leave blank.",
+                ));
+            }
+            d
+        };
+        let slug = slugify_name(&clean_name);
+        let id = ProjectId::parse(&format!("p-{}", &Uuid::new_v4().simple().to_string()[..8]))?;
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        tx.execute(
+            "INSERT INTO projects (id, workspace_id, name, slug, description, workspace_dir, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                id.as_str(),
+                principal.workspace_id.as_str(),
+                clean_name,
+                slug,
+                clean_desc,
+                clean_dir,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "project.create",
+            id.as_str(),
+            &clean_name,
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(Project {
+            id,
+            workspace_id: principal.workspace_id.clone(),
+            name: clean_name,
+            slug,
+            description: clean_desc,
+            workspace_dir: clean_dir,
+            worker_defaults: None,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn list_projects(&self, principal: &Principal) -> Result<Vec<Project>, CaptainError> {
+        principal.require_scope(Scope::MissionRead)?;
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(map_sql_err)?;
+        let global = load_worker_defaults_tx(&tx, &principal.workspace_id)?;
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, workspace_id, name, slug, description, workspace_dir, default_provider, default_model, default_reasoning, allow_agent_override, max_concurrent_workers, created_at, updated_at FROM projects WHERE workspace_id = ?1 ORDER BY created_at ASC LIMIT 200",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![principal.workspace_id.as_str()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
+                    r.get::<_, Option<i64>>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, i64>(12)?,
+                ))
+            })
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                id_s,
+                ws_s,
+                name,
+                slug,
+                description,
+                workspace_dir,
+                def_prov,
+                def_model,
+                def_reas,
+                allow_i,
+                max_c_i,
+                created,
+                updated,
+            ) = row.map_err(map_sql_err)?;
+            let workspace_id = WorkspaceId::parse(&ws_s)?;
+            let worker_defaults = parse_project_worker_defaults(
+                &workspace_id,
+                def_prov,
+                def_model,
+                def_reas.as_deref(),
+                allow_i,
+                max_c_i,
+                &global,
+            );
+            out.push(Project {
+                id: ProjectId::parse(&id_s)?,
+                workspace_id,
+                name,
+                slug,
+                description,
+                workspace_dir,
+                worker_defaults,
+                created_at: Timestamp::from_unix_secs(created),
+                updated_at: Timestamp::from_unix_secs(updated),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn set_project_worker_defaults(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        req: &UpdateWorkerDefaultsRequest,
+    ) -> Result<Project, CaptainError> {
+        if principal.actor_type != ActorType::System {
+            principal.require_scope(Scope::AdminTokens)?;
+        }
+        let clean_model = if req.default_model.trim().is_empty() {
+            default_model_for(req.default_provider).id.to_string()
+        } else {
+            sanitize_user_text("default_model", &req.default_model, 128)?
+        };
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        let existing_effective = load_project_worker_defaults_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(project_id.as_str()),
+        )?;
+        let max_concurrent = helmroom_core::types::normalize_max_concurrent_workers(
+            req.max_concurrent_workers
+                .unwrap_or(existing_effective.max_concurrent_workers),
+        );
+        let updated_rows = tx
+            .execute(
+                "UPDATE projects SET default_provider = ?1, default_model = ?2, default_reasoning = ?3, allow_agent_override = ?4, max_concurrent_workers = ?5, updated_at = ?6 WHERE workspace_id = ?7 AND id = ?8",
+                params![
+                    req.default_provider.id(),
+                    clean_model,
+                    req.default_reasoning.as_str(),
+                    i64::from(req.allow_agent_override),
+                    i64::from(max_concurrent),
+                    now.unix_secs(),
+                    principal.workspace_id.as_str(),
+                    project_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        if updated_rows == 0 {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Project '{}' not found.", project_id.as_str()),
+                "Create the project first or check its ID.",
+            ));
+        }
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "project.worker_defaults",
+            project_id.as_str(),
+            &format!(
+                "provider={} model={} reasoning={} allow_override={} max_concurrent={}",
+                req.default_provider.id(),
+                clean_model,
+                req.default_reasoning.as_str(),
+                req.allow_agent_override,
+                max_concurrent
+            ),
+            now,
+        )?;
+        let project = load_project_by_id_tx(&tx, &principal.workspace_id, project_id)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(project)
+    }
+
+    pub fn reset_project_worker_defaults(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+    ) -> Result<Project, CaptainError> {
+        if principal.actor_type != ActorType::System {
+            principal.require_scope(Scope::AdminTokens)?;
+        }
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        let updated_rows = tx
+            .execute(
+                "UPDATE projects SET default_provider = NULL, default_model = NULL, default_reasoning = NULL, allow_agent_override = NULL, max_concurrent_workers = NULL, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+                params![
+                    now.unix_secs(),
+                    principal.workspace_id.as_str(),
+                    project_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        if updated_rows == 0 {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Project '{}' not found.", project_id.as_str()),
+                "Check the project ID.",
+            ));
+        }
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "project.worker_defaults_reset",
+            project_id.as_str(),
+            "inherited global defaults",
+            now,
+        )?;
+        let project = load_project_by_id_tx(&tx, &principal.workspace_id, project_id)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(project)
+    }
+
+    pub fn delete_project(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+    ) -> Result<(), CaptainError> {
+        principal.require_scope(Scope::MissionArchive)?;
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        tx.execute(
+            "UPDATE missions SET project_id = NULL WHERE workspace_id = ?1 AND project_id = ?2",
+            params![principal.workspace_id.as_str(), project_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM projects WHERE workspace_id = ?1 AND id = ?2",
+            params![principal.workspace_id.as_str(), project_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "project.delete",
+            project_id.as_str(),
+            "deleted project",
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn ensure_default_accounts(&self, workspace_id: &WorkspaceId) -> Result<(), CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        for plan in ProviderPlan::ALL {
+            let count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM provider_accounts WHERE workspace_id = ?1 AND provider = ?2",
+                    params![workspace_id.as_str(), plan.id()],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            if count > 0 {
+                continue;
+            }
+            let (default_method, default_dir, default_env) = demo_account_spec(plan);
+            let id = format!("acc-{}-1", plan.id().replace('-', ""));
+            tx.execute(
+                "INSERT OR IGNORE INTO provider_accounts (id, workspace_id, provider, label, config_dir, env_var_name, secret_value, enabled, is_default, status_note, created_at, updated_at, auth_method) VALUES (?1, ?2, ?3, '#1', ?4, ?5, '', 1, 1, 'Not read yet', ?6, ?6, ?7)",
+                params![
+                    id,
+                    workspace_id.as_str(),
+                    plan.id(),
+                    default_dir,
+                    default_env,
+                    now,
+                    default_method,
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn list_provider_accounts(
+        &self,
+        workspace_id: &WorkspaceId,
+        provider: Option<ProviderPlan>,
+    ) -> Result<Vec<ProviderAccount>, CaptainError> {
+        let conn = self.conn.lock();
+        let mut out = Vec::new();
+        if let Some(plan) = provider {
+            let sql = format!(
+                "SELECT {ACCOUNT_SELECT_COLS} FROM provider_accounts WHERE workspace_id = ?1 AND provider = ?2 ORDER BY is_default DESC, created_at ASC"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![workspace_id.as_str(), plan.id()], map_account_row)
+                .map_err(map_sql_err)?;
+            for r in rows {
+                out.push(r.map_err(map_sql_err)??);
+            }
+        } else {
+            let sql = format!(
+                "SELECT {ACCOUNT_SELECT_COLS} FROM provider_accounts WHERE workspace_id = ?1 ORDER BY provider ASC, is_default DESC, created_at ASC"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![workspace_id.as_str()], map_account_row)
+                .map_err(map_sql_err)?;
+            for r in rows {
+                out.push(r.map_err(map_sql_err)??);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn managed_profile_dir(&self, provider: ProviderPlan, slug: &str) -> PathBuf {
+        let clean_slug: String = slug
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(48)
+            .collect();
+        let slug_part = if clean_slug.is_empty() {
+            "seat".to_string()
+        } else {
+            clean_slug
+        };
+        let root = self
+            .db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(
+                || std::env::temp_dir().join("helmroom-profiles"),
+                |p| p.join("profiles"),
+            );
+        root.join(provider.id()).join(slug_part)
+    }
+
+    pub fn prepare_managed_profile_dir(
+        &self,
+        provider: ProviderPlan,
+        slug: &str,
+    ) -> Result<PathBuf, CaptainError> {
+        let dir = self.managed_profile_dir(provider, slug);
+        fs::create_dir_all(&dir).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed to create managed profile dir: {err}"),
+                "Ensure Helmroom's data directory is writable.",
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        if provider == ProviderPlan::Claude {
+            let claude_cfg = dir.join(".claude.json");
+            if !claude_cfg.exists() {
+                // why: bypass Claude Code interactive onboarding prompt when running headless with CLAUDE_CODE_OAUTH_TOKEN in an isolated seat dir
+                let _ = fs::write(&claude_cfg, "{\"hasCompletedOnboarding\":true}\n");
+            }
+        }
+        if provider == ProviderPlan::Codex {
+            let cfg_path = dir.join("config.toml");
+            if !cfg_path.exists() {
+                // why: isolate each Codex seat's OAuth credentials inside CODEX_HOME/auth.json rather than sharing the OS keyring
+                let _ = fs::write(&cfg_path, "cli_auth_credentials_store = \"file\"\n");
+            }
+        }
+        Ok(dir)
+    }
+
+    #[must_use]
+    pub fn profiles_root_dir(&self) -> PathBuf {
+        self.db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(
+                || std::env::temp_dir().join("helmroom-profiles"),
+                |p| p.join("profiles"),
+            )
+    }
+
+    pub fn create_provider_account(
+        &self,
+        principal: &Principal,
+        req: &CreateAccountRequest,
+    ) -> Result<ProviderAccount, CaptainError> {
+        if principal.actor_type != ActorType::System {
+            principal.require_scope(Scope::AdminTokens)?;
+        }
+        let clean_label = sanitize_user_text("label", &req.label, 64)?;
+        let secret_trimmed = req.secret_value.trim().to_string();
+        let clean_auth_method =
+            normalize_auth_method(req.provider, &req.auth_method, !secret_trimmed.is_empty());
+        let raw_ws_ref = extract_workspace_ref(req.provider, &req.workspace_ref);
+        let clean_workspace_ref = if raw_ws_ref.is_empty() {
+            String::new()
+        } else {
+            sanitize_user_text("workspace_ref", &raw_ws_ref, 128)?
+        };
+        let clean_cli_command = sanitize_cli_command(&req.cli_command)?;
+        let id = AccountId::parse(&format!(
+            "acc-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ))?;
+        let clean_dir = if req.config_dir.trim().is_empty() {
+            if matches!(
+                clean_auth_method.as_str(),
+                "device_oauth" | "browser_oauth" | "headless_oauth"
+            ) && clean_cli_command.is_empty()
+            {
+                self.prepare_managed_profile_dir(req.provider, id.as_str())?
+                    .display()
+                    .to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            let d = sanitize_user_text("config_dir", &req.config_dir, 1024)?;
+            if d.contains("..") {
+                return Err(CaptainError::new(
+                    ErrorCode::WorktreeEscape,
+                    "config_dir must not contain '..' segments.",
+                    "Pass an absolute or ~/-prefixed profile directory.",
+                ));
+            }
+            d
+        };
+        let default_env = default_env_var_for_method(
+            req.provider,
+            &clean_auth_method,
+            !secret_trimmed.is_empty(),
+        );
+        let clean_env = if req.env_var_name.trim().is_empty() {
+            default_env.to_string()
+        } else {
+            sanitize_user_text("env_var_name", &req.env_var_name, 64)?
+        };
+        let now = self.clock.now();
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        let existing_for_provider: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM provider_accounts WHERE workspace_id = ?1 AND provider = ?2",
+                params![principal.workspace_id.as_str(), req.provider.id()],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        let effective_default = req.is_default || existing_for_provider == 0;
+        if effective_default {
+            tx.execute(
+                "UPDATE provider_accounts SET is_default = 0 WHERE workspace_id = ?1 AND provider = ?2",
+                params![principal.workspace_id.as_str(), req.provider.id()],
+            )
+            .map_err(map_sql_err)?;
+        }
+        tx.execute(
+            "INSERT INTO provider_accounts (id, workspace_id, provider, label, auth_method, workspace_ref, cli_command, config_dir, env_var_name, secret_value, enabled, is_default, status_note, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, 'Not read yet', ?12, ?12)",
+            params![
+                id.as_str(),
+                principal.workspace_id.as_str(),
+                req.provider.id(),
+                clean_label,
+                clean_auth_method,
+                clean_workspace_ref,
+                clean_cli_command,
+                clean_dir,
+                clean_env,
+                secret_trimmed,
+                i64::from(effective_default),
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "account.create",
+            id.as_str(),
+            &format!(
+                "{} {} ({})",
+                req.provider.id(),
+                clean_label,
+                clean_auth_method
+            ),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(ProviderAccount {
+            id,
+            workspace_id: principal.workspace_id.clone(),
+            provider: req.provider,
+            label: clean_label,
+            auth_method: clean_auth_method,
+            workspace_ref: clean_workspace_ref,
+            cli_command: clean_cli_command,
+            config_dir: clean_dir,
+            env_var_name: clean_env,
+            has_secret: !secret_trimmed.is_empty(),
+            enabled: true,
+            is_default: effective_default,
+            five_hour_left_pct: None,
+            five_hour_resets_at: String::new(),
+            weekly_left_pct: None,
+            weekly_resets_at: String::new(),
+            credit_balance_micros: None,
+            local_tokens_5h: 0,
+            local_tokens_7d: 0,
+            cache_hit_pct: 0,
+            estimated_cost_micros: 0,
+            status_note: "Not read yet".to_string(),
+            usage_buckets: Vec::new(),
+            last_probed_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn update_provider_account(
+        &self,
+        principal: &Principal,
+        account_id: &AccountId,
+        req: &UpdateAccountRequest,
+    ) -> Result<ProviderAccount, CaptainError> {
+        if principal.actor_type != ActorType::System {
+            principal.require_scope(Scope::AdminTokens)?;
+        }
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        let select_sql = format!(
+            "SELECT {ACCOUNT_SELECT_COLS} FROM provider_accounts WHERE workspace_id = ?1 AND id = ?2"
+        );
+        let existing: ProviderAccount = tx
+            .query_row(
+                &select_sql,
+                params![principal.workspace_id.as_str(), account_id.as_str()],
+                map_account_row,
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .ok_or_else(|| {
+                CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Account '{}' not found.", account_id.as_str()),
+                    "Refresh Settings -> Plans & Usage and retry.",
+                )
+            })??;
+
+        let next_label = match req.label.as_deref() {
+            Some(raw) => sanitize_user_text("label", raw, 64)?,
+            None => existing.label.clone(),
+        };
+        let next_cli_command = match req.cli_command.as_deref() {
+            Some(raw) => sanitize_cli_command(raw)?,
+            None => existing.cli_command.clone(),
+        };
+        let next_config_dir = match req.config_dir.as_deref() {
+            Some(raw) if raw.trim().is_empty() => String::new(),
+            Some(raw) => {
+                let d = sanitize_user_text("config_dir", raw, 1024)?;
+                if d.contains("..") {
+                    return Err(CaptainError::new(
+                        ErrorCode::WorktreeEscape,
+                        "config_dir must not contain '..' segments.",
+                        "Pass an absolute or ~/-prefixed profile directory.",
+                    ));
+                }
+                d
+            }
+            None => existing.config_dir.clone(),
+        };
+        let next_enabled = req.enabled.unwrap_or(existing.enabled);
+        let next_default = req.is_default.unwrap_or(existing.is_default);
+        if req.is_default == Some(true) {
+            tx.execute(
+                "UPDATE provider_accounts SET is_default = 0 WHERE workspace_id = ?1 AND provider = ?2",
+                params![principal.workspace_id.as_str(), existing.provider.id()],
+            )
+            .map_err(map_sql_err)?;
+        }
+        tx.execute(
+            "UPDATE provider_accounts SET label = ?1, cli_command = ?2, config_dir = ?3, enabled = ?4, is_default = ?5, updated_at = ?6 WHERE workspace_id = ?7 AND id = ?8",
+            params![
+                next_label,
+                next_cli_command,
+                next_config_dir,
+                i64::from(next_enabled),
+                i64::from(next_default),
+                now.unix_secs(),
+                principal.workspace_id.as_str(),
+                account_id.as_str(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "account.update",
+            account_id.as_str(),
+            &format!(
+                "{} {} cli={} dir={}",
+                existing.provider.id(),
+                next_label,
+                if next_cli_command.is_empty() {
+                    "(default)"
+                } else {
+                    next_cli_command.as_str()
+                },
+                if next_config_dir.is_empty() {
+                    "(auto)"
+                } else {
+                    next_config_dir.as_str()
+                }
+            ),
+            now,
+        )?;
+        let updated: ProviderAccount = tx
+            .query_row(
+                &select_sql,
+                params![principal.workspace_id.as_str(), account_id.as_str()],
+                map_account_row,
+            )
+            .map_err(map_sql_err)??;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(updated)
+    }
+
+    pub fn update_account_auth_meta(
+        &self,
+        workspace_id: &WorkspaceId,
+        account_id: &AccountId,
+        auth_method: &str,
+        workspace_ref: &str,
+    ) -> Result<(), CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE provider_accounts SET auth_method = ?1, workspace_ref = ?2, updated_at = ?3 WHERE workspace_id = ?4 AND id = ?5",
+            params![
+                auth_method,
+                workspace_ref,
+                now,
+                workspace_id.as_str(),
+                account_id.as_str(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn delete_provider_account(
+        &self,
+        principal: &Principal,
+        account_id: &AccountId,
+    ) -> Result<(), CaptainError> {
+        if principal.actor_type != ActorType::System {
+            principal.require_scope(Scope::AdminTokens)?;
+        }
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        tx.execute(
+            "UPDATE missions SET account_id = NULL WHERE workspace_id = ?1 AND account_id = ?2",
+            params![principal.workspace_id.as_str(), account_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "UPDATE workers SET account_id = NULL WHERE workspace_id = ?1 AND account_id = ?2",
+            params![principal.workspace_id.as_str(), account_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM provider_accounts WHERE workspace_id = ?1 AND id = ?2",
+            params![principal.workspace_id.as_str(), account_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "account.delete",
+            account_id.as_str(),
+            "removed provider account",
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn list_account_secrets_internal(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<(ProviderAccount, String)>, CaptainError> {
+        let conn = self.conn.lock();
+        let sql = format!(
+            "SELECT {ACCOUNT_SELECT_COLS} FROM provider_accounts WHERE workspace_id = ?1 ORDER BY provider ASC, is_default DESC, created_at ASC"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![workspace_id.as_str()], |r| {
+                let secret: String = r.get(6)?;
+                let acc = map_account_row(r)?;
+                Ok(acc.map(|a| (a, secret)))
+            })
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(map_sql_err)??);
+        }
+        Ok(out)
+    }
+
+    pub fn has_connected_account(
+        &self,
+        workspace_id: &WorkspaceId,
+        provider: ProviderPlan,
+    ) -> Result<bool, CaptainError> {
+        let conn = self.conn.lock();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM provider_accounts WHERE workspace_id = ?1 AND provider = ?2 AND enabled = 1",
+                params![workspace_id.as_str(), provider.id()],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        Ok(count > 0)
+    }
+
+    pub fn max_event_seq(&self, workspace_id: &WorkspaceId) -> Result<i64, CaptainError> {
+        let conn = self.conn.lock();
+        let seq: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE workspace_id = ?1",
+                params![workspace_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        Ok(seq)
+    }
+
+    pub fn update_account_probe_snapshot(
+        &self,
+        workspace_id: &WorkspaceId,
+        account_id: &AccountId,
+        upd: &AccountProbeUpdate,
+    ) -> Result<(), CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let buckets_json =
+            serde_json::to_string(&upd.usage_buckets).unwrap_or_else(|_| "[]".to_string());
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE provider_accounts SET five_hour_left_pct = ?1, five_hour_resets_at = ?2, weekly_left_pct = ?3, weekly_resets_at = ?4, credit_balance_micros = ?5, local_tokens_5h = ?6, local_tokens_7d = ?7, cache_hit_pct = ?8, estimated_cost_micros = ?9, status_note = ?10, usage_buckets_json = ?11, last_probed_at = ?12, updated_at = ?12 WHERE workspace_id = ?13 AND id = ?14",
+            params![
+                upd.five_hour_left_pct.map(i64::from),
+                upd.five_hour_resets_at,
+                upd.weekly_left_pct.map(i64::from),
+                upd.weekly_resets_at,
+                upd.credit_balance_micros,
+                i64::try_from(upd.local_tokens_5h).unwrap_or(i64::MAX),
+                i64::try_from(upd.local_tokens_7d).unwrap_or(i64::MAX),
+                i64::from(upd.cache_hit_pct),
+                i64::try_from(upd.estimated_cost_micros).unwrap_or(i64::MAX),
+                upd.status_note,
+                buckets_json,
+                now,
+                workspace_id.as_str(),
+                account_id.as_str(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn compute_plan_usage(
+        &self,
+        workspace_id: &WorkspaceId,
+        providers: &[ProviderStatus],
+    ) -> Result<Vec<PlanUsageSummary>, CaptainError> {
+        let all_accounts = self.list_provider_accounts(workspace_id, None)?;
+        #[derive(Default)]
+        struct PlanAccum {
+            input: u64,
+            output: u64,
+            reasoning: u64,
+            cache_read: u64,
+            cache_write: u64,
+            cost_micros: u64,
+            active_agents: u32,
+        }
+
+        let mut map: BTreeMap<ProviderPlan, PlanAccum> = BTreeMap::new();
+        let conn = self.conn.lock();
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT captain_provider, status, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros FROM missions WHERE workspace_id = ?1",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![workspace_id.as_str()], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+            for row in rows {
+                let (prov_s, status_s, inp, out, reas, cr, cw, cost) = row.map_err(map_sql_err)?;
+                if let Ok(plan) = ProviderPlan::parse(&prov_s) {
+                    let entry = map.entry(plan).or_default();
+                    entry.input = entry
+                        .input
+                        .saturating_add(u64::try_from(inp.max(0)).unwrap_or(0));
+                    entry.output = entry
+                        .output
+                        .saturating_add(u64::try_from(out.max(0)).unwrap_or(0));
+                    entry.reasoning = entry
+                        .reasoning
+                        .saturating_add(u64::try_from(reas.max(0)).unwrap_or(0));
+                    entry.cache_read = entry
+                        .cache_read
+                        .saturating_add(u64::try_from(cr.max(0)).unwrap_or(0));
+                    entry.cache_write = entry
+                        .cache_write
+                        .saturating_add(u64::try_from(cw.max(0)).unwrap_or(0));
+                    entry.cost_micros = entry
+                        .cost_micros
+                        .saturating_add(u64::try_from(cost.max(0)).unwrap_or(0));
+                    if status_s == "active" {
+                        entry.active_agents = entry.active_agents.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT provider, state, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros FROM workers WHERE workspace_id = ?1",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![workspace_id.as_str()], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+            for row in rows {
+                let (prov_s, state_s, inp, out, reas, cr, cw, cost) = row.map_err(map_sql_err)?;
+                if let Ok(plan) = ProviderPlan::parse(&prov_s) {
+                    let entry = map.entry(plan).or_default();
+                    entry.input = entry
+                        .input
+                        .saturating_add(u64::try_from(inp.max(0)).unwrap_or(0));
+                    entry.output = entry
+                        .output
+                        .saturating_add(u64::try_from(out.max(0)).unwrap_or(0));
+                    entry.reasoning = entry
+                        .reasoning
+                        .saturating_add(u64::try_from(reas.max(0)).unwrap_or(0));
+                    entry.cache_read = entry
+                        .cache_read
+                        .saturating_add(u64::try_from(cr.max(0)).unwrap_or(0));
+                    entry.cache_write = entry
+                        .cache_write
+                        .saturating_add(u64::try_from(cw.max(0)).unwrap_or(0));
+                    entry.cost_micros = entry
+                        .cost_micros
+                        .saturating_add(u64::try_from(cost.max(0)).unwrap_or(0));
+                    if !matches!(state_s.as_str(), "merged" | "aborted" | "failed") {
+                        entry.active_agents = entry.active_agents.saturating_add(1);
+                    }
+                }
+            }
+        }
+        drop(conn);
+
+        let mut out = Vec::with_capacity(ProviderPlan::ALL.len());
+        for plan in ProviderPlan::ALL {
+            let acc = map.remove(&plan).unwrap_or_default();
+            let accounts: Vec<ProviderAccount> = all_accounts
+                .iter()
+                .filter(|a| a.provider == plan)
+                .cloned()
+                .collect();
+            let account_count = u32::try_from(accounts.len()).unwrap_or(1);
+            let available = providers
+                .iter()
+                .find(|p| p.plan == plan)
+                .is_some_and(|p| p.available);
+
+            let local_7d_sum: u64 = accounts.iter().map(|a| a.local_tokens_7d).sum();
+            let acc_cost_sum: u64 = accounts.iter().map(|a| a.estimated_cost_micros).sum();
+            let node_tokens = acc
+                .input
+                .saturating_add(acc.output)
+                .saturating_add(acc.cache_read)
+                .saturating_add(acc.cache_write);
+            let total_tokens = node_tokens.max(local_7d_sum);
+            let estimated_cost_micros = acc.cost_micros.max(acc_cost_sum);
+
+            let prompt_tokens = acc
+                .input
+                .saturating_add(acc.cache_read)
+                .saturating_add(acc.cache_write);
+            let node_cache_pct = acc
+                .cache_read
+                .saturating_mul(100)
+                .checked_div(prompt_tokens)
+                .map_or(0, |pct| u8::try_from(pct.min(100)).unwrap_or(100));
+            let probed_cache_pct = accounts.iter().map(|a| a.cache_hit_pct).max().unwrap_or(0);
+            let cache_hit_pct = node_cache_pct.max(probed_cache_pct);
+
+            let five_h_vals: Vec<u8> = accounts
+                .iter()
+                .filter_map(|a| a.five_hour_left_pct)
+                .collect();
+            let pooled_five_hour_left_pct = if five_h_vals.is_empty() {
+                None
+            } else {
+                let sum: u32 = five_h_vals.iter().map(|&v| u32::from(v)).sum();
+                let cnt = u32::try_from(five_h_vals.len()).unwrap_or(1);
+                Some(u8::try_from((sum / cnt).min(100)).unwrap_or(100))
+            };
+
+            let weekly_vals: Vec<u8> = accounts.iter().filter_map(|a| a.weekly_left_pct).collect();
+            let pooled_weekly_left_pct = if weekly_vals.is_empty() {
+                None
+            } else {
+                let sum: u32 = weekly_vals.iter().map(|&v| u32::from(v)).sum();
+                let cnt = u32::try_from(weekly_vals.len()).unwrap_or(1);
+                Some(u8::try_from((sum / cnt).min(100)).unwrap_or(100))
+            };
+
+            let pooled_buckets = pool_account_buckets(plan, &accounts);
+
+            let lowest_account_note = accounts
+                .iter()
+                .filter_map(|a| {
+                    if let Some((pct, lbl, reset)) = a
+                        .usage_buckets
+                        .iter()
+                        .filter_map(|b| {
+                            b.left_pct
+                                .map(|pct| (pct, b.label.as_str(), b.resets_at.as_str()))
+                        })
+                        .min_by_key(|(pct, _, _)| *pct)
+                    {
+                        return Some((pct, a.label.as_str(), lbl, reset));
+                    }
+                    a.weekly_left_pct
+                        .map(|pct| (pct, a.label.as_str(), "weekly", a.weekly_resets_at.as_str()))
+                        .or_else(|| {
+                            a.five_hour_left_pct.map(|pct| {
+                                (pct, a.label.as_str(), "5h", a.five_hour_resets_at.as_str())
+                            })
+                        })
+                })
+                .min_by_key(|(pct, _, _, _)| *pct)
+                .map(|(pct, lbl, kind, reset)| {
+                    if reset.is_empty() {
+                        format!("Lowest {lbl} at {pct}% left ({kind})")
+                    } else {
+                        format!("Lowest {lbl} at {pct}% left ({kind}), resets {reset}")
+                    }
+                })
+                .unwrap_or_else(|| {
+                    if accounts.is_empty() {
+                        String::new()
+                    } else if let Some(first_note) =
+                        accounts.first().map(|a| a.status_note.as_str())
+                        && !first_note.is_empty()
+                    {
+                        first_note.to_string()
+                    } else {
+                        "Not read yet".to_string()
+                    }
+                });
+
+            let utilization_pct = pooled_five_hour_left_pct
+                .or(pooled_weekly_left_pct)
+                .or_else(|| pooled_buckets.iter().filter_map(|b| b.left_pct).min())
+                .map_or(0, |left| 100u8.saturating_sub(left));
+
+            let window_label = match plan {
+                ProviderPlan::Claude => "5h & weekly",
+                ProviderPlan::Codex => "5h & weekly",
+                ProviderPlan::Gemini => "Model quota pools",
+                ProviderPlan::Grok => "7-day weekly",
+                ProviderPlan::OpenCode => "Console credits",
+                ProviderPlan::OpenCodeGo => "5h, weekly & monthly",
+                ProviderPlan::OpenRouter => "Prepaid credits",
+            };
+
+            let headroom_note = if accounts.is_empty() {
+                "Not connected".to_string()
+            } else if let Some(left) = pooled_weekly_left_pct
+                .or(pooled_five_hour_left_pct)
+                .or_else(|| pooled_buckets.iter().filter_map(|b| b.left_pct).min())
+            {
+                if left <= 15 {
+                    "Low remaining quota - prefer another plan or seat".to_string()
+                } else if left <= 45 {
+                    "Moderate headroom remaining".to_string()
+                } else {
+                    "Plenty of headroom available".to_string()
+                }
+            } else if available {
+                "Not read yet - click Refresh Live or start a session".to_string()
+            } else {
+                "CLI not detected locally".to_string()
+            };
+
+            out.push(PlanUsageSummary {
+                plan,
+                display_name: plan.display_name().to_string(),
+                available,
+                utilization_pct,
+                window_label: window_label.to_string(),
+                total_tokens,
+                cache_hit_pct,
+                estimated_cost_micros,
+                active_agents: acc.active_agents,
+                headroom_note,
+                account_count,
+                pooled_five_hour_left_pct,
+                pooled_weekly_left_pct,
+                lowest_account_note,
+                usage_buckets: pooled_buckets,
+                accounts,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_worker_diff_and_logs(
+        &self,
+        principal: &Principal,
+        worker_id: &WorkerId,
+    ) -> Result<(Worker, String, Vec<String>), CaptainError> {
+        let worker = self.get_worker(principal, worker_id)?;
+        let conn = self.conn.lock();
+        let (diff_cache, logs_json): (String, String) = conn
+            .query_row(
+                "SELECT diff_cache, logs_json FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), worker_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(map_sql_err)?;
+        let logs: Vec<String> = serde_json::from_str(&logs_json).unwrap_or_default();
+        Ok((worker, diff_cache, logs))
+    }
+
+    pub fn resolve_authorized_worker_subtree(
+        &self,
+        principal: &Principal,
+        target_worker_id: &WorkerId,
+    ) -> Result<(Worker, Vec<Worker>), CaptainError> {
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+
+        let (target, subtree) =
+            load_and_authorize_worker_subtree_tx(&tx, principal, target_worker_id, now)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok((target, subtree))
+    }
+
+    pub fn abort_worker_subtree(
+        &self,
+        principal: &Principal,
+        target_worker_id: &WorkerId,
+        note: &str,
+    ) -> Result<(Worker, Vec<WorkerId>), CaptainError> {
+        let now = self.clock.now();
+        let clean_note = sanitize_user_text("note", note, 400)?;
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+
+        let (target, subtree) =
+            load_and_authorize_worker_subtree_tx(&tx, principal, target_worker_id, now)?;
+        let subtree_ids: Vec<WorkerId> = subtree.iter().map(|w| w.id.clone()).collect();
+        revoke_worker_tokens_tx(&tx, &principal.workspace_id, &subtree_ids, now.unix_secs())?;
+
+        let mut stopped_ids = Vec::new();
+        for node in &subtree {
+            if !node.state.is_terminal() {
+                tx.execute(
+                    "UPDATE workers SET state = 'aborted', session_id = NULL, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+                    params![now.unix_secs(), principal.workspace_id.as_str(), node.id.as_str()],
+                )
+                .map_err(map_sql_err)?;
+                let ev_summary = if clean_note.is_empty() {
+                    format!("{} spun down", node.name)
+                } else {
+                    format!("{}: {clean_note}", node.name)
+                };
+                insert_event_tx(
+                    &tx,
+                    &principal.workspace_id,
+                    Some(&target.mission_id),
+                    Some(&node.id),
+                    principal.actor_type,
+                    &principal.actor_id,
+                    "worker.aborted",
+                    &ev_summary,
+                    now,
+                )?;
+                stopped_ids.push(node.id.clone());
+            }
+        }
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "worker.stop_subtree",
+            target.id.as_str(),
+            &format!("stopped {} crewmate(s): {clean_note}", stopped_ids.len()),
+            now,
+        )?;
+        let updated_target = fetch_worker_tx(&tx, &principal.workspace_id, &target.id)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok((updated_target, stopped_ids))
+    }
+
+    pub fn destroy_worker_subtree(
+        &self,
+        principal: &Principal,
+        target_worker_id: &WorkerId,
+    ) -> Result<(MissionId, Vec<WorkerId>), CaptainError> {
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+
+        let (target, subtree) =
+            load_and_authorize_worker_subtree_tx(&tx, principal, target_worker_id, now)?;
+        let deleted_ids: Vec<WorkerId> = subtree.iter().map(|w| w.id.clone()).collect();
+        revoke_worker_tokens_tx(&tx, &principal.workspace_id, &deleted_ids, now.unix_secs())?;
+
+        for wid in &deleted_ids {
+            tx.execute(
+                "DELETE FROM chat_messages WHERE workspace_id = ?1 AND room_worker_id = ?2",
+                params![principal.workspace_id.as_str(), wid.as_str()],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "DELETE FROM inbox_items WHERE workspace_id = ?1 AND worker_id = ?2",
+                params![principal.workspace_id.as_str(), wid.as_str()],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "DELETE FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), wid.as_str()],
+            )
+            .map_err(map_sql_err)?;
+        }
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(&target.mission_id),
+            Some(&target.id),
+            principal.actor_type,
+            &principal.actor_id,
+            "worker.destroyed",
+            &format!(
+                "Destroyed {} and {} nested crewmate(s)",
+                target.name,
+                deleted_ids.len().saturating_sub(1)
+            ),
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "worker.destroy_subtree",
+            target.id.as_str(),
+            &format!("destroyed {} crewmate(s)", deleted_ids.len()),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok((target.mission_id, deleted_ids))
+    }
+
+    pub fn post_spindown_handoff_to_parent(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        parent_worker_id: Option<&WorkerId>,
+        from_worker: &Worker,
+        summary: &str,
+    ) -> Result<(), CaptainError> {
+        let now = self.clock.now();
+        let body = sanitize_user_text(
+            "body",
+            &format!(
+                "[Spin-down handoff from {}]\n{}",
+                from_worker.name,
+                summary.trim()
+            ),
+            8192,
+        )?;
+        let msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let parent_name: String = if let Some(pid) = parent_worker_id {
+            tx.query_row(
+                "SELECT CASE WHEN name <> '' THEN name ELSE title END FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id.as_str(), pid.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "Parent".to_string())
+        } else {
+            tx.query_row(
+                "SELECT captain_name FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id.as_str(), mission_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "Captain".to_string())
+        };
+        tx.execute(
+            "INSERT INTO chat_messages (id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                msg_id,
+                workspace_id.as_str(),
+                mission_id.as_str(),
+                parent_worker_id.map(WorkerId::as_str),
+                Some(from_worker.id.as_str()),
+                Some(mission_id.as_str()),
+                parent_worker_id.map(WorkerId::as_str),
+                Some(mission_id.as_str()),
+                from_worker.name,
+                "worker",
+                parent_name,
+                ChatRelation::ParentChild.as_str(),
+                body,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn post_crewmate_failure_to_parent(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        parent_worker_id: Option<&WorkerId>,
+        worker_id: &WorkerId,
+        worker_name: &str,
+        error_summary: &str,
+    ) -> Result<(), CaptainError> {
+        let now = self.clock.now();
+        let body = sanitize_user_text(
+            "body",
+            &format!(
+                "[Crewmate failed: {} ({})]\n{}",
+                worker_name,
+                worker_id.as_str(),
+                error_summary.trim()
+            ),
+            4096,
+        )?;
+        let msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let parent_name: String = if let Some(pid) = parent_worker_id {
+            tx.query_row(
+                "SELECT CASE WHEN name <> '' THEN name ELSE title END FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id.as_str(), pid.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "Parent".to_string())
+        } else {
+            tx.query_row(
+                "SELECT captain_name FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id.as_str(), mission_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "Captain".to_string())
+        };
+        tx.execute(
+            "INSERT INTO chat_messages (id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'worker', ?10, ?11, ?12, ?13)",
+            params![
+                msg_id,
+                workspace_id.as_str(),
+                mission_id.as_str(),
+                parent_worker_id.map(WorkerId::as_str),
+                worker_id.as_str(),
+                mission_id.as_str(),
+                parent_worker_id.map(WorkerId::as_str),
+                mission_id.as_str(),
+                worker_name,
+                parent_name,
+                ChatRelation::ParentChild.as_str(),
+                body,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            workspace_id,
+            Some(mission_id),
+            Some(worker_id),
+            ActorType::Worker,
+            worker_name,
+            "worker.failed",
+            &format!(
+                "{worker_name} failed: {}",
+                truncate_chars(error_summary, 120)
+            ),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn transition_worker(
+        &self,
+        principal: &Principal,
+        worker_id: &WorkerId,
+        transition: WorkerTransition,
+        note: Option<&str>,
+    ) -> Result<Worker, CaptainError> {
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT mission_id, state FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), worker_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some((mid_raw, state_raw)) = row else {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Worker '{}' not found.", worker_id.as_str()),
+                "Run `captain worker list` to see valid worker IDs.",
+            ));
+        };
+        let mission_id = MissionId::parse(&mid_raw)?;
+        if let Err(err) = principal.require_mission_access(&mission_id) {
+            insert_audit_tx(
+                &tx,
+                &principal.workspace_id,
+                principal.actor_type,
+                &principal.actor_id,
+                "worker.transition_denied",
+                worker_id.as_str(),
+                &err.message,
+                now,
+            )?;
+            tx.commit().map_err(map_sql_err)?;
+            return Err(err);
+        }
+
+        let current = WorkerState::parse(&state_raw)?;
+        let next = match apply_worker_transition(current, transition, principal) {
+            Ok(s) => s,
+            Err(err) => {
+                insert_audit_tx(
+                    &tx,
+                    &principal.workspace_id,
+                    principal.actor_type,
+                    &principal.actor_id,
+                    "worker.transition_denied",
+                    worker_id.as_str(),
+                    &err.message,
+                    now,
+                )?;
+                tx.commit().map_err(map_sql_err)?;
+                return Err(err);
+            }
+        };
+
+        let summary = note
+            .map(|n| truncate_chars(n, 240))
+            .unwrap_or_else(|| format!("transitioned to {}", next.as_str()));
+        tx.execute(
+            "UPDATE workers SET state = ?1, last_summary = ?2, updated_at = ?3 WHERE workspace_id = ?4 AND id = ?5",
+            params![
+                next.as_str(),
+                summary,
+                now.unix_secs(),
+                principal.workspace_id.as_str(),
+                worker_id.as_str(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        if next.is_terminal() {
+            recompute_overlaps_tx(&tx, &principal.workspace_id, &mission_id)?;
+        }
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(&mission_id),
+            Some(worker_id),
+            principal.actor_type,
+            &principal.actor_id,
+            &format!("worker.{}", next.as_str()),
+            &summary,
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            &format!("worker.{transition:?}").to_ascii_lowercase(),
+            worker_id.as_str(),
+            &format!("{} -> {}", current.as_str(), next.as_str()),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        drop(conn);
+        self.get_worker(principal, worker_id)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn reassign_worker_parent(
+        &self,
+        principal: &Principal,
+        target_worker_id: &WorkerId,
+        new_parent_worker_id: Option<&WorkerId>,
+    ) -> Result<(Worker, Option<WorkerId>, usize), CaptainError> {
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+
+        let target = fetch_worker_tx(&tx, &principal.workspace_id, target_worker_id)?;
+        if target.state.is_terminal() {
+            return Err(CaptainError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "Cannot reassign '{}' because it is '{}'.",
+                    target.name,
+                    target.state.as_str()
+                ),
+                "Only active crewmates can be reassigned.",
+            ));
+        }
+
+        let sql_all = format!(
+            "SELECT {WORKER_SELECT_COLS} FROM workers WHERE workspace_id = ?1 AND mission_id = ?2"
+        );
+        let mut stmt = tx.prepare(&sql_all).map_err(map_sql_err)?;
+        let mut by_id: BTreeMap<WorkerId, Worker> = BTreeMap::new();
+        let mut children_by_parent: BTreeMap<WorkerId, Vec<WorkerId>> = BTreeMap::new();
+        let rows = stmt
+            .query_map(
+                params![principal.workspace_id.as_str(), target.mission_id.as_str()],
+                map_worker_row,
+            )
+            .map_err(map_sql_err)?;
+        for r in rows {
+            let w = r.map_err(map_sql_err)??;
+            if let Some(ref pid) = w.parent_worker_id {
+                children_by_parent
+                    .entry(pid.clone())
+                    .or_default()
+                    .push(w.id.clone());
+            }
+            by_id.insert(w.id.clone(), w);
+        }
+        drop(stmt);
+
+        let mut target_ancestors = Vec::new();
+        let mut seen_anc = BTreeSet::new();
+        let mut cur_p = target.parent_worker_id.clone();
+        while let Some(anc_id) = cur_p {
+            if !seen_anc.insert(anc_id.clone()) {
+                break;
+            }
+            target_ancestors.push(anc_id.clone());
+            cur_p = by_id.get(&anc_id).and_then(|w| w.parent_worker_id.clone());
+        }
+
+        let mut subtree_ids = Vec::new();
+        let mut seen_sub = BTreeSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(target.id.clone());
+        while let Some(wid) = queue.pop_front() {
+            if !seen_sub.insert(wid.clone()) {
+                continue;
+            }
+            subtree_ids.push(wid.clone());
+            if let Some(kids) = children_by_parent.get(&wid) {
+                for kid in kids {
+                    queue.push_back(kid.clone());
+                }
+            }
+        }
+
+        let (new_depth, new_parent_ancestors, new_parent_label) = if let Some(np_id) =
+            new_parent_worker_id
+        {
+            if seen_sub.contains(np_id) {
+                return Err(CaptainError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "Cannot assign '{}' under itself or one of its own descendants ('{}').",
+                        target.name,
+                        np_id.as_str()
+                    ),
+                    "Choose a parent crewmate outside this crewmate's subtree, or omit --parent to assign under the Captain.",
+                ));
+            }
+            let Some(np) = by_id.get(np_id) else {
+                return Err(CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!(
+                        "Target parent crewmate '{}' not found in mission '{}'.",
+                        np_id.as_str(),
+                        target.mission_id.as_str()
+                    ),
+                    "Pass a valid active crewmate ID from the same Captain.",
+                ));
+            };
+            if np.state.is_terminal() {
+                return Err(CaptainError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "Cannot assign '{}' under '{}' because '{}' is '{}'.",
+                        target.name,
+                        np.name,
+                        np.name,
+                        np.state.as_str()
+                    ),
+                    "Choose an active parent crewmate or omit --parent to assign under the Captain.",
+                ));
+            }
+            let mut np_ancestors = Vec::new();
+            let mut seen_np = BTreeSet::new();
+            let mut cur_np = np.parent_worker_id.clone();
+            while let Some(anc_id) = cur_np {
+                if !seen_np.insert(anc_id.clone()) {
+                    break;
+                }
+                np_ancestors.push(anc_id.clone());
+                cur_np = by_id.get(&anc_id).and_then(|w| w.parent_worker_id.clone());
+            }
+            (
+                np.depth.max(1).saturating_add(1),
+                np_ancestors,
+                np.name.clone(),
+            )
+        } else {
+            (1u32, Vec::new(), "Captain".to_string())
+        };
+
+        principal.require_waterfall_reassign(
+            &target.mission_id,
+            &target.id,
+            &target_ancestors,
+            new_parent_worker_id,
+            &new_parent_ancestors,
+        )?;
+
+        let previous_parent = target.parent_worker_id.clone();
+        let depth_delta = i64::from(new_depth) - i64::from(target.depth.max(1));
+
+        tx.execute(
+            "UPDATE workers SET parent_worker_id = ?1, depth = ?2, updated_at = ?3 WHERE workspace_id = ?4 AND id = ?5",
+            params![
+                new_parent_worker_id.map(WorkerId::as_str),
+                i64::from(new_depth),
+                now.unix_secs(),
+                principal.workspace_id.as_str(),
+                target.id.as_str(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        if depth_delta != 0 {
+            for desc_id in subtree_ids.iter().skip(1) {
+                if let Some(desc) = by_id.get(desc_id) {
+                    let next_d = (i64::from(desc.depth.max(1)) + depth_delta).max(1);
+                    tx.execute(
+                        "UPDATE workers SET depth = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                        params![
+                            next_d,
+                            now.unix_secs(),
+                            principal.workspace_id.as_str(),
+                            desc_id.as_str(),
+                        ],
+                    )
+                    .map_err(map_sql_err)?;
+                }
+            }
+        }
+
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(&target.mission_id),
+            Some(&target.id),
+            principal.actor_type,
+            &principal.actor_id,
+            "worker.reassigned",
+            &format!(
+                "Assigned {} under {} (depth {}, {} node(s) updated)",
+                target.name,
+                new_parent_label,
+                new_depth,
+                subtree_ids.len()
+            ),
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "worker.reassign",
+            target.id.as_str(),
+            &format!(
+                "{} -> {} (depth {})",
+                previous_parent.as_ref().map_or("captain", WorkerId::as_str),
+                new_parent_worker_id.map_or("captain", WorkerId::as_str),
+                new_depth
+            ),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        drop(conn);
+        let updated = self.get_worker(principal, &target.id)?;
+        Ok((updated, previous_parent, subtree_ids.len()))
+    }
+
+    pub fn update_worker_session_and_log(
+        &self,
+        workspace_id: &WorkspaceId,
+        worker_id: &WorkerId,
+        session_id: Option<&str>,
+        log_line: Option<&str>,
+        summary: Option<&str>,
+    ) -> Result<(), CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        if let Some(sid) = session_id {
+            tx.execute(
+                "UPDATE workers SET session_id = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                params![sid, now, workspace_id.as_str(), worker_id.as_str()],
+            )
+            .map_err(map_sql_err)?;
+        }
+        if let Some(line) = log_line {
+            let existing: String = tx
+                .query_row(
+                    "SELECT logs_json FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                    params![workspace_id.as_str(), worker_id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            let mut logs: Vec<String> = serde_json::from_str(&existing).unwrap_or_default();
+            logs.push(truncate_chars(line, 512));
+            if logs.len() > 200 {
+                let drain = logs.len().saturating_sub(200);
+                logs.drain(0..drain);
+            }
+            let encoded = serde_json::to_string(&logs).map_err(map_json_err)?;
+            tx.execute(
+                "UPDATE workers SET logs_json = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                params![encoded, now, workspace_id.as_str(), worker_id.as_str()],
+            )
+            .map_err(map_sql_err)?;
+        }
+        if let Some(sum) = summary {
+            tx.execute(
+                "UPDATE workers SET last_summary = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                params![truncate_chars(sum, 240), now, workspace_id.as_str(), worker_id.as_str()],
+            )
+            .map_err(map_sql_err)?;
+        }
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_worker_diff(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker_id: &WorkerId,
+        lines_added: u32,
+        lines_removed: u32,
+        touched_files: &[String],
+        diff_text: &str,
+    ) -> Result<Vec<WorkerId>, CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let files_changed = u32::try_from(touched_files.len()).unwrap_or(u32::MAX);
+        let touched_json = serde_json::to_string(touched_files).map_err(map_json_err)?;
+        let bounded_diff = truncate_chars(diff_text, 131_072);
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        tx.execute(
+            "UPDATE workers SET files_changed = ?1, lines_added = ?2, lines_removed = ?3, touched_files_json = ?4, diff_cache = ?5, updated_at = ?6 WHERE workspace_id = ?7 AND id = ?8",
+            params![
+                i64::from(files_changed),
+                i64::from(lines_added),
+                i64::from(lines_removed),
+                touched_json,
+                bounded_diff,
+                now,
+                workspace_id.as_str(),
+                worker_id.as_str(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        let overlaps = recompute_overlaps_tx(&tx, workspace_id, mission_id)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(overlaps.get(worker_id).cloned().unwrap_or_default())
+    }
+
+    pub fn ask_inbox(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        worker_id: Option<&WorkerId>,
+        kind: InboxKind,
+        question: &str,
+    ) -> Result<InboxItem, CaptainError> {
+        principal.require_scope(Scope::InboxAsk)?;
+        principal.require_mission_access(mission_id)?;
+        let clean_q = sanitize_user_text("question", question, 4096)?;
+        let inbox_id = InboxId::parse(&format!(
+            "inb-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ))?;
+        let now = self.clock.now();
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+
+        let mission_exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        if mission_exists == 0 {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Mission '{}' not found.", mission_id.as_str()),
+                "Pass a valid mission_id.",
+            ));
+        }
+
+        if let Some(wid) = worker_id {
+            let state_raw: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM workers WHERE workspace_id = ?1 AND id = ?2 AND mission_id = ?3",
+                    params![principal.workspace_id.as_str(), wid.as_str(), mission_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            if let Some(sr) = state_raw
+                && WorkerState::parse(&sr)? == WorkerState::Running
+                && kind == InboxKind::Question
+            {
+                tx.execute(
+                    "UPDATE workers SET state = 'needs_human', last_summary = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                    params![
+                        truncate_chars(&clean_q, 240),
+                        now.unix_secs(),
+                        principal.workspace_id.as_str(),
+                        wid.as_str(),
+                    ],
+                )
+                .map_err(map_sql_err)?;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO inbox_items (id, workspace_id, mission_id, worker_id, kind, question, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7)",
+            params![
+                inbox_id.as_str(),
+                principal.workspace_id.as_str(),
+                mission_id.as_str(),
+                worker_id.map(WorkerId::as_str),
+                kind.as_str(),
+                clean_q,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(mission_id),
+            worker_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "inbox.asked",
+            &truncate_chars(&clean_q, 160),
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "inbox.ask",
+            inbox_id.as_str(),
+            kind.as_str(),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(InboxItem {
+            id: inbox_id,
+            workspace_id: principal.workspace_id.clone(),
+            mission_id: mission_id.clone(),
+            worker_id: worker_id.cloned(),
+            kind,
+            question: clean_q,
+            reply: None,
+            status: InboxStatus::Open,
+            created_at: now,
+            answered_at: None,
+        })
+    }
+
+    pub fn list_inbox(
+        &self,
+        principal: &Principal,
+        mission_id: Option<&MissionId>,
+        only_open: bool,
+    ) -> Result<Vec<InboxItem>, CaptainError> {
+        principal.require_scope(Scope::InboxRead)?;
+        let conn = self.conn.lock();
+        let sql = match (mission_id.is_some(), only_open) {
+            (true, true) => {
+                "SELECT id, workspace_id, mission_id, worker_id, kind, question, reply, status, created_at, answered_at FROM inbox_items WHERE workspace_id = ?1 AND mission_id = ?2 AND status = 'open' ORDER BY created_at DESC LIMIT 200"
+            }
+            (true, false) => {
+                "SELECT id, workspace_id, mission_id, worker_id, kind, question, reply, status, created_at, answered_at FROM inbox_items WHERE workspace_id = ?1 AND mission_id = ?2 ORDER BY created_at DESC LIMIT 200"
+            }
+            (false, true) => {
+                "SELECT id, workspace_id, mission_id, worker_id, kind, question, reply, status, created_at, answered_at FROM inbox_items WHERE workspace_id = ?1 AND status = 'open' ORDER BY created_at DESC LIMIT 200"
+            }
+            (false, false) => {
+                "SELECT id, workspace_id, mission_id, worker_id, kind, question, reply, status, created_at, answered_at FROM inbox_items WHERE workspace_id = ?1 ORDER BY created_at DESC LIMIT 200"
+            }
+        };
+        let mut stmt = conn.prepare(sql).map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        if let Some(mid) = mission_id {
+            let rows = stmt
+                .query_map(
+                    params![principal.workspace_id.as_str(), mid.as_str()],
+                    map_inbox_row,
+                )
+                .map_err(map_sql_err)?;
+            for r in rows {
+                out.push(r.map_err(map_sql_err)??);
+            }
+        } else {
+            let rows = stmt
+                .query_map(params![principal.workspace_id.as_str()], map_inbox_row)
+                .map_err(map_sql_err)?;
+            for r in rows {
+                out.push(r.map_err(map_sql_err)??);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn reply_inbox(
+        &self,
+        principal: &Principal,
+        inbox_id: &InboxId,
+        reply: &str,
+    ) -> Result<(InboxItem, Option<WorkerId>), CaptainError> {
+        principal.require_scope(Scope::InboxReply)?;
+        let clean_reply = sanitize_user_text("reply", reply, 4096)?;
+        let now = self.clock.now();
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+
+        let existing: Option<InboxItem> = tx
+            .query_row(
+                "SELECT id, workspace_id, mission_id, worker_id, kind, question, reply, status, created_at, answered_at FROM inbox_items WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), inbox_id.as_str()],
+                map_inbox_row,
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .transpose()?;
+        let Some(mut item) = existing else {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Inbox item '{}' not found.", inbox_id.as_str()),
+                "Run `helmroom inbox list` to see open inbox items.",
+            ));
+        };
+        if item.status != InboxStatus::Open {
+            return Err(CaptainError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "Inbox item '{}' is already {}.",
+                    inbox_id.as_str(),
+                    item.status.as_str()
+                ),
+                "Use `captain worker steer` to send additional instructions.",
+            ));
+        }
+
+        tx.execute(
+            "UPDATE inbox_items SET reply = ?1, status = 'answered', answered_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+            params![clean_reply, now.unix_secs(), principal.workspace_id.as_str(), inbox_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+
+        let mut resumed_worker = None;
+        if let Some(wid) = &item.worker_id {
+            let state_raw: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                    params![principal.workspace_id.as_str(), wid.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            if let Some(sr) = state_raw
+                && WorkerState::parse(&sr)? == WorkerState::NeedsHuman
+            {
+                tx.execute(
+                    "UPDATE workers SET state = 'running', last_summary = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                    params![
+                        format!("resumed with reply: {}", truncate_chars(&clean_reply, 160)),
+                        now.unix_secs(),
+                        principal.workspace_id.as_str(),
+                        wid.as_str(),
+                    ],
+                )
+                .map_err(map_sql_err)?;
+                resumed_worker = Some(wid.clone());
+            }
+        }
+
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(&item.mission_id),
+            item.worker_id.as_ref(),
+            principal.actor_type,
+            &principal.actor_id,
+            "inbox.answered",
+            &truncate_chars(&clean_reply, 160),
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "inbox.reply",
+            inbox_id.as_str(),
+            "answered inbox item",
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+
+        item.reply = Some(clean_reply);
+        item.status = InboxStatus::Answered;
+        item.answered_at = Some(now);
+        Ok((item, resumed_worker))
+    }
+
+    pub fn list_events_since(
+        &self,
+        principal: &Principal,
+        since_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<Event>, CaptainError> {
+        principal.require_scope(Scope::MissionRead)?;
+        let cap = i64::try_from(limit.min(500)).unwrap_or(500);
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, workspace_id, mission_id, worker_id, actor_type, actor_id, kind, summary, created_at FROM events WHERE workspace_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(
+                params![principal.workspace_id.as_str(), since_seq, cap],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, ws_raw, mid_raw, wid_raw, actor_type, actor_id, kind, summary, created) =
+                row.map_err(map_sql_err)?;
+            out.push(Event {
+                seq,
+                workspace_id: WorkspaceId::parse(&ws_raw)?,
+                mission_id: mid_raw.as_deref().map(MissionId::parse).transpose()?,
+                worker_id: wid_raw.as_deref().map(WorkerId::parse).transpose()?,
+                actor_type,
+                actor_id,
+                kind,
+                summary,
+                created_at: Timestamp::from_unix_secs(created),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_audit(
+        &self,
+        principal: &Principal,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, CaptainError> {
+        principal.require_scope(Scope::AdminAudit)?;
+        let cap = i64::try_from(limit.min(500)).unwrap_or(500);
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, workspace_id, actor_type, actor_id, action, target_id, summary, created_at FROM audit_log WHERE workspace_id = ?1 ORDER BY seq DESC LIMIT ?2",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![principal.workspace_id.as_str(), cap], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            })
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, ws_raw, actor_type, actor_id, action, target_id, summary, created) =
+                row.map_err(map_sql_err)?;
+            out.push(AuditEntry {
+                seq,
+                workspace_id: WorkspaceId::parse(&ws_raw)?,
+                actor_type,
+                actor_id,
+                action,
+                target_id,
+                summary,
+                created_at: Timestamp::from_unix_secs(created),
+            });
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_event(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: Option<&MissionId>,
+        worker_id: Option<&WorkerId>,
+        actor_type: ActorType,
+        actor_id: &str,
+        kind: &str,
+        summary: &str,
+    ) -> Result<(), CaptainError> {
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            workspace_id,
+            mission_id,
+            worker_id,
+            actor_type,
+            actor_id,
+            kind,
+            summary,
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn record_audit(
+        &self,
+        workspace_id: &WorkspaceId,
+        actor_type: ActorType,
+        actor_id: &str,
+        action: &str,
+        target_id: &str,
+        summary: &str,
+    ) -> Result<(), CaptainError> {
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        insert_audit_tx(
+            &tx,
+            workspace_id,
+            actor_type,
+            actor_id,
+            action,
+            target_id,
+            summary,
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn shared_workspace_dir(&self, mission_id: &MissionId) -> PathBuf {
+        let base = self
+            .db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        base.join("shared").join(mission_id.as_str())
+    }
+
+    #[must_use]
+    pub fn runs_dir(&self) -> PathBuf {
+        let base = self
+            .db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        base.join("runs")
+    }
+
+    pub fn create_agent_run(&self, req: &NewAgentRun) -> Result<PersistentAgentRun, CaptainError> {
+        let id = format!("run-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let now = self.clock.now();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO agent_runs (id, workspace_id, mission_id, worker_id, actor_name, provider, model, program, workdir, reply_dest_json, had_session, steer_message, status, pid, stdout_path, stderr_path, exit_path, started_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'queued', NULL, '', '', '', NULL, ?13, ?13)",
+            params![
+                id,
+                req.workspace_id.as_str(),
+                req.mission_id.as_str(),
+                req.worker_id.as_ref().map(WorkerId::as_str),
+                req.actor_name,
+                req.provider.id(),
+                req.model,
+                req.program,
+                req.workdir,
+                req.reply_dest_json,
+                i64::from(req.had_session),
+                req.steer_message.as_deref(),
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        Ok(PersistentAgentRun {
+            id,
+            workspace_id: req.workspace_id.clone(),
+            mission_id: req.mission_id.clone(),
+            worker_id: req.worker_id.clone(),
+            actor_name: req.actor_name.clone(),
+            provider: req.provider,
+            model: req.model.clone(),
+            program: req.program.clone(),
+            workdir: req.workdir.clone(),
+            reply_dest_json: req.reply_dest_json.clone(),
+            had_session: req.had_session,
+            steer_message: req.steer_message.clone(),
+            status: "queued".to_string(),
+            pid: None,
+            stdout_path: String::new(),
+            stderr_path: String::new(),
+            exit_path: String::new(),
+            started_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn mark_agent_run_running(
+        &self,
+        run_id: &str,
+        pid: u32,
+        stdout_path: &str,
+        stderr_path: &str,
+        exit_path: &str,
+    ) -> Result<(), CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE agent_runs SET status = 'running', pid = ?1, stdout_path = ?2, stderr_path = ?3, exit_path = ?4, started_at = COALESCE(started_at, ?5), updated_at = ?5 WHERE id = ?6",
+            params![
+                i64::from(pid),
+                stdout_path,
+                stderr_path,
+                exit_path,
+                now,
+                run_id,
+            ],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn finish_agent_run(&self, run_id: &str, status: &str) -> Result<(), CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE agent_runs SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status, now, run_id],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn is_agent_run_cancelled(&self, run_id: &str) -> bool {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT status FROM agent_runs WHERE id = ?1",
+            params![run_id],
+            |r| r.get::<_, String>(0),
+        )
+        .is_ok_and(|s| s == "cancelled")
+    }
+
+    pub fn cancel_agent_runs_for_workers(
+        &self,
+        worker_ids: &[WorkerId],
+    ) -> Result<Vec<u32>, CaptainError> {
+        if worker_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = self.clock.now().unix_secs();
+        let conn = self.conn.lock();
+        let mut pids = Vec::new();
+        for wid in worker_ids {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT pid FROM agent_runs WHERE worker_id = ?1 AND status IN ('queued', 'running')",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![wid.as_str()], |r| r.get::<_, Option<i64>>(0))
+                .map_err(map_sql_err)?;
+            for row in rows {
+                if let Some(pid_i) = row.map_err(map_sql_err)?
+                    && let Ok(pid_u) = u32::try_from(pid_i)
+                    && pid_u > 0
+                {
+                    pids.push(pid_u);
+                }
+            }
+            drop(stmt);
+            conn.execute(
+                "UPDATE agent_runs SET status = 'cancelled', updated_at = ?1 WHERE worker_id = ?2 AND status IN ('queued', 'running')",
+                params![now, wid.as_str()],
+            )
+            .map_err(map_sql_err)?;
+        }
+        Ok(pids)
+    }
+
+    pub fn cancel_agent_runs_for_captain(
+        &self,
+        mission_id: &MissionId,
+    ) -> Result<Vec<u32>, CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let conn = self.conn.lock();
+        let mut pids = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT pid FROM agent_runs WHERE mission_id = ?1 AND worker_id IS NULL AND status IN ('queued', 'running')",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![mission_id.as_str()], |r| r.get::<_, Option<i64>>(0))
+                .map_err(map_sql_err)?;
+            for row in rows {
+                if let Some(pid_i) = row.map_err(map_sql_err)?
+                    && let Ok(pid_u) = u32::try_from(pid_i)
+                    && pid_u > 0
+                {
+                    pids.push(pid_u);
+                }
+            }
+        }
+        conn.execute(
+            "UPDATE agent_runs SET status = 'cancelled', updated_at = ?1 WHERE mission_id = ?2 AND worker_id IS NULL AND status IN ('queued', 'running')",
+            params![now, mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        Ok(pids)
+    }
+
+    pub fn list_unfinished_agent_runs(&self) -> Result<Vec<PersistentAgentRun>, CaptainError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, workspace_id, mission_id, worker_id, actor_name, provider, model, program, workdir, reply_dest_json, had_session, steer_message, status, pid, stdout_path, stderr_path, exit_path, started_at, created_at, updated_at FROM agent_runs WHERE status IN ('running', 'queued') ORDER BY created_at ASC LIMIT 256",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, Option<i64>>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, String>(15)?,
+                    r.get::<_, String>(16)?,
+                    r.get::<_, Option<i64>>(17)?,
+                    r.get::<_, i64>(18)?,
+                    r.get::<_, i64>(19)?,
+                ))
+            })
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                id,
+                ws_s,
+                mid_s,
+                wid_opt,
+                actor_name,
+                prov_s,
+                model,
+                program,
+                workdir,
+                reply_dest_json,
+                had_sess_i,
+                steer_message,
+                status,
+                pid_opt,
+                stdout_path,
+                stderr_path,
+                exit_path,
+                started_opt,
+                created,
+                updated,
+            ) = row.map_err(map_sql_err)?;
+            let Ok(workspace_id) = WorkspaceId::parse(&ws_s) else {
+                continue;
+            };
+            let Ok(mission_id) = MissionId::parse(&mid_s) else {
+                continue;
+            };
+            let worker_id = match wid_opt {
+                Some(raw) if !raw.trim().is_empty() => WorkerId::parse(&raw).ok(),
+                _ => None,
+            };
+            let provider = ProviderPlan::parse(&prov_s).unwrap_or(ProviderPlan::Claude);
+            let pid = pid_opt
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0);
+            out.push(PersistentAgentRun {
+                id,
+                workspace_id,
+                mission_id,
+                worker_id,
+                actor_name,
+                provider,
+                model,
+                program,
+                workdir,
+                reply_dest_json,
+                had_session: had_sess_i != 0,
+                steer_message,
+                status,
+                pid,
+                stdout_path,
+                stderr_path,
+                exit_path,
+                started_at: started_opt.map(Timestamp::from_unix_secs),
+                created_at: Timestamp::from_unix_secs(created),
+                updated_at: Timestamp::from_unix_secs(updated),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_shared_files(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+    ) -> Result<Vec<SharedFileMeta>, CaptainError> {
+        let (files, _folders) = self.list_shared_workspace(principal, mission_id)?;
+        Ok(files)
+    }
+
+    pub fn list_shared_workspace(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+    ) -> Result<(Vec<SharedFileMeta>, Vec<String>), CaptainError> {
+        let (files, folders, _total, _truncated) =
+            self.list_shared_workspace_with_stats(principal, mission_id)?;
+        Ok((files, folders))
+    }
+
+    fn load_shared_file_metadata_maps(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+    ) -> Result<SharedFileMetaMaps, CaptainError> {
+        let mut db_map: BTreeMap<String, (u64, String, i64)> = BTreeMap::new();
+        let mut reads_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, size_bytes, updated_by, updated_at FROM shared_files WHERE workspace_id = ?1 AND mission_id = ?2 ORDER BY path ASC",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .map_err(map_sql_err)?;
+        for row in rows {
+            let (path, sz, updated_by, updated_at) = row.map_err(map_sql_err)?;
+            db_map.insert(
+                path,
+                (
+                    u64::try_from(sz.max(0)).unwrap_or(0),
+                    updated_by,
+                    updated_at,
+                ),
+            );
+        }
+
+        let mut r_stmt = conn
+            .prepare(
+                "SELECT path, reader_name FROM shared_file_reads WHERE workspace_id = ?1 AND mission_id = ?2 ORDER BY read_at ASC, reader_name ASC",
+            )
+            .map_err(map_sql_err)?;
+        let r_rows = r_stmt
+            .query_map(
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .map_err(map_sql_err)?;
+        for row in r_rows {
+            let (path, reader) = row.map_err(map_sql_err)?;
+            reads_map.entry(path).or_default().push(reader);
+        }
+        Ok((db_map, reads_map))
+    }
+
+    pub fn list_shared_workspace_preview(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        max_files: usize,
+    ) -> Result<(Vec<SharedFileMeta>, Vec<String>), CaptainError> {
+        principal.require_scope(Scope::WorkspaceRead)?;
+        principal.require_mission_access(mission_id)?;
+        let (db_map, mut reads_map) = self.load_shared_file_metadata_maps(principal, mission_id)?;
+        let disk_root = self.shared_workspace_dir(mission_id);
+        let disk_exists = disk_root.is_dir();
+        let (disk_map, folders, _hit_cap) =
+            scan_shared_workspace_disk_bounded(&disk_root, max_files, 64);
+
+        let mut merged: BTreeMap<String, SharedFileMeta> = BTreeMap::new();
+        for (path, (disk_sz, disk_mtime)) in disk_map {
+            let (updated_by, updated_at) = match db_map.get(&path) {
+                Some((_, by, db_ts)) => (by.clone(), (*db_ts).max(disk_mtime)),
+                None => ("agent".to_string(), disk_mtime),
+            };
+            let read_by = reads_map.remove(&path).unwrap_or_default();
+            merged.insert(
+                path.clone(),
+                SharedFileMeta {
+                    path,
+                    size_bytes: disk_sz,
+                    updated_by,
+                    updated_at: Timestamp::from_unix_secs(updated_at),
+                    read_by,
+                },
+            );
+        }
+        if !disk_exists {
+            for (path, (sz, updated_by, updated_at)) in db_map.into_iter().take(max_files) {
+                let read_by = reads_map.remove(&path).unwrap_or_default();
+                merged.entry(path.clone()).or_insert(SharedFileMeta {
+                    path,
+                    size_bytes: sz,
+                    updated_by,
+                    updated_at: Timestamp::from_unix_secs(updated_at),
+                    read_by,
+                });
+            }
+        }
+        Ok((merged.into_values().collect(), folders))
+    }
+
+    pub fn list_shared_dir_entries(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        raw_dir: &str,
+    ) -> Result<(Vec<SharedFileMeta>, Vec<String>), CaptainError> {
+        principal.require_scope(Scope::WorkspaceRead)?;
+        principal.require_mission_access(mission_id)?;
+        let clean_dir = raw_dir.trim().trim_matches('/');
+        let validated_prefix = if clean_dir.is_empty() {
+            String::new()
+        } else {
+            validate_shared_rel_path(clean_dir)?
+        };
+        let (db_map, mut reads_map) = self.load_shared_file_metadata_maps(principal, mission_id)?;
+        let disk_root = self.shared_workspace_dir(mission_id);
+        let target_dir = if validated_prefix.is_empty() {
+            disk_root.clone()
+        } else {
+            disk_root.join(&validated_prefix)
+        };
+        let mut files = BTreeMap::new();
+        let mut folders = BTreeSet::new();
+
+        if disk_root.is_dir() && target_dir.is_dir() {
+            let canon_root = fs::canonicalize(&disk_root).map_err(|err| {
+                CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("Failed resolving workspace root: {err}"),
+                    "Verify permissions on the shared workspace directory.",
+                )
+            })?;
+            let canon_target = fs::canonicalize(&target_dir).map_err(|err| {
+                CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("Failed resolving workspace folder '{validated_prefix}': {err}"),
+                    "Verify permissions on the shared workspace directory.",
+                )
+            })?;
+            if !canon_target.starts_with(&canon_root) {
+                return Err(CaptainError::new(
+                    ErrorCode::Forbidden,
+                    "Folder escapes the mission shared workspace.",
+                    "Use a relative path inside the mission shared directory.",
+                ));
+            }
+            if let Ok(entries) = fs::read_dir(&canon_target) {
+                for entry in entries.flatten() {
+                    let file_name = entry.file_name();
+                    let Some(name) = file_name.to_str() else {
+                        continue;
+                    };
+                    if name.is_empty() || name.starts_with('.') {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let rel = if validated_prefix.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{validated_prefix}/{name}")
+                    };
+                    let Ok(clean_rel) = validate_shared_rel_path(&rel) else {
+                        continue;
+                    };
+                    if meta.is_dir() {
+                        folders.insert(clean_rel);
+                    } else if meta.is_file() {
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+                        let (updated_by, updated_at) = match db_map.get(&clean_rel) {
+                            Some((_, by, db_ts)) => (by.clone(), (*db_ts).max(mtime)),
+                            None => ("agent".to_string(), mtime),
+                        };
+                        let read_by = reads_map.remove(&clean_rel).unwrap_or_default();
+                        files.insert(
+                            clean_rel.clone(),
+                            SharedFileMeta {
+                                path: clean_rel,
+                                size_bytes: meta.len(),
+                                updated_by,
+                                updated_at: Timestamp::from_unix_secs(updated_at),
+                                read_by,
+                            },
+                        );
+                    }
+                }
+            }
+        } else if !disk_root.is_dir() && validated_prefix.is_empty() {
+            for (path, (sz, updated_by, updated_at)) in db_map {
+                let read_by = reads_map.remove(&path).unwrap_or_default();
+                files.insert(
+                    path.clone(),
+                    SharedFileMeta {
+                        path,
+                        size_bytes: sz,
+                        updated_by,
+                        updated_at: Timestamp::from_unix_secs(updated_at),
+                        read_by,
+                    },
+                );
+            }
+        }
+        Ok((files.into_values().collect(), folders.into_iter().collect()))
+    }
+
+    pub fn list_shared_workspace_adaptive(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        eager_limit: usize,
+    ) -> Result<(Vec<SharedFileMeta>, Vec<String>, usize, bool), CaptainError> {
+        principal.require_scope(Scope::WorkspaceRead)?;
+        principal.require_mission_access(mission_id)?;
+        let disk_root = self.shared_workspace_dir(mission_id);
+        let disk_exists = disk_root.is_dir();
+        // why: return full tree instantly for small workspaces (<= eager_limit files) and switch to O(1) lazy directory browsing for massive workspaces
+        let (disk_map, folders, hit_cap) =
+            scan_shared_workspace_disk_bounded(&disk_root, eager_limit, eager_limit);
+        if hit_cap {
+            let (root_files, root_folders) =
+                self.list_shared_dir_entries(principal, mission_id, "")?;
+            let count = root_files.len();
+            return Ok((root_files, root_folders, count, true));
+        }
+        let (db_map, mut reads_map) = self.load_shared_file_metadata_maps(principal, mission_id)?;
+        let mut merged: BTreeMap<String, SharedFileMeta> = BTreeMap::new();
+        for (path, (disk_sz, disk_mtime)) in disk_map {
+            let (updated_by, updated_at) = match db_map.get(&path) {
+                Some((_, by, db_ts)) => (by.clone(), (*db_ts).max(disk_mtime)),
+                None => ("agent".to_string(), disk_mtime),
+            };
+            let read_by = reads_map.remove(&path).unwrap_or_default();
+            merged.insert(
+                path.clone(),
+                SharedFileMeta {
+                    path,
+                    size_bytes: disk_sz,
+                    updated_by,
+                    updated_at: Timestamp::from_unix_secs(updated_at),
+                    read_by,
+                },
+            );
+        }
+        if !disk_exists {
+            for (path, (sz, updated_by, updated_at)) in db_map {
+                let read_by = reads_map.remove(&path).unwrap_or_default();
+                merged.entry(path.clone()).or_insert(SharedFileMeta {
+                    path,
+                    size_bytes: sz,
+                    updated_by,
+                    updated_at: Timestamp::from_unix_secs(updated_at),
+                    read_by,
+                });
+            }
+        }
+        let total = merged.len();
+        Ok((merged.into_values().collect(), folders, total, false))
+    }
+
+    pub fn search_shared_workspace(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        raw_query: &str,
+        max_matches: usize,
+    ) -> Result<(Vec<SharedFileMeta>, Vec<String>, bool), CaptainError> {
+        principal.require_scope(Scope::WorkspaceRead)?;
+        principal.require_mission_access(mission_id)?;
+        let needle = raw_query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            let (files, folders, _total, lazy) =
+                self.list_shared_workspace_adaptive(principal, mission_id, 600)?;
+            return Ok((files, folders, lazy));
+        }
+        let (db_map, mut reads_map) = self.load_shared_file_metadata_maps(principal, mission_id)?;
+        let disk_root = self.shared_workspace_dir(mission_id);
+        let mut files = BTreeMap::new();
+        let mut folders = BTreeSet::new();
+        let mut truncated = false;
+
+        if disk_root.is_dir() {
+            let mut visited_entries: usize = 0;
+            let mut queue: std::collections::VecDeque<(PathBuf, String, usize)> =
+                std::collections::VecDeque::from([(disk_root, String::new(), 0)]);
+            while let Some((dir, prefix, depth)) = queue.pop_front() {
+                if files.len() >= max_matches || visited_entries >= 150_000 {
+                    truncated = true;
+                    break;
+                }
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    visited_entries += 1;
+                    if files.len() >= max_matches || visited_entries >= 150_000 {
+                        truncated = true;
+                        break;
+                    }
+                    let file_name = entry.file_name();
+                    let Some(name) = file_name.to_str() else {
+                        continue;
+                    };
+                    if name.is_empty() || name.starts_with('.') {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let rel = if prefix.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    let Ok(clean_rel) = validate_shared_rel_path(&rel) else {
+                        continue;
+                    };
+                    if meta.is_dir() {
+                        if is_ignored_workspace_dir(name) {
+                            continue;
+                        }
+                        if clean_rel.to_ascii_lowercase().contains(&needle) {
+                            folders.insert(clean_rel.clone());
+                        }
+                        if depth < 48 {
+                            queue.push_back((path, clean_rel, depth + 1));
+                        }
+                    } else if meta.is_file() && clean_rel.to_ascii_lowercase().contains(&needle) {
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+                        let (updated_by, updated_at) = match db_map.get(&clean_rel) {
+                            Some((_, by, db_ts)) => (by.clone(), (*db_ts).max(mtime)),
+                            None => ("agent".to_string(), mtime),
+                        };
+                        let read_by = reads_map.remove(&clean_rel).unwrap_or_default();
+                        files.insert(
+                            clean_rel.clone(),
+                            SharedFileMeta {
+                                path: clean_rel,
+                                size_bytes: meta.len(),
+                                updated_by,
+                                updated_at: Timestamp::from_unix_secs(updated_at),
+                                read_by,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Ok((
+            files.into_values().collect(),
+            folders.into_iter().collect(),
+            truncated,
+        ))
+    }
+
+    pub fn list_shared_workspace_with_stats(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+    ) -> Result<(Vec<SharedFileMeta>, Vec<String>, usize, bool), CaptainError> {
+        principal.require_scope(Scope::WorkspaceRead)?;
+        principal.require_mission_access(mission_id)?;
+        let (db_map, mut reads_map) = self.load_shared_file_metadata_maps(principal, mission_id)?;
+
+        let disk_root = self.shared_workspace_dir(mission_id);
+        let disk_exists = disk_root.is_dir();
+        let (disk_map, folders, disk_truncated) = scan_shared_workspace_disk_stats(&disk_root);
+
+        let mut merged: BTreeMap<String, SharedFileMeta> = BTreeMap::new();
+        for (path, (disk_sz, disk_mtime)) in disk_map {
+            let (updated_by, updated_at) = match db_map.get(&path) {
+                Some((_, by, db_ts)) => (by.clone(), (*db_ts).max(disk_mtime)),
+                None => ("agent".to_string(), disk_mtime),
+            };
+            let read_by = reads_map.remove(&path).unwrap_or_default();
+            merged.insert(
+                path.clone(),
+                SharedFileMeta {
+                    path,
+                    size_bytes: disk_sz,
+                    updated_by,
+                    updated_at: Timestamp::from_unix_secs(updated_at),
+                    read_by,
+                },
+            );
+        }
+
+        if !disk_exists {
+            for (path, (sz, updated_by, updated_at)) in db_map {
+                let read_by = reads_map.remove(&path).unwrap_or_default();
+                merged.entry(path.clone()).or_insert(SharedFileMeta {
+                    path,
+                    size_bytes: sz,
+                    updated_by,
+                    updated_at: Timestamp::from_unix_secs(updated_at),
+                    read_by,
+                });
+            }
+        }
+
+        let total_files = merged.len();
+        Ok((
+            merged.into_values().collect(),
+            folders,
+            total_files,
+            disk_truncated,
+        ))
+    }
+
+    pub fn list_shared_folders(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+    ) -> Result<Vec<String>, CaptainError> {
+        principal.require_scope(Scope::WorkspaceRead)?;
+        principal.require_mission_access(mission_id)?;
+        let disk_root = self.shared_workspace_dir(mission_id);
+        let (_files, folders) = scan_shared_workspace_disk(&disk_root);
+        Ok(folders)
+    }
+
+    pub fn create_shared_folder(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        raw_path: &str,
+    ) -> Result<Vec<String>, CaptainError> {
+        principal.require_scope(Scope::WorkspaceWrite)?;
+        principal.require_mission_access(mission_id)?;
+        let rel = validate_shared_rel_path(raw_path)?;
+        let now = self.clock.now();
+        {
+            let mut conn = self.conn.lock();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+            let exists: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                    params![principal.workspace_id.as_str(), mission_id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            if exists == 0 {
+                return Err(CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Captain '{}' not found.", mission_id.as_str()),
+                    "Create a Captain before creating workspace folders.",
+                ));
+            }
+            insert_event_tx(
+                &tx,
+                &principal.workspace_id,
+                Some(mission_id),
+                principal.worker_scope.as_ref(),
+                principal.actor_type,
+                &principal.actor_id,
+                "workspace.updated",
+                &format!("created shared folder {rel}"),
+                now,
+            )?;
+            tx.commit().map_err(map_sql_err)?;
+        }
+        let disk_root = self.shared_workspace_dir(mission_id);
+        let dir_path = disk_root.join(&rel);
+        fs::create_dir_all(&dir_path).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed creating shared folder '{rel}': {err}"),
+                "Verify permissions on --data-dir.",
+            )
+        })?;
+        self.list_shared_folders(principal, mission_id)
+    }
+
+    pub fn record_shared_file_read(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        raw_path: &str,
+        reader_name: &str,
+    ) -> Result<(), CaptainError> {
+        let Ok(rel) = validate_shared_rel_path(raw_path) else {
+            return Ok(());
+        };
+        let clean_reader = reader_name.trim();
+        if clean_reader.is_empty() {
+            return Ok(());
+        }
+        let now = self.clock.now().unix_secs();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO shared_file_reads (workspace_id, mission_id, path, reader_name, read_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(workspace_id, mission_id, path, reader_name) DO UPDATE SET read_at = excluded.read_at",
+            params![
+                workspace_id.as_str(),
+                mission_id.as_str(),
+                rel,
+                clean_reader,
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn record_disk_file_author(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        raw_path: &str,
+        author_name: &str,
+        size_bytes: u64,
+        mtime: i64,
+    ) -> Result<(), CaptainError> {
+        let Ok(rel) = validate_shared_rel_path(raw_path) else {
+            return Ok(());
+        };
+        let clean_author = author_name.trim();
+        if clean_author.is_empty() {
+            return Ok(());
+        }
+        let ts = if mtime > 0 {
+            mtime
+        } else {
+            self.clock.now().unix_secs()
+        };
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO shared_files (workspace_id, mission_id, path, content, size_bytes, updated_by, updated_at) VALUES (?1, ?2, ?3, '', ?4, ?5, ?6) ON CONFLICT(workspace_id, mission_id, path) DO UPDATE SET size_bytes = excluded.size_bytes, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            params![
+                workspace_id.as_str(),
+                mission_id.as_str(),
+                rel,
+                i64::try_from(size_bytes).unwrap_or(i64::MAX),
+                clean_author,
+                ts,
+            ],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    pub fn read_shared_file(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        raw_path: &str,
+    ) -> Result<SharedFile, CaptainError> {
+        principal.require_scope(Scope::WorkspaceRead)?;
+        principal.require_mission_access(mission_id)?;
+        let rel = validate_shared_rel_path(raw_path)?;
+        let (db_row, mut read_by) = {
+            let conn = self.conn.lock();
+            if matches!(principal.actor_type, ActorType::Captain | ActorType::Worker) {
+                let reader_name = resolve_principal_display_name(&conn, principal, mission_id);
+                let _ = conn.execute(
+                    "INSERT INTO shared_file_reads (workspace_id, mission_id, path, reader_name, read_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(workspace_id, mission_id, path, reader_name) DO UPDATE SET read_at = excluded.read_at",
+                    params![
+                        principal.workspace_id.as_str(),
+                        mission_id.as_str(),
+                        rel,
+                        reader_name,
+                        self.clock.now().unix_secs(),
+                    ],
+                );
+            }
+            let row: Option<(String, i64, String, i64)> = conn
+                .query_row(
+                    "SELECT content, size_bytes, updated_by, updated_at FROM shared_files WHERE workspace_id = ?1 AND mission_id = ?2 AND path = ?3",
+                    params![principal.workspace_id.as_str(), mission_id.as_str(), rel],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            let mut r_stmt = conn
+                .prepare(
+                    "SELECT reader_name FROM shared_file_reads WHERE workspace_id = ?1 AND mission_id = ?2 AND path = ?3 ORDER BY read_at ASC, reader_name ASC",
+                )
+                .map_err(map_sql_err)?;
+            let r_rows = r_stmt
+                .query_map(
+                    params![principal.workspace_id.as_str(), mission_id.as_str(), rel],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(map_sql_err)?;
+            let mut readers = Vec::new();
+            for r in r_rows {
+                readers.push(r.map_err(map_sql_err)?);
+            }
+            (row, readers)
+        };
+
+        let mime_type = infer_shared_file_mime(&rel).to_string();
+        let is_binary_ext = is_binary_shared_extension(&rel);
+        let disk_root = self.shared_workspace_dir(mission_id);
+        let disk_path = disk_root.join(&rel);
+        if let Ok(meta) = fs::symlink_metadata(&disk_path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && let (Ok(canon_root), Ok(canon_file)) =
+                (fs::canonicalize(&disk_root), fs::canonicalize(&disk_path))
+            && canon_file.starts_with(&canon_root)
+        {
+            const MAX_BINARY_ASSET_BYTES: u64 = 256 * 1024 * 1024;
+            const MAX_INLINE_TEXT_BYTES: u64 = 4 * 1024 * 1024;
+            const MAX_TRUNCATED_TEXT_PREFIX_BYTES: usize = 256 * 1024;
+            let disk_mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+            let (updated_by, updated_at) = match db_row {
+                Some((_, _, by, db_ts)) => (by, db_ts.max(disk_mtime)),
+                None => ("agent".to_string(), disk_mtime),
+            };
+            read_by.dedup();
+            if is_binary_ext {
+                if meta.len() > MAX_BINARY_ASSET_BYTES {
+                    return Err(CaptainError::new(
+                        ErrorCode::InvalidInput,
+                        format!("Shared file '{rel}' exceeds 256 MB media streaming limit."),
+                        "Open very large artifacts directly from the shared workspace folder.",
+                    ));
+                }
+                return Ok(SharedFile {
+                    mission_id: mission_id.clone(),
+                    path: rel,
+                    content: String::new(),
+                    size_bytes: meta.len(),
+                    updated_by,
+                    updated_at: Timestamp::from_unix_secs(updated_at),
+                    read_by,
+                    is_binary: true,
+                    content_truncated: false,
+                    mime_type,
+                });
+            }
+            if meta.len() > MAX_INLINE_TEXT_BYTES {
+                use std::io::Read;
+                let mut f = fs::File::open(&canon_file).map_err(|err| {
+                    CaptainError::new(
+                        ErrorCode::Internal,
+                        format!("Failed reading shared file '{rel}': {err}"),
+                        "Verify permissions on the shared workspace directory.",
+                    )
+                })?;
+                let mut buf = Vec::with_capacity(MAX_TRUNCATED_TEXT_PREFIX_BYTES);
+                f.by_ref()
+                    .take(MAX_TRUNCATED_TEXT_PREFIX_BYTES as u64)
+                    .read_to_end(&mut buf)
+                    .map_err(|err| {
+                        CaptainError::new(
+                            ErrorCode::Internal,
+                            format!("Failed reading shared file '{rel}': {err}"),
+                            "Verify permissions on the shared workspace directory.",
+                        )
+                    })?;
+                if let Some(prefix) = decode_utf8_prefix(&buf) {
+                    return Ok(SharedFile {
+                        mission_id: mission_id.clone(),
+                        path: rel,
+                        content: prefix,
+                        size_bytes: meta.len(),
+                        updated_by,
+                        updated_at: Timestamp::from_unix_secs(updated_at),
+                        read_by,
+                        is_binary: false,
+                        content_truncated: true,
+                        mime_type,
+                    });
+                }
+                return Ok(SharedFile {
+                    mission_id: mission_id.clone(),
+                    path: rel,
+                    content: String::new(),
+                    size_bytes: meta.len(),
+                    updated_by,
+                    updated_at: Timestamp::from_unix_secs(updated_at),
+                    read_by,
+                    is_binary: true,
+                    content_truncated: false,
+                    mime_type,
+                });
+            }
+            let bytes = fs::read(&canon_file).map_err(|err| {
+                CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("Failed reading shared file '{rel}': {err}"),
+                    "Verify permissions on the shared workspace directory.",
+                )
+            })?;
+            match String::from_utf8(bytes) {
+                Ok(content) => {
+                    return Ok(SharedFile {
+                        mission_id: mission_id.clone(),
+                        path: rel,
+                        size_bytes: u64::try_from(content.len()).unwrap_or(meta.len()),
+                        content,
+                        updated_by,
+                        updated_at: Timestamp::from_unix_secs(updated_at),
+                        read_by,
+                        is_binary: false,
+                        content_truncated: false,
+                        mime_type,
+                    });
+                }
+                Err(_) => {
+                    return Ok(SharedFile {
+                        mission_id: mission_id.clone(),
+                        path: rel,
+                        content: String::new(),
+                        size_bytes: meta.len(),
+                        updated_by,
+                        updated_at: Timestamp::from_unix_secs(updated_at),
+                        read_by,
+                        is_binary: true,
+                        content_truncated: false,
+                        mime_type,
+                    });
+                }
+            }
+        }
+
+        let Some((content, sz, updated_by, updated_at)) = db_row else {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Shared file '{rel}' not found."),
+                "List files in the mission shared workspace first.",
+            ));
+        };
+        read_by.dedup();
+        Ok(SharedFile {
+            mission_id: mission_id.clone(),
+            path: rel,
+            content,
+            size_bytes: u64::try_from(sz.max(0)).unwrap_or(0),
+            updated_by,
+            updated_at: Timestamp::from_unix_secs(updated_at),
+            read_by,
+            is_binary: false,
+            content_truncated: false,
+            mime_type,
+        })
+    }
+
+    pub fn read_shared_file_bytes(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        raw_path: &str,
+    ) -> Result<(Vec<u8>, String), CaptainError> {
+        const MAX_RAW_BYTES: u64 = 64 * 1024 * 1024;
+        principal.require_scope(Scope::WorkspaceRead)?;
+        principal.require_mission_access(mission_id)?;
+        let rel = validate_shared_rel_path(raw_path)?;
+        let mime_type = infer_shared_file_mime(&rel).to_string();
+
+        let disk_root = self.shared_workspace_dir(mission_id);
+        let disk_path = disk_root.join(&rel);
+        if let Ok(meta) = fs::symlink_metadata(&disk_path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && let (Ok(canon_root), Ok(canon_file)) =
+                (fs::canonicalize(&disk_root), fs::canonicalize(&disk_path))
+            && canon_file.starts_with(&canon_root)
+        {
+            if meta.len() > MAX_RAW_BYTES {
+                return Err(CaptainError::new(
+                    ErrorCode::InvalidInput,
+                    format!("Shared file '{rel}' exceeds 64 MB asset preview limit."),
+                    "Open large artifacts directly from the shared workspace folder.",
+                ));
+            }
+            let bytes = fs::read(&canon_file).map_err(|err| {
+                CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("Failed reading shared file '{rel}': {err}"),
+                    "Verify permissions on the shared workspace directory.",
+                )
+            })?;
+            return Ok((bytes, mime_type));
+        }
+
+        let conn = self.conn.lock();
+        let db_content: Option<String> = conn
+            .query_row(
+                "SELECT content FROM shared_files WHERE workspace_id = ?1 AND mission_id = ?2 AND path = ?3",
+                params![principal.workspace_id.as_str(), mission_id.as_str(), rel],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some(content) = db_content else {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Shared file '{rel}' not found."),
+                "List files in the mission shared workspace first.",
+            ));
+        };
+        Ok((content.into_bytes(), mime_type))
+    }
+
+    pub fn resolve_shared_disk_file(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        raw_path: &str,
+    ) -> Result<(PathBuf, String, u64, u128), CaptainError> {
+        principal.require_scope(Scope::WorkspaceRead)?;
+        principal.require_mission_access(mission_id)?;
+        let rel = validate_shared_rel_path(raw_path)?;
+        let disk_root = self.shared_workspace_dir(mission_id);
+        let disk_path = disk_root.join(&rel);
+        let meta = fs::symlink_metadata(&disk_path).map_err(|_| {
+            CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Shared file '{rel}' not found on disk."),
+                "List files in the mission shared workspace first.",
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Shared file '{rel}' is not a regular file."),
+                "List files in the mission shared workspace first.",
+            ));
+        }
+        let canon_root = fs::canonicalize(&disk_root).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed resolving workspace root: {err}"),
+                "Verify permissions on the shared workspace directory.",
+            )
+        })?;
+        let canon_file = fs::canonicalize(&disk_path).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed resolving shared file '{rel}': {err}"),
+                "Verify permissions on the shared workspace directory.",
+            )
+        })?;
+        if !canon_file.starts_with(&canon_root) {
+            return Err(CaptainError::new(
+                ErrorCode::Forbidden,
+                "Path escapes the mission shared workspace.",
+                "Use a relative path inside the mission shared directory.",
+            ));
+        }
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        Ok((canon_file, rel, meta.len(), mtime_nanos))
+    }
+
+    pub fn read_shared_file_range(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        raw_path: &str,
+        range_header: Option<&str>,
+    ) -> Result<SharedFileRangeChunk, CaptainError> {
+        principal.require_scope(Scope::WorkspaceRead)?;
+        principal.require_mission_access(mission_id)?;
+        let rel = validate_shared_rel_path(raw_path)?;
+        let mime_type = infer_shared_file_mime(&rel).to_string();
+
+        let disk_root = self.shared_workspace_dir(mission_id);
+        let disk_path = disk_root.join(&rel);
+        if let Ok(meta) = fs::symlink_metadata(&disk_path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && let (Ok(canon_root), Ok(canon_file)) =
+                (fs::canonicalize(&disk_root), fs::canonicalize(&disk_path))
+            && canon_file.starts_with(&canon_root)
+        {
+            return read_disk_file_range(&canon_file, &rel, &mime_type, range_header);
+        }
+
+        let (bytes, mime) = self.read_shared_file_bytes(principal, mission_id, raw_path)?;
+        let total_len = u64::try_from(bytes.len()).unwrap_or(0);
+        if let Some(raw_range) = range_header {
+            let Some((start, end)) = parse_http_byte_range(raw_range, total_len) else {
+                return Ok(SharedFileRangeChunk {
+                    bytes: Vec::new(),
+                    mime_type: mime,
+                    total_len,
+                    range: None,
+                    unsatisfiable: true,
+                });
+            };
+            let s = usize::try_from(start).unwrap_or(0);
+            let e = usize::try_from(end).unwrap_or(0);
+            return Ok(SharedFileRangeChunk {
+                bytes: bytes[s..=e].to_vec(),
+                mime_type: mime,
+                total_len,
+                range: Some((start, end)),
+                unsatisfiable: false,
+            });
+        }
+        Ok(SharedFileRangeChunk {
+            bytes,
+            mime_type: mime,
+            total_len,
+            range: None,
+            unsatisfiable: false,
+        })
+    }
+
+    pub fn write_shared_file(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        raw_path: &str,
+        content: &str,
+    ) -> Result<SharedFile, CaptainError> {
+        principal.require_scope(Scope::WorkspaceWrite)?;
+        principal.require_mission_access(mission_id)?;
+        let rel = validate_shared_rel_path(raw_path)?;
+        if content.len() > 262_144 {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "Shared workspace file exceeds 256 KB limit.",
+                "Keep shared workspace notes and artifacts concise (under 256 KB).",
+            ));
+        }
+        let now = self.clock.now();
+        let size_bytes = u64::try_from(content.len()).unwrap_or(0);
+
+        let disk_root = self.shared_workspace_dir(mission_id);
+        let disk_path = disk_root.join(&rel);
+        if let Some(parent) = disk_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("Failed preparing shared file directory: {err}"),
+                    "Verify permissions on --data-dir.",
+                )
+            })?;
+        }
+        fs::write(&disk_path, content).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed writing shared file to disk: {err}"),
+                "Verify disk space and permissions.",
+            )
+        })?;
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        if exists == 0 {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Captain '{}' not found.", mission_id.as_str()),
+                "Create a Captain before writing shared workspace files.",
+            ));
+        }
+        let author_name = resolve_principal_display_name(&tx, principal, mission_id);
+        tx.execute(
+            "INSERT INTO shared_files (workspace_id, mission_id, path, content, size_bytes, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(workspace_id, mission_id, path) DO UPDATE SET content = excluded.content, size_bytes = excluded.size_bytes, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            params![
+                principal.workspace_id.as_str(),
+                mission_id.as_str(),
+                rel,
+                content,
+                i64::try_from(size_bytes).unwrap_or(i64::MAX),
+                author_name,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(mission_id),
+            principal.worker_scope.as_ref(),
+            principal.actor_type,
+            &principal.actor_id,
+            "workspace.updated",
+            &format!("updated shared file {rel}"),
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "workspace.write",
+            &format!("{}:{rel}", mission_id.as_str()),
+            &format!("{size_bytes} bytes"),
+            now,
+        )?;
+        let mut r_stmt = tx
+            .prepare(
+                "SELECT reader_name FROM shared_file_reads WHERE workspace_id = ?1 AND mission_id = ?2 AND path = ?3 ORDER BY read_at ASC, reader_name ASC",
+            )
+            .map_err(map_sql_err)?;
+        let read_by: Vec<String> = r_stmt
+            .query_map(
+                params![principal.workspace_id.as_str(), mission_id.as_str(), rel],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(map_sql_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sql_err)?;
+        drop(r_stmt);
+        tx.commit().map_err(map_sql_err)?;
+
+        let mime_type = infer_shared_file_mime(&rel).to_string();
+        Ok(SharedFile {
+            mission_id: mission_id.clone(),
+            path: rel,
+            content: content.to_string(),
+            size_bytes,
+            updated_by: author_name,
+            updated_at: now,
+            read_by,
+            is_binary: false,
+            content_truncated: false,
+            mime_type,
+        })
+    }
+
+    pub fn upload_shared_attachment(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        filename: &str,
+        mime_hint: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<ChatAttachment, CaptainError> {
+        principal.require_scope(Scope::WorkspaceWrite)?;
+        principal.require_mission_access(mission_id)?;
+        if bytes.len() > MAX_ATTACHMENT_UPLOAD_BYTES {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "Attachment exceeds 25 MiB upload limit.",
+                "Attach a file of 25 MiB or smaller.",
+            ));
+        }
+        let now = self.clock.now();
+        {
+            let conn = self.conn.lock();
+            verify_principal_alive_tx(&conn, principal, now.unix_secs())?;
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                    params![principal.workspace_id.as_str(), mission_id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            if exists == 0 {
+                return Err(CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Captain '{}' not found.", mission_id.as_str()),
+                    "Create a Captain before uploading workspace attachments.",
+                ));
+            }
+        }
+
+        let clean_name = sanitize_attachment_filename(filename, mime_hint);
+        let short_hex = random_hex(4)?;
+        let raw_rel = format!(
+            "attachments/{}-{short_hex}-{clean_name}",
+            now.format_compact_utc()
+        );
+        let rel = validate_shared_rel_path(&raw_rel)?;
+
+        let disk_root = self.shared_workspace_dir(mission_id);
+        let attachments_dir = disk_root.join("attachments");
+        fs::create_dir_all(&attachments_dir).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed preparing attachments directory: {err}"),
+                "Verify permissions on --data-dir.",
+            )
+        })?;
+        let root_meta = fs::symlink_metadata(&disk_root).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed inspecting shared workspace root: {err}"),
+                "Verify permissions on --data-dir.",
+            )
+        })?;
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Err(CaptainError::new(
+                ErrorCode::WorktreeEscape,
+                "Mission shared workspace root cannot be a symlink.",
+                "Ensure the shared workspace directory is a regular directory.",
+            ));
+        }
+        let attach_meta = fs::symlink_metadata(&attachments_dir).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed inspecting attachments directory: {err}"),
+                "Verify permissions on --data-dir.",
+            )
+        })?;
+        if attach_meta.file_type().is_symlink() || !attach_meta.is_dir() {
+            return Err(CaptainError::new(
+                ErrorCode::WorktreeEscape,
+                "Attachments directory cannot be a symlink.",
+                "Ensure <shared_dir>/attachments is a regular directory.",
+            ));
+        }
+        let canon_root = fs::canonicalize(&disk_root).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed resolving shared workspace root: {err}"),
+                "Verify permissions on --data-dir.",
+            )
+        })?;
+        let canon_attach = fs::canonicalize(&attachments_dir).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed resolving attachments directory: {err}"),
+                "Verify permissions on --data-dir.",
+            )
+        })?;
+        if !canon_attach.starts_with(&canon_root) {
+            return Err(CaptainError::new(
+                ErrorCode::WorktreeEscape,
+                "Attachments directory escapes the mission shared workspace.",
+                "Remove symlinked directories inside the mission shared workspace.",
+            ));
+        }
+
+        let disk_path = disk_root.join(&rel);
+        if let Ok(existing) = fs::symlink_metadata(&disk_path)
+            && existing.file_type().is_symlink()
+        {
+            return Err(CaptainError::new(
+                ErrorCode::WorktreeEscape,
+                "Target attachment path is a symlink.",
+                "Retry the upload.",
+            ));
+        }
+        fs::write(&disk_path, bytes).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed writing attachment to disk: {err}"),
+                "Verify disk space and permissions on --data-dir.",
+            )
+        })?;
+        let canon_file = fs::canonicalize(&disk_path).map_err(|err| {
+            let _ = fs::remove_file(&disk_path);
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed verifying attachment path: {err}"),
+                "Verify permissions on --data-dir.",
+            )
+        })?;
+        if !canon_file.starts_with(&canon_root) {
+            let _ = fs::remove_file(&disk_path);
+            return Err(CaptainError::new(
+                ErrorCode::WorktreeEscape,
+                "Uploaded attachment escaped the mission shared workspace.",
+                "Verify the shared workspace directory has no symlinks.",
+            ));
+        }
+
+        let size_bytes = u64::try_from(bytes.len()).unwrap_or(0);
+        let mime_type = infer_attachment_mime(&rel, mime_hint);
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        if exists == 0 {
+            let _ = fs::remove_file(&canon_file);
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Captain '{}' not found.", mission_id.as_str()),
+                "Create a Captain before uploading workspace attachments.",
+            ));
+        }
+        let author_name = resolve_principal_display_name(&tx, principal, mission_id);
+        tx.execute(
+            "INSERT INTO shared_files (workspace_id, mission_id, path, content, size_bytes, updated_by, updated_at) VALUES (?1, ?2, ?3, '', ?4, ?5, ?6) ON CONFLICT(workspace_id, mission_id, path) DO UPDATE SET size_bytes = excluded.size_bytes, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            params![
+                principal.workspace_id.as_str(),
+                mission_id.as_str(),
+                rel,
+                i64::try_from(size_bytes).unwrap_or(i64::MAX),
+                author_name,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(mission_id),
+            principal.worker_scope.as_ref(),
+            principal.actor_type,
+            &principal.actor_id,
+            "workspace.updated",
+            &format!("uploaded attachment {rel}"),
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "workspace.upload",
+            &format!("{}:{rel}", mission_id.as_str()),
+            &format!("{size_bytes} bytes ({mime_type})"),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(ChatAttachment {
+            rel_path: rel,
+            name: clean_name,
+            mime_type,
+            size_bytes,
+            abs_path: canon_file.display().to_string(),
+        })
+    }
+
+    fn resolve_chat_attachments_for_mission(
+        &self,
+        mission_id: &MissionId,
+        raw_paths: &[String],
+    ) -> Result<Vec<ChatAttachment>, CaptainError> {
+        if raw_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        if raw_paths.len() > MAX_CHAT_ATTACHMENTS {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("A chat message supports at most {MAX_CHAT_ATTACHMENTS} attachments."),
+                format!("Attach {MAX_CHAT_ATTACHMENTS} or fewer files per message."),
+            ));
+        }
+        let disk_root = self.shared_workspace_dir(mission_id);
+        let canon_root = fs::canonicalize(&disk_root).map_err(|_| {
+            CaptainError::new(
+                ErrorCode::NotFound,
+                "Mission shared workspace has no uploaded attachments yet.",
+                "Upload attachments via POST /v1/missions/{id}/workspace/upload before attaching them to chat.",
+            )
+        })?;
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::with_capacity(raw_paths.len());
+        for raw_path in raw_paths {
+            let rel = validate_shared_rel_path(raw_path)?;
+            if !seen.insert(rel.clone()) {
+                continue;
+            }
+            let disk_path = disk_root.join(&rel);
+            let meta = fs::symlink_metadata(&disk_path).map_err(|_| {
+                CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Attachment '{rel}' not found in shared workspace."),
+                    "Upload the file to the mission shared workspace before sending it in chat.",
+                )
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(CaptainError::new(
+                    ErrorCode::WorktreeEscape,
+                    format!("Attachment '{rel}' cannot be a symlink."),
+                    "Attach regular files inside the mission shared workspace.",
+                ));
+            }
+            if !meta.is_file() {
+                return Err(CaptainError::new(
+                    ErrorCode::InvalidInput,
+                    format!("Attachment '{rel}' is not a regular file."),
+                    "Attach individual files rather than directories.",
+                ));
+            }
+            let canon_file = fs::canonicalize(&disk_path).map_err(|err| {
+                CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("Failed resolving attachment '{rel}': {err}"),
+                    "Verify permissions on the shared workspace directory.",
+                )
+            })?;
+            if !canon_file.starts_with(&canon_root) {
+                return Err(CaptainError::new(
+                    ErrorCode::WorktreeEscape,
+                    format!("Attachment '{rel}' escapes the mission shared workspace."),
+                    "Use relative paths inside the mission shared workspace.",
+                ));
+            }
+            out.push(ChatAttachment {
+                name: extract_attachment_display_name(&rel),
+                mime_type: infer_attachment_mime(&rel, None),
+                size_bytes: meta.len(),
+                abs_path: canon_file.display().to_string(),
+                rel_path: rel,
+            });
+        }
+        Ok(out)
+    }
+
+    fn hydrate_chat_attachments(&self, msg: &mut ChatMessage) {
+        if msg.attachments.is_empty() {
+            return;
+        }
+        let disk_root = self.shared_workspace_dir(&msg.mission_id);
+        for att in &mut msg.attachments {
+            if att.abs_path.is_empty() {
+                let candidate = disk_root.join(&att.rel_path);
+                att.abs_path = fs::canonicalize(&candidate)
+                    .unwrap_or(candidate)
+                    .display()
+                    .to_string();
+            }
+        }
+    }
+
+    pub fn send_chat_message(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        target_worker_id: Option<&WorkerId>,
+        from_worker_id: Option<&WorkerId>,
+        from_mission_id: Option<&MissionId>,
+        body: &str,
+    ) -> Result<ChatMessage, CaptainError> {
+        self.send_chat_message_with_attachments(
+            principal,
+            mission_id,
+            target_worker_id,
+            from_worker_id,
+            from_mission_id,
+            body,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_chat_message_with_attachments(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        target_worker_id: Option<&WorkerId>,
+        from_worker_id: Option<&WorkerId>,
+        from_mission_id: Option<&MissionId>,
+        body: &str,
+        attachment_paths: &[String],
+    ) -> Result<ChatMessage, CaptainError> {
+        principal.require_scope(Scope::ChatSend)?;
+        if attachment_paths.len() > MAX_CHAT_ATTACHMENTS {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("A chat message supports at most {MAX_CHAT_ATTACHMENTS} attachments."),
+                format!("Attach {MAX_CHAT_ATTACHMENTS} or fewer files per message."),
+            ));
+        }
+        let clean_body = sanitize_chat_body(body, !attachment_paths.is_empty(), 8192)?;
+        let effective_from_mission_pre = match principal.actor_type {
+            ActorType::Captain | ActorType::Worker => {
+                principal.mission_scope.as_ref().or(from_mission_id)
+            }
+            _ => from_mission_id,
+        };
+        let storage_mission_id = effective_from_mission_pre.unwrap_or(mission_id);
+        let attachments =
+            self.resolve_chat_attachments_for_mission(storage_mission_id, attachment_paths)?;
+        let attachments_json = serde_json::to_string(&attachments).map_err(map_json_err)?;
+        let now = self.clock.now();
+        let msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+
+        let mission_row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT captain_name, status FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some((target_cap_name, status_str)) = mission_row else {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Captain '{}' not found.", mission_id.as_str()),
+                "Check active Captains first.",
+            ));
+        };
+        if MissionStatus::parse(&status_str)? != MissionStatus::Active {
+            return Err(CaptainError::new(
+                ErrorCode::Conflict,
+                "Target Captain is archived and cannot receive chat messages.",
+                "Select an active Captain.",
+            ));
+        }
+
+        let target_node =
+            load_chat_node_tx(&tx, &principal.workspace_id, mission_id, target_worker_id)?;
+
+        let effective_from_worker = match principal.actor_type {
+            ActorType::Worker => principal.worker_scope.as_ref().or(from_worker_id),
+            _ => from_worker_id,
+        };
+        let effective_from_mission = match principal.actor_type {
+            ActorType::Captain | ActorType::Worker => {
+                principal.mission_scope.as_ref().or(from_mission_id)
+            }
+            _ => from_mission_id,
+        };
+
+        let (relation, sender_name, sender_role, mirror_sender_room) = if principal.actor_type
+            == ActorType::Operator
+            && effective_from_worker.is_none()
+            && effective_from_mission.is_none()
+        {
+            (
+                ChatRelation::HumanDirect,
+                "You".to_string(),
+                "human".to_string(),
+                None,
+            )
+        } else if principal.actor_type == ActorType::ExternalAgent
+            && effective_from_worker.is_none()
+            && effective_from_mission.is_none()
+        {
+            (
+                ChatRelation::ExternalDirect,
+                principal.actor_id.clone(),
+                "agent".to_string(),
+                None,
+            )
+        } else {
+            let src_mid = effective_from_mission.unwrap_or(mission_id);
+            let sender_node =
+                load_chat_node_tx(&tx, &principal.workspace_id, src_mid, effective_from_worker)?;
+            let rel = match validate_node_chat_route(&sender_node, &target_node) {
+                Ok(r) => r,
+                Err(err) => {
+                    insert_audit_tx(
+                        &tx,
+                        &principal.workspace_id,
+                        principal.actor_type,
+                        &principal.actor_id,
+                        "chat.message_denied",
+                        target_worker_id.map_or(mission_id.as_str(), WorkerId::as_str),
+                        &err.message,
+                        now,
+                    )?;
+                    tx.commit().map_err(map_sql_err)?;
+                    return Err(err);
+                }
+            };
+            let (s_name, s_role) = if let Some(swid) = &sender_node.worker_id {
+                let wn: String = tx
+                        .query_row(
+                            "SELECT CASE WHEN name <> '' THEN name ELSE title END FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                            params![principal.workspace_id.as_str(), swid.as_str()],
+                            |r| r.get(0),
+                        )
+                        .map_err(map_sql_err)?;
+                (wn, "worker".to_string())
+            } else {
+                let cn: String = tx
+                    .query_row(
+                        "SELECT captain_name FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                        params![principal.workspace_id.as_str(), src_mid.as_str()],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|_| target_cap_name.clone());
+                (cn, "captain".to_string())
+            };
+            let mirror = if sender_node.mission_id == target_node.mission_id
+                && sender_node.worker_id != target_node.worker_id
+            {
+                Some((sender_node.mission_id, sender_node.worker_id))
+            } else if rel == ChatRelation::PeerCaptain {
+                Some((sender_node.mission_id, None))
+            } else {
+                None
+            };
+            (rel, s_name, s_role, mirror)
+        };
+
+        let target_name: String = if let Some(twid) = target_worker_id {
+            tx.query_row(
+                "SELECT CASE WHEN name <> '' THEN name ELSE title END FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), twid.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap_or(target_cap_name)
+        } else {
+            target_cap_name
+        };
+
+        tx.execute(
+            "INSERT INTO chat_messages (id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                msg_id,
+                principal.workspace_id.as_str(),
+                mission_id.as_str(),
+                target_worker_id.map(WorkerId::as_str),
+                effective_from_worker.map(WorkerId::as_str),
+                effective_from_mission.map(MissionId::as_str),
+                target_worker_id.map(WorkerId::as_str),
+                mission_id.as_str(),
+                sender_name,
+                sender_role,
+                target_name,
+                relation.as_str(),
+                clean_body,
+                now.unix_secs(),
+                attachments_json,
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        if let Some((mirror_mid, mirror_wid)) = mirror_sender_room {
+            let mirror_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
+            tx.execute(
+                "INSERT INTO chat_messages (id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    mirror_id,
+                    principal.workspace_id.as_str(),
+                    mirror_mid.as_str(),
+                    mirror_wid.as_ref().map(WorkerId::as_str),
+                    effective_from_worker.map(WorkerId::as_str),
+                    effective_from_mission.map(MissionId::as_str),
+                    target_worker_id.map(WorkerId::as_str),
+                    mission_id.as_str(),
+                    sender_name,
+                    sender_role,
+                    target_name,
+                    relation.as_str(),
+                    clean_body,
+                    now.unix_secs(),
+                    attachments_json,
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        tx.execute(
+            "UPDATE missions SET updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            params![
+                now.unix_secs(),
+                principal.workspace_id.as_str(),
+                mission_id.as_str()
+            ],
+        )
+        .map_err(map_sql_err)?;
+        let summary_text = if clean_body.is_empty() && !attachments.is_empty() {
+            let names: Vec<&str> = attachments.iter().map(|a| a.name.as_str()).collect();
+            format!(
+                "[attached {} {}: {}]",
+                attachments.len(),
+                if attachments.len() == 1 {
+                    "file"
+                } else {
+                    "files"
+                },
+                names.join(", ")
+            )
+        } else {
+            clean_body.clone()
+        };
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(mission_id),
+            target_worker_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "chat.message",
+            &format!(
+                "{sender_name} -> {target_name}: {}",
+                truncate_chars(&summary_text, 120)
+            ),
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "chat.send",
+            target_worker_id.map_or(mission_id.as_str(), WorkerId::as_str),
+            &format!("relation={}", relation.as_str()),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(ChatMessage {
+            id: msg_id,
+            workspace_id: principal.workspace_id.clone(),
+            mission_id: mission_id.clone(),
+            room_worker_id: target_worker_id.cloned(),
+            from_worker_id: effective_from_worker.cloned(),
+            from_mission_id: effective_from_mission.cloned(),
+            to_worker_id: target_worker_id.cloned(),
+            to_mission_id: Some(mission_id.clone()),
+            sender_name,
+            sender_role,
+            recipient_name: target_name,
+            relation,
+            body: clean_body,
+            attachments,
+            created_at: now,
+        })
+    }
+
+    pub fn append_chat_reply(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        room_worker_id: Option<&WorkerId>,
+        sender_name: &str,
+        sender_role: &str,
+        body: &str,
+    ) -> Result<ChatMessage, CaptainError> {
+        let now = self.clock.now();
+        let msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let clean_body = sanitize_user_text("body", body, 8192)?;
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        tx.execute(
+            "INSERT INTO chat_messages (id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, 'You', 'agent_reply', ?9, ?10)",
+            params![
+                msg_id,
+                workspace_id.as_str(),
+                mission_id.as_str(),
+                room_worker_id.map(WorkerId::as_str),
+                room_worker_id.map(WorkerId::as_str),
+                mission_id.as_str(),
+                sender_name,
+                sender_role,
+                clean_body,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            workspace_id,
+            Some(mission_id),
+            room_worker_id,
+            if room_worker_id.is_some() {
+                ActorType::Worker
+            } else {
+                ActorType::Captain
+            },
+            sender_name,
+            "chat.reply",
+            &format!("{sender_name}: {}", truncate_chars(&clean_body, 120)),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(ChatMessage {
+            id: msg_id,
+            workspace_id: workspace_id.clone(),
+            mission_id: mission_id.clone(),
+            room_worker_id: room_worker_id.cloned(),
+            from_worker_id: room_worker_id.cloned(),
+            from_mission_id: Some(mission_id.clone()),
+            to_worker_id: None,
+            to_mission_id: None,
+            sender_name: sender_name.to_string(),
+            sender_role: sender_role.to_string(),
+            recipient_name: "You".to_string(),
+            relation: ChatRelation::AgentReply,
+            body: clean_body,
+            attachments: Vec::new(),
+            created_at: now,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_agent_routed_reply(
+        &self,
+        workspace_id: &WorkspaceId,
+        from_mission_id: &MissionId,
+        from_worker_id: &WorkerId,
+        sender_name: &str,
+        to_mission_id: &MissionId,
+        to_worker_id: Option<&WorkerId>,
+        recipient_name: &str,
+        relation: ChatRelation,
+        body: &str,
+    ) -> Result<ChatMessage, CaptainError> {
+        let now = self.clock.now();
+        let target_msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let sender_msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let clean_body = sanitize_user_text("body", body, 8192)?;
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        tx.execute(
+            "INSERT INTO chat_messages (id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'worker', ?10, ?11, ?12, ?13)",
+            params![
+                target_msg_id,
+                workspace_id.as_str(),
+                to_mission_id.as_str(),
+                to_worker_id.map(WorkerId::as_str),
+                from_worker_id.as_str(),
+                from_mission_id.as_str(),
+                to_worker_id.map(WorkerId::as_str),
+                to_mission_id.as_str(),
+                sender_name,
+                recipient_name,
+                relation.as_str(),
+                clean_body,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "INSERT INTO chat_messages (id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'worker', ?10, ?11, ?12, ?13)",
+            params![
+                sender_msg_id,
+                workspace_id.as_str(),
+                from_mission_id.as_str(),
+                from_worker_id.as_str(),
+                from_worker_id.as_str(),
+                from_mission_id.as_str(),
+                to_worker_id.map(WorkerId::as_str),
+                to_mission_id.as_str(),
+                sender_name,
+                recipient_name,
+                relation.as_str(),
+                clean_body,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            workspace_id,
+            Some(to_mission_id),
+            to_worker_id,
+            ActorType::Worker,
+            sender_name,
+            "chat.message",
+            &format!(
+                "{sender_name} -> {recipient_name}: {}",
+                truncate_chars(&clean_body, 120)
+            ),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(ChatMessage {
+            id: target_msg_id,
+            workspace_id: workspace_id.clone(),
+            mission_id: to_mission_id.clone(),
+            room_worker_id: to_worker_id.cloned(),
+            from_worker_id: Some(from_worker_id.clone()),
+            from_mission_id: Some(from_mission_id.clone()),
+            to_worker_id: to_worker_id.cloned(),
+            to_mission_id: Some(to_mission_id.clone()),
+            sender_name: sender_name.to_string(),
+            sender_role: "worker".to_string(),
+            recipient_name: recipient_name.to_string(),
+            relation,
+            body: clean_body,
+            attachments: Vec::new(),
+            created_at: now,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_captain_routed_reply(
+        &self,
+        workspace_id: &WorkspaceId,
+        from_mission_id: &MissionId,
+        sender_name: &str,
+        to_mission_id: &MissionId,
+        to_worker_id: Option<&WorkerId>,
+        recipient_name: &str,
+        relation: ChatRelation,
+        body: &str,
+    ) -> Result<ChatMessage, CaptainError> {
+        let now = self.clock.now();
+        let target_msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let sender_msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let clean_body = sanitize_user_text("body", body, 8192)?;
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        tx.execute(
+            "INSERT INTO chat_messages (id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, 'captain', ?9, ?10, ?11, ?12)",
+            params![
+                target_msg_id,
+                workspace_id.as_str(),
+                to_mission_id.as_str(),
+                to_worker_id.map(WorkerId::as_str),
+                from_mission_id.as_str(),
+                to_worker_id.map(WorkerId::as_str),
+                to_mission_id.as_str(),
+                sender_name,
+                recipient_name,
+                relation.as_str(),
+                clean_body,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "INSERT INTO chat_messages (id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at) VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7, 'captain', ?8, ?9, ?10, ?11)",
+            params![
+                sender_msg_id,
+                workspace_id.as_str(),
+                from_mission_id.as_str(),
+                from_mission_id.as_str(),
+                to_worker_id.map(WorkerId::as_str),
+                to_mission_id.as_str(),
+                sender_name,
+                recipient_name,
+                relation.as_str(),
+                clean_body,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            workspace_id,
+            Some(to_mission_id),
+            to_worker_id,
+            ActorType::Captain,
+            sender_name,
+            "chat.message",
+            &format!(
+                "{sender_name} -> {recipient_name}: {}",
+                truncate_chars(&clean_body, 120)
+            ),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(ChatMessage {
+            id: target_msg_id,
+            workspace_id: workspace_id.clone(),
+            mission_id: to_mission_id.clone(),
+            room_worker_id: to_worker_id.cloned(),
+            from_worker_id: None,
+            from_mission_id: Some(from_mission_id.clone()),
+            to_worker_id: to_worker_id.cloned(),
+            to_mission_id: Some(to_mission_id.clone()),
+            sender_name: sender_name.to_string(),
+            sender_role: "captain".to_string(),
+            recipient_name: recipient_name.to_string(),
+            relation,
+            body: clean_body,
+            attachments: Vec::new(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_pair_chat_messages(
+        &self,
+        principal: &Principal,
+        mission_a: &MissionId,
+        worker_a: Option<&WorkerId>,
+        mission_b: &MissionId,
+        worker_b: Option<&WorkerId>,
+    ) -> Result<Vec<ChatMessage>, CaptainError> {
+        if principal.require_scope(Scope::MissionRead).is_err() {
+            principal.require_scope(Scope::WorkerRead)?;
+        }
+        let wa = worker_a.map_or("", WorkerId::as_str);
+        let wb = worker_b.map_or("", WorkerId::as_str);
+        let conn = self.conn.lock();
+        let sql = format!(
+            "SELECT {CHAT_SELECT_COLS} FROM chat_messages
+             WHERE workspace_id = ?1
+               AND (
+                 (relation IN ('parent_child', 'sibling', 'peer_captain')
+                  AND (
+                    (COALESCE(from_mission_id, mission_id) = ?2 AND COALESCE(from_worker_id, '') = ?3
+                     AND COALESCE(to_mission_id, mission_id) = ?4 AND COALESCE(to_worker_id, '') = ?5
+                     AND mission_id = ?4 AND COALESCE(room_worker_id, '') = ?5)
+                    OR
+                    (COALESCE(from_mission_id, mission_id) = ?4 AND COALESCE(from_worker_id, '') = ?5
+                     AND COALESCE(to_mission_id, mission_id) = ?2 AND COALESCE(to_worker_id, '') = ?3
+                     AND mission_id = ?2 AND COALESCE(room_worker_id, '') = ?3)
+                  ))
+                 OR
+                 (relation = 'admin_interject'
+                  AND (
+                    (COALESCE(from_mission_id, '') = ?2 AND COALESCE(from_worker_id, '') = ?3
+                     AND COALESCE(to_mission_id, '') = ?4 AND COALESCE(to_worker_id, '') = ?5
+                     AND mission_id = ?2 AND COALESCE(room_worker_id, '') = ?3)
+                    OR
+                    (COALESCE(from_mission_id, '') = ?4 AND COALESCE(from_worker_id, '') = ?5
+                     AND COALESCE(to_mission_id, '') = ?2 AND COALESCE(to_worker_id, '') = ?3
+                     AND mission_id = ?4 AND COALESCE(room_worker_id, '') = ?5)
+                  ))
+               )
+             ORDER BY created_at DESC, rowid DESC LIMIT 300"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    principal.workspace_id.as_str(),
+                    mission_a.as_str(),
+                    wa,
+                    mission_b.as_str(),
+                    wb,
+                ],
+                map_chat_row,
+            )
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let mut msg = r.map_err(map_sql_err)??;
+            self.hydrate_chat_attachments(&mut msg);
+            out.push(msg);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn send_admin_pair_interject(
+        &self,
+        principal: &Principal,
+        mission_a: &MissionId,
+        worker_a: Option<&WorkerId>,
+        mission_b: &MissionId,
+        worker_b: Option<&WorkerId>,
+        body: &str,
+    ) -> Result<(ChatMessage, String, String), CaptainError> {
+        if principal.actor_type != ActorType::Operator {
+            return Err(CaptainError::new(
+                ErrorCode::Forbidden,
+                "Only the human operator may send an Admin interjection into an agent conversation.",
+                "Sign in as the operator in the Captain UI.",
+            ));
+        }
+        principal.require_scope(Scope::ChatSend)?;
+        let clean_body = sanitize_user_text("body", body, 8192)?;
+        let now = self.clock.now();
+        let msg_a_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let msg_b_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+
+        let resolve_name = |mid: &MissionId,
+                            wid: Option<&WorkerId>|
+         -> Result<String, CaptainError> {
+            if let Some(w) = wid {
+                tx.query_row(
+                    "SELECT CASE WHEN name <> '' THEN name ELSE title END FROM workers WHERE workspace_id = ?1 AND mission_id = ?2 AND id = ?3",
+                    params![principal.workspace_id.as_str(), mid.as_str(), w.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .ok_or_else(|| {
+                    CaptainError::new(
+                        ErrorCode::NotFound,
+                        format!("Crewmate '{}' not found.", w.as_str()),
+                        "Select an active crewmate conversation.",
+                    )
+                })
+            } else {
+                tx.query_row(
+                    "SELECT captain_name FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                    params![principal.workspace_id.as_str(), mid.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .ok_or_else(|| {
+                    CaptainError::new(
+                        ErrorCode::NotFound,
+                        format!("Captain '{}' not found.", mid.as_str()),
+                        "Select an active Captain conversation.",
+                    )
+                })
+            }
+        };
+
+        let name_a = resolve_name(mission_a, worker_a)?;
+        let name_b = resolve_name(mission_b, worker_b)?;
+        let both_label = format!("{name_a} & {name_b}");
+
+        tx.execute(
+            "INSERT INTO chat_messages (id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'You', 'admin', ?9, 'admin_interject', ?10, ?11)",
+            params![
+                msg_a_id,
+                principal.workspace_id.as_str(),
+                mission_a.as_str(),
+                worker_a.map(WorkerId::as_str),
+                worker_a.map(WorkerId::as_str),
+                mission_a.as_str(),
+                worker_b.map(WorkerId::as_str),
+                mission_b.as_str(),
+                both_label,
+                clean_body,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        if mission_a != mission_b || worker_a != worker_b {
+            tx.execute(
+                "INSERT INTO chat_messages (id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'You', 'admin', ?9, 'admin_interject', ?10, ?11)",
+                params![
+                    msg_b_id,
+                    principal.workspace_id.as_str(),
+                    mission_b.as_str(),
+                    worker_b.map(WorkerId::as_str),
+                    worker_a.map(WorkerId::as_str),
+                    mission_a.as_str(),
+                    worker_b.map(WorkerId::as_str),
+                    mission_b.as_str(),
+                    both_label,
+                    clean_body,
+                    now.unix_secs(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            Some(mission_a),
+            worker_a,
+            ActorType::Operator,
+            &principal.actor_id,
+            "chat.message",
+            &format!(
+                "Admin -> {both_label}: {}",
+                truncate_chars(&clean_body, 120)
+            ),
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+
+        let msg = ChatMessage {
+            id: msg_a_id,
+            workspace_id: principal.workspace_id.clone(),
+            mission_id: mission_a.clone(),
+            room_worker_id: worker_a.cloned(),
+            from_worker_id: worker_a.cloned(),
+            from_mission_id: Some(mission_a.clone()),
+            to_worker_id: worker_b.cloned(),
+            to_mission_id: Some(mission_b.clone()),
+            sender_name: "You".to_string(),
+            sender_role: "admin".to_string(),
+            recipient_name: both_label,
+            relation: ChatRelation::AdminInterject,
+            body: clean_body,
+            attachments: Vec::new(),
+            created_at: now,
+        };
+        Ok((msg, name_a, name_b))
+    }
+
+    pub fn list_chat_messages(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        room_worker_id: Option<&WorkerId>,
+    ) -> Result<Vec<ChatMessage>, CaptainError> {
+        self.list_chat_messages_page(principal, mission_id, room_worker_id, Some(300), None)
+            .map(|(msgs, _)| msgs)
+    }
+
+    pub fn list_chat_messages_page(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        room_worker_id: Option<&WorkerId>,
+        limit: Option<usize>,
+        before_id: Option<&str>,
+    ) -> Result<(Vec<ChatMessage>, bool), CaptainError> {
+        if principal.require_scope(Scope::MissionRead).is_err() {
+            principal.require_scope(Scope::WorkerRead)?;
+        }
+        let take = limit.unwrap_or(120).clamp(1, 300);
+        let fetch_limit = i64::try_from(take + 1).unwrap_or(301);
+        let conn = self.conn.lock();
+
+        let before_cursor: Option<(i64, i64)> = if let Some(bid) =
+            before_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let found = if let Some(wid) = room_worker_id {
+                conn.query_row(
+                    "SELECT created_at, rowid FROM chat_messages WHERE workspace_id = ?1 AND mission_id = ?2 AND room_worker_id = ?3 AND id = ?4",
+                    params![
+                        principal.workspace_id.as_str(),
+                        mission_id.as_str(),
+                        wid.as_str(),
+                        bid
+                    ],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+            } else {
+                conn.query_row(
+                    "SELECT created_at, rowid FROM chat_messages WHERE workspace_id = ?1 AND mission_id = ?2 AND room_worker_id IS NULL AND id = ?3",
+                    params![principal.workspace_id.as_str(), mission_id.as_str(), bid],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+            };
+            if found.is_none() {
+                return Ok((Vec::new(), false));
+            }
+            found
+        } else {
+            None
+        };
+
+        let mut out = Vec::new();
+        match (room_worker_id, before_cursor) {
+            (Some(wid), Some((b_ts, b_rowid))) => {
+                let sql = format!(
+                    "SELECT {CHAT_SELECT_COLS} FROM chat_messages WHERE workspace_id = ?1 AND mission_id = ?2 AND room_worker_id = ?3 AND (created_at < ?4 OR (created_at = ?4 AND rowid < ?5)) ORDER BY created_at DESC, rowid DESC LIMIT ?6"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            principal.workspace_id.as_str(),
+                            mission_id.as_str(),
+                            wid.as_str(),
+                            b_ts,
+                            b_rowid,
+                            fetch_limit
+                        ],
+                        map_chat_row,
+                    )
+                    .map_err(map_sql_err)?;
+                for r in rows {
+                    out.push(r.map_err(map_sql_err)??);
+                }
+            }
+            (Some(wid), None) => {
+                let sql = format!(
+                    "SELECT {CHAT_SELECT_COLS} FROM chat_messages WHERE workspace_id = ?1 AND mission_id = ?2 AND room_worker_id = ?3 ORDER BY created_at DESC, rowid DESC LIMIT ?4"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            principal.workspace_id.as_str(),
+                            mission_id.as_str(),
+                            wid.as_str(),
+                            fetch_limit
+                        ],
+                        map_chat_row,
+                    )
+                    .map_err(map_sql_err)?;
+                for r in rows {
+                    out.push(r.map_err(map_sql_err)??);
+                }
+            }
+            (None, Some((b_ts, b_rowid))) => {
+                let sql = format!(
+                    "SELECT {CHAT_SELECT_COLS} FROM chat_messages WHERE workspace_id = ?1 AND mission_id = ?2 AND room_worker_id IS NULL AND (created_at < ?3 OR (created_at = ?3 AND rowid < ?4)) ORDER BY created_at DESC, rowid DESC LIMIT ?5"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            principal.workspace_id.as_str(),
+                            mission_id.as_str(),
+                            b_ts,
+                            b_rowid,
+                            fetch_limit
+                        ],
+                        map_chat_row,
+                    )
+                    .map_err(map_sql_err)?;
+                for r in rows {
+                    out.push(r.map_err(map_sql_err)??);
+                }
+            }
+            (None, None) => {
+                let sql = format!(
+                    "SELECT {CHAT_SELECT_COLS} FROM chat_messages WHERE workspace_id = ?1 AND mission_id = ?2 AND room_worker_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT ?3"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            principal.workspace_id.as_str(),
+                            mission_id.as_str(),
+                            fetch_limit
+                        ],
+                        map_chat_row,
+                    )
+                    .map_err(map_sql_err)?;
+                for r in rows {
+                    out.push(r.map_err(map_sql_err)??);
+                }
+            }
+        }
+        let has_more = out.len() > take;
+        if has_more {
+            out.truncate(take);
+        }
+        for msg in &mut out {
+            self.hydrate_chat_attachments(msg);
+        }
+        out.reverse();
+        Ok((out, has_more))
+    }
+
+    pub fn list_recent_workspace_signals(
+        &self,
+        principal: &Principal,
+        limit: i64,
+    ) -> Result<Vec<ChatMessage>, CaptainError> {
+        principal.require_scope(Scope::MissionRead)?;
+        let capped = limit.clamp(1, 120);
+        let conn = self.conn.lock();
+        let sql = format!(
+            "SELECT {CHAT_SELECT_COLS} FROM chat_messages WHERE workspace_id = ?1 AND relation IN ('parent_child', 'sibling', 'peer_captain') AND ((to_mission_id IS NULL) OR (mission_id = to_mission_id AND COALESCE(room_worker_id, '') = COALESCE(to_worker_id, ''))) ORDER BY created_at DESC, rowid DESC LIMIT ?2"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(
+                params![principal.workspace_id.as_str(), capped],
+                map_chat_row,
+            )
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let mut msg = r.map_err(map_sql_err)??;
+            self.hydrate_chat_attachments(&mut msg);
+            out.push(msg);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn set_chat_message_timestamp(
+        &self,
+        workspace_id: &WorkspaceId,
+        msg_id: &str,
+        created_at: Timestamp,
+    ) -> Result<(), CaptainError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE chat_messages SET created_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            params![created_at.unix_secs(), workspace_id.as_str(), msg_id],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+}
+
+fn load_chat_node_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    mission_id: &MissionId,
+    worker_id: Option<&WorkerId>,
+) -> Result<ChatNodeRef, CaptainError> {
+    if let Some(wid) = worker_id {
+        let row: Option<(String, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT mission_id, parent_worker_id, depth FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id.as_str(), wid.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some((mid_s, parent_s, depth_i)) = row else {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Worker '{}' not found.", wid.as_str()),
+                "Check active workers in this Captain's crew.",
+            ));
+        };
+        Ok(ChatNodeRef {
+            mission_id: MissionId::parse(&mid_s)?,
+            worker_id: Some(wid.clone()),
+            parent_worker_id: parent_s.as_deref().map(WorkerId::parse).transpose()?,
+            depth: u32::try_from(depth_i.max(1)).unwrap_or(1),
+        })
+    } else {
+        Ok(ChatNodeRef {
+            mission_id: mission_id.clone(),
+            worker_id: None,
+            parent_worker_id: None,
+            depth: 0,
+        })
+    }
+}
+
+pub(crate) fn verify_principal_alive_tx(
+    tx: &Connection,
+    principal: &Principal,
+    now_secs: i64,
+) -> Result<(), CaptainError> {
+    if let Some(token_id) = &principal.token_id {
+        let row: Option<(Option<i64>, Option<i64>)> = tx
+            .query_row(
+                "SELECT expires_at, revoked_at FROM auth_tokens WHERE id = ?1 AND workspace_id = ?2",
+                params![token_id, principal.workspace_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        match row {
+            Some((exp, None)) if exp.is_none_or(|e| e > now_secs) => Ok(()),
+            _ => Err(CaptainError::new(
+                ErrorCode::Unauthorized,
+                "Bearer token has been revoked or expired.",
+                "Mint a fresh scoped token from Helmroom Settings or `helmroomd`.",
+            )),
+        }
+    } else {
+        Ok(())
+    }
+}
+
+fn recompute_overlaps_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    mission_id: &MissionId,
+) -> Result<std::collections::BTreeMap<WorkerId, Vec<WorkerId>>, CaptainError> {
+    let mut rows_data: Vec<(WorkerId, WorkerState, Vec<String>)> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, state, touched_files_json FROM workers WHERE workspace_id = ?1 AND mission_id = ?2",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![workspace_id.as_str(), mission_id.as_str()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(map_sql_err)?;
+        for r in rows {
+            let (id_s, state_s, files_s) = r.map_err(map_sql_err)?;
+            let files: Vec<String> = serde_json::from_str(&files_s).unwrap_or_default();
+            rows_data.push((
+                WorkerId::parse(&id_s)?,
+                WorkerState::parse(&state_s)?,
+                files,
+            ));
+        }
+    }
+
+    let borrowed: Vec<(WorkerId, WorkerState, &[String])> = rows_data
+        .iter()
+        .map(|(id, st, files)| (id.clone(), *st, files.as_slice()))
+        .collect();
+    let overlaps = detect_file_overlaps(&borrowed);
+
+    for (wid, _, _) in &rows_data {
+        let peers = overlaps.get(wid).cloned().unwrap_or_default();
+        let encoded = serde_json::to_string(&peers).map_err(map_json_err)?;
+        tx.execute(
+            "UPDATE workers SET overlap_with_json = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            params![encoded, workspace_id.as_str(), wid.as_str()],
+        )
+        .map_err(map_sql_err)?;
+    }
+    Ok(overlaps)
+}
+
+fn fetch_worker_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    worker_id: &WorkerId,
+) -> Result<Worker, CaptainError> {
+    let sql =
+        format!("SELECT {WORKER_SELECT_COLS} FROM workers WHERE workspace_id = ?1 AND id = ?2");
+    let row = tx
+        .query_row(
+            &sql,
+            params![workspace_id.as_str(), worker_id.as_str()],
+            map_worker_row,
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    match row {
+        Some(w) => w,
+        None => Err(CaptainError::new(
+            ErrorCode::NotFound,
+            format!("Crewmate '{}' not found.", worker_id.as_str()),
+            "Run `helmroom crewmate list` to see valid crewmate IDs.",
+        )),
+    }
+}
+
+fn load_and_authorize_worker_subtree_tx(
+    tx: &rusqlite::Transaction<'_>,
+    principal: &Principal,
+    target_worker_id: &WorkerId,
+    now: Timestamp,
+) -> Result<(Worker, Vec<Worker>), CaptainError> {
+    let target = fetch_worker_tx(tx, &principal.workspace_id, target_worker_id)?;
+    let sql = format!(
+        "SELECT {WORKER_SELECT_COLS} FROM workers WHERE workspace_id = ?1 AND mission_id = ?2 ORDER BY depth ASC, created_at ASC"
+    );
+    let mut stmt = tx.prepare(&sql).map_err(map_sql_err)?;
+    let rows = stmt
+        .query_map(
+            params![principal.workspace_id.as_str(), target.mission_id.as_str()],
+            map_worker_row,
+        )
+        .map_err(map_sql_err)?;
+    let mut mission_workers = Vec::new();
+    for r in rows {
+        mission_workers.push(r.map_err(map_sql_err)??);
+    }
+    drop(stmt);
+
+    let mut by_id: BTreeMap<WorkerId, Worker> = BTreeMap::new();
+    let mut children_by_parent: BTreeMap<WorkerId, Vec<WorkerId>> = BTreeMap::new();
+    for w in mission_workers {
+        if let Some(ref pid) = w.parent_worker_id {
+            children_by_parent
+                .entry(pid.clone())
+                .or_default()
+                .push(w.id.clone());
+        }
+        by_id.insert(w.id.clone(), w);
+    }
+
+    let mut ancestors = Vec::new();
+    let mut seen_anc = BTreeSet::new();
+    let mut cur_parent = target.parent_worker_id.clone();
+    while let Some(pid) = cur_parent {
+        if !seen_anc.insert(pid.clone()) {
+            break;
+        }
+        ancestors.push(pid.clone());
+        cur_parent = by_id.get(&pid).and_then(|w| w.parent_worker_id.clone());
+    }
+
+    if let Err(err) =
+        principal.require_descendant_control(&target.mission_id, &target.id, &ancestors)
+    {
+        insert_audit_tx(
+            tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "worker.stop_denied",
+            target.id.as_str(),
+            &err.message,
+            now,
+        )?;
+        return Err(err);
+    }
+
+    let mut subtree = Vec::new();
+    let mut queue = std::collections::VecDeque::from([target.id.clone()]);
+    let mut seen_sub = BTreeSet::new();
+    while let Some(cur_id) = queue.pop_front() {
+        if !seen_sub.insert(cur_id.clone()) {
+            continue;
+        }
+        if let Some(w) = by_id.get(&cur_id) {
+            subtree.push(w.clone());
+        }
+        if let Some(kids) = children_by_parent.get(&cur_id) {
+            for kid in kids {
+                queue.push_back(kid.clone());
+            }
+        }
+    }
+    subtree.sort_by(|a, b| {
+        b.depth
+            .cmp(&a.depth)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+    });
+    Ok((target, subtree))
+}
+
+fn revoke_worker_tokens_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    worker_ids: &[WorkerId],
+    now_secs: i64,
+) -> Result<(), CaptainError> {
+    for wid in worker_ids {
+        tx.execute(
+            "UPDATE auth_tokens SET revoked_at = ?1 WHERE workspace_id = ?2 AND worker_scope = ?3 AND revoked_at IS NULL",
+            params![now_secs, workspace_id.as_str(), wid.as_str()],
+        )
+        .map_err(map_sql_err)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_event_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    mission_id: Option<&MissionId>,
+    worker_id: Option<&WorkerId>,
+    actor_type: ActorType,
+    actor_id: &str,
+    kind: &str,
+    summary: &str,
+    now: Timestamp,
+) -> Result<(), CaptainError> {
+    tx.execute(
+        "INSERT INTO events (workspace_id, mission_id, worker_id, actor_type, actor_id, kind, summary, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            workspace_id.as_str(),
+            mission_id.map(MissionId::as_str),
+            worker_id.map(WorkerId::as_str),
+            actor_type.as_str(),
+            actor_id,
+            kind,
+            truncate_chars(summary, 512),
+            now.unix_secs(),
+        ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_audit_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    actor_type: ActorType,
+    actor_id: &str,
+    action: &str,
+    target_id: &str,
+    summary: &str,
+    now: Timestamp,
+) -> Result<(), CaptainError> {
+    tx.execute(
+        "INSERT INTO audit_log (workspace_id, actor_type, actor_id, action, target_id, summary, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            workspace_id.as_str(),
+            actor_type.as_str(),
+            actor_id,
+            action,
+            target_id,
+            truncate_chars(summary, 512),
+            now.unix_secs(),
+        ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn record_rate_failure_tx(
+    tx: &rusqlite::Transaction<'_>,
+    bucket_key: &str,
+    now: i64,
+) -> Result<(), CaptainError> {
+    let existing: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT failures, window_start FROM login_rate_limits WHERE bucket_key = ?1",
+            params![bucket_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    let (failures, window_start) = match existing {
+        Some((f, ws)) if now.saturating_sub(ws) <= RATE_WINDOW_SECS => (f.saturating_add(1), ws),
+        _ => (1, now),
+    };
+    let locked_until = if failures >= RATE_MAX_FAILURES {
+        let shift = u32::try_from(failures.saturating_sub(RATE_MAX_FAILURES).min(6)).unwrap_or(6);
+        let backoff = RATE_BASE_LOCKOUT_SECS
+            .saturating_mul(1i64 << shift)
+            .min(RATE_MAX_LOCKOUT_SECS);
+        now.saturating_add(backoff)
+    } else {
+        0
+    };
+    tx.execute(
+        "INSERT INTO login_rate_limits (bucket_key, failures, window_start, locked_until) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(bucket_key) DO UPDATE SET failures = excluded.failures, window_start = excluded.window_start, locked_until = excluded.locked_until",
+        params![bucket_key, failures, window_start, locked_until],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn vacuum_into_locked(conn: &Connection, dest: &Path) -> Result<(), CaptainError> {
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    let dest_str = dest.to_string_lossy();
+    let escaped = dest_str.replace('\'', "''");
+    conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))
+        .map_err(map_sql_err)?;
+    set_file_mode_0600(dest)?;
+    Ok(())
+}
+
+fn sanitize_handle(raw: &str) -> Result<String, CaptainError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.len() < 2 || trimmed.len() > 48 {
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            "Handle must be 2..=48 characters.",
+            "Choose a lowercase handle using letters, digits, '.', '_', or '-'.",
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            "Handle contains disallowed characters.",
+            "Use lowercase ASCII letters, digits, '.', '_', or '-'.",
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn parse_project_worker_defaults(
+    workspace_id: &WorkspaceId,
+    default_provider: Option<String>,
+    default_model: Option<String>,
+    default_reasoning: Option<&str>,
+    allow_agent_override: Option<i64>,
+    max_concurrent_workers: Option<i64>,
+    global: &WorkerDefaults,
+) -> Option<WorkerDefaults> {
+    let prov_raw = default_provider?.trim().to_string();
+    if prov_raw.is_empty() {
+        return None;
+    }
+    let provider = ProviderPlan::parse(&prov_raw).ok()?;
+    let model = default_model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_model_for(provider).id.to_string());
+    let reasoning = default_reasoning
+        .and_then(|raw| ReasoningEffort::parse(raw).ok())
+        .unwrap_or_else(|| lookup_model(provider, &model).default_effort);
+    let allow_override = allow_agent_override.map_or(global.allow_agent_override, |v| v != 0);
+    let max_concurrent = helmroom_core::types::normalize_max_concurrent_workers(
+        max_concurrent_workers
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(global.max_concurrent_workers),
+    );
+    Some(WorkerDefaults {
+        workspace_id: workspace_id.clone(),
+        default_provider: provider,
+        default_model: model,
+        default_reasoning: reasoning,
+        allow_agent_override: allow_override,
+        max_concurrent_workers: max_concurrent,
+    })
+}
+
+fn load_project_by_id_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    project_id: &ProjectId,
+) -> Result<Project, CaptainError> {
+    let global = load_worker_defaults_tx(tx, workspace_id)?;
+    let row = tx
+        .query_row(
+            "SELECT id, workspace_id, name, slug, description, workspace_dir, default_provider, default_model, default_reasoning, allow_agent_override, max_concurrent_workers, created_at, updated_at FROM projects WHERE workspace_id = ?1 AND id = ?2",
+            params![workspace_id.as_str(), project_id.as_str()],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
+                    r.get::<_, Option<i64>>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, i64>(12)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    let Some((
+        id_s,
+        ws_s,
+        name,
+        slug,
+        description,
+        workspace_dir,
+        def_prov,
+        def_model,
+        def_reas,
+        allow_i,
+        max_c_i,
+        created,
+        updated,
+    )) = row
+    else {
+        return Err(CaptainError::new(
+            ErrorCode::NotFound,
+            format!("Project '{}' not found.", project_id.as_str()),
+            "Check the project ID.",
+        ));
+    };
+    let ws = WorkspaceId::parse(&ws_s)?;
+    let worker_defaults = parse_project_worker_defaults(
+        &ws,
+        def_prov,
+        def_model,
+        def_reas.as_deref(),
+        allow_i,
+        max_c_i,
+        &global,
+    );
+    Ok(Project {
+        id: ProjectId::parse(&id_s)?,
+        workspace_id: ws,
+        name,
+        slug,
+        description,
+        workspace_dir,
+        worker_defaults,
+        created_at: Timestamp::from_unix_secs(created),
+        updated_at: Timestamp::from_unix_secs(updated),
+    })
+}
+
+fn load_project_worker_defaults_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    project_id: Option<&str>,
+) -> Result<WorkerDefaults, CaptainError> {
+    let global = load_worker_defaults_tx(tx, workspace_id)?;
+    let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(global);
+    };
+    let row = tx
+        .query_row(
+            "SELECT default_provider, default_model, default_reasoning, allow_agent_override, max_concurrent_workers FROM projects WHERE workspace_id = ?1 AND id = ?2",
+            params![workspace_id.as_str(), pid],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    if let Some((def_prov, def_model, def_reas, allow_i, max_c_i)) = row
+        && let Some(project_defaults) = parse_project_worker_defaults(
+            workspace_id,
+            def_prov,
+            def_model,
+            def_reas.as_deref(),
+            allow_i,
+            max_c_i,
+            &global,
+        )
+    {
+        return Ok(project_defaults);
+    }
+    Ok(global)
+}
+
+fn load_mission_worker_defaults_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    mission_id: &MissionId,
+) -> Result<WorkerDefaults, CaptainError> {
+    let project_id: Option<String> = tx
+        .query_row(
+            "SELECT project_id FROM missions WHERE workspace_id = ?1 AND id = ?2",
+            params![workspace_id.as_str(), mission_id.as_str()],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?
+        .flatten();
+    load_project_worker_defaults_tx(tx, workspace_id, project_id.as_deref())
+}
+
+fn load_worker_defaults_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+) -> Result<WorkerDefaults, CaptainError> {
+    let row: Option<(String, String, String, i64, i64)> = tx
+        .query_row(
+            "SELECT default_provider, default_model, default_reasoning, allow_agent_override, max_concurrent_workers FROM workspace_settings WHERE workspace_id = ?1",
+            params![workspace_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    if let Some((prov_s, model_s, reas_s, allow_i, max_c_i)) = row {
+        let provider = ProviderPlan::parse(&prov_s).unwrap_or(ProviderPlan::Codex);
+        let model = if model_s.trim().is_empty() {
+            default_model_for(provider).id.to_string()
+        } else {
+            model_s
+        };
+        let reasoning = ReasoningEffort::parse(&reas_s)
+            .unwrap_or_else(|_| lookup_model(provider, &model).default_effort);
+        let max_concurrent = helmroom_core::types::normalize_max_concurrent_workers(
+            u32::try_from(max_c_i).unwrap_or(helmroom_core::types::DEFAULT_MAX_CONCURRENT_WORKERS),
+        );
+        Ok(WorkerDefaults {
+            workspace_id: workspace_id.clone(),
+            default_provider: provider,
+            default_model: model,
+            default_reasoning: reasoning,
+            allow_agent_override: allow_i != 0,
+            max_concurrent_workers: max_concurrent,
+        })
+    } else {
+        Ok(WorkerDefaults {
+            workspace_id: workspace_id.clone(),
+            default_provider: ProviderPlan::Codex,
+            default_model: default_model_for(ProviderPlan::Codex).id.to_string(),
+            default_reasoning: ReasoningEffort::Medium,
+            allow_agent_override: true,
+            max_concurrent_workers: helmroom_core::types::DEFAULT_MAX_CONCURRENT_WORKERS,
+        })
+    }
+}
+
+fn slugify_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "project".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn sanitize_cli_command(raw: &str) -> Result<String, CaptainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 256 {
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            "CLI command exceeds 256 characters.",
+            "Specify a single executable name (for example `claude-acc1`) or path.",
+        ));
+    }
+    if trimmed.contains("..") {
+        return Err(CaptainError::new(
+            ErrorCode::WorktreeEscape,
+            "CLI command must not contain '..' segments.",
+            "Use an executable name on PATH or a normalized absolute / ~/-prefixed path.",
+        ));
+    }
+    let valid_chars = trimmed.chars().enumerate().all(|(idx, c)| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '.' | '_' | '-' | '/' | '@' | ':' | '+')
+            || (idx == 0 && c == '~')
+    });
+    if !valid_chars || trimmed.starts_with('-') {
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            "CLI command must be a single executable name or path without spaces or shell operators.",
+            "Examples: `claude-acc1`, `/usr/local/bin/claude-acc1`, or `~/.local/bin/claude-acc1`.",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_auth_method(plan: ProviderPlan, raw: &str, has_secret: bool) -> String {
+    let clean = raw.trim().to_ascii_lowercase();
+    match clean.as_str() {
+        "setup_token" | "device_oauth" | "browser_oauth" | "headless_oauth" | "oauth_pkce"
+        | "api_key" | "workspace_key" | "agy_cli" | "grok_cli" | "cli_wrapper" | "local" => clean,
+        _ => match plan {
+            ProviderPlan::Claude => {
+                if has_secret {
+                    "setup_token".to_string()
+                } else {
+                    "local".to_string()
+                }
+            }
+            ProviderPlan::Codex => "local".to_string(),
+            ProviderPlan::Grok => "grok_cli".to_string(),
+            ProviderPlan::Gemini | ProviderPlan::OpenCode => {
+                if has_secret {
+                    "api_key".to_string()
+                } else {
+                    "local".to_string()
+                }
+            }
+            ProviderPlan::OpenCodeGo => {
+                if has_secret {
+                    "workspace_key".to_string()
+                } else {
+                    "local".to_string()
+                }
+            }
+            ProviderPlan::OpenRouter => {
+                if has_secret {
+                    "api_key".to_string()
+                } else {
+                    "local".to_string()
+                }
+            }
+        },
+    }
+}
+
+pub fn extract_workspace_ref(plan: ProviderPlan, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if plan == ProviderPlan::OpenCodeGo
+        && let Some(idx) = trimmed.find("wrk_")
+    {
+        let token: String = trimmed[idx..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(64)
+            .collect();
+        if token.len() > 4 {
+            return token;
+        }
+    }
+    trimmed.chars().take(128).collect()
+}
+
+fn default_env_var_for_method(plan: ProviderPlan, method: &str, has_secret: bool) -> &'static str {
+    match plan {
+        ProviderPlan::Claude => {
+            if method == "setup_token" || has_secret {
+                "CLAUDE_CODE_OAUTH_TOKEN"
+            } else {
+                "CLAUDE_CONFIG_DIR"
+            }
+        }
+        ProviderPlan::Codex => "CODEX_HOME",
+        ProviderPlan::Gemini => {
+            if method == "api_key" || has_secret {
+                "GEMINI_API_KEY"
+            } else {
+                "GEMINI_CLI_HOME"
+            }
+        }
+        ProviderPlan::Grok => "GROK_HOME",
+        ProviderPlan::OpenCode => {
+            if method == "api_key" || has_secret {
+                "OPENCODE_API_KEY"
+            } else {
+                "OPENCODE_CONFIG_DIR"
+            }
+        }
+        ProviderPlan::OpenCodeGo => {
+            if method == "workspace_key" || method == "api_key" || has_secret {
+                "OPENCODE_API_KEY"
+            } else {
+                "OPENCODE_CONFIG_DIR"
+            }
+        }
+        ProviderPlan::OpenRouter => "OPENROUTER_API_KEY",
+    }
+}
+
+fn demo_account_spec(plan: ProviderPlan) -> (&'static str, &'static str, &'static str) {
+    match plan {
+        ProviderPlan::Claude => ("setup_token", "", "CLAUDE_CODE_OAUTH_TOKEN"),
+        ProviderPlan::Codex => (
+            "device_oauth",
+            "~/.captain/profiles/codex/demo-1",
+            "CODEX_HOME",
+        ),
+        ProviderPlan::Gemini => (
+            "browser_oauth",
+            "~/.captain/profiles/gemini/demo-1",
+            "GEMINI_CLI_HOME",
+        ),
+        ProviderPlan::Grok => (
+            "browser_oauth",
+            "~/.helmroom/profiles/grok/demo-1",
+            "GROK_HOME",
+        ),
+        ProviderPlan::OpenCode => ("api_key", "", "OPENCODE_API_KEY"),
+        ProviderPlan::OpenCodeGo => ("workspace_key", "", "OPENCODE_API_KEY"),
+        ProviderPlan::OpenRouter => ("api_key", "", "OPENROUTER_API_KEY"),
+    }
+}
+
+fn map_account_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<ProviderAccount, CaptainError>> {
+    let id_s: String = r.get(0)?;
+    let ws_s: String = r.get(1)?;
+    let prov_s: String = r.get(2)?;
+    let label: String = r.get(3)?;
+    let config_dir: String = r.get(4)?;
+    let env_var_name: String = r.get(5)?;
+    let secret_value: String = r.get(6)?;
+    let enabled: i64 = r.get(7)?;
+    let is_default: i64 = r.get(8)?;
+    let five_h: Option<i64> = r.get(9)?;
+    let five_h_resets: String = r.get(10)?;
+    let weekly: Option<i64> = r.get(11)?;
+    let weekly_resets: String = r.get(12)?;
+    let credit_bal: Option<i64> = r.get(13)?;
+    let tok_5h: i64 = r.get(14)?;
+    let tok_7d: i64 = r.get(15)?;
+    let cache_pct: i64 = r.get(16)?;
+    let cost_micros: i64 = r.get(17)?;
+    let status_note: String = r.get(18)?;
+    let last_probed: Option<i64> = r.get(19)?;
+    let created: i64 = r.get(20)?;
+    let updated: i64 = r.get(21)?;
+    let auth_method: String = r.get(22)?;
+    let workspace_ref: String = r.get(23)?;
+    let buckets_json: String = r.get(24).unwrap_or_else(|_| "[]".to_string());
+    let cli_command: String = r.get(25).unwrap_or_default();
+    let usage_buckets: Vec<UsageBucket> = serde_json::from_str(&buckets_json).unwrap_or_default();
+    Ok((|| {
+        Ok(ProviderAccount {
+            id: AccountId::parse(&id_s)?,
+            workspace_id: WorkspaceId::parse(&ws_s)?,
+            provider: ProviderPlan::parse(&prov_s)?,
+            label,
+            auth_method,
+            workspace_ref,
+            cli_command,
+            config_dir,
+            env_var_name,
+            has_secret: !secret_value.trim().is_empty(),
+            enabled: enabled != 0,
+            is_default: is_default != 0,
+            five_hour_left_pct: five_h.map(|v| u8::try_from(v.clamp(0, 100)).unwrap_or(0)),
+            five_hour_resets_at: five_h_resets,
+            weekly_left_pct: weekly.map(|v| u8::try_from(v.clamp(0, 100)).unwrap_or(0)),
+            weekly_resets_at: weekly_resets,
+            credit_balance_micros: credit_bal,
+            local_tokens_5h: u64::try_from(tok_5h.max(0)).unwrap_or(0),
+            local_tokens_7d: u64::try_from(tok_7d.max(0)).unwrap_or(0),
+            cache_hit_pct: u8::try_from(cache_pct.clamp(0, 100)).unwrap_or(0),
+            estimated_cost_micros: u64::try_from(cost_micros.max(0)).unwrap_or(0),
+            status_note,
+            usage_buckets,
+            last_probed_at: last_probed.map(Timestamp::from_unix_secs),
+            created_at: Timestamp::from_unix_secs(created),
+            updated_at: Timestamp::from_unix_secs(updated),
+        })
+    })())
+}
+
+fn pool_account_buckets(plan: ProviderPlan, accounts: &[ProviderAccount]) -> Vec<UsageBucket> {
+    if accounts.is_empty() {
+        return Vec::new();
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut labels: BTreeMap<String, String> = BTreeMap::new();
+    let mut pcts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut resets: BTreeMap<String, String> = BTreeMap::new();
+    let mut details: BTreeMap<String, String> = BTreeMap::new();
+
+    for acc in accounts {
+        for b in &acc.usage_buckets {
+            if !labels.contains_key(&b.id) {
+                order.push(b.id.clone());
+                labels.insert(b.id.clone(), b.label.clone());
+            }
+            if let Some(p) = b.left_pct {
+                pcts.entry(b.id.clone()).or_default().push(p);
+            }
+            if !b.resets_at.is_empty() && !resets.contains_key(&b.id) {
+                resets.insert(b.id.clone(), b.resets_at.clone());
+            }
+            if !b.detail.is_empty() && !details.contains_key(&b.id) {
+                details.insert(b.id.clone(), b.detail.clone());
+            }
+        }
+    }
+
+    if !order.is_empty() {
+        return order
+            .into_iter()
+            .map(|id| {
+                let left_pct = pcts.get(&id).and_then(|vals| {
+                    if vals.is_empty() {
+                        None
+                    } else {
+                        let sum: u32 = vals.iter().map(|&v| u32::from(v)).sum();
+                        let cnt = u32::try_from(vals.len()).unwrap_or(1);
+                        Some(u8::try_from((sum / cnt).min(100)).unwrap_or(100))
+                    }
+                });
+                UsageBucket {
+                    label: labels.remove(&id).unwrap_or_else(|| id.clone()),
+                    resets_at: resets.remove(&id).unwrap_or_default(),
+                    detail: details.remove(&id).unwrap_or_default(),
+                    id,
+                    left_pct,
+                }
+            })
+            .collect();
+    }
+
+    match plan {
+        ProviderPlan::OpenRouter => {
+            let bal_sum: Option<i64> = accounts
+                .iter()
+                .filter_map(|a| a.credit_balance_micros)
+                .reduce(i64::saturating_add);
+            let weekly_vals: Vec<u8> = accounts.iter().filter_map(|a| a.weekly_left_pct).collect();
+            let pct = if weekly_vals.is_empty() {
+                None
+            } else {
+                let sum: u32 = weekly_vals.iter().map(|&v| u32::from(v)).sum();
+                let cnt = u32::try_from(weekly_vals.len()).unwrap_or(1);
+                Some(u8::try_from((sum / cnt).min(100)).unwrap_or(100))
+            };
+            let detail = bal_sum.map_or_else(
+                || "Pay-as-you-go".to_string(),
+                |micros| {
+                    let cents = (micros.max(0) + 5_000) / 10_000;
+                    format!("${}.{:02} left · Pay-as-you-go", cents / 100, cents % 100)
+                },
+            );
+            vec![UsageBucket {
+                id: "credits".to_string(),
+                label: "Prepaid credits".to_string(),
+                left_pct: pct,
+                resets_at: String::new(),
+                detail,
+            }]
+        }
+        ProviderPlan::OpenCode => vec![UsageBucket {
+            id: "console-credits".to_string(),
+            label: "Console credits".to_string(),
+            left_pct: None,
+            resets_at: String::new(),
+            detail: accounts
+                .first()
+                .map(|a| a.status_note.clone())
+                .unwrap_or_else(|| "Pay-as-you-go".to_string()),
+        }],
+        _ => Vec::new(),
+    }
+}
+
+fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, CaptainError>> {
+    let id_s: String = r.get(0)?;
+    let ws_s: String = r.get(1)?;
+    let proj_s: Option<String> = r.get(2)?;
+    let acc_s: Option<String> = r.get(3)?;
+    let captain_name: String = r.get(4)?;
+    let captain_avatar: String = r.get(5)?;
+    let title: String = r.get(6)?;
+    let goal: String = r.get(7)?;
+    let repo_path: String = r.get(8)?;
+    let target_branch: String = r.get(9)?;
+    let prov_s: String = r.get(10)?;
+    let raw_model: String = r.get(11)?;
+    let raw_reasoning: String = r.get(12)?;
+    let input_tokens: i64 = r.get(13)?;
+    let output_tokens: i64 = r.get(14)?;
+    let reasoning_tokens: i64 = r.get(15)?;
+    let cache_read_tokens: i64 = r.get(16)?;
+    let cache_write_tokens: i64 = r.get(17)?;
+    let estimated_cost_micros: i64 = r.get(18)?;
+    let session_id: Option<String> = r.get(19)?;
+    let status_s: String = r.get(20)?;
+    let created: i64 = r.get(21)?;
+    let updated: i64 = r.get(22)?;
+    let briefing_version: i64 = r.get(23).unwrap_or(0);
+    let context_tokens: i64 = r.get(24).unwrap_or(0);
+    Ok((|| {
+        let captain_provider = ProviderPlan::parse(&prov_s)?;
+        let captain_model = if raw_model.trim().is_empty() {
+            default_model_for(captain_provider).id.to_string()
+        } else {
+            raw_model
+        };
+        let spec = lookup_model(captain_provider, &captain_model);
+        let captain_reasoning =
+            ReasoningEffort::parse(&raw_reasoning).unwrap_or(spec.default_effort);
+        Ok(Mission {
+            id: MissionId::parse(&id_s)?,
+            workspace_id: WorkspaceId::parse(&ws_s)?,
+            project_id: proj_s.as_deref().map(ProjectId::parse).transpose()?,
+            account_id: acc_s.as_deref().map(AccountId::parse).transpose()?,
+            captain_name,
+            captain_avatar,
+            title,
+            goal,
+            repo_path,
+            target_branch,
+            captain_provider,
+            captain_model,
+            captain_reasoning,
+            usage: TokenUsage {
+                input_tokens: u64::try_from(input_tokens.max(0)).unwrap_or(0),
+                output_tokens: u64::try_from(output_tokens.max(0)).unwrap_or(0),
+                reasoning_tokens: u64::try_from(reasoning_tokens.max(0)).unwrap_or(0),
+                cache_read_tokens: u64::try_from(cache_read_tokens.max(0)).unwrap_or(0),
+                cache_write_tokens: u64::try_from(cache_write_tokens.max(0)).unwrap_or(0),
+                context_tokens: u64::try_from(context_tokens.max(0)).unwrap_or(0),
+                context_limit: spec.context_window,
+                estimated_cost_micros: u64::try_from(estimated_cost_micros.max(0)).unwrap_or(0),
+            },
+            captain_session_id: session_id,
+            briefing_version,
+            status: MissionStatus::parse(&status_s)?,
+            created_at: Timestamp::from_unix_secs(created),
+            updated_at: Timestamp::from_unix_secs(updated),
+        })
+    })())
+}
+
+fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, CaptainError>> {
+    let id_s: String = r.get(0)?;
+    let ws_s: String = r.get(1)?;
+    let mid_s: String = r.get(2)?;
+    let parent_s: Option<String> = r.get(3)?;
+    let acc_s: Option<String> = r.get(4)?;
+    let depth_i: i64 = r.get(5)?;
+    let raw_name: String = r.get(6)?;
+    let avatar: String = r.get(7)?;
+    let title: String = r.get(8)?;
+    let prompt: String = r.get(9)?;
+    let prov_s: String = r.get(10)?;
+    let raw_model: String = r.get(11)?;
+    let raw_reasoning: String = r.get(12)?;
+    let input_tokens: i64 = r.get(13)?;
+    let output_tokens: i64 = r.get(14)?;
+    let reasoning_tokens: i64 = r.get(15)?;
+    let cache_read_tokens: i64 = r.get(16)?;
+    let cache_write_tokens: i64 = r.get(17)?;
+    let estimated_cost_micros: i64 = r.get(18)?;
+    let branch: String = r.get(19)?;
+    let worktree_path: String = r.get(20)?;
+    let session_id: Option<String> = r.get(21)?;
+    let state_s: String = r.get(22)?;
+    let files_changed: i64 = r.get(23)?;
+    let lines_added: i64 = r.get(24)?;
+    let lines_removed: i64 = r.get(25)?;
+    let touched_json: String = r.get(26)?;
+    let overlap_json: String = r.get(27)?;
+    let last_summary: String = r.get(28)?;
+    let created: i64 = r.get(29)?;
+    let updated: i64 = r.get(30)?;
+    let briefing_version: i64 = r.get(31).unwrap_or(0);
+    let context_tokens: i64 = r.get(32).unwrap_or(0);
+    Ok((|| {
+        let touched_files: Vec<String> = serde_json::from_str(&touched_json).unwrap_or_default();
+        let overlap_with: Vec<WorkerId> = serde_json::from_str(&overlap_json).unwrap_or_default();
+        let name = if raw_name.trim().is_empty() {
+            title.clone()
+        } else {
+            raw_name
+        };
+        let provider = ProviderPlan::parse(&prov_s)?;
+        let model = if raw_model.trim().is_empty() {
+            default_model_for(provider).id.to_string()
+        } else {
+            raw_model
+        };
+        let spec = lookup_model(provider, &model);
+        let reasoning_effort =
+            ReasoningEffort::parse(&raw_reasoning).unwrap_or(spec.default_effort);
+        Ok(Worker {
+            id: WorkerId::parse(&id_s)?,
+            workspace_id: WorkspaceId::parse(&ws_s)?,
+            mission_id: MissionId::parse(&mid_s)?,
+            parent_worker_id: parent_s.as_deref().map(WorkerId::parse).transpose()?,
+            account_id: acc_s.as_deref().map(AccountId::parse).transpose()?,
+            depth: u32::try_from(depth_i.max(1)).unwrap_or(1),
+            name,
+            avatar,
+            title,
+            prompt,
+            provider,
+            model,
+            reasoning_effort,
+            usage: TokenUsage {
+                input_tokens: u64::try_from(input_tokens.max(0)).unwrap_or(0),
+                output_tokens: u64::try_from(output_tokens.max(0)).unwrap_or(0),
+                reasoning_tokens: u64::try_from(reasoning_tokens.max(0)).unwrap_or(0),
+                cache_read_tokens: u64::try_from(cache_read_tokens.max(0)).unwrap_or(0),
+                cache_write_tokens: u64::try_from(cache_write_tokens.max(0)).unwrap_or(0),
+                context_tokens: u64::try_from(context_tokens.max(0)).unwrap_or(0),
+                context_limit: spec.context_window,
+                estimated_cost_micros: u64::try_from(estimated_cost_micros.max(0)).unwrap_or(0),
+            },
+            branch,
+            worktree_path,
+            session_id,
+            briefing_version,
+            state: WorkerState::parse(&state_s)?,
+            files_changed: u32::try_from(files_changed.max(0)).unwrap_or(0),
+            lines_added: u32::try_from(lines_added.max(0)).unwrap_or(0),
+            lines_removed: u32::try_from(lines_removed.max(0)).unwrap_or(0),
+            touched_files,
+            overlap_with,
+            last_summary,
+            created_at: Timestamp::from_unix_secs(created),
+            updated_at: Timestamp::from_unix_secs(updated),
+        })
+    })())
+}
+
+pub(crate) fn map_chat_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<ChatMessage, CaptainError>> {
+    let id: String = r.get(0)?;
+    let ws_s: String = r.get(1)?;
+    let mid_s: String = r.get(2)?;
+    let room_wid: Option<String> = r.get(3)?;
+    let from_wid: Option<String> = r.get(4)?;
+    let from_mid: Option<String> = r.get(5)?;
+    let to_wid: Option<String> = r.get(6)?;
+    let to_mid: Option<String> = r.get(7)?;
+    let sender_name: String = r.get(8)?;
+    let sender_role: String = r.get(9)?;
+    let recipient_name: String = r.get(10)?;
+    let rel_s: String = r.get(11)?;
+    let body: String = r.get(12)?;
+    let created: i64 = r.get(13)?;
+    let attachments_json: String = r.get(14).unwrap_or_else(|_| "[]".to_string());
+    Ok((|| {
+        let attachments: Vec<ChatAttachment> =
+            serde_json::from_str(&attachments_json).unwrap_or_default();
+        Ok(ChatMessage {
+            id,
+            workspace_id: WorkspaceId::parse(&ws_s)?,
+            mission_id: MissionId::parse(&mid_s)?,
+            room_worker_id: room_wid.as_deref().map(WorkerId::parse).transpose()?,
+            from_worker_id: from_wid.as_deref().map(WorkerId::parse).transpose()?,
+            from_mission_id: from_mid.as_deref().map(MissionId::parse).transpose()?,
+            to_worker_id: to_wid.as_deref().map(WorkerId::parse).transpose()?,
+            to_mission_id: to_mid.as_deref().map(MissionId::parse).transpose()?,
+            sender_name,
+            sender_role,
+            recipient_name,
+            relation: ChatRelation::parse(&rel_s)?,
+            body,
+            attachments,
+            created_at: Timestamp::from_unix_secs(created),
+        })
+    })())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, CaptainError> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(map_sql_err)?;
+    for row in rows {
+        if row.map_err(map_sql_err)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn map_inbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<InboxItem, CaptainError>> {
+    let id_s: String = r.get(0)?;
+    let ws_s: String = r.get(1)?;
+    let mid_s: String = r.get(2)?;
+    let wid_s: Option<String> = r.get(3)?;
+    let kind_s: String = r.get(4)?;
+    let question: String = r.get(5)?;
+    let reply: Option<String> = r.get(6)?;
+    let status_s: String = r.get(7)?;
+    let created: i64 = r.get(8)?;
+    let answered: Option<i64> = r.get(9)?;
+    Ok((|| {
+        Ok(InboxItem {
+            id: InboxId::parse(&id_s)?,
+            workspace_id: WorkspaceId::parse(&ws_s)?,
+            mission_id: MissionId::parse(&mid_s)?,
+            worker_id: wid_s.as_deref().map(WorkerId::parse).transpose()?,
+            kind: InboxKind::parse(&kind_s)?,
+            question,
+            reply,
+            status: InboxStatus::parse(&status_s)?,
+            created_at: Timestamp::from_unix_secs(created),
+            answered_at: answered.map(Timestamp::from_unix_secs),
+        })
+    })())
+}
+
+pub(crate) fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    raw.chars().take(max_chars).collect()
+}
+
+pub(crate) fn is_unique_violation(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::ConstraintViolation
+    )
+}
+
+pub(crate) fn map_sql_err(err: impl std::fmt::Display) -> CaptainError {
+    CaptainError::new(
+        ErrorCode::Internal,
+        format!("Storage operation failed: {err}"),
+        "Run `helmroomd doctor` to inspect database health and permissions.",
+    )
+}
+
+fn map_json_err(err: impl std::fmt::Display) -> CaptainError {
+    CaptainError::new(
+        ErrorCode::Internal,
+        format!("JSON serialization failed: {err}"),
+        "Run `helmroomd doctor` to verify stored records.",
+    )
+}
+
+fn copy_dir_recursive_skip_volatile(src: &Path, dst: &Path) -> Result<(), CaptainError> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst).map_err(|err| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!(
+                "Failed creating migrated directory {}: {err}",
+                dst.display()
+            ),
+            "Check write permissions in the Helmroom data directory.",
+        )
+    })?;
+    let entries = fs::read_dir(src).map_err(|err| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed reading legacy directory {}: {err}", src.display()),
+            "Check read permissions on the legacy Captain data directory.",
+        )
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed inspecting legacy directory entry: {err}"),
+                "Check read permissions on the legacy Captain data directory.",
+            )
+        })?;
+        let name = entry.file_name();
+        if let Some(name_str) = name.to_str()
+            && (matches!(
+                name_str,
+                "runs"
+                    | "target"
+                    | "node_modules"
+                    | ".next"
+                    | ".turbo"
+                    | ".venv"
+                    | "__pycache__"
+                    | ".cache"
+            ) || name_str.ends_with(".pid"))
+        {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let file_type = entry.file_type().map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed reading file type for {}: {err}", src_path.display()),
+                "Check read permissions on the legacy Captain data directory.",
+            )
+        })?;
+        if file_type.is_dir() {
+            copy_dir_recursive_skip_volatile(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            if !dst_path.exists() {
+                fs::copy(&src_path, &dst_path).map_err(|err| {
+                    CaptainError::new(
+                        ErrorCode::Internal,
+                        format!(
+                            "Failed copying {} to {}: {err}",
+                            src_path.display(),
+                            dst_path.display()
+                        ),
+                        "Check disk space and permissions in the Helmroom data directory.",
+                    )
+                })?;
+                if let Ok(meta) = fs::metadata(&src_path) {
+                    let _ = fs::set_permissions(&dst_path, meta.permissions());
+                }
+            }
+        } else if file_type.is_symlink() {
+            #[cfg(unix)]
+            if !dst_path.exists()
+                && let Ok(link_target) = fs::read_link(&src_path)
+            {
+                let _ = std::os::unix::fs::symlink(link_target, &dst_path);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn maybe_migrate_legacy_captain_data_dir(target_data_dir: &Path) -> Result<bool, CaptainError> {
+    if target_data_dir.file_name() != Some(std::ffi::OsStr::new("org.agentoss.helmroom")) {
+        return Ok(false);
+    }
+    let target_db = target_data_dir.join("helmroom.db");
+    if target_db.exists() {
+        return Ok(false);
+    }
+    let Some(parent) = target_data_dir.parent() else {
+        return Ok(false);
+    };
+    let legacy_dir = parent.join("org.agentoss.captain");
+    let legacy_db = legacy_dir.join("captain.db");
+    if !legacy_db.is_file() {
+        return Ok(false);
+    }
+
+    fs::create_dir_all(target_data_dir).map_err(|err| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!(
+                "Failed creating Helmroom data directory {}: {err}",
+                target_data_dir.display()
+            ),
+            "Check write permissions under your local application data folder.",
+        )
+    })?;
+    set_dir_mode_0700(target_data_dir)?;
+
+    let stage_dir = target_data_dir.join(".legacy-captain-migration-stage");
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir_all(&stage_dir).map_err(|err| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed creating migration staging directory: {err}"),
+            "Check disk space and write permissions in the Helmroom data directory.",
+        )
+    })?;
+    set_dir_mode_0700(&stage_dir)?;
+
+    let staged_db = stage_dir.join("captain.db");
+    let migrate_db_res = (|| -> Result<(), CaptainError> {
+        fs::copy(&legacy_db, &staged_db).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed staging legacy captain.db: {err}"),
+                "Verify read permissions on org.agentoss.captain/captain.db.",
+            )
+        })?;
+        for suffix in ["-wal", "-shm"] {
+            let legacy_sidecar = legacy_dir.join(format!("captain.db{suffix}"));
+            if legacy_sidecar.is_file() {
+                let staged_sidecar = stage_dir.join(format!("captain.db{suffix}"));
+                fs::copy(&legacy_sidecar, &staged_sidecar).map_err(|err| {
+                    CaptainError::new(
+                        ErrorCode::Internal,
+                        format!("Failed staging legacy captain.db{suffix}: {err}"),
+                        "Verify read permissions on org.agentoss.captain.",
+                    )
+                })?;
+            }
+        }
+
+        let tmp_db = target_data_dir.join("helmroom.db.migrate.tmp");
+        let _ = fs::remove_file(&tmp_db);
+        // why: open only the staged copy so legacy org.agentoss.captain stays byte-for-byte untouched while WAL frames fold cleanly into helmroom.db
+        let staged_conn = Connection::open(&staged_db).map_err(map_sql_err)?;
+        vacuum_into_locked(&staged_conn, &tmp_db)?;
+        drop(staged_conn);
+        set_file_mode_0600(&tmp_db)?;
+        fs::rename(&tmp_db, &target_db).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed committing migrated helmroom.db: {err}"),
+                "Check write permissions in the Helmroom data directory.",
+            )
+        })?;
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&stage_dir);
+    migrate_db_res?;
+
+    for subdir in ["shared", "skills", "profiles"] {
+        let src = legacy_dir.join(subdir);
+        if src.is_dir() {
+            copy_dir_recursive_skip_volatile(&src, &target_data_dir.join(subdir))?;
+        }
+    }
+    for file_name in ["auth.token", "daemon.json"] {
+        let src = legacy_dir.join(file_name);
+        let dst = target_data_dir.join(file_name);
+        if src.is_file() && !dst.exists() {
+            fs::copy(&src, &dst).map_err(|err| {
+                CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("Failed copying legacy {file_name}: {err}"),
+                    "Check permissions in the Helmroom data directory.",
+                )
+            })?;
+            if file_name == "auth.token" {
+                set_file_mode_0600(&dst)?;
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+#[cfg(unix)]
+pub(crate) fn set_dir_mode_0700(path: &Path) -> Result<(), CaptainError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|err| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed setting 0700 on directory: {err}"),
+            "Check ownership of --data-dir.",
+        )
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_dir_mode_0700(_path: &Path) -> Result<(), CaptainError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_file_mode_0600(path: &Path) -> Result<(), CaptainError> {
+    use std::os::unix::fs::PermissionsExt;
+    if path.exists() {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed setting 0600 on database file: {err}"),
+                "Check file ownership in --data-dir.",
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_file_mode_0600(_path: &Path) -> Result<(), CaptainError> {
+    Ok(())
+}
+
+fn resolve_principal_display_name(
+    conn: &Connection,
+    principal: &Principal,
+    mission_id: &MissionId,
+) -> String {
+    if let Some(wid) = principal.worker_scope.as_ref()
+        && let Ok(name) = conn.query_row(
+            "SELECT CASE WHEN name <> '' THEN name ELSE title END FROM workers WHERE workspace_id = ?1 AND id = ?2",
+            params![principal.workspace_id.as_str(), wid.as_str()],
+            |r| r.get::<_, String>(0),
+        )
+        && !name.trim().is_empty()
+    {
+        return name;
+    }
+    if principal.actor_type == ActorType::Captain
+        && let Ok(name) = conn.query_row(
+            "SELECT captain_name FROM missions WHERE workspace_id = ?1 AND id = ?2",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
+            |r| r.get::<_, String>(0),
+        )
+        && !name.trim().is_empty()
+    {
+        return name;
+    }
+    principal.actor_id.clone()
+}
+
+type SharedFileMetaMaps = (
+    BTreeMap<String, (u64, String, i64)>,
+    BTreeMap<String, Vec<String>>,
+);
+
+#[derive(Debug, Clone)]
+pub struct SharedFileRangeChunk {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub total_len: u64,
+    pub range: Option<(u64, u64)>,
+    pub unsatisfiable: bool,
+}
+
+pub fn read_disk_file_range(
+    canon_file: &Path,
+    display_name: &str,
+    mime_type: &str,
+    range_header: Option<&str>,
+) -> Result<SharedFileRangeChunk, CaptainError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024;
+    const MAX_NON_RANGE_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+    let meta = fs::metadata(canon_file).map_err(|err| {
+        CaptainError::new(
+            ErrorCode::NotFound,
+            format!("File '{display_name}' not found: {err}"),
+            "Verify the file still exists on disk.",
+        )
+    })?;
+    let total_len = meta.len();
+    if total_len > MAX_STREAM_BYTES {
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("File '{display_name}' exceeds 256 MB media streaming limit."),
+            "Open very large artifacts directly from the shared workspace folder.",
+        ));
+    }
+    if let Some(raw_range) = range_header {
+        if total_len == 0 {
+            return Ok(SharedFileRangeChunk {
+                bytes: Vec::new(),
+                mime_type: mime_type.to_string(),
+                total_len: 0,
+                range: None,
+                unsatisfiable: true,
+            });
+        }
+        let Some((start, requested_end)) = parse_http_byte_range(raw_range, total_len) else {
+            return Ok(SharedFileRangeChunk {
+                bytes: Vec::new(),
+                mime_type: mime_type.to_string(),
+                total_len,
+                range: None,
+                unsatisfiable: true,
+            });
+        };
+        let max_end = start
+            .saturating_add(MAX_RANGE_CHUNK_BYTES)
+            .saturating_sub(1);
+        let end = requested_end.min(max_end).min(total_len.saturating_sub(1));
+        let len = usize::try_from(end.saturating_sub(start).saturating_add(1)).unwrap_or(0);
+        let mut file = fs::File::open(canon_file).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed opening '{display_name}': {err}"),
+                "Verify permissions on the shared workspace directory.",
+            )
+        })?;
+        file.seek(SeekFrom::Start(start)).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed seeking '{display_name}': {err}"),
+                "Verify permissions on the shared workspace directory.",
+            )
+        })?;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed reading '{display_name}': {err}"),
+                "Verify permissions on the shared workspace directory.",
+            )
+        })?;
+        return Ok(SharedFileRangeChunk {
+            bytes: buf,
+            mime_type: mime_type.to_string(),
+            total_len,
+            range: Some((start, end)),
+            unsatisfiable: false,
+        });
+    }
+    if total_len > MAX_NON_RANGE_BYTES {
+        let end = MAX_RANGE_CHUNK_BYTES
+            .saturating_sub(1)
+            .min(total_len.saturating_sub(1));
+        let len = usize::try_from(end.saturating_add(1)).unwrap_or(0);
+        let mut file = fs::File::open(canon_file).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed opening '{display_name}': {err}"),
+                "Verify permissions on the shared workspace directory.",
+            )
+        })?;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed reading '{display_name}': {err}"),
+                "Verify permissions on the shared workspace directory.",
+            )
+        })?;
+        return Ok(SharedFileRangeChunk {
+            bytes: buf,
+            mime_type: mime_type.to_string(),
+            total_len,
+            range: Some((0, end)),
+            unsatisfiable: false,
+        });
+    }
+    let bytes = fs::read(canon_file).map_err(|err| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed reading '{display_name}': {err}"),
+            "Verify permissions on the shared workspace directory.",
+        )
+    })?;
+    Ok(SharedFileRangeChunk {
+        bytes,
+        mime_type: mime_type.to_string(),
+        total_len,
+        range: None,
+        unsatisfiable: false,
+    })
+}
+
+fn parse_http_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = header_val.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_raw, end_raw) = first.split_once('-')?;
+    let start_s = start_raw.trim();
+    let end_s = end_raw.trim();
+    if start_s.is_empty() {
+        let suffix = end_s.parse::<u64>().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len.saturating_sub(1)));
+    }
+    let start = start_s.parse::<u64>().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_s.is_empty() {
+        total_len.saturating_sub(1)
+    } else {
+        let parsed = end_s.parse::<u64>().ok()?;
+        if parsed < start {
+            return None;
+        }
+        parsed.min(total_len.saturating_sub(1))
+    };
+    Some((start, end))
+}
+
+fn infer_shared_file_mime(rel_path: &str) -> &'static str {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".avif") {
+        "image/avif"
+    } else if lower.ends_with(".ico") {
+        "image/x-icon"
+    } else if lower.ends_with(".bmp") {
+        "image/bmp"
+    } else if lower.ends_with(".mp4") || lower.ends_with(".m4v") {
+        "video/mp4"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".mov") {
+        "video/quicktime"
+    } else if lower.ends_with(".ogv") {
+        "video/ogg"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".ogg") || lower.ends_with(".oga") {
+        "audio/ogg"
+    } else if lower.ends_with(".m4a") || lower.ends_with(".aac") {
+        "audio/mp4"
+    } else if lower.ends_with(".flac") {
+        "audio/flac"
+    } else if lower.ends_with(".opus") {
+        "audio/opus"
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html; charset=utf-8"
+    } else if lower.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        "text/javascript; charset=utf-8"
+    } else if lower.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        "text/markdown; charset=utf-8"
+    } else if lower.ends_with(".txt") || lower.ends_with(".log") {
+        "text/plain; charset=utf-8"
+    } else if lower.ends_with(".csv") {
+        "text/csv; charset=utf-8"
+    } else if lower.ends_with(".xml") {
+        "application/xml; charset=utf-8"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn sanitize_mime_hint(mime_hint: Option<&str>) -> Option<String> {
+    let raw = mime_hint?.split(';').next()?.trim().to_ascii_lowercase();
+    if raw.is_empty() || raw == "application/octet-stream" || raw.len() > 100 {
+        return None;
+    }
+    let (kind, sub) = raw.split_once('/')?;
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    };
+    if valid_part(kind) && valid_part(sub) {
+        Some(format!("{kind}/{sub}"))
+    } else {
+        None
+    }
+}
+
+fn infer_attachment_mime(rel_path: &str, mime_hint: Option<&str>) -> String {
+    let base = infer_shared_file_mime(rel_path)
+        .split(';')
+        .next()
+        .unwrap_or("application/octet-stream")
+        .trim();
+    if base != "application/octet-stream" {
+        return base.to_string();
+    }
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        return "text/yaml".to_string();
+    }
+    if lower.ends_with(".toml") {
+        return "application/toml".to_string();
+    }
+    if lower.ends_with(".zip") {
+        return "application/zip".to_string();
+    }
+    if lower.ends_with(".gz") || lower.ends_with(".tgz") {
+        return "application/gzip".to_string();
+    }
+    if lower.ends_with(".tar") {
+        return "application/x-tar".to_string();
+    }
+    if lower.ends_with(".rs")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".py")
+        || lower.ends_with(".go")
+        || lower.ends_with(".sh")
+        || lower.ends_with(".sql")
+        || lower.ends_with(".c")
+        || lower.ends_with(".h")
+        || lower.ends_with(".cpp")
+        || lower.ends_with(".java")
+        || lower.ends_with(".diff")
+        || lower.ends_with(".patch")
+    {
+        return "text/plain".to_string();
+    }
+    sanitize_mime_hint(mime_hint).unwrap_or_else(|| "application/octet-stream".to_string())
+}
+
+fn decode_utf8_prefix(bytes: &[u8]) -> Option<String> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Some(s.to_string()),
+        Err(err) => {
+            // why: a fixed byte prefix cut can land mid-codepoint (1..=3 trailing bytes); accept valid UTF-8 up to that boundary while rejecting true binary data
+            if err.error_len().is_none() && err.valid_up_to() > 0 {
+                std::str::from_utf8(&bytes[..err.valid_up_to()])
+                    .ok()
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn is_binary_shared_extension(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".avif")
+        || lower.ends_with(".ico")
+        || lower.ends_with(".bmp")
+        || lower.ends_with(".mp4")
+        || lower.ends_with(".m4v")
+        || lower.ends_with(".webm")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".ogv")
+        || lower.ends_with(".mp3")
+        || lower.ends_with(".wav")
+        || lower.ends_with(".ogg")
+        || lower.ends_with(".oga")
+        || lower.ends_with(".m4a")
+        || lower.ends_with(".aac")
+        || lower.ends_with(".flac")
+        || lower.ends_with(".opus")
+        || lower.ends_with(".pdf")
+}
+
+fn is_ignored_workspace_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "target"
+            | "node_modules"
+            | "__pycache__"
+            | "venv"
+            | "dist"
+            | "build"
+            | "out"
+            | "vendor"
+            | "coverage"
+            | "pkg"
+            | "Pods"
+            | "DerivedData"
+    ) || name.ends_with(".git")
+        || name.ends_with("-venv")
+        || name.ends_with("_venv")
+}
+
+fn scan_shared_workspace_disk_bounded(
+    root: &Path,
+    max_files: usize,
+    max_folders: usize,
+) -> (BTreeMap<String, (u64, i64)>, Vec<String>, bool) {
+    let mut out = BTreeMap::new();
+    let mut folders = BTreeSet::new();
+    let mut hit_cap = false;
+    if !root.is_dir() {
+        return (out, Vec::new(), false);
+    }
+    let mut queue: std::collections::VecDeque<(PathBuf, String, usize)> =
+        std::collections::VecDeque::from([(root.to_path_buf(), String::new(), 0)]);
+    while let Some((dir, prefix, depth)) = queue.pop_front() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if meta.is_dir() {
+                if is_ignored_workspace_dir(name) {
+                    continue;
+                }
+                if let Ok(clean_dir) = validate_shared_rel_path(&rel) {
+                    if folders.len() >= max_folders {
+                        hit_cap = true;
+                        return (out, folders.into_iter().collect(), hit_cap);
+                    }
+                    folders.insert(clean_dir);
+                    if depth < 64 {
+                        queue.push_back((path, rel, depth + 1));
+                    }
+                }
+            } else if meta.is_file()
+                && let Ok(clean_rel) = validate_shared_rel_path(&rel)
+            {
+                if out.len() >= max_files {
+                    hit_cap = true;
+                    return (out, folders.into_iter().collect(), hit_cap);
+                }
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+                out.insert(clean_rel, (meta.len(), mtime));
+            }
+        }
+    }
+    (out, folders.into_iter().collect(), hit_cap)
+}
+
+pub fn scan_shared_workspace_disk(root: &Path) -> (BTreeMap<String, (u64, i64)>, Vec<String>) {
+    let (files, folders, _truncated) = scan_shared_workspace_disk_stats(root);
+    (files, folders)
+}
+
+pub fn scan_shared_workspace_disk_stats(
+    root: &Path,
+) -> (BTreeMap<String, (u64, i64)>, Vec<String>, bool) {
+    let mut out = BTreeMap::new();
+    let mut folders = BTreeSet::new();
+    if !root.is_dir() {
+        return (out, Vec::new(), false);
+    }
+    // why: breadth-first scan with build-artifact pruning exposes all real workspace files with no artificial file count cap while skipping generated dependency trees and symlinks
+    let mut queue: std::collections::VecDeque<(PathBuf, String, usize)> =
+        std::collections::VecDeque::from([(root.to_path_buf(), String::new(), 0)]);
+    while let Some((dir, prefix, depth)) = queue.pop_front() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if meta.is_dir() {
+                if is_ignored_workspace_dir(name) {
+                    continue;
+                }
+                if let Ok(clean_dir) = validate_shared_rel_path(&rel) {
+                    folders.insert(clean_dir);
+                    if depth < 64 {
+                        queue.push_back((path, rel, depth + 1));
+                    }
+                }
+            } else if meta.is_file()
+                && let Ok(clean_rel) = validate_shared_rel_path(&rel)
+            {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+                out.insert(clean_rel, (meta.len(), mtime));
+            }
+        }
+    }
+    (out, folders.into_iter().collect(), false)
+}
+
+#[cfg(test)]
+mod mission_update_tests {
+    use super::*;
+
+    #[test]
+    fn update_mission_moves_projects_preserves_session_and_validates_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let store = CaptainStore::open(tmp.path().join("captain.db"))?;
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws.clone(), "operator");
+
+        let proj_a = store.create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "Alpha".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+            },
+        )?;
+        let proj_b = store.create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "Beta".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+            },
+        )?;
+
+        let mission = store.create_mission_full(
+            &op,
+            Some(&proj_a.id),
+            None,
+            Some("Vega"),
+            Some("nova"),
+            "",
+            "",
+            "",
+            "",
+            ProviderPlan::Claude,
+            None,
+            None,
+        )?;
+        store.set_captain_session(&ws, &mission.id, "sess-store-keep-99")?;
+
+        let moved = store.update_mission(&op, &mission.id, Some(Some(&proj_b.id)), None, None)?;
+        assert_eq!(moved.project_id.as_ref(), Some(&proj_b.id));
+        assert_eq!(
+            moved.captain_session_id.as_deref(),
+            Some("sess-store-keep-99")
+        );
+        assert_eq!(moved.captain_name, "Vega");
+        assert_eq!(moved.captain_avatar, "nova");
+
+        let renamed =
+            store.update_mission(&op, &mission.id, None, Some("Polaris"), Some("emoji:🏴‍☠️"))?;
+        assert_eq!(renamed.project_id.as_ref(), Some(&proj_b.id));
+        assert_eq!(renamed.captain_name, "Polaris");
+        assert_eq!(renamed.title, "Polaris");
+        assert_eq!(renamed.captain_avatar, "emoji:🏴‍☠️");
+
+        let unassigned = store.update_mission(&op, &mission.id, Some(None), None, None)?;
+        assert_eq!(unassigned.project_id, None);
+        assert_eq!(
+            unassigned.captain_session_id.as_deref(),
+            Some("sess-store-keep-99")
+        );
+
+        let missing_pid = ProjectId::parse("p-missing123")?;
+        let missing_err =
+            store.update_mission(&op, &mission.id, Some(Some(&missing_pid)), None, None);
+        assert!(matches!(
+            missing_err,
+            Err(err) if err.code == ErrorCode::NotFound
+        ));
+
+        let cap = Principal::captain(ws, "tok-cap", mission.id.clone());
+        let cap_err = store.update_mission(&cap, &mission.id, Some(Some(&proj_a.id)), None, None);
+        assert!(matches!(
+            cap_err,
+            Err(err) if err.code == ErrorCode::Forbidden
+        ));
+
+        Ok(())
+    }
+}

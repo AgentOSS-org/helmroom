@@ -1,0 +1,51 @@
+# Changelog
+
+All notable changes to Helmroom will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [1.0.3] - 2026-12-23
+
+### Added
+- Slim centered Pins modal pane (`This Room | Project | Global | All` room scoping, scannable rows with inline Markdown expansion, top-right `Pin` action in ChatRoom header) plus a slim clickable `Pins · Timers · Skills` metadata strip below the Captain's name.
+- Auto-generated skill slugs on create (live preview, collision handling, zero manual slug input required), spacious Skills Library workspace with drag-and-drop file uploads, and **Agent Skill Proposals** (`023_skill_proposals.sql`, `helmroom skill propose`, human-only diff review and one-click Approve/Reject).
+
+### Changed
+- Rewrote `README.md` in plain English for public launch and enabled public GitHub repository links across `helmroom.dev` and `get.helmroom.dev`.
+- Set `opt-level = "s"` in `[profile.release]` to shrink release CLI binaries to 5.75 MB and improve cold-start latency.
+
+## [1.0.2] - 2026-12-23
+
+### Added
+- Added `helmroom open` (alias `helmroom up`, plus default interactive bare `helmroom`) to automatically start `helmroomd` if not running and open native `helmroom-desktop` or the browser at `http://127.0.0.1:7710`.
+- Converted `helmroom-desktop` into a live self-updating shell that navigates to `http://127.0.0.1:7710/` once the daemon is healthy (falling back to bundled assets offline), and extended the self-updater to swap `helmroom-desktop` when present.
+- Updated `install.sh`, `install.ps1`, `helmroom.dev`, `README.md`, and `AGENT_GUIDE.md` with the 2-step `install` -> `helmroom open` quickstart, signed self-update docs, and all 7 supported providers including Grok Build.
+
+### Fixed
+- Added `X-Helmroom-Protocol` to `tauri_cors_layer` `Access-Control-Allow-Headers` so native `helmroom-desktop` requests to `127.0.0.1:7710` pass CORS preflight cleanly.
+- Removed `devUrl` (`127.0.0.1:5173`) from default `desktop/src-tauri/tauri.conf.json` into opt-in `desktop/src-tauri/tauri.dev.conf.json` so all standard builds target production by default.
+
+## [1.0.1] - 2026-12-23
+
+### Added
+- Signed self-update across CLI (`helmroom update`, `helmroom restart`), daemon (`GET /v1/system/update`, `POST /v1/system/update/apply`, `POST /v1/system/restart`), and Settings -> Daemon UI, verifying pinned YubiKey OpenSSH signatures on `releases.json` and `SHA256SUMS`, strictly refusing downgrades, atomically swapping `helmroom` and `helmroomd`, and cleanly restarting the daemon.
+- Bottom-left VS Code-style version and update status bar in the web/desktop sidebar showing the running version and whether a newer verified release is available on `get.helmroom.dev`.
+- First-class **Grok Build** (`grok`) provider support (7 total providers) with `~/.grok/bin/grok` resolution, headless `stream-json` execution and `-r` session resumption, `GROK_HOME` multi-account seat isolation, live model discovery (`models_cache.json` and `grok models`), `grok usage --json` quota probing, and browser OAuth / device-code login flows.
+
+## [1.0.0] - 2026-12-23
+
+### Changed
+- Rebranded product, crates, binaries, desktop bundle, CLI, daemon, and website from Captain to **Helmroom** (`helmroom`, `helmroomd`, `helmroom-site`, `helmroom-desktop`, `helmroom.dev`, `org.agentoss.helmroom`) while keeping **Captain** and **Crewmate** as the in-app agent roles.
+- Added lossless non-destructive migration from legacy `org.agentoss.captain/captain.db` into `org.agentoss.helmroom/helmroom.db`, protocol header `X-Helmroom-Protocol: 1` (with `X-Captain-Protocol: 1` compatibility), and `HELMROOM_*` env vars (with `CAPTAIN_*` fallback).
+
+### Added
+- Initial v1.0.0 release of `helmroom-core`, `helmroom-store`, `helmroomd` (`127.0.0.1:7710`), thin `helmroom` CLI, `helmroom-desktop` (Tauri 2 native desktop app), embedded React 19 web console, and `helmroom-site` (`127.0.0.1:8710`).
+- Native harness adapters for 6 user-owned provider plans: Claude (`claude`), Codex (`codex`), Gemini (`agy`/`gemini`), OpenCode (`opencode`), OpenCode Go (`opencode`), and OpenRouter (`pi`).
+- Structured Option A headless streaming with persisted harness `session_id` resume, scoped chatrooms, shared workspaces, pins, scheduled timers, and reusable skills.
+- Unified `mission.message` coordination across Human -> Captain, External Agent -> Captain (via CLI or `/mcp`), and Captain <-> Captain with hop-depth and cycle fences.
+- Instant `<15s` trial via `helmroom demo` (ephemeral simulated 3-worker mission with real diffs and inbox interaction) and auto-started local `helmroomd` sidecar in the desktop app.
+- VPC `handle + password` operator authentication (Argon2id, rate limits, `HttpOnly` cookies, SSH `helmroomd reset-password`), scoped bearer tokens, MAC-bound `Mcp-Session-Id`, append-only audit log, pre-migration SQLite snapshots, and default-OFF opt-in `send_feedback`.
+- Multi-actor TLA+ formal specifications (`specs/WorkerLifecycle.tla`, `specs/MissionMessaging.tla`, `specs/ScopedChatTree.tla`, `specs/ScheduledPrompts.tla`) checked by `everystate` with negative controls and live trace conformance.

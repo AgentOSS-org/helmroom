@@ -1,0 +1,970 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { AVATAR_OPTIONS, AvatarPicker, AvatarPortrait } from "./Avatars";
+import { Modal } from "./Modal";
+import {
+  PROVIDER_PLANS,
+  REASONING_LABELS,
+  defaultModelSpec,
+  findModelSpec,
+  modelsForProvider,
+  providerLabel,
+  type LiveModelInfo,
+  type Mission,
+  type PlanUsageSummary,
+  type Project,
+  type ProviderPlan,
+  type ReasoningEffort,
+  type SharedFile,
+  type WorkerDefaults,
+} from "../api/types";
+
+const CREATE_NEW_PROJECT_SENTINEL = "__new_project__";
+
+export function NewCaptainModal({
+  open,
+  projects,
+  initialProjectId,
+  onClose,
+  onCreate,
+}: {
+  readonly open: boolean;
+  readonly projects: readonly Project[];
+  readonly initialProjectId: string | null;
+  readonly onClose: () => void;
+  readonly onCreate: (payload: {
+    readonly captain_name: string;
+    readonly captain_avatar: string;
+    readonly project_id: string | null;
+    readonly new_project_name?: string;
+  }) => Promise<void>;
+}) {
+  const [name, setName] = useState("");
+  const [avatar, setAvatar] = useState("nova");
+  const [avatarRowOpen, setAvatarRowOpen] = useState(false);
+  const [projectId, setProjectId] = useState<string>(initialProjectId ?? "");
+  const [newProjectName, setNewProjectName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (justOpened) {
+      setName("");
+      setAvatar(
+        AVATAR_OPTIONS[Math.floor(Math.random() * AVATAR_OPTIONS.length)]?.id ?? "nova",
+      );
+      setAvatarRowOpen(false);
+      setProjectId(initialProjectId ?? projects[0]?.id ?? "");
+      setNewProjectName("");
+      setErr(null);
+    }
+  }, [open, initialProjectId, projects]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
+  if (!open) {
+    return null;
+  }
+
+  const creatingProject = projectId === CREATE_NEW_PROJECT_SENTINEL;
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    const trimmed = name.trim();
+    if (!trimmed) {
+      return;
+    }
+    if (creatingProject && newProjectName.trim().length === 0) {
+      setErr("Enter a name for the new project or pick an existing project.");
+      return;
+    }
+    setErr(null);
+    setBusy(true);
+    try {
+      await onCreate(
+        creatingProject
+          ? {
+              captain_name: trimmed,
+              captain_avatar: avatar,
+              project_id: null,
+              new_project_name: newProjectName.trim(),
+            }
+          : {
+              captain_name: trimmed,
+              captain_avatar: avatar,
+              project_id: projectId || null,
+            },
+      );
+      onClose();
+    } catch (eObj) {
+      setErr(eObj instanceof Error ? eObj.message : "Failed creating Captain.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div
+      className="modal-backdrop"
+      role="presentation"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <form
+        className={`capy-captain-modal ${avatarRowOpen ? "capy-captain-modal-expanded" : ""}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label="New Captain"
+        onSubmit={(e) => void handleSubmit(e)}
+      >
+        <div className="capy-modal-top">
+          <span className="capy-modal-heading">New Captain</span>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Close modal"
+            onClick={onClose}
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="capy-avatar-stage">
+          <button
+            type="button"
+            className="capy-avatar-btn"
+            onClick={() => setAvatarRowOpen((v) => !v)}
+            title="Choose Captain icon"
+            aria-label="Choose Captain avatar"
+          >
+            <AvatarPortrait avatarId={avatar} name={name || "Captain"} size={64} isCaptain />
+          </button>
+          <button
+            type="button"
+            className="capy-avatar-caption"
+            onClick={() => setAvatarRowOpen((v) => !v)}
+          >
+            {avatarRowOpen ? "Hide icons" : "Change icon"}
+          </button>
+          {avatarRowOpen && (
+            <AvatarPicker value={avatar} onChange={setAvatar} isCaptain />
+          )}
+        </div>
+
+        <input
+          id="cap-name"
+          aria-label="Captain name"
+          className="capy-name-input"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="Captain"
+          required
+          autoFocus
+        />
+
+        <div className="capy-field-row">
+          <label htmlFor="cap-project" className="capy-row-label">
+            Project
+          </label>
+          <select
+            id="cap-project"
+            className="capy-row-select"
+            value={projectId}
+            onChange={(e) => {
+              setProjectId(e.target.value);
+              setErr(null);
+            }}
+          >
+            <option value="">No project</option>
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+            <option value={CREATE_NEW_PROJECT_SENTINEL}>+ New project...</option>
+          </select>
+        </div>
+
+        {creatingProject && (
+          <div className="capy-new-project-box">
+            <label htmlFor="cap-new-proj" className="m-label">
+              New project name
+            </label>
+            <input
+              id="cap-new-proj"
+              className="m-input"
+              value={newProjectName}
+              onChange={(e) => setNewProjectName(e.target.value)}
+              placeholder="mobile-launch"
+              required
+              autoFocus
+            />
+          </div>
+        )}
+
+        {err && <div className="m-banner m-banner-err">{err}</div>}
+
+        <button
+          type="submit"
+          className="capy-create-btn"
+          disabled={
+            busy ||
+            name.trim().length === 0 ||
+            (creatingProject && newProjectName.trim().length === 0)
+          }
+        >
+          {busy ? "Creating..." : "Create Captain"}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+export function EditCaptainModal({
+  open,
+  mission,
+  projects,
+  onClose,
+  onSave,
+}: {
+  readonly open: boolean;
+  readonly mission: Mission | null;
+  readonly projects: readonly Project[];
+  readonly onClose: () => void;
+  readonly onSave: (
+    missionId: string,
+    payload: {
+      readonly captain_name: string;
+      readonly captain_avatar: string;
+      readonly project_id: string | null;
+      readonly new_project_name?: string;
+    },
+  ) => Promise<void>;
+}) {
+  const [name, setName] = useState("");
+  const [avatar, setAvatar] = useState("nova");
+  const [avatarRowOpen, setAvatarRowOpen] = useState(false);
+  const [projectId, setProjectId] = useState<string>("");
+  const [newProjectName, setNewProjectName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const loadedMissionKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const key = open && mission ? mission.id : null;
+    if (key && loadedMissionKeyRef.current !== key && mission) {
+      setName(mission.captain_name);
+      setAvatar(mission.captain_avatar || "nova");
+      setProjectId(mission.project_id ?? "");
+      setNewProjectName("");
+      setAvatarRowOpen(false);
+      setErr(null);
+    }
+    loadedMissionKeyRef.current = key;
+  }, [open, mission]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape" && !busy) {
+        onClose();
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, busy, onClose]);
+
+  if (!open || !mission) {
+    return null;
+  }
+
+  const creatingProject = projectId === CREATE_NEW_PROJECT_SENTINEL;
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!mission) {
+      return;
+    }
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setErr("Captain name cannot be empty.");
+      return;
+    }
+    if (creatingProject && newProjectName.trim().length === 0) {
+      setErr("Enter a name for the new project or pick an existing project.");
+      return;
+    }
+    setErr(null);
+    setBusy(true);
+    try {
+      await onSave(
+        mission.id,
+        creatingProject
+          ? {
+              captain_name: trimmed,
+              captain_avatar: avatar,
+              project_id: null,
+              new_project_name: newProjectName.trim(),
+            }
+          : {
+              captain_name: trimmed,
+              captain_avatar: avatar,
+              project_id: projectId || null,
+            },
+      );
+      onClose();
+    } catch (eObj) {
+      setErr(eObj instanceof Error ? eObj.message : "Failed updating Captain.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div
+      className="modal-backdrop"
+      role="presentation"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !busy) {
+          onClose();
+        }
+      }}
+    >
+      <form
+        className={`capy-captain-modal ${avatarRowOpen ? "capy-captain-modal-expanded" : ""}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Edit Captain"
+        onSubmit={(e) => void handleSubmit(e)}
+      >
+        <div className="capy-modal-top">
+          <span className="capy-modal-heading">Edit Captain</span>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Close modal"
+            disabled={busy}
+            onClick={onClose}
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="capy-avatar-stage">
+          <button
+            type="button"
+            className="capy-avatar-btn"
+            onClick={() => setAvatarRowOpen((v) => !v)}
+            title="Choose Captain icon"
+            aria-label="Choose Captain avatar"
+          >
+            <AvatarPortrait
+              avatarId={avatar}
+              name={name || mission.captain_name}
+              size={64}
+              isCaptain
+            />
+          </button>
+          <button
+            type="button"
+            className="capy-avatar-caption"
+            onClick={() => setAvatarRowOpen((v) => !v)}
+          >
+            {avatarRowOpen ? "Hide icons" : "Change icon"}
+          </button>
+          {avatarRowOpen && (
+            <AvatarPicker value={avatar} onChange={setAvatar} isCaptain />
+          )}
+        </div>
+
+        <input
+          id="edit-cap-name"
+          aria-label="Captain name"
+          className="capy-name-input"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="Captain"
+          required
+          autoFocus
+        />
+
+        <div className="capy-field-row">
+          <label htmlFor="edit-cap-project" className="capy-row-label">
+            Project
+          </label>
+          <select
+            id="edit-cap-project"
+            className="capy-row-select"
+            value={projectId}
+            onChange={(e) => {
+              setProjectId(e.target.value);
+              setErr(null);
+            }}
+          >
+            <option value="">No project (Unassigned)</option>
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+            <option value={CREATE_NEW_PROJECT_SENTINEL}>+ Create new project...</option>
+          </select>
+        </div>
+
+        {creatingProject && (
+          <div className="capy-new-project-box">
+            <label htmlFor="edit-cap-new-proj" className="m-label">
+              New project name
+            </label>
+            <input
+              id="edit-cap-new-proj"
+              className="m-input"
+              value={newProjectName}
+              onChange={(e) => setNewProjectName(e.target.value)}
+              placeholder="mobile-launch"
+              required
+              autoFocus
+            />
+          </div>
+        )}
+
+        {err && <div className="m-banner m-banner-err">{err}</div>}
+
+        <div className="capy-modal-actions">
+          <button
+            type="button"
+            className="capy-cancel-btn"
+            disabled={busy}
+            onClick={onClose}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="capy-create-btn"
+            disabled={
+              busy ||
+              name.trim().length === 0 ||
+              (creatingProject && newProjectName.trim().length === 0)
+            }
+          >
+            {busy ? "Saving..." : "Save Changes"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+export function NewProjectModal({
+  open,
+  onClose,
+  onCreate,
+}: {
+  readonly open: boolean;
+  readonly onClose: () => void;
+  readonly onCreate: (payload: {
+    readonly name: string;
+    readonly description: string;
+    readonly workspace_dir: string;
+  }) => Promise<void>;
+}) {
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [workspaceDir, setWorkspaceDir] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setName("");
+      setDescription("");
+      setWorkspaceDir("");
+      setErr(null);
+    }
+  }, [open]);
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    setErr(null);
+    setBusy(true);
+    try {
+      await onCreate({
+        name: name.trim(),
+        description: description.trim(),
+        workspace_dir: workspaceDir.trim(),
+      });
+      onClose();
+    } catch (eObj) {
+      setErr(eObj instanceof Error ? eObj.message : "Failed creating project.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      title="New Project"
+      subtitle="Group related Captains together in your sidebar."
+      onClose={onClose}
+    >
+      <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
+        <div className="m-field">
+          <label htmlFor="proj-name" className="m-label">
+            Project name
+          </label>
+          <input
+            id="proj-name"
+            className="m-input"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="mobile-launch"
+            required
+            autoFocus
+          />
+        </div>
+        <div className="m-field">
+          <label htmlFor="proj-desc" className="m-label">
+            Description (optional)
+          </label>
+          <input
+            id="proj-desc"
+            className="m-input"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="Release planning, API specs, and launch docs"
+          />
+        </div>
+        <div className="m-field">
+          <label htmlFor="proj-dir" className="m-label">
+            Workspace folder (optional)
+          </label>
+          <input
+            id="proj-dir"
+            className="m-input mono"
+            value={workspaceDir}
+            onChange={(e) => setWorkspaceDir(e.target.value)}
+            placeholder="~/code/mobile-launch"
+          />
+        </div>
+
+        {err && <div className="m-banner m-banner-err">{err}</div>}
+
+        <div className="modal-actions">
+          <button type="button" className="btn-pill btn-pill-ghost" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="btn-pill btn-pill-accent"
+            disabled={busy || name.trim().length === 0}
+          >
+            {busy ? "Creating..." : "Create Project"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+export function NewWorkerModal({
+  open,
+  parentLabel,
+  depth,
+  workerDefaults,
+  liveModels,
+  planUsage,
+  onClose,
+  onSpawn,
+}: {
+  readonly open: boolean;
+  readonly parentLabel: string;
+  readonly depth: number;
+  readonly workerDefaults: WorkerDefaults;
+  readonly liveModels: readonly LiveModelInfo[];
+  readonly planUsage: readonly PlanUsageSummary[];
+  readonly onClose: () => void;
+  readonly onSpawn: (payload: {
+    readonly name: string;
+    readonly avatar: string;
+    readonly title: string;
+    readonly prompt: string;
+    readonly provider?: ProviderPlan;
+    readonly model?: string;
+    readonly reasoning_effort?: ReasoningEffort;
+  }) => Promise<void>;
+}) {
+  const connectedPlans = planUsage.filter((p) => p.account_count > 0);
+  const firstConnectedProvider = connectedPlans[0]?.plan ?? workerDefaults.default_provider;
+  const [name, setName] = useState("");
+  const [avatar, setAvatar] = useState("scout");
+  const [title, setTitle] = useState("");
+  const [prompt, setPrompt] = useState("");
+  const [useDefault, setUseDefault] = useState(true);
+  const [provider, setProvider] = useState<ProviderPlan>(firstConnectedProvider);
+  const [model, setModel] = useState(workerDefaults.default_model);
+  const [reasoning, setReasoning] = useState<ReasoningEffort>(workerDefaults.default_reasoning);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (justOpened) {
+      const targetProv = connectedPlans.some((p) => p.plan === workerDefaults.default_provider)
+        ? workerDefaults.default_provider
+        : firstConnectedProvider;
+      const def = defaultModelSpec(targetProv, liveModels);
+      setUseDefault(true);
+      setProvider(targetProv);
+      setModel(
+        targetProv === workerDefaults.default_provider ? workerDefaults.default_model : def.id,
+      );
+      setReasoning(workerDefaults.default_reasoning);
+      setErr(null);
+    }
+  }, [open, workerDefaults, firstConnectedProvider, liveModels, connectedPlans]);
+
+  const isProviderConnected = connectedPlans.some((p) => p.plan === provider);
+  const models = modelsForProvider(provider, liveModels, isProviderConnected);
+  const activeSpec = findModelSpec(provider, model, liveModels);
+  const defSpec = findModelSpec(
+    workerDefaults.default_provider,
+    workerDefaults.default_model,
+    liveModels,
+  );
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    setErr(null);
+    setBusy(true);
+    try {
+      const payload = useDefault
+        ? {
+            name: name.trim(),
+            avatar,
+            title: title.trim() || name.trim(),
+            prompt: prompt.trim(),
+          }
+        : {
+            name: name.trim(),
+            avatar,
+            title: title.trim() || name.trim(),
+            prompt: prompt.trim(),
+            provider,
+            model: activeSpec.id,
+            reasoning_effort: reasoning,
+          };
+      await onSpawn(payload);
+      setName("");
+      setTitle("");
+      setPrompt("");
+      onClose();
+    } catch (eObj) {
+      setErr(eObj instanceof Error ? eObj.message : "Failed spawning crewmate.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      title="New Crewmate"
+      subtitle={`Spun up under ${parentLabel} · Depth ${depth}`}
+      onClose={onClose}
+    >
+      <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
+        <div className="m-field">
+          <span className="m-label">Avatar</span>
+          <div className="avatar-picker">
+            {AVATAR_OPTIONS.slice(2, 14).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={`avatar-pick ${avatar === opt.id ? "avatar-pick-active" : ""}`}
+                onClick={() => setAvatar(opt.id)}
+                title={opt.label}
+              >
+                <AvatarPortrait avatarId={opt.id} name={opt.label} size={34} />
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="m-grid-2">
+          <div className="m-field">
+            <label htmlFor="wrk-name" className="m-label">
+              Crewmate name
+            </label>
+            <input
+              id="wrk-name"
+              className="m-input"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Cipher"
+              required
+              autoFocus
+            />
+          </div>
+          <div className="m-field">
+            <label htmlFor="wrk-title" className="m-label">
+              Role
+            </label>
+            <input
+              id="wrk-title"
+              className="m-input"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Session rotation spec"
+              required
+            />
+          </div>
+        </div>
+
+        <label className="toggle-card">
+          <div className="toggle-copy">
+            <span className="toggle-title">Use default crewmate profile</span>
+            <span className="toggle-sub">
+              {providerLabel(workerDefaults.default_provider)} · {defSpec.label} ·{" "}
+              {REASONING_LABELS[workerDefaults.default_reasoning]}
+            </span>
+          </div>
+          <input
+            type="checkbox"
+            className="toggle-check"
+            checked={useDefault}
+            onChange={(e) => setUseDefault(e.target.checked)}
+          />
+        </label>
+
+        {!useDefault && (
+          <div className="m-grid-3">
+            <div className="m-field">
+              <label htmlFor="wrk-provider" className="m-label">
+                Provider
+              </label>
+              <select
+                id="wrk-provider"
+                className="m-select"
+                value={provider}
+                disabled={connectedPlans.length === 0}
+                onChange={(e) => {
+                  const next = e.target.value as ProviderPlan;
+                  const def = defaultModelSpec(next, liveModels);
+                  setProvider(next);
+                  setModel(def.id);
+                  setReasoning(def.defaultEffort);
+                }}
+              >
+                {(connectedPlans.length > 0
+                  ? PROVIDER_PLANS.filter((p) => connectedPlans.some((cp) => cp.plan === p.id))
+                  : PROVIDER_PLANS
+                ).map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="m-field">
+              <label htmlFor="wrk-model" className="m-label">
+                Model
+              </label>
+              <select
+                id="wrk-model"
+                className="m-select"
+                value={models.length > 0 ? activeSpec.id : ""}
+                disabled={models.length === 0}
+                onChange={(e) => {
+                  const spec = findModelSpec(provider, e.target.value, liveModels);
+                  setModel(spec.id);
+                  if (!spec.supportedEfforts.includes(reasoning)) {
+                    setReasoning(spec.defaultEffort);
+                  }
+                }}
+              >
+                {models.length === 0 ? (
+                  <option value="">Connect a plan first</option>
+                ) : (
+                  models.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+            <div className="m-field">
+              <label htmlFor="wrk-reasoning" className="m-label">
+                Reasoning
+              </label>
+              <select
+                id="wrk-reasoning"
+                className="m-select"
+                value={reasoning}
+                onChange={(e) => setReasoning(e.target.value as ReasoningEffort)}
+              >
+                {activeSpec.supportedEfforts.map((eff) => (
+                  <option key={eff} value={eff}>
+                    {REASONING_LABELS[eff]}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
+
+        <div className="m-field">
+          <label htmlFor="wrk-prompt" className="m-label">
+            Task instructions
+          </label>
+          <textarea
+            id="wrk-prompt"
+            className="m-textarea"
+            rows={3}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            placeholder="What should this crewmate focus on?"
+            required
+          />
+        </div>
+
+        {err && <div className="m-banner m-banner-err">{err}</div>}
+
+        <div className="modal-actions">
+          <button type="button" className="btn-pill btn-pill-ghost" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" className="btn-pill btn-pill-accent" disabled={busy}>
+            {busy ? "Spawning..." : "Spawn Crewmate"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+export function WorkspaceFileModal({
+  open,
+  existingFile,
+  initialFolder = "",
+  onClose,
+  onSave,
+}: {
+  readonly open: boolean;
+  readonly existingFile: SharedFile | null;
+  readonly initialFolder?: string;
+  readonly onClose: () => void;
+  readonly onSave: (path: string, content: string) => Promise<void>;
+}) {
+  const [path, setPath] = useState("");
+  const [content, setContent] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!justOpened) {
+      return;
+    }
+    if (existingFile) {
+      setPath(existingFile.path);
+      setContent(existingFile.content);
+    } else {
+      const cleanFolder = initialFolder.replace(/^\/+|\/+$/g, "");
+      setPath(cleanFolder ? `${cleanFolder}/` : "");
+      setContent("");
+    }
+    setErr(null);
+  }, [existingFile, initialFolder, open]);
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    setErr(null);
+    setBusy(true);
+    try {
+      await onSave(path.trim(), content);
+      onClose();
+    } catch (eObj) {
+      setErr(eObj instanceof Error ? eObj.message : "Failed saving file.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      title={existingFile ? existingFile.path : "New Shared File"}
+      subtitle="Visible to this Captain and all nested crewmates in the fleet."
+      wide
+      onClose={onClose}
+    >
+      <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
+        {!existingFile && (
+          <div className="m-field">
+            <label htmlFor="ws-file-path" className="m-label">
+              File path
+            </label>
+            <input
+              id="ws-file-path"
+              className="m-input mono"
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+              placeholder="notes/spec.md"
+              required
+              autoFocus
+            />
+          </div>
+        )}
+        <div className="m-field">
+          <label htmlFor="ws-file-content" className="m-label">
+            Content
+          </label>
+          <textarea
+            id="ws-file-content"
+            className="m-textarea mono"
+            rows={12}
+            value={content}
+            onChange={(e) => setContent(e.target.value)}
+            placeholder="# Shared Notes"
+          />
+        </div>
+
+        {err && <div className="m-banner m-banner-err">{err}</div>}
+
+        <div className="modal-actions">
+          <button type="button" className="btn-pill btn-pill-ghost" onClick={onClose}>
+            Close
+          </button>
+          <button type="submit" className="btn-pill btn-pill-accent" disabled={busy}>
+            {busy ? "Saving..." : "Save File"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}

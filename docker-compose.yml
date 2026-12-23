@@ -1,0 +1,10 @@
+services:
+  helmroomd:
+    build: .
+    ports:
+      - "127.0.0.1:7710:7710"
+    volumes:
+      - helmroom-data:/var/lib/helmroom
+    restart: unless-stopped
+volumes:
+  helmroom-data:

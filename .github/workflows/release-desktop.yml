@@ -1,0 +1,142 @@
+name: Desktop Release Artifacts
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  COPYFILE_DISABLE: "1"
+
+jobs:
+  build-desktop:
+    name: Build ${{ matrix.artifact }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            packages: "-p helmroom -p helmroom-server"
+            bins: "helmroom helmroomd"
+            artifact: "helmroom-aarch64-apple-darwin.tar.gz"
+            archive: tar
+            run_version_check: true
+          - os: macos-15
+            target: x86_64-apple-darwin
+            packages: "-p helmroom -p helmroom-server"
+            bins: "helmroom helmroomd"
+            artifact: "helmroom-x86_64-apple-darwin.tar.gz"
+            archive: tar
+            run_version_check: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            packages: "-p helmroom -p helmroom-server"
+            bins: "helmroom.exe helmroomd.exe"
+            artifact: "helmroom-x86_64-pc-windows-msvc.zip"
+            archive: zip
+            run_version_check: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build embedded web console bundle
+        working-directory: web
+        run: npm ci && npm run build
+      - name: Install pinned Rust target
+        run: rustup target add "${{ matrix.target }}"
+      - name: Build release binaries
+        run: cargo build --locked --release --target "${{ matrix.target }}" ${{ matrix.packages }}
+      - name: Verify binary version
+        if: matrix.run_version_check == true
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          for b in ${{ matrix.bins }}; do
+            out="$("target/${{ matrix.target }}/release/${b}" --version)"
+            echo "${b}: ${out}"
+            if [ -n "$TAG" ] && [[ "$out" != *"${TAG#v}"* ]]; then
+              echo "${b} reports '${out}', expected ${TAG#v}" >&2
+              exit 1
+            fi
+          done
+      - name: Stage binaries and licenses
+        run: |
+          mkdir -p dist/stage
+          for b in ${{ matrix.bins }}; do
+            cp "target/${{ matrix.target }}/release/${b}" dist/stage/
+          done
+          cp LICENSE NOTICE dist/stage/
+          find web site -maxdepth 4 -type f -name '*OFL*.txt' -exec cp {} dist/stage/ \; 2>/dev/null || true
+          cargo metadata --format-version 1 --locked > dist/metadata.json
+          cat > dist/licenses.py <<'PY'
+          import json, pathlib
+
+          meta = json.loads(pathlib.Path("dist/metadata.json").read_text(encoding="utf-8"))
+          lines = set()
+          for p in meta["packages"]:
+              licence = p.get("license") or "UNSPECIFIED"
+              repo = p.get("repository") or ""
+              lines.add(f"{p['name']} {p['version']} ({licence}) {repo}".rstrip())
+          out = pathlib.Path("dist/stage/THIRD_PARTY_LICENSES")
+          out.write_text("\n".join(sorted(lines)) + "\n", encoding="utf-8", newline="\n")
+          PY
+          python3 dist/licenses.py || python dist/licenses.py
+          test -s dist/stage/THIRD_PARTY_LICENSES
+      - name: Package tar.gz
+        if: matrix.archive == 'tar'
+        run: tar -C dist/stage -czf "dist/${{ matrix.artifact }}" .
+      - name: Package zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: Compress-Archive -Path dist/stage/* -DestinationPath "dist/${{ matrix.artifact }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish-desktop-draft:
+    name: Upload Desktop Artifacts to Draft Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build-desktop
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Ensure draft release exists and upload desktop archives
+        shell: bash
+        run: |
+          state="$(gh api --paginate "repos/${GH_REPO}/releases" --jq '.[] | select(.tag_name == env.TAG) | if .draft then "draft" else "published" end')"
+          case "$state" in
+            "") gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes "Draft release pending Linux artifacts and offline YubiKey SHA256SUMS.sig." ;;
+            draft) ;;
+            *) echo "Release ${TAG} is already published or duplicated (${state}); refusing to replace its files." >&2; exit 1 ;;
+          esac
+          gh release upload "$TAG" dist/* --clobber

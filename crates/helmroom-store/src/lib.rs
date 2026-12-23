@@ -1,0 +1,21 @@
+//! SQLite WAL persistence, migrations, operator auth, scoped tokens, and audit ledger.
+#![forbid(unsafe_code)]
+
+mod auth;
+mod db;
+mod pins;
+mod schedules;
+mod skills;
+
+pub use auth::{
+    RATE_BASE_LOCKOUT_SECS, RATE_MAX_FAILURES, RATE_MAX_LOCKOUT_SECS, RATE_WINDOW_SECS,
+    SESSION_TTL_SECS, hash_password, hash_token, random_hex, verify_decoy_password,
+    verify_password,
+};
+pub use db::{
+    AccountProbeUpdate, CaptainStore, MetricsSnapshot, NewAgentRun, OperatorRecord,
+    PersistentAgentRun, SharedFileRangeChunk, TokenMetadata, extract_workspace_ref,
+    maybe_migrate_legacy_captain_data_dir, read_disk_file_range, scan_shared_workspace_disk,
+};
+pub use schedules::ClaimedScheduleFiring;
+pub use skills::{MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES};

@@ -1,0 +1,4876 @@
+use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, FromRequestParts, Path as AxumPath, Query, Request, State,
+};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, patch, post, put};
+use helmroom_core::auth::{ActorType, Principal, Scope};
+use helmroom_core::clock::{Clock, SystemClock};
+use helmroom_core::contract::{
+    AdminInterjectRequest, ApplySystemUpdateRequest, ApplySystemUpdateResponse, AskInboxRequest,
+    CompleteProviderAuthRequest, CreateAccountRequest, CreateMissionRequest, CreateProjectRequest,
+    CreateWorkspaceFolderRequest, DetectLocalProfilesResponse, DoctorCheck, DoctorReport,
+    HealthResponse, InboxReplyResponse, LEGACY_PROTOCOL_HEADER, ListAccountsResponse,
+    ListAuditResponse, ListChatResponse, ListEventsResponse, ListInboxResponse,
+    ListMissionsResponse, ListProjectsResponse, ListWorkersResponse, ListWorkspaceResponse,
+    LoginRequest, MintTokenRequest, MintTokenResponse, MissionDetailResponse, ModelsResponse,
+    PROTOCOL_HEADER, PROTOCOL_VERSION, PlanUsageResponse, ProvidersResponse, ReassignWorkerRequest,
+    ReplyInboxRequest, RestartDaemonResponse, SendChatRequest, SendMissionMessageRequest,
+    SpawnWorkerRequest, SpindownWorkerRequest, StartProviderAuthRequest, SteerWorkerRequest,
+    TopologyMissionWorkspace, TopologyResponse, TopologySignal, UpdateAccountRequest,
+    UpdateMissionRequest, UpdateNodeProfileRequest, UpdateWorkerDefaultsRequest,
+    WorkerDiffResponse, WriteWorkspaceFileRequest, validate_protocol_header,
+};
+use helmroom_core::error::{CaptainError, ErrorCode};
+use helmroom_core::provider::{LiveModelInfo, ProviderPlan, ReasoningEffort, catalog_live_models};
+use helmroom_core::security::MAX_ATTACHMENT_UPLOAD_BYTES;
+use helmroom_core::types::{
+    AccountId, InboxId, InboxKind, MissionId, ProjectId, WorkerId, WorkspaceId,
+};
+use helmroom_store::{
+    AccountProbeUpdate, CaptainStore, SharedFileRangeChunk, read_disk_file_range,
+    verify_decoy_password, verify_password,
+};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::{Semaphore, watch};
+use tokio::time::interval;
+
+use crate::auth_flows::{AuthFlowManager, extract_claude_setup_token};
+use crate::live_probe::{
+    LiveModelCache, discover_live_models_with_remote, probe_accounts_local,
+    refresh_accounts_live_api,
+};
+use crate::mcp::handle_mcp;
+use crate::supervisor::{CrewReportKind, RuntimeMode, Supervisor, WorkerReplyDestination};
+use crate::updater::UpdaterConfig;
+
+include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
+
+const SESSION_COOKIE_NAME: &str = "helmroom_session";
+const LEGACY_SESSION_COOKIE_NAME: &str = "captain_session";
+const MAX_BODY_BYTES: usize = 262_144;
+const MAX_UPLOAD_BODY_BYTES: usize = MAX_ATTACHMENT_UPLOAD_BYTES + 64 * 1024;
+const MAX_INFLIGHT_REQUESTS: usize = 128;
+const MAX_AUTH_INFLIGHT: usize = 8;
+const UPDATE_CHECK_CACHE_TTL_SECS: u64 = 60;
+const STRICT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; font-src 'self'; connect-src 'self'; frame-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'";
+const HTML_PREVIEW_CSP: &str = "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline' data: http: https:; script-src 'unsafe-inline'; img-src data: https: http:; font-src data: https: http:; media-src data: https: http:; frame-ancestors 'self' http://tauri.localhost https://tauri.localhost tauri://localhost";
+const SVG_PREVIEW_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self' http://tauri.localhost https://tauri.localhost tauri://localhost";
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub listen: SocketAddr,
+    pub data_dir: PathBuf,
+    pub assets_dir: Option<PathBuf>,
+    pub secure_cookies: bool,
+    pub allow_unbootstrapped_loopback: bool,
+}
+
+type CachedUpdateCheck = Option<(Instant, helmroom_core::update::SystemUpdateCheckResponse)>;
+
+pub struct AppState {
+    pub store: Arc<CaptainStore>,
+    pub supervisor: Arc<Supervisor>,
+    pub auth_flows: Arc<AuthFlowManager>,
+    pub model_cache: Arc<LiveModelCache>,
+    pub config: AppConfig,
+    pub mcp_hmac_key: [u8; 32],
+    pub inflight: Arc<Semaphore>,
+    pub auth_semaphore: Arc<Semaphore>,
+    pub shutdown_rx: watch::Receiver<bool>,
+    pub shutdown_tx: Option<watch::Sender<bool>>,
+    pub restart_requested: Arc<AtomicBool>,
+    pub lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
+    pub updater_config: UpdaterConfig,
+    pub update_check_cache: Arc<parking_lot::Mutex<CachedUpdateCheck>>,
+    pub requests_total: AtomicU64,
+    pub media_transcode_locks:
+        Arc<parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("listen", &self.config.listen)
+            .field("mode", &self.supervisor.mode())
+            .finish()
+    }
+}
+
+impl AppState {
+    pub fn new(
+        store: Arc<CaptainStore>,
+        supervisor: Arc<Supervisor>,
+        config: AppConfig,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Result<Self, CaptainError> {
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed generating MCP HMAC key: {err}"),
+                "Check OS entropy availability.",
+            )
+        })?;
+        Ok(Self {
+            store,
+            supervisor,
+            auth_flows: Arc::new(AuthFlowManager::new()),
+            model_cache: Arc::new(LiveModelCache::new()),
+            config,
+            mcp_hmac_key: key,
+            inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS)),
+            auth_semaphore: Arc::new(Semaphore::new(MAX_AUTH_INFLIGHT)),
+            shutdown_rx,
+            shutdown_tx: None,
+            restart_requested: Arc::new(AtomicBool::new(false)),
+            lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
+            updater_config: UpdaterConfig::production(),
+            update_check_cache: Arc::new(parking_lot::Mutex::new(None)),
+            requests_total: AtomicU64::new(0),
+            media_transcode_locks: Arc::new(parking_lot::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+        })
+    }
+
+    #[must_use]
+    pub fn with_shutdown_tx(mut self, shutdown_tx: watch::Sender<bool>) -> Self {
+        self.shutdown_tx = Some(shutdown_tx);
+        self
+    }
+
+    #[must_use]
+    pub fn with_updater_config(mut self, updater_config: UpdaterConfig) -> Self {
+        self.updater_config = updater_config;
+        self
+    }
+
+    #[must_use]
+    pub fn restart_requested(&self) -> bool {
+        self.restart_requested.load(Ordering::SeqCst)
+    }
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
+        .route("/v1/openapi.json", get(openapi_json))
+        .route("/v1/providers", get(list_providers))
+        .route("/v1/models", get(list_models))
+        .route("/v1/usage", get(plan_usage))
+        .route("/v1/usage/refresh", post(refresh_plan_usage))
+        .route("/v1/projects", get(list_projects).post(create_project))
+        .route("/v1/projects/{id}", delete(delete_project))
+        .route(
+            "/v1/projects/{id}/worker-defaults",
+            put(set_project_worker_defaults).delete(reset_project_worker_defaults),
+        )
+        .route("/v1/accounts", get(list_accounts).post(create_account))
+        .route("/v1/accounts/detect", get(detect_local_accounts))
+        .route("/v1/accounts/auth/start", post(start_account_auth))
+        .route(
+            "/v1/accounts/auth/{id}",
+            get(poll_account_auth).delete(cancel_account_auth),
+        )
+        .route(
+            "/v1/accounts/auth/{id}/complete",
+            post(complete_account_auth),
+        )
+        .route(
+            "/v1/accounts/oauth/gemini/callback",
+            get(gemini_oauth_callback),
+        )
+        .route(
+            "/v1/accounts/{id}",
+            patch(update_account).delete(delete_account),
+        )
+        .route(
+            "/v1/settings/worker-defaults",
+            get(get_worker_defaults).put(set_worker_defaults),
+        )
+        .route("/v1/doctor", get(doctor))
+        .route("/v1/system/update", get(system_update_check))
+        .route("/v1/system/update/apply", post(system_update_apply))
+        .route("/v1/system/restart", post(system_restart))
+        .route("/v1/auth/status", get(auth_status))
+        .route("/v1/auth/bootstrap", post(auth_bootstrap))
+        .route("/v1/auth/login", post(auth_login))
+        .route("/v1/auth/logout", post(auth_logout))
+        .route("/v1/auth/tokens", get(list_tokens).post(mint_token))
+        .route("/v1/auth/tokens/{id}/revoke", post(revoke_token))
+        .route("/v1/missions", get(list_missions).post(create_mission))
+        .route("/v1/topology", get(get_topology))
+        .route(
+            "/v1/missions/{id}",
+            get(get_mission)
+                .patch(update_mission)
+                .delete(delete_mission),
+        )
+        .route("/v1/missions/{id}/profile", patch(update_mission_profile))
+        .route("/v1/missions/{id}/compact", post(compact_mission_context))
+        .route(
+            "/v1/missions/{id}/clear-context",
+            post(clear_mission_context),
+        )
+        .route("/v1/missions/{id}/cancel-turn", post(cancel_mission_turn))
+        .route("/v1/missions/{id}/messages", post(send_mission_message))
+        .route("/v1/missions/{id}/archive", post(archive_mission))
+        .route("/v1/missions/{id}/workspace", get(list_workspace_files))
+        .route(
+            "/v1/missions/{id}/workspace/folder",
+            post(create_workspace_folder),
+        )
+        .route(
+            "/v1/missions/{id}/workspace/file",
+            get(read_workspace_file).put(write_workspace_file),
+        )
+        .route(
+            "/v1/missions/{id}/workspace/upload",
+            post(upload_workspace_file).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)),
+        )
+        .route(
+            "/v1/missions/{id}/workspace/preview",
+            get(preview_workspace_file),
+        )
+        .route("/v1/missions/{id}/workspace/raw", get(raw_workspace_file))
+        .route(
+            "/v1/missions/{id}/workspace/asset/{*path}",
+            get(asset_workspace_file),
+        )
+        .route("/v1/chat", get(list_chat).post(send_chat))
+        .route("/v1/chat/pair", get(list_pair_chat))
+        .route("/v1/chat/pair/interject", post(interject_pair_chat))
+        .route("/v1/workers", get(list_workers).post(spawn_worker))
+        .route("/v1/workers/{id}", delete(destroy_worker))
+        .route("/v1/workers/{id}/profile", patch(update_worker_profile))
+        .route("/v1/workers/{id}/assign", post(assign_worker))
+        .route("/v1/workers/{id}/compact", post(compact_worker_context))
+        .route("/v1/workers/{id}/clear-context", post(clear_worker_context))
+        .route("/v1/workers/{id}/diff", get(worker_diff))
+        .route("/v1/workers/{id}/steer", post(steer_worker))
+        .route("/v1/workers/{id}/spindown", post(spindown_worker))
+        .route("/v1/workers/{id}/stop", post(stop_worker))
+        .route("/v1/workers/{id}/cancel-turn", post(cancel_worker_turn))
+        .route("/v1/workers/{id}/merge", post(merge_worker))
+        .route("/v1/inbox", get(list_inbox).post(ask_inbox))
+        .route("/v1/inbox/{id}/reply", post(reply_inbox))
+        .route(
+            "/v1/pins",
+            get(crate::pins_api::list_pins).post(crate::pins_api::create_pin),
+        )
+        .route(
+            "/v1/pins/{id}",
+            get(crate::pins_api::get_pin)
+                .patch(crate::pins_api::update_pin)
+                .delete(crate::pins_api::delete_pin),
+        )
+        .route(
+            "/v1/schedules",
+            get(crate::scheduler::http_list_schedules).post(crate::scheduler::http_create_schedule),
+        )
+        .route(
+            "/v1/schedules/preview",
+            post(crate::scheduler::http_preview_schedule),
+        )
+        .route(
+            "/v1/schedules/{id}",
+            get(crate::scheduler::http_get_schedule)
+                .patch(crate::scheduler::http_update_schedule)
+                .delete(crate::scheduler::http_delete_schedule),
+        )
+        .route(
+            "/v1/schedules/{id}/pause",
+            post(crate::scheduler::http_pause_schedule),
+        )
+        .route(
+            "/v1/schedules/{id}/resume",
+            post(crate::scheduler::http_resume_schedule),
+        )
+        .route(
+            "/v1/schedules/{id}/run-now",
+            post(crate::scheduler::http_run_now_schedule),
+        )
+        .route(
+            "/v1/schedules/{id}/runs",
+            get(crate::scheduler::http_list_schedule_runs),
+        )
+        .route("/v1/events", get(events_stream))
+        .route("/v1/events/recent", get(events_recent))
+        .route("/v1/audit", get(list_audit))
+        .merge(crate::skills_api::skills_routes())
+        .route("/mcp", post(handle_mcp))
+        .route("/", get(serve_console_index))
+        .route("/assets/{*path}", get(serve_console_asset))
+        .route("/fonts/{*path}", get(serve_console_font))
+        .fallback(get(serve_console_index))
+        .layer(middleware::from_fn(tauri_cors_layer))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(state)
+}
+
+fn is_tauri_origin(origin: &str) -> bool {
+    matches!(
+        origin,
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    )
+}
+
+async fn tauri_cors_layer(req: Request, next: Next) -> Response {
+    let allowed_origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|o| is_tauri_origin(o))
+        .map(str::to_string);
+
+    if req.method() == Method::OPTIONS
+        && let Some(origin) = allowed_origin
+    {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        let headers = resp.headers_mut();
+        if let Ok(hv) = HeaderValue::from_str(&origin) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+        }
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(
+                "Authorization, Content-Type, Range, X-Helmroom-Protocol, X-Captain-Protocol, Mcp-Session-Id",
+            ),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static(
+                "X-Helmroom-Protocol, X-Captain-Protocol, Accept-Ranges, Content-Range, Content-Length",
+            ),
+        );
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    if let Some(origin) = allowed_origin {
+        let headers = resp.headers_mut();
+        if let Ok(hv) = HeaderValue::from_str(&origin) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+        }
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static(
+                "X-Helmroom-Protocol, X-Captain-Protocol, Accept-Ranges, Content-Range, Content-Length",
+            ),
+        );
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    resp
+}
+
+pub(crate) fn try_acquire_permit(
+    state: &Arc<AppState>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
+    state.requests_total.fetch_add(1, Ordering::Relaxed);
+    Arc::clone(&state.inflight)
+        .try_acquire_owned()
+        .map_err(|_| {
+            let err = CaptainError::new(
+                ErrorCode::Overloaded,
+                "Daemon concurrency limit reached.",
+                "Retry after a short delay.",
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL_VERSION));
+            headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                headers,
+                Json(err.envelope()),
+            )
+                .into_response()
+        })
+}
+
+pub(crate) fn ok_json<T: serde::Serialize>(payload: T) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL_VERSION));
+    (StatusCode::OK, headers, Json(payload)).into_response()
+}
+
+pub(crate) fn err_response(err: CaptainError) -> Response {
+    let status =
+        StatusCode::from_u16(err.code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut headers = HeaderMap::new();
+    headers.insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL_VERSION));
+    (status, headers, Json(err.into_envelope())).into_response()
+}
+
+pub(crate) fn check_proto(headers: &HeaderMap) -> Result<(), CaptainError> {
+    if let Some(primary) = headers.get(PROTOCOL_HEADER).and_then(|v| v.to_str().ok()) {
+        validate_protocol_header(Some(primary))?;
+    }
+    if let Some(legacy) = headers
+        .get(LEGACY_PROTOCOL_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        validate_protocol_header(Some(legacy))?;
+    }
+    Ok(())
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    let mut legacy_val: Option<String> = None;
+    for part in raw.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            if key == SESSION_COOKIE_NAME {
+                return Some(val.to_string());
+            }
+            if key == LEGACY_SESSION_COOKIE_NAME && legacy_val.is_none() {
+                legacy_val = Some(val.to_string());
+            }
+        }
+    }
+    legacy_val
+}
+
+fn check_csrf_for_cookie_mutation(headers: &HeaderMap) -> Result<(), CaptainError> {
+    if let Some(fetch_site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && !matches!(fetch_site, "same-origin" | "same-site" | "none")
+    {
+        return Err(CaptainError::new(
+            ErrorCode::Forbidden,
+            "Cross-site cookie mutation rejected.",
+            "Issue browser requests from the Captain console origin or use a Bearer token.",
+        ));
+    }
+    if let (Some(origin), Some(host)) = (
+        headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()),
+        headers.get(header::HOST).and_then(|v| v.to_str().ok()),
+    ) {
+        let same = origin == format!("http://{host}")
+            || origin == format!("https://{host}")
+            || origin == "tauri://localhost"
+            || origin == "http://tauri.localhost"
+            || origin == "https://tauri.localhost";
+        if !same {
+            return Err(CaptainError::new(
+                ErrorCode::Forbidden,
+                "Origin header does not match daemon host.",
+                "Connect from the Captain desktop app, console origin, or a scoped Bearer token.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn resolve_request_principal(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    is_mutation: bool,
+) -> Result<Principal, CaptainError> {
+    if let Some(bearer) = extract_bearer(headers) {
+        return state.store.resolve_bearer_token(bearer)?.ok_or_else(|| {
+            CaptainError::new(
+                ErrorCode::Unauthorized,
+                "Invalid, expired, or revoked Bearer token.",
+                "Pass a valid scoped token or sign in as a human operator.",
+            )
+        });
+    }
+
+    if let Some(cookie) = extract_session_cookie(headers) {
+        if is_mutation {
+            check_csrf_for_cookie_mutation(headers)?;
+        }
+        return state.store.resolve_session_cookie(&cookie)?.ok_or_else(|| {
+            CaptainError::new(
+                ErrorCode::Unauthorized,
+                "Session expired or signed out.",
+                "Sign in again with your operator handle and password.",
+            )
+        });
+    }
+
+    let ws = WorkspaceId::default_workspace();
+    if state.config.allow_unbootstrapped_loopback
+        && state.config.listen.ip().is_loopback()
+        && !state.store.has_any_operator(&ws)?
+    {
+        return Ok(Principal::operator(ws, "local"));
+    }
+
+    Err(CaptainError::new(
+        ErrorCode::Unauthorized,
+        "Authentication required.",
+        "Sign in with handle and password or pass Authorization: Bearer <token>.",
+    ))
+}
+
+async fn healthz(State(state): State<Arc<AppState>>) -> Response {
+    ok_json(HealthResponse {
+        ok: true,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        protocol: PROTOCOL_VERSION,
+        mode: state.supervisor.mode().as_str().to_string(),
+        workspace_id: WorkspaceId::default_workspace().as_str().to_string(),
+    })
+}
+
+async fn readyz(State(state): State<Arc<AppState>>) -> Response {
+    match state.store.integrity_check() {
+        Ok(res) if res == "ok" => ok_json(json!({ "ready": true, "db_integrity": res })),
+        Ok(res) => err_response(CaptainError::new(
+            ErrorCode::Internal,
+            format!("Database integrity check returned: {res}"),
+            "Restore a healthy backup with `helmroomd restore <path>`.",
+        )),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !state.config.listen.ip().is_loopback()
+        && let Err(err) = resolve_request_principal(&state, &headers, false)
+    {
+        return err_response(err);
+    }
+    let ws = WorkspaceId::default_workspace();
+    let snap = state.store.metrics_snapshot(&ws);
+    let reqs = state.requests_total.load(Ordering::Relaxed);
+    let body = match snap {
+        Ok(s) => format!(
+            "# TYPE captain_requests_total counter\n\
+             captain_requests_total{{workspace=\"default\"}} {reqs}\n\
+             # TYPE captain_missions_active gauge\n\
+             captain_missions_active{{workspace=\"default\"}} {}\n\
+             # TYPE captain_workers_active gauge\n\
+             captain_workers_active{{workspace=\"default\"}} {}\n\
+             # TYPE captain_inbox_open gauge\n\
+             captain_inbox_open{{workspace=\"default\"}} {}\n\
+             # TYPE captain_audit_entries_total counter\n\
+             captain_audit_entries_total{{workspace=\"default\"}} {}\n\
+             # TYPE captain_db_bytes gauge\n\
+             captain_db_bytes{{workspace=\"default\"}} {}\n",
+            s.missions_active, s.workers_active, s.inbox_open, s.audit_entries, s.db_bytes
+        ),
+        Err(_) => format!("captain_requests_total {reqs}\n"),
+    };
+    let mut out_headers = HeaderMap::new();
+    out_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    (StatusCode::OK, out_headers, body).into_response()
+}
+
+async fn openapi_json() -> Response {
+    let mut paths = serde_json::Map::new();
+    let entries: &[(&str, serde_json::Value)] = &[
+        (
+            "/healthz",
+            json!({ "get": { "summary": "Daemon liveness check" } }),
+        ),
+        (
+            "/readyz",
+            json!({ "get": { "summary": "SQLite WAL readiness check" } }),
+        ),
+        (
+            "/v1/providers",
+            json!({ "get": { "summary": "Probe the 7 native provider plans" } }),
+        ),
+        (
+            "/v1/models",
+            json!({ "get": { "summary": "List discovered local and catalog models with reasoning tiers" } }),
+        ),
+        (
+            "/v1/usage",
+            json!({ "get": { "summary": "Read rolling usage, cache hit rates, and pooled multi-account headroom across all 7 provider plans" } }),
+        ),
+        (
+            "/v1/usage/refresh",
+            json!({ "post": { "summary": "Actively refresh live OAuth/API plan usage and remote models for connected accounts" } }),
+        ),
+        (
+            "/v1/projects",
+            json!({ "get": { "summary": "List projects grouping Captains" }, "post": { "summary": "Create a project" } }),
+        ),
+        (
+            "/v1/projects/{id}",
+            json!({ "delete": { "summary": "Delete a project" } }),
+        ),
+        (
+            "/v1/accounts",
+            json!({ "get": { "summary": "List configured provider accounts (secrets redacted)" }, "post": { "summary": "Add an additional provider account/seat" } }),
+        ),
+        (
+            "/v1/accounts/detect",
+            json!({ "get": { "summary": "Detect local CLI credential profiles on disk" } }),
+        ),
+        (
+            "/v1/accounts/auth/start",
+            json!({ "post": { "summary": "Start a provider sign-in flow (Codex device code, Gemini Google OAuth, Grok OAuth/Device Auth)" } }),
+        ),
+        (
+            "/v1/accounts/auth/{id}",
+            json!({ "get": { "summary": "Poll status of an in-flight provider sign-in flow" }, "delete": { "summary": "Cancel an in-flight provider sign-in flow" } }),
+        ),
+        (
+            "/v1/accounts/auth/{id}/complete",
+            json!({ "post": { "summary": "Complete an interactive provider sign-in flow" } }),
+        ),
+        (
+            "/v1/accounts/oauth/gemini/callback",
+            json!({ "get": { "summary": "Gemini Google OAuth 2.0 loopback browser redirect callback" } }),
+        ),
+        (
+            "/v1/accounts/{id}",
+            json!({ "delete": { "summary": "Remove a provider account" } }),
+        ),
+        (
+            "/v1/settings/worker-defaults",
+            json!({ "get": { "summary": "Get workspace default worker profile" }, "put": { "summary": "Update workspace default worker profile and autonomous agent override toggle" } }),
+        ),
+        (
+            "/v1/doctor",
+            json!({ "get": { "summary": "Redacted runtime diagnostics" } }),
+        ),
+        (
+            "/v1/system/update",
+            json!({ "get": { "summary": "Human-admin on-demand check for cryptographically signed Helmroom releases" } }),
+        ),
+        (
+            "/v1/system/update/apply",
+            json!({ "post": { "summary": "Human-admin cryptographic self-update and optional graceful daemon restart" } }),
+        ),
+        (
+            "/v1/system/restart",
+            json!({ "post": { "summary": "Human-admin graceful daemon restart and detached respawn" } }),
+        ),
+        (
+            "/v1/auth/status",
+            json!({ "get": { "summary": "Current auth bootstrap and session state" } }),
+        ),
+        (
+            "/v1/auth/login",
+            json!({ "post": { "summary": "Human operator handle + password login" } }),
+        ),
+        (
+            "/v1/auth/logout",
+            json!({ "post": { "summary": "Sign out and revoke session cookie" } }),
+        ),
+        (
+            "/v1/auth/tokens",
+            json!({ "get": { "summary": "List scoped bearer tokens" }, "post": { "summary": "Mint scoped bearer token" } }),
+        ),
+        (
+            "/v1/missions",
+            json!({ "get": { "summary": "List missions" }, "post": { "summary": "Create mission" } }),
+        ),
+        (
+            "/v1/missions/{id}",
+            json!({
+                "get": { "summary": "Get mission detail, workers, inbox, and messages" },
+                "patch": { "summary": "Update Captain project assignment, name, or avatar icon" },
+                "delete": { "summary": "Delete mission and its crewmates" }
+            }),
+        ),
+        (
+            "/v1/missions/{id}/profile",
+            json!({ "patch": { "summary": "Update Captain provider, model, and reasoning effort" } }),
+        ),
+        (
+            "/v1/missions/{id}/messages",
+            json!({ "post": { "summary": "Send directive or Captain-to-Captain message" } }),
+        ),
+        (
+            "/v1/missions/{id}/archive",
+            json!({ "post": { "summary": "Archive mission" } }),
+        ),
+        (
+            "/v1/missions/{id}/workspace/upload",
+            json!({ "post": { "summary": "Upload a binary picture or file attachment into the mission shared workspace" } }),
+        ),
+        (
+            "/v1/workers",
+            json!({ "get": { "summary": "List workers" }, "post": { "summary": "Spawn worker under a Captain or parent worker" } }),
+        ),
+        (
+            "/v1/workers/{id}/profile",
+            json!({ "patch": { "summary": "Update worker provider, model, and reasoning effort" } }),
+        ),
+        (
+            "/v1/workers/{id}/assign",
+            json!({ "post": { "summary": "Assign or move a crewmate (and its subtree) under another parent crewmate or directly under the Captain" } }),
+        ),
+        (
+            "/v1/workers/{id}/diff",
+            json!({ "get": { "summary": "Get unified diff, overlaps, and logs" } }),
+        ),
+        (
+            "/v1/workers/{id}/steer",
+            json!({ "post": { "summary": "Resume worker session with steering message" } }),
+        ),
+        (
+            "/v1/workers/{id}/spindown",
+            json!({ "post": { "summary": "Friendly waterfall spin-down requesting handoff notes from crewmate subtree" } }),
+        ),
+        (
+            "/v1/workers/{id}/stop",
+            json!({ "post": { "summary": "Hard-kill crewmate and descendant subtree immediately" } }),
+        ),
+        (
+            "/v1/workers/{id}",
+            json!({ "delete": { "summary": "Hard-kill and permanently remove crewmate and descendant subtree" } }),
+        ),
+        (
+            "/v1/workers/{id}/merge",
+            json!({ "post": { "summary": "Human-only branch merge" } }),
+        ),
+        (
+            "/v1/inbox",
+            json!({ "get": { "summary": "List inbox items" }, "post": { "summary": "Ask human inbox question" } }),
+        ),
+        (
+            "/v1/inbox/{id}/reply",
+            json!({ "post": { "summary": "Answer inbox item and wake worker" } }),
+        ),
+        (
+            "/v1/pins",
+            json!({
+                "get": { "summary": "List persistent pins filtered by scope, target, tag, or query" },
+                "post": { "summary": "Create a standalone pin or pin a chat message" }
+            }),
+        ),
+        (
+            "/v1/pins/{id}",
+            json!({
+                "get": { "summary": "Get a single pin" },
+                "patch": { "summary": "Update a pin" },
+                "delete": { "summary": "Delete a pin" }
+            }),
+        ),
+        (
+            "/v1/events",
+            json!({ "get": { "summary": "Server-Sent Events live stream" } }),
+        ),
+        (
+            "/v1/audit",
+            json!({ "get": { "summary": "Append-only attributed audit log" } }),
+        ),
+        (
+            "/v1/schedules",
+            json!({ "get": { "summary": "List scheduled prompts" }, "post": { "summary": "Create a scheduled prompt" } }),
+        ),
+        (
+            "/v1/schedules/preview",
+            json!({ "post": { "summary": "Validate and preview upcoming fire timestamps" } }),
+        ),
+        (
+            "/v1/schedules/{id}",
+            json!({ "get": { "summary": "Get scheduled prompt detail" }, "patch": { "summary": "Update scheduled prompt" }, "delete": { "summary": "Delete scheduled prompt" } }),
+        ),
+        (
+            "/v1/schedules/{id}/pause",
+            json!({ "post": { "summary": "Pause a scheduled prompt" } }),
+        ),
+        (
+            "/v1/schedules/{id}/resume",
+            json!({ "post": { "summary": "Resume a paused scheduled prompt" } }),
+        ),
+        (
+            "/v1/schedules/{id}/run-now",
+            json!({ "post": { "summary": "Trigger a scheduled prompt immediately" } }),
+        ),
+        (
+            "/v1/schedules/{id}/runs",
+            json!({ "get": { "summary": "List recent execution runs for a scheduled prompt" } }),
+        ),
+        (
+            "/mcp",
+            json!({ "post": { "summary": "Streamable HTTP MCP endpoint (MAC-bound Mcp-Session-Id)" } }),
+        ),
+    ];
+    for (k, v) in entries {
+        paths.insert((*k).to_string(), v.clone());
+    }
+    for (k, v) in crate::skills_api::skills_openapi_entries() {
+        paths.insert(k.to_string(), v);
+    }
+    ok_json(json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Helmroom Daemon HTTP API",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Single-writer coordination API for Helmroom Captains, nested crewmates, shared workspaces, pins, timers, skills, and Captain-to-Captain messaging."
+        },
+        "paths": paths
+    }))
+}
+
+async fn list_providers(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    if let Err(err) = resolve_request_principal(&state, &headers, false) {
+        return err_response(err);
+    }
+    ok_json(ProvidersResponse {
+        mode: state.supervisor.mode().as_str().to_string(),
+        providers: state.supervisor.probe_providers(),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsQuery {
+    refresh: Option<bool>,
+}
+
+async fn list_models(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ModelsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    if !q.refresh.unwrap_or(false)
+        && let Some(cached) = state.model_cache.get_fresh()
+    {
+        return ok_json(ModelsResponse { models: cached });
+    }
+    let models = discover_live_models_with_remote(&state.store, &principal.workspace_id).await;
+    state.model_cache.set(models.clone());
+    ok_json(ModelsResponse { models })
+}
+
+async fn plan_usage(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    if state.supervisor.mode() == RuntimeMode::Live {
+        let store = Arc::clone(&state.store);
+        let ws = principal.workspace_id.clone();
+        let _ = tokio::task::spawn_blocking(move || probe_accounts_local(&store, &ws)).await;
+    }
+    let providers = state.supervisor.probe_providers();
+    let plans = match state
+        .store
+        .compute_plan_usage(&principal.workspace_id, &providers)
+    {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let worker_defaults = match state.store.get_worker_defaults(&principal.workspace_id) {
+        Ok(d) => d,
+        Err(err) => return err_response(err),
+    };
+    ok_json(PlanUsageResponse {
+        plans,
+        worker_defaults,
+    })
+}
+
+async fn refresh_plan_usage(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let ((), models) = tokio::join!(
+        async {
+            if state.supervisor.mode() == RuntimeMode::Live {
+                refresh_accounts_live_api(&state.store, &principal.workspace_id).await;
+            }
+        },
+        discover_live_models_with_remote(&state.store, &principal.workspace_id),
+    );
+    state.model_cache.set(models.clone());
+    let providers = state.supervisor.probe_providers();
+    let plans = match state
+        .store
+        .compute_plan_usage(&principal.workspace_id, &providers)
+    {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let worker_defaults = match state.store.get_worker_defaults(&principal.workspace_id) {
+        Ok(d) => d,
+        Err(err) => return err_response(err),
+    };
+    ok_json(json!({
+        "plans": plans,
+        "worker_defaults": worker_defaults,
+        "models": models,
+    }))
+}
+
+async fn list_projects(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.store.list_projects(&principal) {
+        Ok(projects) => ok_json(ListProjectsResponse { projects }),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn create_project(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateProjectRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.store.create_project(&principal, &req) {
+        Ok(project) => {
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(project)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn delete_project(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let pid = match ProjectId::parse(&id) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.store.delete_project(&principal, &pid) {
+        Ok(()) => {
+            state.model_cache.invalidate();
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(json!({ "deleted": true, "id": id }))
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn set_project_worker_defaults(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateWorkerDefaultsRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let pid = match ProjectId::parse(&id) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .store
+        .set_project_worker_defaults(&principal, &pid, &req)
+    {
+        Ok(project) => {
+            state.supervisor.notify_worker_slot_available();
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(project)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn reset_project_worker_defaults(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let pid = match ProjectId::parse(&id) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.store.reset_project_worker_defaults(&principal, &pid) {
+        Ok(project) => {
+            state.supervisor.notify_worker_slot_available();
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(project)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AccountFilterQuery {
+    provider: Option<String>,
+}
+
+async fn list_accounts(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<AccountFilterQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let provider = match q.provider.as_deref().map(ProviderPlan::parse).transpose() {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .store
+        .list_provider_accounts(&principal.workspace_id, provider)
+    {
+        Ok(accounts) => ok_json(ListAccountsResponse { accounts }),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn create_account(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(mut req): Json<CreateAccountRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    if req.provider == ProviderPlan::Claude {
+        let raw_secret = req.secret_value.trim();
+        if raw_secret.starts_with("sk-ant-api") {
+            return err_response(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "Anthropic API keys are not used in Helmroom. Connect your Claude subscription plan instead.",
+                "Paste a sk-ant-oat01-... setup token generated by your Claude CLI setup-token command.",
+            ));
+        }
+        if let Some(extracted) = extract_claude_setup_token(raw_secret) {
+            req.secret_value = extracted;
+            req.auth_method = "setup_token".to_string();
+            if req.env_var_name.trim().is_empty() {
+                req.env_var_name = "CLAUDE_CODE_OAUTH_TOKEN".to_string();
+            }
+        } else if raw_secret.is_empty() && !req.cli_command.trim().is_empty() {
+            req.auth_method = "cli_wrapper".to_string();
+        } else if req.auth_method.eq_ignore_ascii_case("setup_token")
+            && raw_secret.is_empty()
+            && state.supervisor.mode() == RuntimeMode::Live
+        {
+            return err_response(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "Paste a sk-ant-oat01-... Claude setup token, or specify a pre-authenticated CLI command (for example `claude-acc1`).",
+                "Run your Claude CLI setup-token command and paste the generated token, or enter a custom CLI command.",
+            ));
+        }
+    }
+    if req.provider == ProviderPlan::Gemini {
+        if req.auth_method.eq_ignore_ascii_case("api_key") || !req.secret_value.trim().is_empty() {
+            return err_response(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "Gemini runs through your Antigravity CLI (agy) Google subscription plan, not an API key.",
+                "Sign in with `agy` and connect your Antigravity account in Settings -> Plans & Usage.",
+            ));
+        }
+        if let Ok(existing) = state
+            .store
+            .list_provider_accounts(&principal.workspace_id, Some(ProviderPlan::Gemini))
+            && !existing.is_empty()
+        {
+            return err_response(CaptainError::new(
+                ErrorCode::Conflict,
+                "Antigravity CLI (agy) uses one active Google sign-in per machine.",
+                "Remove the existing Gemini account before connecting a new one.",
+            ));
+        }
+        if state.supervisor.mode() == RuntimeMode::Live {
+            let custom_cmd = req.cli_command.trim();
+            if custom_cmd.is_empty() {
+                if let Err(err) = state
+                    .supervisor
+                    .ensure_provider_available(ProviderPlan::Gemini)
+                {
+                    return err_response(err);
+                }
+                if let Err(err) = crate::live_probe::verify_agy_cli_signed_in().await {
+                    return err_response(err);
+                }
+            } else if crate::supervisor::resolve_cli_command(custom_cmd).is_none() {
+                return err_response(CaptainError::new(
+                    ErrorCode::ProviderUnavailable,
+                    format!("Gemini CLI command `{custom_cmd}` was not found."),
+                    "Provide an executable path or command on PATH, or leave CLI command blank to use `agy`.",
+                ));
+            }
+        }
+        req.auth_method = "agy_cli".to_string();
+        req.config_dir.clear();
+        req.env_var_name.clear();
+        req.workspace_ref.clear();
+        if req.label.trim().is_empty() {
+            req.label = "Antigravity".to_string();
+        }
+    }
+    if req.provider == ProviderPlan::Grok {
+        let custom_cmd = req.cli_command.trim().to_string();
+        let custom_dir = req.config_dir.trim().to_string();
+        if req.auth_method.trim().is_empty() {
+            req.auth_method = if !custom_cmd.is_empty() {
+                "cli_wrapper".to_string()
+            } else {
+                "grok_cli".to_string()
+            };
+        }
+        if req.env_var_name.trim().is_empty() && !custom_dir.is_empty() {
+            req.env_var_name = "GROK_HOME".to_string();
+        }
+        if state.supervisor.mode() == RuntimeMode::Live
+            && !req.auth_method.eq_ignore_ascii_case("local")
+        {
+            let resolved_bin = if !custom_cmd.is_empty() {
+                let Some(bin) = crate::supervisor::resolve_cli_command(&custom_cmd) else {
+                    return err_response(CaptainError::new(
+                        ErrorCode::ProviderUnavailable,
+                        format!("Grok CLI command `{custom_cmd}` was not found."),
+                        "Provide an executable path or command on PATH, or leave CLI command blank to use `grok`.",
+                    ));
+                };
+                if crate::supervisor::is_legacy_regex_grok_binary(&bin) {
+                    return err_response(CaptainError::new(
+                        ErrorCode::ProviderUnavailable,
+                        format!("`{custom_cmd}` resolved to legacy regex grok, not Grok Build."),
+                        format!(
+                            "Install Grok Build with `{}` or point to `~/.grok/bin/grok`.",
+                            ProviderPlan::Grok.install_hint()
+                        ),
+                    ));
+                }
+                Some(bin)
+            } else {
+                if let Err(err) = state
+                    .supervisor
+                    .ensure_provider_available(ProviderPlan::Grok)
+                {
+                    return err_response(err);
+                }
+                crate::supervisor::resolve_cli_binary_for_plan(ProviderPlan::Grok)
+            };
+            if req.auth_method.eq_ignore_ascii_case("grok_cli") {
+                let grok_home = (!custom_dir.is_empty()).then(|| {
+                    if let Some(rest) = custom_dir.strip_prefix("~/")
+                        && let Ok(home) = std::env::var("HOME")
+                    {
+                        std::path::PathBuf::from(home).join(rest)
+                    } else {
+                        std::path::PathBuf::from(&custom_dir)
+                    }
+                });
+                match crate::live_probe::probe_grok_whoami(
+                    resolved_bin.as_deref(),
+                    grok_home.as_deref(),
+                )
+                .await
+                {
+                    Ok(info) => {
+                        if req.label.trim().is_empty() {
+                            req.label = if !info.email.is_empty() {
+                                info.email
+                            } else {
+                                "Grok".to_string()
+                            };
+                        }
+                    }
+                    Err(err) => return err_response(err),
+                }
+            }
+        }
+        if req.label.trim().is_empty() {
+            req.label = "Grok".to_string();
+        }
+    }
+    if req.auth_method.eq_ignore_ascii_case("local")
+        || (req.cli_command.trim().is_empty()
+            && req.secret_value.trim().is_empty()
+            && matches!(
+                req.config_dir.trim(),
+                "~/.claude" | "~/.codex" | "~/.gemini" | "~/.config/opencode" | "~/.pi/agent"
+            ))
+    {
+        return err_response(CaptainError::new(
+            ErrorCode::InvalidInput,
+            "Local CLI folder profiles are disabled. Connect your account through the provider setup flow instead.",
+            "Open Settings -> Plans & Usage and authenticate via Setup Token, Device Code, Google OAuth, or API Key.",
+        ));
+    }
+    match state.store.create_provider_account(&principal, &req) {
+        Ok(mut account) => {
+            if state.supervisor.mode() == RuntimeMode::Live {
+                refresh_accounts_live_api(&state.store, &principal.workspace_id).await;
+                if let Ok(list) = state
+                    .store
+                    .list_provider_accounts(&principal.workspace_id, Some(account.provider))
+                    && let Some(fresh) = list.into_iter().find(|a| a.id == account.id)
+                {
+                    account = fresh;
+                }
+            } else {
+                let upd = AccountProbeUpdate {
+                    five_hour_left_pct: if matches!(
+                        account.provider,
+                        ProviderPlan::OpenRouter | ProviderPlan::Grok
+                    ) {
+                        None
+                    } else {
+                        Some(100)
+                    },
+                    five_hour_resets_at: if matches!(
+                        account.provider,
+                        ProviderPlan::OpenRouter | ProviderPlan::Grok
+                    ) {
+                        String::new()
+                    } else {
+                        "in 5h 0m".to_string()
+                    },
+                    weekly_left_pct: Some(100),
+                    weekly_resets_at: if account.provider == ProviderPlan::OpenRouter {
+                        "Pay-as-you-go".to_string()
+                    } else {
+                        "in 7d 0h".to_string()
+                    },
+                    credit_balance_micros: if account.provider == ProviderPlan::OpenRouter {
+                        Some(25_000_000)
+                    } else {
+                        None
+                    },
+                    local_tokens_5h: 0,
+                    local_tokens_7d: 0,
+                    cache_hit_pct: 0,
+                    estimated_cost_micros: 0,
+                    usage_buckets: if account.provider == ProviderPlan::Grok {
+                        vec![helmroom_core::types::UsageBucket {
+                            id: "grok-weekly".to_string(),
+                            label: "7-day weekly".to_string(),
+                            left_pct: Some(100),
+                            resets_at: "in 7d 0h".to_string(),
+                            detail: "Premium".to_string(),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    status_note: if account.provider == ProviderPlan::OpenCodeGo
+                        && !account.workspace_ref.is_empty()
+                    {
+                        format!("Workspace {} connected", account.workspace_ref)
+                    } else {
+                        "Connected and ready for routing".to_string()
+                    },
+                };
+                let _ = state.store.update_account_probe_snapshot(
+                    &principal.workspace_id,
+                    &account.id,
+                    &upd,
+                );
+                if let Ok(list) = state
+                    .store
+                    .list_provider_accounts(&principal.workspace_id, Some(account.provider))
+                    && let Some(fresh) = list.into_iter().find(|a| a.id == account.id)
+                {
+                    account = fresh;
+                }
+            }
+            state.model_cache.invalidate();
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(account)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn detect_local_accounts(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mut candidates = Vec::new();
+    if state.supervisor.mode() == RuntimeMode::Live
+        && let Some(grok_cand) =
+            crate::live_probe::detect_local_grok_candidate(&state.store, &principal.workspace_id)
+                .await
+    {
+        candidates.push(grok_cand);
+    }
+    ok_json(DetectLocalProfilesResponse { candidates })
+}
+
+async fn start_account_auth(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<StartProviderAuthRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    if principal.actor_type != ActorType::System
+        && let Err(err) = principal.require_scope(Scope::AdminTokens)
+    {
+        return err_response(err);
+    }
+    let origin = if state.supervisor.daemon_url().trim().is_empty() {
+        format!("http://{}", state.config.listen)
+    } else {
+        state.supervisor.daemon_url().to_string()
+    };
+    match state
+        .auth_flows
+        .start_flow(
+            Arc::clone(&state.store),
+            state.supervisor.mode(),
+            &origin,
+            principal,
+            &req,
+        )
+        .await
+    {
+        Ok(status) => ok_json(status),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn cancel_account_auth(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.auth_flows.cancel_flow(&principal.workspace_id, &id) {
+        Ok(()) => ok_json(json!({ "cancelled": true, "flow_id": id })),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn poll_account_auth(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.auth_flows.get_flow(&principal.workspace_id, &id) {
+        Ok(status) => {
+            if status.state == "completed" {
+                state.model_cache.invalidate();
+            }
+            ok_json(status)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn complete_account_auth(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<CompleteProviderAuthRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    if principal.actor_type != ActorType::System
+        && let Err(err) = principal.require_scope(Scope::AdminTokens)
+    {
+        return err_response(err);
+    }
+    match state
+        .auth_flows
+        .complete_flow(
+            Arc::clone(&state.store),
+            state.supervisor.mode(),
+            &principal,
+            &id,
+            &req,
+        )
+        .await
+    {
+        Ok(status) => {
+            if status.state == "completed" {
+                state.model_cache.invalidate();
+                state.supervisor.publish_latest_events(&principal, 0);
+            }
+            ok_json(status)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiCallbackQuery {
+    state: Option<String>,
+    code: Option<String>,
+    error: Option<String>,
+}
+
+fn escape_html(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn callback_html_response(status: StatusCode, title: &str, body_text: &str) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(STRICT_CSP),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    let html = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><h2>{title}</h2><p>{body_text}</p></body></html>"
+    );
+    (status, headers, Html(html)).into_response()
+}
+
+async fn gemini_oauth_callback(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GeminiCallbackQuery>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Some(err_code) = q.error.filter(|s| !s.trim().is_empty()) {
+        let safe = escape_html(&err_code);
+        return callback_html_response(
+            StatusCode::BAD_REQUEST,
+            "Google sign-in cancelled",
+            &format!("Google returned: {safe}. Return to Helmroom to retry."),
+        );
+    }
+    let flow_id = q.state.unwrap_or_default();
+    let code = q.code.unwrap_or_default();
+    if flow_id.trim().is_empty() || code.trim().is_empty() {
+        return callback_html_response(
+            StatusCode::BAD_REQUEST,
+            "Missing OAuth parameters",
+            "Return to Helmroom and retry Connect Gemini.",
+        );
+    }
+    match state
+        .auth_flows
+        .handle_gemini_oauth_callback(
+            Arc::clone(&state.store),
+            state.supervisor.mode(),
+            &flow_id,
+            &code,
+        )
+        .await
+    {
+        Ok(acc) => {
+            state.model_cache.invalidate();
+            let label_safe = escape_html(&acc.label);
+            callback_html_response(
+                StatusCode::OK,
+                &format!("Connected Gemini ({label_safe})"),
+                "Your Google Gemini plan credentials were saved securely to Helmroom. You can close this tab.",
+            )
+        }
+        Err(err) => {
+            let msg_safe = escape_html(&err.message);
+            callback_html_response(
+                StatusCode::BAD_REQUEST,
+                "Could not finish Gemini sign-in",
+                &msg_safe,
+            )
+        }
+    }
+}
+
+async fn update_account(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateAccountRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let aid = match AccountId::parse(&id) {
+        Ok(a) => a,
+        Err(err) => return err_response(err),
+    };
+    match state.store.update_provider_account(&principal, &aid, &req) {
+        Ok(mut account) => {
+            if state.supervisor.mode() == RuntimeMode::Live {
+                refresh_accounts_live_api(&state.store, &principal.workspace_id).await;
+                if let Ok(list) = state
+                    .store
+                    .list_provider_accounts(&principal.workspace_id, Some(account.provider))
+                    && let Some(fresh) = list.into_iter().find(|a| a.id == account.id)
+                {
+                    account = fresh;
+                }
+            }
+            state.model_cache.invalidate();
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(account)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn delete_account(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let aid = match AccountId::parse(&id) {
+        Ok(a) => a,
+        Err(err) => return err_response(err),
+    };
+    match state.store.delete_provider_account(&principal, &aid) {
+        Ok(()) => {
+            state.model_cache.invalidate();
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(json!({ "deleted": true, "id": id }))
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn get_worker_defaults(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.store.get_worker_defaults(&principal.workspace_id) {
+        Ok(defaults) => ok_json(defaults),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn set_worker_defaults(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateWorkerDefaultsRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.store.set_worker_defaults(&principal, &req) {
+        Ok(defaults) => {
+            state.supervisor.notify_worker_slot_available();
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(defaults)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn doctor(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    if let Err(err) = resolve_request_principal(&state, &headers, false) {
+        return err_response(err);
+    }
+    let db_integrity = state.store.integrity_check().unwrap_or_else(|e| e.message);
+    let providers = state.supervisor.probe_providers();
+    let ready = providers.iter().filter(|p| p.available).count();
+    let checks = vec![
+        DoctorCheck {
+            name: "sqlite_integrity".to_string(),
+            ok: db_integrity == "ok",
+            detail: db_integrity.clone(),
+        },
+        DoctorCheck {
+            name: "providers".to_string(),
+            ok: ready > 0,
+            detail: format!("{ready}/{} provider harnesses ready", providers.len()),
+        },
+        DoctorCheck {
+            name: "telemetry".to_string(),
+            ok: true,
+            detail: "zero unsolicited outbound network calls".to_string(),
+        },
+    ];
+    ok_json(DoctorReport {
+        ok: db_integrity == "ok",
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        protocol: PROTOCOL_VERSION,
+        mode: state.supervisor.mode().as_str().to_string(),
+        listen: state.config.listen.to_string(),
+        data_dir: helmroom_core::security::redact_secrets(
+            &state.config.data_dir.display().to_string(),
+        ),
+        db_integrity,
+        providers_ready: ready,
+        providers_total: providers.len(),
+        checks,
+    })
+}
+
+async fn auth_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let ws = WorkspaceId::default_workspace();
+    let has_operator = state.store.has_any_operator(&ws).unwrap_or(false);
+    let current = resolve_request_principal(&state, &headers, false).ok();
+    ok_json(json!({
+        "bootstrapped": has_operator,
+        "authenticated": current.is_some(),
+        "actor_type": current.as_ref().map(|p| p.actor_type.as_str()),
+        "actor_id": current.as_ref().map(|p| p.actor_id.as_str()),
+        "mode": state.supervisor.mode().as_str(),
+        "listen": state.config.listen.to_string(),
+    }))
+}
+
+async fn auth_bootstrap(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<LoginRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let ws = WorkspaceId::default_workspace();
+    match state.store.has_any_operator(&ws) {
+        Ok(true) => {
+            return err_response(CaptainError::new(
+                ErrorCode::Conflict,
+                "An operator account is already initialized.",
+                "Sign in at /v1/auth/login or run `helmroomd reset-password` over SSH.",
+            ));
+        }
+        Ok(false) => {}
+        Err(err) => return err_response(err),
+    }
+
+    let Ok(_auth_permit) = Arc::clone(&state.auth_semaphore).try_acquire_owned() else {
+        return err_response(CaptainError::new(
+            ErrorCode::Overloaded,
+            "Auth worker pool busy.",
+            "Retry in a moment.",
+        ));
+    };
+
+    let store = Arc::clone(&state.store);
+    let handle = req.handle;
+    let password = req.password;
+    let res =
+        tokio::task::spawn_blocking(move || store.create_operator(&ws, &handle, &password)).await;
+    match res {
+        Ok(Ok(op)) => ok_json(op),
+        Ok(Err(err)) => err_response(err),
+        Err(_) => err_response(CaptainError::new(
+            ErrorCode::Internal,
+            "Auth worker task failed.",
+            "Retry bootstrap.",
+        )),
+    }
+}
+
+struct ClientIp(String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(a)| a.ip().to_string())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        Ok(Self(ip))
+    }
+}
+
+async fn auth_login(
+    State(state): State<Arc<AppState>>,
+    ClientIp(ip_key): ClientIp,
+    headers: HeaderMap,
+    Json(req): Json<LoginRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let handle = req.handle.trim().to_ascii_lowercase();
+
+    if let Err((err, retry_after)) = state.store.check_login_rate_limit(&ip_key, &handle) {
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL_VERSION));
+        if let Ok(hv) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp_headers.insert(header::RETRY_AFTER, hv);
+        }
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            resp_headers,
+            Json(err.envelope()),
+        )
+            .into_response();
+    }
+
+    let Ok(_auth_permit) = Arc::clone(&state.auth_semaphore).try_acquire_owned() else {
+        return err_response(CaptainError::new(
+            ErrorCode::Overloaded,
+            "Auth worker pool saturated.",
+            "Retry in a few seconds.",
+        ));
+    };
+
+    let ws = WorkspaceId::default_workspace();
+    let store = Arc::clone(&state.store);
+    let password = req.password;
+    let handle_clone = handle.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        let found = store.lookup_operator_hash(&ws, &handle_clone)?;
+        let (op_id, ok) = match found {
+            Some((id, hash)) => {
+                let valid = verify_password(&password, &hash);
+                (Some(id), valid)
+            }
+            None => {
+                verify_decoy_password(&password);
+                (None, false)
+            }
+        };
+        store.complete_operator_login(&ws, &ip_key, &handle_clone, op_id.as_deref(), ok)
+    })
+    .await;
+
+    match verified {
+        Ok(Ok(cookie_val)) => {
+            let secure_attr = if state.config.secure_cookies {
+                "; Secure"
+            } else {
+                ""
+            };
+            let cookie = format!(
+                "{SESSION_COOKIE_NAME}={cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200{secure_attr}"
+            );
+            let mut out_headers = HeaderMap::new();
+            out_headers.insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL_VERSION));
+            if let Ok(hv) = HeaderValue::from_str(&cookie) {
+                out_headers.insert(header::SET_COOKIE, hv);
+            }
+            (
+                StatusCode::OK,
+                out_headers,
+                Json(json!({ "authenticated": true, "handle": handle })),
+            )
+                .into_response()
+        }
+        Ok(Err(err)) => err_response(err),
+        Err(_) => err_response(CaptainError::new(
+            ErrorCode::Internal,
+            "Login verification failed.",
+            "Retry sign-in.",
+        )),
+    }
+}
+
+async fn auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(cookie) = extract_session_cookie(&headers) {
+        let _ = state.store.revoke_session_cookie(&cookie);
+    }
+    let mut out_headers = HeaderMap::new();
+    out_headers.insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL_VERSION));
+    out_headers.append(
+        header::SET_COOKIE,
+        HeaderValue::from_static("helmroom_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
+    );
+    out_headers.append(
+        header::SET_COOKIE,
+        HeaderValue::from_static("captain_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
+    );
+    (
+        StatusCode::OK,
+        out_headers,
+        Json(json!({ "authenticated": false })),
+    )
+        .into_response()
+}
+
+async fn list_tokens(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.store.list_tokens(&principal) {
+        Ok(tokens) => ok_json(json!({ "tokens": tokens })),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn mint_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MintTokenRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let actor_type = match ActorType::parse(&req.role) {
+        Ok(at) => at,
+        Err(err) => return err_response(err),
+    };
+    let scopes: BTreeSet<Scope> = match req.scopes {
+        Some(list) => {
+            let mut set = BTreeSet::new();
+            for s in list {
+                match Scope::parse(&s) {
+                    Ok(sc) => {
+                        set.insert(sc);
+                    }
+                    Err(err) => return err_response(err),
+                }
+            }
+            set
+        }
+        None => match actor_type {
+            ActorType::Operator => Scope::operator_scopes(),
+            ActorType::Captain => Scope::captain_scopes(),
+            ActorType::Worker => Scope::worker_scopes(),
+            ActorType::ExternalAgent | ActorType::System => Scope::external_agent_scopes(),
+        },
+    };
+    let actor_id = format!("{}:{}", actor_type.as_str(), req.label.trim());
+    match state.store.mint_token(
+        &principal,
+        &req.label,
+        actor_type,
+        &actor_id,
+        req.mission_id.as_ref(),
+        req.worker_id.as_ref(),
+        scopes.clone(),
+        None,
+    ) {
+        Ok((token_id, token)) => ok_json(MintTokenResponse {
+            token_id,
+            token,
+            role: actor_type.as_str().to_string(),
+            scopes: scopes.iter().map(|s| s.as_str().to_string()).collect(),
+        }),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn revoke_token(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.store.revoke_token(&principal, &id) {
+        Ok(()) => ok_json(json!({ "revoked": true, "token_id": id })),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn list_missions(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.store.list_missions(&principal) {
+        Ok(missions) => {
+            let run_states = state.supervisor.get_all_captain_run_states(&missions);
+            let mut open_inbox_counts = std::collections::BTreeMap::new();
+            if let Ok(open_items) = state.store.list_inbox(&principal, None, true) {
+                for item in open_items {
+                    *open_inbox_counts
+                        .entry(item.mission_id.as_str().to_string())
+                        .or_insert(0) += 1;
+                }
+            }
+            ok_json(ListMissionsResponse {
+                missions,
+                run_states,
+                open_inbox_counts,
+            })
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn create_mission(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateMissionRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let branch = req.target_branch.as_deref().unwrap_or("");
+    match state.store.create_mission_full(
+        &principal,
+        req.project_id.as_ref(),
+        req.account_id.as_ref(),
+        req.captain_name.as_deref(),
+        req.captain_avatar.as_deref(),
+        &req.title,
+        &req.goal,
+        &req.repo_path,
+        branch,
+        req.captain_provider,
+        req.captain_model.as_deref(),
+        req.captain_reasoning,
+    ) {
+        Ok(mission) => {
+            let intro = if mission.title == mission.captain_name {
+                format!(
+                    "Hi, I am {}. Ready to coordinate and spin up specialist crewmates whenever you are.",
+                    mission.captain_name
+                )
+            } else {
+                format!(
+                    "Hi, I am {}. Ready to coordinate \"{}\" and spin up specialist crewmates whenever you are.",
+                    mission.captain_name, mission.title
+                )
+            };
+            let _ = state.store.append_chat_reply(
+                &mission.workspace_id,
+                &mission.id,
+                None,
+                &mission.captain_name,
+                "captain",
+                &intro,
+            );
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(mission)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn update_mission(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateMissionRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let project_ref = req.project_id.as_ref().map(|inner| inner.as_ref());
+    match state.store.update_mission(
+        &principal,
+        &mid,
+        project_ref,
+        req.captain_name.as_deref(),
+        req.captain_avatar.as_deref(),
+    ) {
+        Ok(mission) => {
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(mission)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn update_mission_profile(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateNodeProfileRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state.store.update_mission_profile(
+        &principal,
+        &mid,
+        req.provider,
+        &req.model,
+        req.reasoning_effort,
+        req.account_id.as_ref(),
+    ) {
+        Ok(mission) => {
+            state.supervisor.clear_run_state(&mission.id, None);
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(mission)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MissionDetailQuery {
+    #[serde(default)]
+    lite: Option<String>,
+}
+
+async fn get_mission(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<MissionDetailQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let mission = match state.store.get_mission(&principal, &mid) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let workers = match state.store.list_workers(&principal, Some(&mid)) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let inbox = match state.store.list_inbox(&principal, Some(&mid), false) {
+        Ok(i) => i,
+        Err(err) => return err_response(err),
+    };
+    let messages = match state.store.list_mission_messages(&principal, &mid) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let shared_dir = state.store.shared_workspace_dir(&mid).display().to_string();
+    // why: web console room refreshes pass lite=true so SSE ticks do not scan tens of thousands of workspace files on every event
+    let is_lite = matches!(
+        q.lite.as_deref().map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes")
+    );
+    let (chat_messages, shared_files, shared_folders, shared_files_truncated) = if is_lite {
+        (Vec::new(), Vec::new(), Vec::new(), false)
+    } else {
+        let chat_messages = match state.store.list_chat_messages(&principal, &mid, None) {
+            Ok(c) => c,
+            Err(err) => return err_response(err),
+        };
+        let store_ws = Arc::clone(&state.store);
+        let principal_ws = principal.clone();
+        let mid_ws = mid.clone();
+        let (shared_files, shared_folders, _total_files, shared_files_truncated) =
+            match tokio::task::spawn_blocking(move || {
+                store_ws.list_shared_workspace_with_stats(&principal_ws, &mid_ws)
+            })
+            .await
+            {
+                Ok(Ok(stats)) => stats,
+                Ok(Err(err)) => return err_response(err),
+                Err(err) => {
+                    return err_response(CaptainError::new(
+                        ErrorCode::Internal,
+                        format!("Workspace scan task failed: {err}"),
+                        "Retry the request.",
+                    ));
+                }
+            };
+        (
+            chat_messages,
+            shared_files,
+            shared_folders,
+            shared_files_truncated,
+        )
+    };
+    let (captain_run_state, worker_run_states) =
+        state.supervisor.get_mission_run_states(&mission, &workers);
+    ok_json(MissionDetailResponse {
+        mission,
+        workers,
+        inbox,
+        messages,
+        chat_messages,
+        shared_files,
+        shared_folders,
+        shared_dir: helmroom_core::security::redact_secrets(&shared_dir),
+        shared_files_truncated,
+        captain_run_state: Some(captain_run_state),
+        worker_run_states,
+    })
+}
+
+async fn cancel_mission_turn(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let req: helmroom_core::contract::CancelTurnRequest = if body.is_empty() {
+        helmroom_core::contract::CancelTurnRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let mission = match state.store.get_mission(&principal, &mid) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .supervisor
+        .cancel_captain_turn(&principal, &mission, req.mode)
+        .await
+    {
+        Ok(status) => ok_json(json!({ "cancelled": true, "mode": req.mode, "run_state": status })),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn cancel_worker_turn(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let wid = match WorkerId::parse(&id) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let req: helmroom_core::contract::CancelTurnRequest = if body.is_empty() {
+        helmroom_core::contract::CancelTurnRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let worker = match state.store.get_worker(&principal, &wid) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let mission = match state.store.get_mission(&principal, &worker.mission_id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .supervisor
+        .cancel_worker_turn(&principal, &mission, &worker, req.mode)
+        .await
+    {
+        Ok(status) => ok_json(json!({ "cancelled": true, "mode": req.mode, "run_state": status })),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn send_mission_message(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<SendMissionMessageRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state.store.send_mission_message(
+        &principal,
+        &mid,
+        req.from_mission_id.as_ref(),
+        req.correlation_id.as_deref(),
+        req.hop_depth.unwrap_or(0),
+        &req.body,
+    ) {
+        Ok(msg) => {
+            state.supervisor.wake_captain_for_mission_message(&msg);
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(msg)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn archive_mission(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state.store.archive_mission(&principal, &mid) {
+        Ok(m) => ok_json(m),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn delete_mission(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let mission = match state.store.get_mission(&principal, &mid) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .supervisor
+        .delete_mission_execution(&principal, &mission)
+        .await
+    {
+        Ok((captain_name, deleted_crewmates)) => ok_json(json!({
+            "deleted": true,
+            "id": id,
+            "captain_name": captain_name,
+            "deleted_crewmates": deleted_crewmates,
+        })),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn compact_mission_context(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let mission = match state.store.get_mission(&principal, &mid) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .supervisor
+        .compact_context(&principal, &mission, None)
+        .await
+    {
+        Ok(checkpoint) => ok_json(checkpoint),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn clear_mission_context(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let mission = match state.store.get_mission(&principal, &mid) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state.supervisor.clear_context(&principal, &mission, None) {
+        Ok(checkpoint) => ok_json(checkpoint),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn compact_worker_context(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let wid = match WorkerId::parse(&id) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let worker = match state.store.get_worker(&principal, &wid) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let mission = match state.store.get_mission(&principal, &worker.mission_id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .supervisor
+        .compact_context(&principal, &mission, Some(&worker))
+        .await
+    {
+        Ok(checkpoint) => ok_json(checkpoint),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn clear_worker_context(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let wid = match WorkerId::parse(&id) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let worker = match state.store.get_worker(&principal, &wid) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let mission = match state.store.get_mission(&principal, &worker.mission_id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .supervisor
+        .clear_context(&principal, &mission, Some(&worker))
+    {
+        Ok(checkpoint) => ok_json(checkpoint),
+        Err(err) => err_response(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MissionFilterQuery {
+    mission_id: Option<String>,
+    only_open: Option<bool>,
+}
+
+async fn list_workers(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<MissionFilterQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match q.mission_id.as_deref().map(MissionId::parse).transpose() {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state.store.list_workers(&principal, mid.as_ref()) {
+        Ok(workers) => ok_json(ListWorkersResponse { workers }),
+        Err(err) => err_response(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatQuery {
+    mission_id: String,
+    worker_id: Option<String>,
+    limit: Option<usize>,
+    before_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceFileQuery {
+    path: String,
+    #[serde(default)]
+    transcode: Option<String>,
+}
+
+async fn list_chat(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ChatQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&q.mission_id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let wid = match q.worker_id.as_deref().map(WorkerId::parse).transpose() {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    match state.store.list_chat_messages_page(
+        &principal,
+        &mid,
+        wid.as_ref(),
+        q.limit,
+        q.before_id.as_deref(),
+    ) {
+        Ok((messages, has_more)) => ok_json(ListChatResponse { messages, has_more }),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn send_chat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SendChatRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let is_human_direct = principal.actor_type == ActorType::Operator
+        && req.from_worker_id.is_none()
+        && req.from_mission_id.is_none();
+    let mut preflight_target: Option<(
+        helmroom_core::types::Mission,
+        Option<helmroom_core::types::Worker>,
+    )> = None;
+    if is_human_direct {
+        let mission = match state.store.get_mission(&principal, &req.mission_id) {
+            Ok(m) => m,
+            Err(err) => return err_response(err),
+        };
+        let worker = match req.target_worker_id.as_ref() {
+            Some(wid) => match state.store.get_worker(&principal, wid) {
+                Ok(w) => Some(w),
+                Err(err) => return err_response(err),
+            },
+            None => None,
+        };
+        let target_provider = worker
+            .as_ref()
+            .map_or(mission.captain_provider, |w| w.provider);
+        if let Err(err) = state
+            .supervisor
+            .preflight_live_chat(&principal.workspace_id, target_provider)
+        {
+            return err_response(err);
+        }
+        preflight_target = Some((mission, worker));
+    }
+    let msg = match state.store.send_chat_message_with_attachments(
+        &principal,
+        &req.mission_id,
+        req.target_worker_id.as_ref(),
+        req.from_worker_id.as_ref(),
+        req.from_mission_id.as_ref(),
+        &req.body,
+        &req.attachments,
+    ) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    if let Some((mission, worker)) = preflight_target
+        && let Err(err) = state
+            .supervisor
+            .reply_to_human_chat(
+                &principal,
+                &mission,
+                worker.as_ref(),
+                &req.body,
+                &msg.attachments,
+            )
+            .await
+    {
+        state.supervisor.publish_latest_events(&principal, 0);
+        return err_response(err);
+    } else if !is_human_direct
+        && req.target_worker_id.is_none()
+        && msg.relation == helmroom_core::types::ChatRelation::PeerCaptain
+    {
+        let delivered_body =
+            crate::supervisor::format_chat_prompt_with_attachments(&req.body, &msg.attachments);
+        state.supervisor.wake_captain_for_peer_chat(
+            &principal.workspace_id,
+            &req.mission_id,
+            msg.from_mission_id.as_ref(),
+            &msg.sender_name,
+            &msg.id,
+            &delivered_body,
+        );
+    } else if !is_human_direct && principal.actor_type != ActorType::Operator {
+        let delivered_body =
+            crate::supervisor::format_chat_prompt_with_attachments(&req.body, &msg.attachments);
+        if let Some(ref target_wid) = req.target_worker_id
+            && req.from_worker_id.as_ref() != Some(target_wid)
+            && principal.worker_scope.as_ref() != Some(target_wid)
+        {
+            if principal.actor_type == ActorType::Captain
+                && msg.from_worker_id.is_none()
+                && msg.relation == helmroom_core::types::ChatRelation::ParentChild
+            {
+                state.supervisor.evict_queued_crew_report(
+                    &principal.workspace_id,
+                    &req.mission_id,
+                    target_wid,
+                    SystemClock.now(),
+                );
+            }
+            let sys_principal =
+                Principal::operator(principal.workspace_id.clone(), "system:supervisor");
+            if let Ok(worker) = state.store.get_worker(&sys_principal, target_wid)
+                && !worker.state.is_terminal()
+                && state
+                    .supervisor
+                    .preflight_live_chat(&principal.workspace_id, worker.provider)
+                    .is_ok()
+            {
+                let reply_hint = match &msg.from_worker_id {
+                    Some(src_wid) => format!(
+                        "helmroom chat send --mission \"$HELMROOM_MISSION_ID\" --from-crewmate \"$HELMROOM_CREWMATE_ID\" --crewmate {} \"<reply>\"",
+                        src_wid.as_str()
+                    ),
+                    None => "helmroom chat send --mission \"$HELMROOM_MISSION_ID\" --from-crewmate \"$HELMROOM_CREWMATE_ID\" \"<reply>\"".to_string(),
+                };
+                let prompt_msg = format!(
+                    "[Message from {}]: {}\n(If you want to reply to {}, run `{}`. Otherwise finish silently - your final turn output is a private log only and is not sent to {}.)",
+                    msg.sender_name, delivered_body, msg.sender_name, reply_hint, msg.sender_name
+                );
+                let _ = state
+                    .supervisor
+                    .steer_worker_execution_tagged(
+                        &sys_principal,
+                        &worker,
+                        &prompt_msg,
+                        WorkerReplyDestination::Internal,
+                        helmroom_core::types::QueuedTurnKind::PeerMessage,
+                        msg.sender_name.clone(),
+                    )
+                    .await;
+            }
+        } else if req.target_worker_id.is_none()
+            && msg.relation == helmroom_core::types::ChatRelation::ParentChild
+        {
+            let src_id = msg
+                .from_worker_id
+                .as_ref()
+                .map(|w| w.as_str().to_string())
+                .unwrap_or_default();
+            state.supervisor.queue_captain_crew_report(
+                principal.workspace_id.clone(),
+                req.mission_id.clone(),
+                src_id,
+                msg.sender_name.clone(),
+                CrewReportKind::ExplicitMessage,
+                delivered_body,
+            );
+        }
+    }
+    state.supervisor.publish_latest_events(&principal, 0);
+    ok_json(msg)
+}
+
+#[derive(Debug, Deserialize)]
+struct PairChatQuery {
+    mission_a: String,
+    worker_a: Option<String>,
+    mission_b: String,
+    worker_b: Option<String>,
+}
+
+async fn list_pair_chat(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PairChatQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid_a = match MissionId::parse(&q.mission_a) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let wid_a = match q
+        .worker_a
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(WorkerId::parse)
+        .transpose()
+    {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let mid_b = match MissionId::parse(&q.mission_b) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let wid_b = match q
+        .worker_b
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(WorkerId::parse)
+        .transpose()
+    {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    match state.store.list_pair_chat_messages(
+        &principal,
+        &mid_a,
+        wid_a.as_ref(),
+        &mid_b,
+        wid_b.as_ref(),
+    ) {
+        Ok(messages) => ok_json(ListChatResponse {
+            messages,
+            has_more: false,
+        }),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn interject_pair_chat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AdminInterjectRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.supervisor.interject_pair_chat(&principal, &req).await {
+        Ok(resp) => ok_json(resp),
+        Err(err) => err_response(err),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WorkspaceListQuery {
+    #[serde(default)]
+    dir: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+async fn list_workspace_files(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<WorkspaceListQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let shared_dir = state.store.shared_workspace_dir(&mid).display().to_string();
+    let store_ws = Arc::clone(&state.store);
+    let principal_ws = principal.clone();
+    let mid_ws = mid.clone();
+    let dir_opt = q.dir.clone();
+    let search_opt = q.q.clone();
+    let mode_opt = q.mode.clone();
+    match tokio::task::spawn_blocking(move || {
+        if let Some(dir_rel) = dir_opt {
+            let (files, folders) =
+                store_ws.list_shared_dir_entries(&principal_ws, &mid_ws, &dir_rel)?;
+            let total = files.len();
+            return Ok((files, folders, total, false, true));
+        }
+        if let Some(term) = search_opt
+            && !term.trim().is_empty()
+        {
+            let (files, folders, truncated) =
+                store_ws.search_shared_workspace(&principal_ws, &mid_ws, &term, 200)?;
+            let total = files.len();
+            return Ok((files, folders, total, truncated, false));
+        }
+        if mode_opt.as_deref() == Some("browse") {
+            let (files, folders, total, lazy) =
+                store_ws.list_shared_workspace_adaptive(&principal_ws, &mid_ws, 600)?;
+            return Ok((files, folders, total, false, lazy));
+        }
+        let (files, folders, total_files, truncated) =
+            store_ws.list_shared_workspace_with_stats(&principal_ws, &mid_ws)?;
+        Ok((files, folders, total_files, truncated, false))
+    })
+    .await
+    {
+        Ok(Ok((files, folders, total_files, truncated, lazy))) => ok_json(ListWorkspaceResponse {
+            mission_id: mid,
+            shared_dir: helmroom_core::security::redact_secrets(&shared_dir),
+            files,
+            folders,
+            total_files,
+            truncated,
+            lazy,
+        }),
+        Ok(Err(err)) => err_response(err),
+        Err(err) => err_response(CaptainError::new(
+            ErrorCode::Internal,
+            format!("Workspace scan task failed: {err}"),
+            "Retry the request.",
+        )),
+    }
+}
+
+async fn create_workspace_folder(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<CreateWorkspaceFolderRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .store
+        .create_shared_folder(&principal, &mid, &req.path)
+    {
+        Ok(_folders) => {
+            state.supervisor.publish_latest_events(&principal, 0);
+            let store_ws = Arc::clone(&state.store);
+            let principal_ws = principal.clone();
+            let mid_ws = mid.clone();
+            let (files, folders, total_files, lazy) = tokio::task::spawn_blocking(move || {
+                store_ws
+                    .list_shared_workspace_adaptive(&principal_ws, &mid_ws, 600)
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            let shared_dir = state.store.shared_workspace_dir(&mid).display().to_string();
+            ok_json(ListWorkspaceResponse {
+                mission_id: mid,
+                shared_dir: helmroom_core::security::redact_secrets(&shared_dir),
+                files,
+                folders,
+                total_files,
+                truncated: false,
+                lazy,
+            })
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn get_topology(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let projects = match state.store.list_projects(&principal) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let missions = match state.store.list_missions(&principal) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let workers = match state.store.list_workers(&principal, None) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let captain_run_states = state.supervisor.get_all_captain_run_states(&missions);
+    let worker_run_states = state.supervisor.get_all_worker_run_states(&workers);
+    let mut open_inbox_counts = std::collections::BTreeMap::new();
+    if let Ok(open_items) = state.store.list_inbox(&principal, None, true) {
+        for item in open_items {
+            *open_inbox_counts
+                .entry(item.mission_id.as_str().to_string())
+                .or_insert(0) += 1;
+        }
+    }
+    let store_ws = Arc::clone(&state.store);
+    let principal_ws = principal.clone();
+    let mission_ids: Vec<MissionId> = missions.iter().map(|m| m.id.clone()).collect();
+    let workspaces = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(mission_ids.len());
+        for mid in mission_ids {
+            let shared_dir = store_ws.shared_workspace_dir(&mid).display().to_string();
+            // why: fleet map dock only renders up to 6 file chips per mission so topology must not walk tens of thousands of files on every poll
+            let (files, folders) = store_ws
+                .list_shared_workspace_preview(&principal_ws, &mid, 24)
+                .unwrap_or_default();
+            out.push(TopologyMissionWorkspace {
+                mission_id: mid,
+                shared_dir: helmroom_core::security::redact_secrets(&shared_dir),
+                files,
+                folders,
+            });
+        }
+        out
+    })
+    .await
+    .unwrap_or_default();
+    let raw_signals = state
+        .store
+        .list_recent_workspace_signals(&principal, 48)
+        .unwrap_or_default();
+    let recent_signals = raw_signals
+        .into_iter()
+        .map(|m| {
+            let preview: String = if m.body.trim().is_empty() && !m.attachments.is_empty() {
+                let names: Vec<&str> = m.attachments.iter().map(|a| a.name.as_str()).collect();
+                format!("Attached {}", names.join(", "))
+                    .chars()
+                    .take(120)
+                    .collect()
+            } else {
+                m.body.chars().take(120).collect()
+            };
+            let to_mid = m.to_mission_id.unwrap_or_else(|| m.mission_id.clone());
+            let to_wid = m.to_worker_id.or(m.room_worker_id);
+            TopologySignal {
+                id: m.id,
+                mission_id: m.mission_id,
+                from_mission_id: m.from_mission_id,
+                from_worker_id: m.from_worker_id,
+                to_mission_id: to_mid,
+                to_worker_id: to_wid,
+                sender_name: m.sender_name,
+                recipient_name: m.recipient_name,
+                relation: m.relation,
+                preview,
+                created_at: m.created_at,
+            }
+        })
+        .collect();
+    ok_json(TopologyResponse {
+        projects,
+        missions,
+        workers,
+        captain_run_states,
+        worker_run_states,
+        open_inbox_counts,
+        workspaces,
+        recent_signals,
+    })
+}
+
+async fn read_workspace_file(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<WorkspaceFileQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state.store.read_shared_file(&principal, &mid, &q.path) {
+        Ok(file) => ok_json(file),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn preview_workspace_file(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<WorkspaceFileQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .store
+        .read_shared_file_bytes(&principal, &mid, &q.path)
+    {
+        Ok((bytes, _mime)) => {
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            resp_headers.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(HTML_PREVIEW_CSP),
+            );
+            resp_headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+            );
+            resp_headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            (StatusCode::OK, resp_headers, bytes).into_response()
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+fn normalize_svg_xmlns(bytes: Vec<u8>) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return bytes;
+    };
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(svg_pos) = lower.find("<svg") else {
+        return bytes;
+    };
+    let Some(rel_end) = trimmed[svg_pos..].find('>') else {
+        return bytes;
+    };
+    let tag = &trimmed[svg_pos..=svg_pos + rel_end];
+    if tag.to_ascii_lowercase().contains("xmlns=") {
+        return bytes;
+    }
+    // why: browsers refuse to render standalone image/svg+xml in <img> elements if the root <svg> omits the SVG XML namespace
+    let mut out = String::with_capacity(trimmed.len() + 36);
+    out.push_str(&trimmed[..svg_pos + 4]);
+    out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+    out.push_str(&trimmed[svg_pos + 4..]);
+    out.into_bytes()
+}
+
+fn build_range_chunk_response(mut chunk: SharedFileRangeChunk) -> Response {
+    let mut resp_headers = HeaderMap::new();
+    let ct = HeaderValue::from_str(&chunk.mime_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    resp_headers.insert(header::CONTENT_TYPE, ct);
+    resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    resp_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp_headers.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("cross-origin"),
+    );
+    if chunk.unsatisfiable {
+        if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{}", chunk.total_len)) {
+            resp_headers.insert(header::CONTENT_RANGE, hv);
+        }
+        return (StatusCode::RANGE_NOT_SATISFIABLE, resp_headers).into_response();
+    }
+    if chunk.mime_type == "image/svg+xml" && chunk.range.is_none() {
+        chunk.bytes = normalize_svg_xmlns(chunk.bytes);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&chunk.bytes.len().to_string()) {
+        resp_headers.insert(header::CONTENT_LENGTH, hv);
+    }
+    if chunk.mime_type.starts_with("text/html") {
+        resp_headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(HTML_PREVIEW_CSP),
+        );
+    } else if chunk.mime_type == "image/svg+xml" {
+        resp_headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(SVG_PREVIEW_CSP),
+        );
+    }
+    if let Some((start, end)) = chunk.range {
+        if let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{end}/{}", chunk.total_len)) {
+            resp_headers.insert(header::CONTENT_RANGE, hv);
+        }
+        return (StatusCode::PARTIAL_CONTENT, resp_headers, chunk.bytes).into_response();
+    }
+    (StatusCode::OK, resp_headers, chunk.bytes).into_response()
+}
+
+fn serve_workspace_asset_bytes(
+    state: &Arc<AppState>,
+    principal: &Principal,
+    mid: &MissionId,
+    raw_path: &str,
+    range_header: Option<&str>,
+) -> Response {
+    match state
+        .store
+        .read_shared_file_range(principal, mid, raw_path, range_header)
+    {
+        Ok(chunk) => build_range_chunk_response(chunk),
+        Err(err) => err_response(err),
+    }
+}
+
+fn prune_media_cache_dir(cache_dir: &Path, max_entries: usize) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    if files.len() <= max_entries {
+        return;
+    }
+    files.sort_by_key(|(mtime, _)| *mtime);
+    for (_, path) in files.iter().take(files.len().saturating_sub(max_entries)) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+async fn ensure_transcoded_media_cache(
+    state: &Arc<AppState>,
+    src_path: &Path,
+    mid: &MissionId,
+    rel: &str,
+    size_bytes: u64,
+    mtime_nanos: u128,
+    target: &str,
+) -> Result<(PathBuf, &'static str), CaptainError> {
+    let (ext, mime_type) = match target {
+        "webm" => ("webm", "video/webm"),
+        "ogg" => ("ogg", "audio/ogg"),
+        _ => {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("Unsupported media transcode format '{target}'."),
+                "Use transcode=webm for video or transcode=ogg for audio.",
+            ));
+        }
+    };
+    let key_input = format!(
+        "v1|{}|{rel}|{size_bytes}|{mtime_nanos}|{target}",
+        mid.as_str()
+    );
+    let cache_key = blake3::hash(key_input.as_bytes()).to_hex().to_string();
+    let cache_dir = state.config.data_dir.join("media_cache");
+    let cached_path = cache_dir.join(format!("{cache_key}.{ext}"));
+
+    if let Ok(meta) = std::fs::metadata(&cached_path)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        return Ok((cached_path, mime_type));
+    }
+
+    let lock = {
+        let mut map = state.media_transcode_locks.lock();
+        Arc::clone(
+            map.entry(cache_key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    let _guard = lock.lock().await;
+
+    if let Ok(meta) = std::fs::metadata(&cached_path)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        return Ok((cached_path, mime_type));
+    }
+
+    std::fs::create_dir_all(&cache_dir).map_err(|err| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed creating media cache directory: {err}"),
+            "Verify permissions on the Helmroom data directory.",
+        )
+    })?;
+
+    let nonce = state.requests_total.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = cache_dir.join(format!(
+        "{cache_key}.tmp.{}.{nonce}.{ext}",
+        std::process::id()
+    ));
+
+    // why: stock Linux WebKitGTK builds ship VP8/Opus GStreamer plugins but often lack H.264/AAC plugins, so ffmpeg provides a cached WebM/Ogg fallback
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.arg("-y").arg("-v").arg("error").arg("-i").arg(src_path);
+    if target == "webm" {
+        cmd.args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "libvpx",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "5",
+            "-threads",
+            "4",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "24",
+            "-b:v",
+            "2M",
+            "-c:a",
+            "libopus",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-b:a",
+            "96k",
+            "-f",
+            "webm",
+        ]);
+    } else {
+        cmd.args([
+            "-vn", "-map", "0:a:0", "-c:a", "libopus", "-ac", "2", "-ar", "48000", "-b:a", "128k",
+            "-f", "ogg",
+        ]);
+    }
+    cmd.arg(&tmp_path);
+
+    let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| {
+            let _ = std::fs::remove_file(&tmp_path);
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Timed out transcoding '{rel}' for playback."),
+                "Open large media files directly in your system media player.",
+            )
+        })?
+        .map_err(|err| {
+            let _ = std::fs::remove_file(&tmp_path);
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed running ffmpeg to transcode '{rel}': {err}"),
+                "Install ffmpeg or GStreamer H.264/AAC plugins (gstreamer1.0-libav).",
+            )
+        })?;
+
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&tmp_path);
+        let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr_text.is_empty() {
+            format!("ffmpeg exited with {}", output.status)
+        } else {
+            stderr_text
+        };
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("Unable to transcode '{rel}': {detail}"),
+            "Verify the media file is valid or open it in an external player.",
+        ));
+    }
+
+    std::fs::rename(&tmp_path, &cached_path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_path);
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed finalizing transcoded media cache for '{rel}': {err}"),
+            "Verify permissions on the Helmroom data directory.",
+        )
+    })?;
+    prune_media_cache_dir(&cache_dir, 40);
+    Ok((cached_path, mime_type))
+}
+
+async fn raw_workspace_file(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<WorkspaceFileQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    if let Some(target) = q
+        .transcode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (src_path, rel, size_bytes, mtime_nanos) = match state
+            .store
+            .resolve_shared_disk_file(&principal, &mid, &q.path)
+        {
+            Ok(v) => v,
+            Err(err) => return err_response(err),
+        };
+        let (cached_path, mime_type) = match ensure_transcoded_media_cache(
+            &state,
+            &src_path,
+            &mid,
+            &rel,
+            size_bytes,
+            mtime_nanos,
+            target,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => return err_response(err),
+        };
+        return match read_disk_file_range(&cached_path, &rel, mime_type, range_hdr) {
+            Ok(chunk) => build_range_chunk_response(chunk),
+            Err(err) => err_response(err),
+        };
+    }
+    serve_workspace_asset_bytes(&state, &principal, &mid, &q.path, range_hdr)
+}
+
+async fn asset_workspace_file(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, path)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let clean_path = path.trim_start_matches('/');
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    serve_workspace_asset_bytes(&state, &principal, &mid, clean_path, range_hdr)
+}
+
+async fn write_workspace_file(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<WriteWorkspaceFileRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .store
+        .write_shared_file(&principal, &mid, &req.path, &req.content)
+    {
+        Ok(file) => {
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(file)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceUploadQuery {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+fn err_response_with_status(status: StatusCode, err: CaptainError) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL_VERSION));
+    (status, headers, Json(err.into_envelope())).into_response()
+}
+
+async fn upload_workspace_file(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<WorkspaceUploadQuery>,
+    headers: HeaderMap,
+    body_res: Result<Bytes, BytesRejection>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let bytes = match body_res {
+        Ok(b) => b,
+        Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return err_response_with_status(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    CaptainError::new(
+                        ErrorCode::InvalidInput,
+                        "Attachment exceeds 25 MiB upload limit.",
+                        "Attach a file of 25 MiB or smaller.",
+                    ),
+                );
+            }
+            return err_response(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("Failed reading upload body: {rejection}"),
+                "Send raw binary file bytes to POST /v1/missions/{id}/workspace/upload?name=<filename>.",
+            ));
+        }
+    };
+    if bytes.len() > MAX_ATTACHMENT_UPLOAD_BYTES {
+        return err_response_with_status(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            CaptainError::new(
+                ErrorCode::InvalidInput,
+                "Attachment exceeds 25 MiB upload limit.",
+                "Attach a file of 25 MiB or smaller.",
+            ),
+        );
+    }
+    let mime_hint = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let filename = q.name.as_deref().unwrap_or("");
+    match state
+        .store
+        .upload_shared_attachment(&principal, &mid, filename, mime_hint, &bytes)
+    {
+        Ok(attachment) => {
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(attachment)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn spawn_worker(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SpawnWorkerRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mission = match state.store.get_mission(&principal, &req.mission_id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let defaults = match state
+        .store
+        .get_mission_worker_defaults(&principal.workspace_id, &req.mission_id)
+    {
+        Ok(d) => d,
+        Err(err) => return err_response(err),
+    };
+    let allow_override = matches!(
+        principal.actor_type,
+        ActorType::Operator | ActorType::System
+    ) || defaults.allow_agent_override;
+    let chosen_provider = if allow_override {
+        req.provider.unwrap_or(defaults.default_provider)
+    } else {
+        defaults.default_provider
+    };
+    let effective_provider = if req.provider.is_none()
+        && state.supervisor.mode() == RuntimeMode::Live
+        && !state
+            .store
+            .has_connected_account(&principal.workspace_id, chosen_provider)
+            .unwrap_or(false)
+    {
+        if state
+            .store
+            .has_connected_account(&principal.workspace_id, mission.captain_provider)
+            .unwrap_or(false)
+        {
+            mission.captain_provider
+        } else {
+            ProviderPlan::ALL
+                .into_iter()
+                .find(|&p| {
+                    state
+                        .store
+                        .has_connected_account(&principal.workspace_id, p)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(chosen_provider)
+        }
+    } else {
+        chosen_provider
+    };
+    if let Err(err) = state
+        .supervisor
+        .preflight_live_chat(&principal.workspace_id, effective_provider)
+    {
+        return err_response(err);
+    }
+    let resolved_model_str = if allow_override {
+        req.model.as_deref()
+    } else {
+        None
+    };
+    let resolved_effort = if allow_override {
+        req.reasoning_effort
+    } else {
+        None
+    };
+    if let Err(err) = validate_provider_model_effort(
+        &state,
+        &principal.workspace_id,
+        effective_provider,
+        resolved_model_str,
+        resolved_effort,
+    )
+    .await
+    {
+        return err_response(err);
+    }
+    let spawn_provider = req.provider.or(Some(effective_provider));
+    let worker = match state.store.spawn_worker_with_profile(
+        &principal,
+        &req.mission_id,
+        req.parent_worker_id.as_ref(),
+        req.name.as_deref(),
+        req.avatar.as_deref(),
+        &req.title,
+        &req.prompt,
+        spawn_provider,
+        req.model.as_deref(),
+        req.reasoning_effort,
+        req.account_id.as_ref(),
+    ) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .supervisor
+        .start_worker_execution(&principal, &mission, &worker)
+        .await
+    {
+        Ok(started) => ok_json(started),
+        Err(err) => err_response(err),
+    }
+}
+
+fn suggest_closest_model<'a>(needle: &str, candidates: &'a [LiveModelInfo]) -> Option<&'a str> {
+    let n_low = needle.to_ascii_lowercase();
+    let n_tokens: Vec<&str> = n_low
+        .split(['-', '_', '/', '.'])
+        .filter(|t| t.len() >= 2 && !t.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    let mut best: Option<(usize, &'a str)> = None;
+    for c in candidates {
+        let c_low = c.id.to_ascii_lowercase();
+        let d_low = c.display_name.to_ascii_lowercase();
+        let mut score = 0usize;
+        if c_low.contains(&n_low) || n_low.contains(&c_low) || d_low.contains(&n_low) {
+            score += 10;
+        }
+        for tok in &n_tokens {
+            if c_low.contains(tok) || d_low.contains(tok) {
+                score += 3;
+            }
+        }
+        if score > 0 && best.is_none_or(|(b_score, _)| score > b_score) {
+            best = Some((score, c.id.as_str()));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+pub(crate) async fn validate_provider_model_effort(
+    state: &Arc<AppState>,
+    workspace_id: &WorkspaceId,
+    provider: ProviderPlan,
+    requested_model: Option<&str>,
+    requested_effort: Option<ReasoningEffort>,
+) -> Result<(), CaptainError> {
+    let Some(raw_model) = requested_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let normalized =
+        if provider == ProviderPlan::OpenCodeGo && !raw_model.starts_with("opencode-go/") {
+            format!("opencode-go/{raw_model}")
+        } else {
+            raw_model.to_string()
+        };
+
+    if provider == ProviderPlan::Claude
+        && matches!(
+            normalized.to_ascii_lowercase().as_str(),
+            "sonnet" | "opus" | "haiku"
+        )
+    {
+        return Ok(());
+    }
+
+    let mut known: Vec<LiveModelInfo> = if state.supervisor.mode() == RuntimeMode::SimulatedDemo {
+        catalog_live_models()
+            .into_iter()
+            .filter(|m| m.provider == provider)
+            .collect()
+    } else {
+        let live_all = match state.model_cache.get_fresh() {
+            Some(cached) => cached,
+            None => {
+                let fresh = discover_live_models_with_remote(&state.store, workspace_id).await;
+                state.model_cache.set(fresh.clone());
+                fresh
+            }
+        };
+        let mut list: Vec<LiveModelInfo> = live_all
+            .into_iter()
+            .filter(|m| m.provider == provider)
+            .collect();
+        if list.is_empty() {
+            list = catalog_live_models()
+                .into_iter()
+                .filter(|m| m.provider == provider)
+                .collect();
+        }
+        list
+    };
+
+    if known.is_empty() {
+        return Ok(());
+    }
+
+    let found = known
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(&normalized))
+        .cloned();
+
+    let Some(spec) = found else {
+        let catalog_match = catalog_live_models()
+            .into_iter()
+            .find(|m| m.provider == provider && m.id.eq_ignore_ascii_case(&normalized));
+        if let Some(cm) = catalog_match {
+            if let Some(eff) = requested_effort
+                && !cm.supported_efforts.is_empty()
+                && !cm.supported_efforts.contains(&eff)
+            {
+                let supported: Vec<&str> =
+                    cm.supported_efforts.iter().map(|e| e.as_str()).collect();
+                return Err(CaptainError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "Reasoning effort '{}' is not supported by {} model '{}'. Supported reasoning levels: {}.",
+                        eff.as_str(),
+                        provider.display_name(),
+                        cm.id,
+                        supported.join(", ")
+                    ),
+                    format!(
+                        "Retry with one of: {} (or run `helmroom models --provider {} --json`).",
+                        supported.join(", "),
+                        provider.id()
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+
+        known.sort_by(|a, b| a.id.cmp(&b.id));
+        let suggestion = suggest_closest_model(&normalized, &known);
+        let sample: Vec<&str> = known.iter().take(10).map(|m| m.id.as_str()).collect();
+        let did_you_mean = suggestion.map_or_else(String::new, |s| format!(" Did you mean '{s}'?"));
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "Model '{}' is not available on {}.{} Available {} models: {}.",
+                raw_model,
+                provider.display_name(),
+                did_you_mean,
+                provider.display_name(),
+                sample.join(", ")
+            ),
+            format!(
+                "Run `helmroom models --provider {} --json` to inspect exact model IDs and supported reasoning levels before spawning.",
+                provider.id()
+            ),
+        ));
+    };
+
+    if let Some(eff) = requested_effort
+        && !spec.supported_efforts.is_empty()
+        && !spec.supported_efforts.contains(&eff)
+    {
+        let supported: Vec<&str> = spec.supported_efforts.iter().map(|e| e.as_str()).collect();
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "Reasoning effort '{}' is not supported by {} model '{}'. Supported reasoning levels: {}.",
+                eff.as_str(),
+                provider.display_name(),
+                spec.id,
+                supported.join(", ")
+            ),
+            format!(
+                "Use one of: {} (or run `helmroom models --provider {} --json`).",
+                supported.join(", "),
+                provider.id()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn update_worker_profile(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateNodeProfileRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let wid = match WorkerId::parse(&id) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    match state.store.update_worker_profile(
+        &principal,
+        &wid,
+        req.provider,
+        &req.model,
+        req.reasoning_effort,
+        req.account_id.as_ref(),
+    ) {
+        Ok(worker) => {
+            state
+                .supervisor
+                .clear_run_state(&worker.mission_id, Some(&worker.id));
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(worker)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn worker_diff(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let wid = match WorkerId::parse(&id) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    match state.store.get_worker_diff_and_logs(&principal, &wid) {
+        Ok((worker, diff, logs)) => ok_json(WorkerDiffResponse {
+            worker_id: worker.id,
+            branch: worker.branch,
+            files_changed: worker.files_changed,
+            lines_added: worker.lines_added,
+            lines_removed: worker.lines_removed,
+            touched_files: worker.touched_files,
+            overlap_with: worker.overlap_with,
+            diff,
+            logs,
+        }),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn steer_worker(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<SteerWorkerRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let wid = match WorkerId::parse(&id) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let worker = match state.store.get_worker(&principal, &wid) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .supervisor
+        .steer_worker_execution(&principal, &worker, &req.message)
+        .await
+    {
+        Ok(updated) => ok_json(updated),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn assign_worker(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<ReassignWorkerRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let wid = match WorkerId::parse(&id) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .supervisor
+        .reassign_worker_execution(&principal, &wid, req.parent_worker_id.as_ref())
+        .await
+    {
+        Ok(resp) => ok_json(resp),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn spindown_worker(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Option<Json<SpindownWorkerRequest>>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let wid = match WorkerId::parse(&id) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let worker = match state.store.get_worker(&principal, &wid) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let mission = match state.store.get_mission(&principal, &worker.mission_id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let reason = body.and_then(|Json(req)| req.reason);
+    match state
+        .supervisor
+        .spindown_worker_execution(&principal, &mission, &worker, reason.as_deref())
+        .await
+    {
+        Ok(resp) => ok_json(resp),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn stop_worker(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let wid = match WorkerId::parse(&id) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let worker = match state.store.get_worker(&principal, &wid) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let mission = match state.store.get_mission(&principal, &worker.mission_id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .supervisor
+        .stop_worker_execution(&principal, &mission, &worker)
+        .await
+    {
+        Ok(stopped) => ok_json(stopped),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn destroy_worker(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let wid = match WorkerId::parse(&id) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let worker = match state.store.get_worker(&principal, &wid) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .supervisor
+        .destroy_worker_execution(&principal, &worker)
+        .await
+    {
+        Ok(resp) => ok_json(resp),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn merge_worker(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let wid = match WorkerId::parse(&id) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let worker = match state.store.get_worker(&principal, &wid) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    let mission = match state.store.get_mission(&principal, &worker.mission_id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .supervisor
+        .merge_worker_execution(&principal, &mission, &worker)
+        .await
+    {
+        Ok(merged) => ok_json(merged),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn list_inbox(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<MissionFilterQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match q.mission_id.as_deref().map(MissionId::parse).transpose() {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .store
+        .list_inbox(&principal, mid.as_ref(), q.only_open.unwrap_or(false))
+    {
+        Ok(items) => ok_json(ListInboxResponse { items }),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn ask_inbox(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AskInboxRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let kind = req.kind.unwrap_or(InboxKind::Question);
+    match state.store.ask_inbox(
+        &principal,
+        &req.mission_id,
+        req.worker_id.as_ref(),
+        kind,
+        &req.question,
+    ) {
+        Ok(item) => {
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(item)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn reply_inbox(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<ReplyInboxRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let iid = match InboxId::parse(&id) {
+        Ok(i) => i,
+        Err(err) => return err_response(err),
+    };
+    match state.store.reply_inbox(&principal, &iid, &req.reply) {
+        Ok((item, resumed_worker)) => {
+            if let Some(wid) = &resumed_worker
+                && let Ok(w) = state.store.get_worker(&principal, wid)
+            {
+                let _ = state
+                    .supervisor
+                    .steer_worker_execution(&principal, &w, &req.reply)
+                    .await;
+            }
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(InboxReplyResponse {
+                inbox_id: item.id.clone(),
+                item,
+                resumed_worker,
+            })
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    since: Option<i64>,
+}
+
+async fn events_recent(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<EventsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .store
+        .list_events_since(&principal, q.since.unwrap_or(0), 200)
+    {
+        Ok(events) => ok_json(ListEventsResponse { events }),
+        Err(err) => err_response(err),
+    }
+}
+
+async fn events_stream(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let token_id = principal.token_id.clone();
+    let raw_cookie = extract_session_cookie(&headers);
+    let rx = state.supervisor.subscribe_events();
+    let shutdown = state.shutdown_rx.clone();
+    let store = Arc::clone(&state.store);
+    let ws_id = principal.workspace_id;
+
+    let stream = futures_util::stream::unfold(
+        (rx, shutdown, interval(Duration::from_millis(800))),
+        move |(mut rx, mut shutdown, mut tick)| {
+            let store = Arc::clone(&store);
+            let token_id = token_id.clone();
+            let raw_cookie = raw_cookie.clone();
+            let ws_id = ws_id.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        changed = shutdown.changed() => {
+                            let _ = changed;
+                            if *shutdown.borrow() {
+                                return None;
+                            }
+                        }
+                        _ = tick.tick() => {
+                            if let Some(tid) = &token_id
+                                && !store.is_token_alive(tid).unwrap_or(false)
+                            {
+                                return None;
+                            }
+                            if let Some(cookie) = &raw_cookie
+                                && store.resolve_session_cookie(cookie).ok().flatten().is_none()
+                            {
+                                return None;
+                            }
+                        }
+                        recv = rx.recv() => {
+                            match recv {
+                                Ok(ev) if ev.workspace_id == ws_id => {
+                                    let data = serde_json::to_string(&ev).unwrap_or_default();
+                                    return Some((Ok::<SseEvent, Infallible>(SseEvent::default().event(ev.kind).data(data)), (rx, shutdown, tick)));
+                                }
+                                Ok(_) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    );
+
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response()
+}
+
+async fn list_audit(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.store.list_audit(&principal, 200) {
+        Ok(entries) => ok_json(ListAuditResponse { entries }),
+        Err(err) => err_response(err),
+    }
+}
+
+fn resolve_web_dist(state: &AppState) -> Option<PathBuf> {
+    if let Some(dir) = &state.config.assets_dir
+        && dir.join("index.html").is_file()
+    {
+        return Some(dir.clone());
+    }
+    let fallback = Path::new("web/dist");
+    if fallback.join("index.html").is_file() {
+        return Some(fallback.to_path_buf());
+    }
+    None
+}
+
+fn lookup_embedded_asset(key: &str) -> Option<&'static [u8]> {
+    EMBEDDED_WEB_ASSETS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, bytes)| *bytes)
+}
+
+async fn serve_console_index(State(state): State<Arc<AppState>>) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(STRICT_CSP),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+
+    if let Some(dist) = resolve_web_dist(&state)
+        && let Ok(html) = tokio::fs::read_to_string(dist.join("index.html")).await
+    {
+        return (StatusCode::OK, headers, Html(html)).into_response();
+    }
+
+    if let Some(bytes) = lookup_embedded_asset("index.html")
+        && let Ok(html) = std::str::from_utf8(bytes)
+    {
+        return (StatusCode::OK, headers, Html(html.to_string())).into_response();
+    }
+
+    let fallback = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Helmroom</title></head><body><main><h1>Helmroom Daemon Running</h1><p>Build web/ with npm run build or pass --assets-dir to serve the UI.</p></main></body></html>";
+    (StatusCode::OK, headers, Html(fallback)).into_response()
+}
+
+async fn serve_console_asset(
+    State(state): State<Arc<AppState>>,
+    AxumPath(rel): AxumPath<String>,
+) -> Response {
+    serve_console_subpath(&state, "assets", &rel).await
+}
+
+async fn serve_console_font(
+    State(state): State<Arc<AppState>>,
+    AxumPath(rel): AxumPath<String>,
+) -> Response {
+    serve_console_subpath(&state, "fonts", &rel).await
+}
+
+async fn serve_console_subpath(state: &AppState, subdir: &str, rel: &str) -> Response {
+    if rel.contains("..") || rel.starts_with('/') || rel.contains('\\') {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let bytes = if let Some(dist) = resolve_web_dist(state)
+        && let Ok(disk_bytes) = tokio::fs::read(dist.join(subdir).join(rel)).await
+    {
+        disk_bytes
+    } else if let Some(embedded) = lookup_embedded_asset(&format!("{subdir}/{rel}")) {
+        embedded.to_vec()
+    } else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = match Path::new(rel).extension().and_then(|e| e.to_str()) {
+        Some("js") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("woff2") => "font/woff2",
+        Some("png") => "image/png",
+        Some("json") => "application/json; charset=utf-8",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateCheckQuery {
+    refresh: Option<String>,
+}
+
+async fn system_update_check(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<UpdateCheckQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    if let Err(err) = principal.require_human_admin() {
+        return err_response(err);
+    }
+
+    let force_refresh = q
+        .refresh
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if !force_refresh {
+        let cached = {
+            let guard = state.update_check_cache.lock();
+            guard.as_ref().and_then(|(ts, resp)| {
+                if ts.elapsed() < Duration::from_secs(UPDATE_CHECK_CACHE_TTL_SECS) {
+                    Some(resp.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(resp) = cached {
+            return ok_json(resp);
+        }
+    }
+
+    match crate::updater::check_for_update(&state.updater_config).await {
+        Ok(resp) => {
+            *state.update_check_cache.lock() = Some((Instant::now(), resp.clone()));
+            ok_json(resp)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn system_update_apply(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    if let Err(err) = principal.require_human_admin() {
+        return err_response(err);
+    }
+    let req: ApplySystemUpdateRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        ApplySystemUpdateRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(err) => {
+                return err_response(CaptainError::new(
+                    ErrorCode::InvalidInput,
+                    format!("Invalid update apply payload: {err}"),
+                    "Send optional JSON such as {\"version\":\"v1.1.0\",\"restart\":true} or an empty body.",
+                ));
+            }
+        }
+    };
+    let Ok(guard) = Arc::clone(&state.lifecycle_lock).try_lock_owned() else {
+        return err_response(CaptainError::new(
+            ErrorCode::Conflict,
+            "An update or daemon restart is already in progress.",
+            "Wait for the active update or restart to complete before retrying.",
+        ));
+    };
+
+    let applied =
+        match crate::updater::apply_update(&state.updater_config, req.version.as_deref()).await {
+            Ok(res) => res,
+            Err(err) => return err_response(err),
+        };
+    *state.update_check_cache.lock() = None;
+
+    let should_restart = req.restart.unwrap_or(true);
+    let _ = state.store.record_audit(
+        &principal.workspace_id,
+        principal.actor_type,
+        &principal.actor_id,
+        "system.updated",
+        &applied.installed_version,
+        &format!(
+            "Updated Helmroom from {} to {} in {} (restart={should_restart})",
+            applied.previous_version, applied.installed_version, applied.install_dir
+        ),
+    );
+
+    if should_restart {
+        state.restart_requested.store(true, Ordering::SeqCst);
+        if let Some(tx) = state.shutdown_tx.clone() {
+            tokio::spawn(async move {
+                let _hold_guard = guard;
+                // why: delay shutdown slightly so the HTTP 200 JSON response flushes cleanly to the caller before the listener closes
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = tx.send(true);
+            });
+        }
+    }
+
+    ok_json(ApplySystemUpdateResponse {
+        previous_version: applied.previous_version,
+        installed_version: applied.installed_version,
+        restarting: should_restart,
+        install_dir: applied.install_dir,
+    })
+}
+
+async fn system_restart(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    if let Err(err) = principal.require_human_admin() {
+        return err_response(err);
+    }
+    let Ok(guard) = Arc::clone(&state.lifecycle_lock).try_lock_owned() else {
+        return err_response(CaptainError::new(
+            ErrorCode::Conflict,
+            "An update or daemon restart is already in progress.",
+            "Wait for the active operation to complete.",
+        ));
+    };
+
+    let version = helmroom_core::update::format_version_tag(&state.updater_config.current_version);
+    let _ = state.store.record_audit(
+        &principal.workspace_id,
+        principal.actor_type,
+        &principal.actor_id,
+        "system.restarted",
+        &version,
+        &format!("Requested graceful restart of helmroomd {version}"),
+    );
+
+    state.restart_requested.store(true, Ordering::SeqCst);
+    if let Some(tx) = state.shutdown_tx.clone() {
+        tokio::spawn(async move {
+            let _hold_guard = guard;
+            // why: delay shutdown slightly so the HTTP 200 JSON response flushes cleanly to the caller before the listener closes
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = tx.send(true);
+        });
+    }
+
+    ok_json(RestartDaemonResponse {
+        version,
+        restarting: true,
+    })
+}

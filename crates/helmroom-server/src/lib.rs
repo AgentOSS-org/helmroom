@@ -1,0 +1,17 @@
+//! Helmroom daemon library exposing the HTTP router, MCP adapter, and agent supervisor.
+#![forbid(unsafe_code)]
+
+pub mod auth_flows;
+pub mod http;
+pub mod live_probe;
+pub mod mcp;
+pub mod pins_api;
+pub mod scheduler;
+pub mod skills_api;
+pub mod supervisor;
+pub mod updater;
+
+pub use auth_flows::AuthFlowManager;
+pub use http::{AppConfig, AppState, build_router};
+pub use supervisor::{RuntimeMode, Supervisor};
+pub use updater::UpdaterConfig;

@@ -1,0 +1,37 @@
+schema = 1
+
+[project]
+slug = "helmroom"
+name = "Helmroom"
+summary = "Local multi-agent command room for Captains, nested crewmates, shared workspaces, pins, timers, and skills."
+repo = "AgentOSS-org/helmroom"
+domain = "helmroom.dev"
+download_host = "get.helmroom.dev"
+r2_bucket = "helmroom-releases"
+archetype = "cli-mcp-daemon"
+show_repo_link = true
+
+[artifacts]
+linux_targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+macos_targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+windows_targets = ["x86_64-pc-windows-msvc"]
+linux_bins = ["helmroom", "helmroomd"]
+macos_bins = ["helmroom", "helmroomd"]
+windows_bins = ["helmroom.exe", "helmroomd.exe"]
+cargo_packages = ["helmroom", "helmroom-server"]
+web_dir = "web"
+demo_cmd = "helmroom demo --once"
+
+[channels]
+r2 = true
+github_release = true
+homebrew = false
+crates_io = false
+npm = false
+docker = false
+scoop = false
+nix = false
+pypi = false
+winget = false
+deb_rpm = false
+mcp_registry = false

@@ -1,0 +1,4 @@
+# why: pin the exact Rust version so self-hosted CI builds stay deterministic
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,756 @@
+import {
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import type { SharedFile } from "../api/types";
+import { AvatarPortrait } from "./Avatars";
+import { MarkdownBody, svgMarkupToDataUri } from "./MarkdownBody";
+
+interface Props {
+  readonly file: SharedFile | null;
+  readonly loading?: boolean;
+  readonly previewUrl?: string | undefined;
+  readonly rawUrl?: string | undefined;
+  readonly assetUrl?: string | undefined;
+  readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
+  readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
+  readonly fleetName: string;
+  readonly fleetAgentCount: number;
+  readonly sharedDir?: string;
+  readonly variant?: "map" | "chat";
+  readonly onClose: () => void;
+  readonly onSave: (path: string, content: string) => Promise<void>;
+}
+
+export type FileExtKind = "html" | "svg" | "image" | "video" | "audio" | "md" | "code" | "text";
+
+export function fileExtTag(path: string): { readonly label: string; readonly kind: FileExtKind } {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) {
+    return { label: "HTML", kind: "html" };
+  }
+  if (lower.endsWith(".svg")) {
+    return { label: "SVG", kind: "svg" };
+  }
+  if (
+    lower.endsWith(".png") ||
+    lower.endsWith(".jpg") ||
+    lower.endsWith(".jpeg") ||
+    lower.endsWith(".webp") ||
+    lower.endsWith(".gif") ||
+    lower.endsWith(".avif") ||
+    lower.endsWith(".ico") ||
+    lower.endsWith(".bmp")
+  ) {
+    const ext = lower.slice(lower.lastIndexOf(".") + 1).toUpperCase();
+    return { label: ext === "JPEG" ? "JPG" : ext.slice(0, 4), kind: "image" };
+  }
+  if (
+    lower.endsWith(".mp4") ||
+    lower.endsWith(".m4v") ||
+    lower.endsWith(".webm") ||
+    lower.endsWith(".mov") ||
+    lower.endsWith(".ogv")
+  ) {
+    const ext = lower.slice(lower.lastIndexOf(".") + 1).toUpperCase();
+    return { label: ext.slice(0, 4), kind: "video" };
+  }
+  if (
+    lower.endsWith(".mp3") ||
+    lower.endsWith(".wav") ||
+    lower.endsWith(".ogg") ||
+    lower.endsWith(".oga") ||
+    lower.endsWith(".m4a") ||
+    lower.endsWith(".aac") ||
+    lower.endsWith(".flac") ||
+    lower.endsWith(".opus")
+  ) {
+    const ext = lower.slice(lower.lastIndexOf(".") + 1).toUpperCase();
+    return { label: ext.slice(0, 4), kind: "audio" };
+  }
+  if (lower.endsWith(".md") || lower.endsWith(".markdown")) {
+    return { label: "MD", kind: "md" };
+  }
+  if (
+    lower.endsWith(".json") ||
+    lower.endsWith(".ts") ||
+    lower.endsWith(".tsx") ||
+    lower.endsWith(".js") ||
+    lower.endsWith(".rs") ||
+    lower.endsWith(".py") ||
+    lower.endsWith(".css") ||
+    lower.endsWith(".sql") ||
+    lower.endsWith(".yaml") ||
+    lower.endsWith(".yml") ||
+    lower.endsWith(".toml") ||
+    lower.endsWith(".sh")
+  ) {
+    const ext = lower.slice(lower.lastIndexOf(".") + 1).toUpperCase();
+    return { label: ext.slice(0, 4), kind: "code" };
+  }
+  if (lower.endsWith(".txt")) {
+    return { label: "TXT", kind: "text" };
+  }
+  return { label: "FILE", kind: "text" };
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) {
+    return `${n} B`;
+  }
+  if (n < 1024 * 1024) {
+    return `${(n / 1024).toFixed(1)} KB`;
+  }
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatUpdatedAt(unixSecs: number): string {
+  if (!unixSecs || unixSecs <= 0) {
+    return "Just now";
+  }
+  return new Date(unixSecs * 1000).toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+function formatDuration(secs: number): string {
+  if (!Number.isFinite(secs) || secs < 0) {
+    return "";
+  }
+  const total = Math.round(secs);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function appendRev(url: string, rev: number): string {
+  return `${url}${url.includes("?") ? "&" : "?"}r=${rev}`;
+}
+
+function appendTranscode(url: string, format: "webm" | "ogg"): string {
+  return `${url}${url.includes("?") ? "&" : "?"}transcode=${format}`;
+}
+
+function browserLacksH264Mp4Support(): boolean {
+  if (typeof document === "undefined") {
+    return false;
+  }
+  const v = document.createElement("video");
+  return v.canPlayType('video/mp4; codecs="avc1.42E01E"') === "";
+}
+
+export function WorkspaceFilePane({
+  file,
+  loading = false,
+  previewUrl,
+  rawUrl,
+  assetUrl,
+  resolveWorkspaceRawUrl,
+  onOpenWorkspaceFile,
+  fleetName,
+  fleetAgentCount,
+  sharedDir,
+  variant = "chat",
+  onClose,
+  onSave,
+}: Props) {
+  const [paneWidth, setPaneWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("captain.filePaneWidth"));
+      if (Number.isFinite(saved) && saved >= 360 && saved <= 960) {
+        return saved;
+      }
+    } catch {
+      return 540;
+    }
+    return 540;
+  });
+  const [resizing, setResizing] = useState(false);
+  const [mode, setMode] = useState<"preview" | "source">("preview");
+  const [backdrop, setBackdrop] = useState<"checker" | "dark" | "light">("checker");
+  const [zoom, setZoom] = useState<"fit" | 100 | 150 | 200>("fit");
+  const [naturalDims, setNaturalDims] = useState<{ readonly w: number; readonly h: number } | null>(
+    null,
+  );
+  const [mediaDuration, setMediaDuration] = useState<number | null>(null);
+  const [mediaErr, setMediaErr] = useState(false);
+  const [mediaTranscode, setMediaTranscode] = useState(false);
+  const [mediaTranscoding, setMediaTranscoding] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [savedFlash, setSavedFlash] = useState(false);
+  const [previewRev, setPreviewRev] = useState(0);
+  const [copied, setCopied] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const lastPathRef = useRef<string>("");
+
+  const ext = file ? fileExtTag(file.path) : { label: "FILE", kind: "text" as FileExtKind };
+  const isBinaryFile =
+    Boolean(file?.is_binary) ||
+    ext.kind === "image" ||
+    ext.kind === "video" ||
+    ext.kind === "audio";
+  const supportsPreviewToggle =
+    !isBinaryFile && (ext.kind === "html" || ext.kind === "svg" || ext.kind === "md");
+
+  useEffect(() => {
+    if (!file) {
+      lastPathRef.current = "";
+      return;
+    }
+    setDraft(file.content);
+    setErr(null);
+    setSavedFlash(false);
+    setMediaErr(false);
+    setMediaTranscode(false);
+    setMediaTranscoding(false);
+    setNaturalDims(null);
+    setMediaDuration(null);
+    if (lastPathRef.current !== `${file.mission_id}:${file.path}`) {
+      lastPathRef.current = `${file.mission_id}:${file.path}`;
+      const info = fileExtTag(file.path);
+      setMode(
+        info.kind === "html" ||
+          info.kind === "svg" ||
+          info.kind === "md" ||
+          info.kind === "image" ||
+          info.kind === "video" ||
+          info.kind === "audio"
+          ? "preview"
+          : "source",
+      );
+      setZoom("fit");
+    }
+  }, [file]);
+
+  useEffect(() => {
+    if (!file) {
+      return;
+    }
+    function onKey(e: globalThis.KeyboardEvent) {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [file, onClose]);
+
+  const isSameFile = file !== null && lastPathRef.current === `${file.mission_id}:${file.path}`;
+  const activeDraft = file === null ? "" : isSameFile ? draft : file.content;
+  const mediaSrc = rawUrl ? appendRev(rawUrl, previewRev) : undefined;
+  const canServerTranscode = Boolean(mediaSrc && mediaSrc.includes("/workspace/raw"));
+  const lowerPath = file ? file.path.toLowerCase() : "";
+  const preferTranscodeVideo =
+    canServerTranscode &&
+    ext.kind === "video" &&
+    (lowerPath.endsWith(".mp4") || lowerPath.endsWith(".m4v") || lowerPath.endsWith(".mov")) &&
+    browserLacksH264Mp4Support();
+  const useVideoTranscode = canServerTranscode && (mediaTranscode || preferTranscodeVideo);
+  const useAudioTranscode = canServerTranscode && mediaTranscode;
+  const effectiveVideoSrc =
+    mediaSrc && useVideoTranscode ? appendTranscode(mediaSrc, "webm") : mediaSrc;
+  const effectiveAudioSrc =
+    mediaSrc && useAudioTranscode ? appendTranscode(mediaSrc, "ogg") : mediaSrc;
+  const imageSrc =
+    ext.kind === "svg"
+      ? !file?.content_truncated && activeDraft.trim().length > 0
+        ? svgMarkupToDataUri(activeDraft)
+        : mediaSrc
+      : mediaSrc;
+
+  useEffect(() => {
+    setMediaErr(false);
+    setMediaTranscode(false);
+    setMediaTranscoding(preferTranscodeVideo);
+  }, [imageSrc, mediaSrc, preferTranscodeVideo]);
+
+  if (!file && !loading) {
+    return null;
+  }
+
+  const isTruncated = Boolean(file?.content_truncated);
+  const isReadOnlySource = isTruncated || (file !== null && file.size_bytes > 262_144);
+  const isDirty = file !== null && !isBinaryFile && !isReadOnlySource && activeDraft !== file.content;
+  const pathParts = file ? file.path.split("/") : [];
+  const fileName = pathParts[pathParts.length - 1] ?? "";
+  const folderParts = pathParts.slice(0, -1);
+  const readers = file?.read_by ?? [];
+  const htmlFrameUrl = assetUrl ?? previewUrl;
+
+  function handleResizeDown(e: ReactPointerEvent<HTMLDivElement>) {
+    if (e.button !== 0) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startW = paneWidth;
+    setResizing(true);
+    let latestW = paneWidth;
+
+    const onMove = (ev: globalThis.PointerEvent) => {
+      const maxW = Math.min(960, Math.max(420, window.innerWidth - 120));
+      const delta = startX - ev.clientX;
+      latestW = Math.round(Math.min(maxW, Math.max(360, startW + delta)));
+      setPaneWidth(latestW);
+    };
+
+    const onUp = () => {
+      setResizing(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      try {
+        localStorage.setItem("captain.filePaneWidth", String(latestW));
+      } catch {
+        return;
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      return;
+    }
+  }
+
+  async function handleSave() {
+    if (!file || saving || isBinaryFile) {
+      return;
+    }
+    setErr(null);
+    setSaving(true);
+    try {
+      await onSave(file.path, draft);
+      setPreviewRev((n) => n + 1);
+      setSavedFlash(true);
+      window.setTimeout(() => setSavedFlash(false), 1800);
+    } catch (eObj) {
+      setErr(eObj instanceof Error ? eObj.message : "Failed saving file.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function handleCopy() {
+    if (!file || isBinaryFile) {
+      return;
+    }
+    void navigator.clipboard?.writeText(draft).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    });
+  }
+
+  return (
+    <aside
+      className={`file-inspector-pane ${variant === "map" ? "file-inspector-pane-map" : "file-inspector-pane-chat"} ${resizing ? "panel-resizing" : ""}`}
+      style={{ width: `min(${paneWidth}px, calc(100% - 28px))` }}
+      role="dialog"
+      aria-label={file ? `Workspace file ${file.path}` : "Loading workspace file"}
+      data-workspace-file-pane={file?.path ?? "loading"}
+    >
+      <div
+        className={`resize-handle resize-handle-left ${resizing ? "resize-handle-active" : ""}`}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize workspace file pane"
+        data-resize-handle="file-pane"
+        title="Drag to resize horizontally (double-click to reset)"
+        onPointerDown={handleResizeDown}
+        onDoubleClick={() => {
+          setPaneWidth(540);
+          try {
+            localStorage.setItem("captain.filePaneWidth", "540");
+          } catch {
+            return;
+          }
+        }}
+      />
+
+      <header className="file-pane-head">
+        <div className="file-pane-title-wrap">
+          <span className={`file-ext-badge file-ext-${ext.kind}`}>{ext.label}</span>
+          <div className="file-pane-path-stack">
+            {folderParts.length > 0 && (
+              <span className="file-pane-folder mono">{folderParts.join(" / ")} /</span>
+            )}
+            <h2 className="file-pane-name mono">{file ? fileName : "Loading..."}</h2>
+          </div>
+        </div>
+        <div className="file-pane-actions">
+          {supportsPreviewToggle && file && (
+            <div className="file-mode-toggle" role="tablist" aria-label="View mode">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "preview"}
+                data-file-view-mode="preview"
+                className={`file-mode-btn ${mode === "preview" ? "file-mode-btn-active" : ""}`}
+                onClick={() => setMode("preview")}
+              >
+                Preview
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "source"}
+                data-file-view-mode="source"
+                className={`file-mode-btn ${mode === "source" ? "file-mode-btn-active" : ""}`}
+                onClick={() => setMode("source")}
+              >
+                Source
+              </button>
+            </div>
+          )}
+          {file && !isBinaryFile && (
+            <button
+              type="button"
+              className="btn-pill btn-pill-subtle"
+              onClick={handleCopy}
+              title={isTruncated ? "Copy loaded preview text" : "Copy file contents"}
+            >
+              {copied ? "Copied" : isTruncated ? "Copy preview" : "Copy"}
+            </button>
+          )}
+          {file && isDirty && (
+            <button
+              type="button"
+              className="btn-pill btn-pill-accent"
+              data-action="save-workspace-pane"
+              disabled={saving}
+              onClick={() => void handleSave()}
+            >
+              {saving ? "Saving..." : "Save"}
+            </button>
+          )}
+          {savedFlash && !isDirty && <span className="file-saved-tag">Saved</span>}
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Close file pane"
+            onClick={onClose}
+          >
+            ✕
+          </button>
+        </div>
+      </header>
+
+      {file && (
+        <div className="file-pane-details" data-file-pane-details>
+          <div className="file-detail-grid">
+            <div className="file-detail-item">
+              <span className="file-detail-label">Author</span>
+              <span className="file-detail-author">
+                <AvatarPortrait
+                  avatarId={file.updated_by.toLowerCase()}
+                  name={file.updated_by}
+                  size={18}
+                />
+                <span className="file-pane-meta-val">{file.updated_by}</span>
+              </span>
+            </div>
+            <div className="file-detail-item">
+              <span className="file-detail-label">Size &amp; updated</span>
+              <span className="file-pane-meta-val mono">
+                {formatBytes(file.size_bytes)}
+                {naturalDims ? ` · ${naturalDims.w}×${naturalDims.h}` : ""}
+                {mediaDuration !== null ? ` · ${formatDuration(mediaDuration)}` : ""} ·{" "}
+                {formatUpdatedAt(file.updated_at)}
+              </span>
+            </div>
+            <div className="file-detail-item">
+              <span className="file-detail-label">Workspace scope</span>
+              <span className="file-pane-meta-val" title={sharedDir || "Shared workspace"}>
+                All {fleetAgentCount} {fleetAgentCount === 1 ? "agent" : "agents"} in {fleetName}
+                &apos;s fleet
+              </span>
+            </div>
+          </div>
+
+          <div className="file-readers-row">
+            <span className="file-detail-label">Read by ({readers.length})</span>
+            {readers.length > 0 ? (
+              <div className="file-reader-chips" data-file-readers>
+                {readers.map((reader) => (
+                  <span key={reader} className="file-reader-chip">
+                    <AvatarPortrait avatarId={reader.toLowerCase()} name={reader} size={14} />
+                    <span>{reader}</span>
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <span className="file-readers-none">
+                No agent reads logged yet (tracks CLI &amp; tool reads automatically)
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {err && (
+        <div className="file-pane-err" role="alert">
+          {err}
+        </div>
+      )}
+
+      <div className="file-pane-body">
+        {loading && !file ? (
+          <div className="plane-chat-empty">Loading workspace file...</div>
+        ) : file && mode === "preview" && ext.kind === "html" ? (
+          <div className="file-pane-html-wrap">
+            <div className="file-pane-sandbox-bar">
+              <span>
+                {isDirty
+                  ? "Unsaved edits in Source (click Save to refresh preview)"
+                  : "Sandboxed live HTML preview"}
+              </span>
+              <button
+                type="button"
+                className="file-sandbox-src-link"
+                onClick={() => setMode("source")}
+              >
+                Inspect / edit source →
+              </button>
+            </div>
+            <iframe
+              className="file-pane-iframe"
+              data-html-preview-frame
+              sandbox="allow-scripts"
+              src={htmlFrameUrl ? appendRev(htmlFrameUrl, previewRev) : undefined}
+              srcDoc={htmlFrameUrl ? undefined : draft}
+              title={`HTML preview of ${file.path}`}
+            />
+          </div>
+        ) : file &&
+          ((mode === "preview" && ext.kind === "svg") || ext.kind === "image") ? (
+          <div className="file-pane-media-wrap">
+            <div className="file-pane-media-bar">
+              <div className="file-media-seg" role="group" aria-label="Canvas backdrop">
+                {(["checker", "dark", "light"] as const).map((bg) => (
+                  <button
+                    key={bg}
+                    type="button"
+                    className={`file-media-seg-btn ${backdrop === bg ? "file-media-seg-active" : ""}`}
+                    onClick={() => setBackdrop(bg)}
+                  >
+                    {bg === "checker" ? "Grid" : bg === "dark" ? "Dark" : "Light"}
+                  </button>
+                ))}
+              </div>
+              <div className="file-media-seg" role="group" aria-label="Zoom level">
+                {(["fit", 100, 150, 200] as const).map((z) => (
+                  <button
+                    key={String(z)}
+                    type="button"
+                    className={`file-media-seg-btn ${zoom === z ? "file-media-seg-active" : ""}`}
+                    onClick={() => setZoom(z)}
+                  >
+                    {z === "fit" ? "Fit" : `${z}%`}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div
+              className={`file-pane-media-stage file-media-bg-${backdrop}`}
+              data-media-preview-stage={ext.kind}
+            >
+              {mediaErr || !imageSrc ? (
+                <div className="plane-chat-empty">
+                  Unable to render preview for {file.path}.
+                </div>
+              ) : (
+                <img
+                  className={`file-pane-media-img ${zoom === "fit" ? "file-pane-media-fit" : ""}`}
+                  data-media-preview-img={ext.kind}
+                  src={imageSrc}
+                  alt={file.path}
+                  style={
+                    zoom === "fit"
+                      ? undefined
+                      : {
+                          width: naturalDims
+                            ? `${Math.round((naturalDims.w * zoom) / 100)}px`
+                            : `${zoom}%`,
+                          maxWidth: "none",
+                          maxHeight: "none",
+                        }
+                  }
+                  onLoad={(e) => {
+                    const img = e.currentTarget;
+                    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                      setNaturalDims({ w: img.naturalWidth, h: img.naturalHeight });
+                    }
+                  }}
+                  onError={() => setMediaErr(true)}
+                />
+              )}
+            </div>
+          </div>
+        ) : file && ext.kind === "video" ? (
+          <div className="file-pane-media-wrap">
+            <div className="file-pane-media-stage file-media-bg-dark" data-media-preview-stage="video">
+              {mediaErr || !effectiveVideoSrc ? (
+                <div className="plane-chat-empty">
+                  Unable to play video {file.path}.
+                </div>
+              ) : (
+                <div className="file-pane-transcode-wrap">
+                  {mediaTranscoding && (
+                    <div className="file-pane-transcode-pill" role="status">
+                      Converting video for playback...
+                    </div>
+                  )}
+                  <video
+                    key={effectiveVideoSrc}
+                    className="file-pane-video"
+                    data-media-preview-video
+                    controls
+                    playsInline
+                    preload="metadata"
+                    src={effectiveVideoSrc}
+                    onLoadedMetadata={(e) => {
+                      setMediaTranscoding(false);
+                      const v = e.currentTarget;
+                      if (v.videoWidth > 0 && v.videoHeight > 0) {
+                        setNaturalDims({ w: v.videoWidth, h: v.videoHeight });
+                      }
+                      if (Number.isFinite(v.duration) && v.duration > 0) {
+                        setMediaDuration(v.duration);
+                      }
+                    }}
+                    onCanPlay={() => setMediaTranscoding(false)}
+                    onError={() => {
+                      if (!useVideoTranscode && canServerTranscode) {
+                        setMediaTranscode(true);
+                        setMediaTranscoding(true);
+                        return;
+                      }
+                      setMediaTranscoding(false);
+                      setMediaErr(true);
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+        ) : file && ext.kind === "audio" ? (
+          <div className="file-pane-media-wrap">
+            <div className="file-pane-audio-stage" data-media-preview-stage="audio">
+              {mediaErr || !effectiveAudioSrc ? (
+                <div className="plane-chat-empty">
+                  Unable to play audio {file.path}.
+                </div>
+              ) : (
+                <div className="file-pane-audio-card">
+                  <div className="file-pane-audio-head">
+                    <span className="file-ext-badge file-ext-audio">{ext.label}</span>
+                    <div className="file-pane-audio-meta">
+                      <div className="file-pane-audio-title mono">{fileName}</div>
+                      <div className="file-pane-audio-sub mono">
+                        {formatBytes(file.size_bytes)}
+                        {mediaDuration !== null ? ` · ${formatDuration(mediaDuration)}` : ""}
+                        {file.mime_type ? ` · ${file.mime_type}` : ""}
+                      </div>
+                    </div>
+                  </div>
+                  {mediaTranscoding && (
+                    <div className="file-pane-transcode-pill" role="status">
+                      Converting audio for playback...
+                    </div>
+                  )}
+                  <audio
+                    key={effectiveAudioSrc}
+                    className="file-pane-audio"
+                    data-media-preview-audio
+                    controls
+                    preload="metadata"
+                    src={effectiveAudioSrc}
+                    onLoadedMetadata={(e) => {
+                      setMediaTranscoding(false);
+                      const a = e.currentTarget;
+                      if (Number.isFinite(a.duration) && a.duration > 0) {
+                        setMediaDuration(a.duration);
+                      }
+                    }}
+                    onCanPlay={() => setMediaTranscoding(false)}
+                    onError={() => {
+                      if (!useAudioTranscode && canServerTranscode) {
+                        setMediaTranscode(true);
+                        setMediaTranscoding(true);
+                        return;
+                      }
+                      setMediaTranscoding(false);
+                      setMediaErr(true);
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+        ) : file && isBinaryFile ? (
+          <div className="plane-chat-empty">
+            Binary artifact ({file.mime_type || "application/octet-stream"}, {formatBytes(file.size_bytes)}).
+            Open directly from the shared workspace folder.
+          </div>
+        ) : file && mode === "preview" && ext.kind === "md" ? (
+          <div className="file-pane-md-wrap">
+            {isTruncated && (
+              <div className="file-pane-sandbox-bar">
+                <span>
+                  Showing first {formatBytes(file.content.length)} of {formatBytes(file.size_bytes)}{" "}
+                  (read-only preview)
+                </span>
+              </div>
+            )}
+            <MarkdownBody
+              text={draft}
+              missionId={file.mission_id}
+              sharedDir={sharedDir}
+              resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
+              onOpenWorkspaceFile={onOpenWorkspaceFile}
+            />
+          </div>
+        ) : file ? (
+          <div className="file-pane-html-wrap">
+            {isReadOnlySource && (
+              <div className="file-pane-sandbox-bar">
+                <span>
+                  {isTruncated
+                    ? `Showing first ${formatBytes(file.content.length)} of ${formatBytes(file.size_bytes)} (read-only in inspector; open on disk for full source)`
+                    : `Large file (${formatBytes(file.size_bytes)}, read-only in inspector; edit directly on disk)`}
+                </span>
+              </div>
+            )}
+            <textarea
+              id="ws-file-content"
+              className="file-pane-source mono"
+              aria-label={`Source editor for ${file.path}`}
+              value={draft}
+              readOnly={isReadOnlySource}
+              onChange={(e) => {
+                if (!isReadOnlySource) {
+                  setDraft(e.target.value);
+                }
+              }}
+              spellCheck={false}
+            />
+          </div>
+        ) : null}
+      </div>
+    </aside>
+  );
+}

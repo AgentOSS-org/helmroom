@@ -1,0 +1,1481 @@
+export type ProviderPlan =
+  | "claude"
+  | "codex"
+  | "gemini"
+  | "grok"
+  | "opencode"
+  | "opencode-go"
+  | "openrouter";
+
+export type ReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export interface ModelSpec {
+  readonly id: string;
+  readonly label: string;
+  readonly provider: ProviderPlan;
+  readonly contextWindow: number;
+  readonly defaultEffort: ReasoningEffort;
+  readonly supportedEfforts: readonly ReasoningEffort[];
+  readonly source?: string;
+}
+
+export interface LiveModelInfo {
+  readonly id: string;
+  readonly display_name: string;
+  readonly provider: ProviderPlan;
+  readonly context_window: number;
+  readonly default_effort: ReasoningEffort;
+  readonly supported_efforts: readonly ReasoningEffort[];
+  readonly source: string;
+}
+
+export const PROVIDER_PLANS: readonly {
+  readonly id: ProviderPlan;
+  readonly label: string;
+  readonly defaultEnvVar: string;
+}[] = [
+  {
+    id: "claude",
+    label: "Claude",
+    defaultEnvVar: "CLAUDE_CODE_OAUTH_TOKEN",
+  },
+  {
+    id: "codex",
+    label: "Codex",
+    defaultEnvVar: "CODEX_HOME",
+  },
+  {
+    id: "gemini",
+    label: "Gemini",
+    defaultEnvVar: "",
+  },
+  {
+    id: "grok",
+    label: "Grok",
+    defaultEnvVar: "GROK_HOME",
+  },
+  {
+    id: "opencode",
+    label: "OpenCode",
+    defaultEnvVar: "OPENCODE_API_KEY",
+  },
+  {
+    id: "opencode-go",
+    label: "OpenCode Go",
+    defaultEnvVar: "OPENCODE_API_KEY",
+  },
+  {
+    id: "openrouter",
+    label: "OpenRouter",
+    defaultEnvVar: "OPENROUTER_API_KEY",
+  },
+];
+
+export const REASONING_LABELS: Record<ReasoningEffort, string> = {
+  off: "Off",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max",
+};
+
+const ALL_EFFORTS: readonly ReasoningEffort[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+const CLAUDE_SONNET_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
+const CLAUDE_OPUS_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
+const CLAUDE_HAIKU_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high"];
+const CODEX_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
+const CODEX_MINI_EFFORTS: readonly ReasoningEffort[] = ["minimal", "low", "medium", "high"];
+const AGY_XHIGH_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
+const GROK_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
+const FAST_EFFORTS: readonly ReasoningEffort[] = ["off", "low", "medium", "high"];
+const THINK_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
+
+export const MODEL_CATALOG: Record<ProviderPlan, readonly ModelSpec[]> = {
+  claude: [
+    {
+      id: "claude-sonnet-4-6",
+      label: "Claude Sonnet 4.6",
+      provider: "claude",
+      contextWindow: 200_000,
+      defaultEffort: "medium",
+      supportedEfforts: CLAUDE_SONNET_EFFORTS,
+    },
+    {
+      id: "claude-opus-4-6",
+      label: "Claude Opus 4.6",
+      provider: "claude",
+      contextWindow: 200_000,
+      defaultEffort: "high",
+      supportedEfforts: CLAUDE_OPUS_EFFORTS,
+    },
+    {
+      id: "claude-haiku-4-5",
+      label: "Claude Haiku 4.5",
+      provider: "claude",
+      contextWindow: 200_000,
+      defaultEffort: "low",
+      supportedEfforts: CLAUDE_HAIKU_EFFORTS,
+    },
+  ],
+  codex: [
+    {
+      id: "gpt-5.4",
+      label: "GPT-5.4",
+      provider: "codex",
+      contextWindow: 272_000,
+      defaultEffort: "medium",
+      supportedEfforts: CODEX_EFFORTS,
+    },
+    {
+      id: "gpt-5.3-codex",
+      label: "GPT-5.3 Codex",
+      provider: "codex",
+      contextWindow: 272_000,
+      defaultEffort: "high",
+      supportedEfforts: CODEX_EFFORTS,
+    },
+    {
+      id: "gpt-5.3-mini",
+      label: "GPT-5.3 Mini",
+      provider: "codex",
+      contextWindow: 200_000,
+      defaultEffort: "low",
+      supportedEfforts: CODEX_MINI_EFFORTS,
+    },
+  ],
+  gemini: [
+    {
+      id: "gemini-4-neon",
+      label: "Gemini Neon",
+      provider: "gemini",
+      contextWindow: 512_000,
+      defaultEffort: "medium",
+      supportedEfforts: AGY_XHIGH_EFFORTS,
+    },
+    {
+      id: "gemini-4-carbon",
+      label: "Gemini Carbon",
+      provider: "gemini",
+      contextWindow: 512_000,
+      defaultEffort: "high",
+      supportedEfforts: ["low", "medium", "high"],
+    },
+    {
+      id: "gemini-helium",
+      label: "Gemini Helium",
+      provider: "gemini",
+      contextWindow: 512_000,
+      defaultEffort: "high",
+      supportedEfforts: AGY_XHIGH_EFFORTS,
+    },
+    {
+      id: "gemini-4-hydrogen",
+      label: "Gemini Hydrogen",
+      provider: "gemini",
+      contextWindow: 512_000,
+      defaultEffort: "medium",
+      supportedEfforts: AGY_XHIGH_EFFORTS,
+    },
+    {
+      id: "gemini-pro-orchestrator",
+      label: "Orchestrator",
+      provider: "gemini",
+      contextWindow: 512_000,
+      defaultEffort: "off",
+      supportedEfforts: ["off"],
+    },
+  ],
+  grok: [
+    {
+      id: "grok-4.7",
+      label: "Grok 4.7",
+      provider: "grok",
+      contextWindow: 256_000,
+      defaultEffort: "high",
+      supportedEfforts: GROK_EFFORTS,
+    },
+    {
+      id: "grok-4.6",
+      label: "Grok 4.6",
+      provider: "grok",
+      contextWindow: 256_000,
+      defaultEffort: "high",
+      supportedEfforts: GROK_EFFORTS,
+    },
+    {
+      id: "grok-4.5",
+      label: "Grok 4.5",
+      provider: "grok",
+      contextWindow: 256_000,
+      defaultEffort: "high",
+      supportedEfforts: GROK_EFFORTS,
+    },
+  ],
+  opencode: [
+    {
+      id: "anthropic/claude-sonnet-4-6",
+      label: "Claude Sonnet 4.6",
+      provider: "opencode",
+      contextWindow: 200_000,
+      defaultEffort: "medium",
+      supportedEfforts: THINK_EFFORTS,
+    },
+    {
+      id: "openai/gpt-5.4",
+      label: "GPT-5.4",
+      provider: "opencode",
+      contextWindow: 272_000,
+      defaultEffort: "medium",
+      supportedEfforts: CODEX_EFFORTS,
+    },
+    {
+      id: "deepseek/deepseek-r1",
+      label: "DeepSeek R1",
+      provider: "opencode",
+      contextWindow: 128_000,
+      defaultEffort: "high",
+      supportedEfforts: THINK_EFFORTS,
+    },
+  ],
+  "opencode-go": [
+    {
+      id: "opencode-go/balanced",
+      label: "Go Balanced",
+      provider: "opencode-go",
+      contextWindow: 200_000,
+      defaultEffort: "medium",
+      supportedEfforts: FAST_EFFORTS,
+    },
+    {
+      id: "opencode-go/deep",
+      label: "Go Deep",
+      provider: "opencode-go",
+      contextWindow: 200_000,
+      defaultEffort: "high",
+      supportedEfforts: AGY_XHIGH_EFFORTS,
+    },
+    {
+      id: "opencode-go/fast",
+      label: "Go Fast",
+      provider: "opencode-go",
+      contextWindow: 200_000,
+      defaultEffort: "low",
+      supportedEfforts: FAST_EFFORTS,
+    },
+  ],
+  openrouter: [
+    {
+      id: "anthropic/claude-sonnet-4-6",
+      label: "Claude Sonnet 4.6",
+      provider: "openrouter",
+      contextWindow: 200_000,
+      defaultEffort: "medium",
+      supportedEfforts: ALL_EFFORTS,
+    },
+    {
+      id: "openai/gpt-5.4",
+      label: "GPT-5.4",
+      provider: "openrouter",
+      contextWindow: 272_000,
+      defaultEffort: "medium",
+      supportedEfforts: ALL_EFFORTS,
+    },
+    {
+      id: "google/gemini-2.5-pro",
+      label: "Gemini 2.5 Pro",
+      provider: "openrouter",
+      contextWindow: 1_000_000,
+      defaultEffort: "medium",
+      supportedEfforts: ALL_EFFORTS,
+    },
+    {
+      id: "deepseek/deepseek-r1",
+      label: "DeepSeek R1",
+      provider: "openrouter",
+      contextWindow: 128_000,
+      defaultEffort: "high",
+      supportedEfforts: ALL_EFFORTS,
+    },
+    {
+      id: "qwen/qwen3-coder",
+      label: "Qwen3 Coder",
+      provider: "openrouter",
+      contextWindow: 256_000,
+      defaultEffort: "medium",
+      supportedEfforts: ALL_EFFORTS,
+    },
+  ],
+};
+
+export function providerLabel(plan: ProviderPlan): string {
+  return PROVIDER_PLANS.find((p) => p.id === plan)?.label ?? plan;
+}
+
+export function fallbackEffortsFor(
+  plan: ProviderPlan,
+  modelId: string,
+): readonly ReasoningEffort[] {
+  const lower = modelId.toLowerCase();
+  switch (plan) {
+    case "claude":
+      if (lower.includes("haiku")) {
+        return CLAUDE_HAIKU_EFFORTS;
+      }
+      if (lower.includes("sonnet")) {
+        return CLAUDE_SONNET_EFFORTS;
+      }
+      return CLAUDE_OPUS_EFFORTS;
+    case "codex":
+      if (lower.includes("mini") || lower.includes("nano")) {
+        return CODEX_MINI_EFFORTS;
+      }
+      return CODEX_EFFORTS;
+    case "gemini":
+      if (lower.includes("orchestrator")) {
+        return ["off"];
+      }
+      if (lower.includes("carbon") || lower.includes("claude")) {
+        return ["low", "medium", "high"];
+      }
+      return AGY_XHIGH_EFFORTS;
+    case "grok":
+      return GROK_EFFORTS;
+    case "opencode":
+      if (
+        lower.includes("haiku") ||
+        lower.includes("flash") ||
+        lower.includes("mini") ||
+        lower.includes("fast") ||
+        lower.includes("lite")
+      ) {
+        return FAST_EFFORTS;
+      }
+      return THINK_EFFORTS;
+    case "opencode-go":
+      if (lower.includes("deep") || lower.includes("r1")) {
+        return AGY_XHIGH_EFFORTS;
+      }
+      return FAST_EFFORTS;
+    case "openrouter":
+      if (
+        lower.includes("haiku") ||
+        lower.includes("flash") ||
+        lower.includes("mini") ||
+        lower.includes("fast") ||
+        lower.includes("lite")
+      ) {
+        return ["off", "minimal", "low", "medium", "high"];
+      }
+      return ALL_EFFORTS;
+  }
+}
+
+export function liveModelToSpec(m: LiveModelInfo): ModelSpec {
+  return {
+    id: m.id,
+    label: m.display_name,
+    provider: m.provider,
+    contextWindow: m.context_window,
+    defaultEffort: m.default_effort,
+    supportedEfforts:
+      m.supported_efforts.length > 0 ? m.supported_efforts : fallbackEffortsFor(m.provider, m.id),
+    source: m.source,
+  };
+}
+
+export function allModelSpecs(liveModels: readonly LiveModelInfo[]): ModelSpec[] {
+  return liveModels.map(liveModelToSpec);
+}
+
+export function modelsForProvider(
+  plan: ProviderPlan,
+  liveModels: readonly LiveModelInfo[] = [],
+  includeFallback = false,
+): readonly ModelSpec[] {
+  const fromLive = liveModels.filter((m) => m.provider === plan).map(liveModelToSpec);
+  if (fromLive.length > 0) {
+    return fromLive;
+  }
+  return includeFallback ? MODEL_CATALOG[plan] : [];
+}
+
+export function defaultModelSpec(
+  plan: ProviderPlan,
+  liveModels: readonly LiveModelInfo[] = [],
+): ModelSpec {
+  const list = modelsForProvider(plan, liveModels, true);
+  return list[0] ?? MODEL_CATALOG.claude[0]!;
+}
+
+export function findModelSpec(
+  plan: ProviderPlan,
+  modelId: string,
+  liveModels: readonly LiveModelInfo[] = [],
+): ModelSpec {
+  const list = modelsForProvider(plan, liveModels);
+  const found = list.find((m) => m.id === modelId);
+  if (found) {
+    return found;
+  }
+  const catalogMatch = MODEL_CATALOG[plan].find((m) => m.id === modelId);
+  if (catalogMatch) {
+    return catalogMatch;
+  }
+  if (modelId.trim().length > 0) {
+    const efforts = fallbackEffortsFor(plan, modelId);
+    const defEff = efforts.includes("medium") ? "medium" : (efforts[0] ?? "medium");
+    return {
+      id: modelId,
+      label: modelId,
+      provider: plan,
+      contextWindow: 200_000,
+      defaultEffort: defEff,
+      supportedEfforts: efforts,
+    };
+  }
+  return defaultModelSpec(plan, liveModels);
+}
+
+export function formatTokens(n: number): string {
+  if (n >= 1_000_000) {
+    return `${(n / 1_000_000).toFixed(1)}M`;
+  }
+  if (n >= 1_000) {
+    return `${(n / 1_000).toFixed(1)}K`;
+  }
+  return `${n}`;
+}
+
+export function formatContextWindow(n: number): string {
+  if (n >= 1_000_000) {
+    return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`;
+  }
+  if (n >= 1_000) {
+    return `${Math.round(n / 1_000)}K`;
+  }
+  return `${n}`;
+}
+
+export function formatUsdMicros(micros: number): string {
+  const usd = micros / 1_000_000;
+  if (usd < 0.01 && usd > 0) {
+    return "<$0.01";
+  }
+  return `$${usd.toFixed(2)}`;
+}
+
+export type WorkerState =
+  | "queued"
+  | "running"
+  | "needs_human"
+  | "ready_for_review"
+  | "merged"
+  | "aborted"
+  | "failed";
+
+export type ChatRelation =
+  | "human_direct"
+  | "agent_reply"
+  | "parent_child"
+  | "sibling"
+  | "peer_captain"
+  | "external_direct"
+  | "context_checkpoint"
+  | "admin_interject";
+
+export interface TokenUsage {
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly reasoning_tokens: number;
+  readonly cache_read_tokens: number;
+  readonly cache_write_tokens: number;
+  readonly context_tokens?: number;
+  readonly context_limit: number;
+  readonly estimated_cost_micros: number;
+}
+
+export interface Project {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly name: string;
+  readonly slug: string;
+  readonly description: string;
+  readonly workspace_dir: string;
+  readonly worker_defaults?: WorkerDefaults | null;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export interface UsageBucket {
+  readonly id: string;
+  readonly label: string;
+  readonly left_pct: number | null;
+  readonly resets_at: string;
+  readonly detail: string;
+}
+
+export interface ProviderAccount {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly provider: ProviderPlan;
+  readonly label: string;
+  readonly auth_method: string;
+  readonly workspace_ref: string;
+  readonly cli_command?: string;
+  readonly config_dir: string;
+  readonly env_var_name: string;
+  readonly has_secret: boolean;
+  readonly enabled: boolean;
+  readonly is_default: boolean;
+  readonly five_hour_left_pct: number | null;
+  readonly five_hour_resets_at: string;
+  readonly weekly_left_pct: number | null;
+  readonly weekly_resets_at: string;
+  readonly credit_balance_micros: number | null;
+  readonly local_tokens_5h: number;
+  readonly local_tokens_7d: number;
+  readonly cache_hit_pct: number;
+  readonly estimated_cost_micros: number;
+  readonly status_note: string;
+  readonly usage_buckets?: readonly UsageBucket[];
+  readonly last_probed_at: number | null;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export interface AuthFlowStatus {
+  readonly flow_id: string;
+  readonly provider: ProviderPlan;
+  readonly method: string;
+  readonly state: "waiting" | "ready" | "completed" | "failed" | string;
+  readonly device_code: string | null;
+  readonly verification_url: string | null;
+  readonly captured_token: string | null;
+  readonly status_detail: string;
+  readonly account: ProviderAccount | null;
+}
+
+export interface LocalProfileCandidate {
+  readonly provider: ProviderPlan;
+  readonly config_dir: string;
+  readonly detected: boolean;
+  readonly already_connected: boolean;
+  readonly detail: string;
+}
+
+export interface WorkerDefaults {
+  readonly workspace_id: string;
+  readonly default_provider: ProviderPlan;
+  readonly default_model: string;
+  readonly default_reasoning: ReasoningEffort;
+  readonly allow_agent_override: boolean;
+  readonly max_concurrent_workers?: number;
+}
+
+export interface PlanUsageSummary {
+  readonly plan: ProviderPlan;
+  readonly display_name: string;
+  readonly available: boolean;
+  readonly utilization_pct: number;
+  readonly window_label: string;
+  readonly total_tokens: number;
+  readonly cache_hit_pct: number;
+  readonly estimated_cost_micros: number;
+  readonly active_agents: number;
+  readonly headroom_note: string;
+  readonly account_count: number;
+  readonly pooled_five_hour_left_pct: number | null;
+  readonly pooled_weekly_left_pct: number | null;
+  readonly lowest_account_note: string;
+  readonly usage_buckets?: readonly UsageBucket[];
+  readonly accounts: readonly ProviderAccount[];
+}
+
+export function resolveAccountBuckets(acc: ProviderAccount): readonly UsageBucket[] {
+  if (acc.usage_buckets && acc.usage_buckets.length > 0) {
+    return acc.usage_buckets;
+  }
+  switch (acc.provider) {
+    case "claude":
+      return [
+        {
+          id: "claude-5h",
+          label: "5-hour session",
+          left_pct: acc.five_hour_left_pct,
+          resets_at: acc.five_hour_resets_at,
+          detail: "",
+        },
+        {
+          id: "claude-weekly",
+          label: "7-day weekly",
+          left_pct: acc.weekly_left_pct,
+          resets_at: acc.weekly_resets_at,
+          detail: "",
+        },
+      ];
+    case "codex":
+      return [
+        {
+          id: "codex-5h",
+          label: "5-hour window",
+          left_pct: acc.five_hour_left_pct,
+          resets_at: acc.five_hour_resets_at,
+          detail: "",
+        },
+        {
+          id: "codex-weekly",
+          label: "Weekly window",
+          left_pct: acc.weekly_left_pct,
+          resets_at: acc.weekly_resets_at,
+          detail: "",
+        },
+      ];
+    case "gemini":
+      return [
+        {
+          id: "gemini-5h",
+          label: "Gemini · 5-hour",
+          left_pct: acc.five_hour_left_pct,
+          resets_at: acc.five_hour_resets_at,
+          detail: "",
+        },
+        {
+          id: "gemini-weekly",
+          label: "Gemini · Weekly",
+          left_pct: acc.weekly_left_pct,
+          resets_at: acc.weekly_resets_at,
+          detail: "",
+        },
+      ];
+    case "grok":
+      return [
+        {
+          id: "grok-weekly",
+          label: "7-day weekly",
+          left_pct: acc.weekly_left_pct,
+          resets_at: acc.weekly_resets_at,
+          detail: "",
+        },
+      ];
+    case "opencode-go":
+      return [
+        {
+          id: "go-5h",
+          label: "5-hour rolling",
+          left_pct: acc.five_hour_left_pct,
+          resets_at: acc.five_hour_resets_at,
+          detail: "",
+        },
+        {
+          id: "go-weekly",
+          label: "Weekly",
+          left_pct: acc.weekly_left_pct,
+          resets_at: acc.weekly_resets_at,
+          detail: "",
+        },
+        {
+          id: "go-monthly",
+          label: "Monthly",
+          left_pct: null,
+          resets_at: "",
+          detail: "",
+        },
+      ];
+    case "opencode":
+      return [
+        {
+          id: "opencode-credits",
+          label: "Console credits",
+          left_pct: null,
+          resets_at: "",
+          detail:
+            acc.credit_balance_micros !== null
+              ? `${formatUsdMicros(acc.credit_balance_micros)} left · Pay-as-you-go`
+              : "Pay-as-you-go",
+        },
+      ];
+    case "openrouter":
+      return [
+        {
+          id: "openrouter-credits",
+          label: "Prepaid credits",
+          left_pct: acc.weekly_left_pct,
+          resets_at: "",
+          detail:
+            acc.credit_balance_micros !== null
+              ? `${formatUsdMicros(acc.credit_balance_micros)} left · Pay-as-you-go`
+              : "Pay-as-you-go",
+        },
+      ];
+  }
+}
+
+export function resolvePlanHeadline(plan: PlanUsageSummary): {
+  readonly leftPct: number | null;
+  readonly barPct: number | null;
+  readonly label: string;
+  readonly isMetric: boolean;
+} {
+  if (plan.account_count === 0) {
+    return { leftPct: null, barPct: null, label: "", isMetric: false };
+  }
+  const bucketPcts = (plan.usage_buckets ?? [])
+    .map((b) => b.left_pct)
+    .filter((v): v is number => v !== null);
+  const leftPct =
+    plan.pooled_weekly_left_pct ??
+    plan.pooled_five_hour_left_pct ??
+    (bucketPcts.length > 0 ? Math.min(...bucketPcts) : null);
+  if (leftPct !== null) {
+    return { leftPct, barPct: leftPct, label: `${leftPct}% left`, isMetric: true };
+  }
+  const credits = plan.accounts
+    .map((a) => a.credit_balance_micros)
+    .filter((v): v is number => v !== null);
+  if (credits.length > 0) {
+    const sum = credits.reduce((acc, v) => acc + v, 0);
+    return {
+      leftPct: null,
+      barPct: sum > 0 ? 100 : 0,
+      label: `${formatUsdMicros(sum)} left`,
+      isMetric: true,
+    };
+  }
+  if (plan.plan === "opencode") {
+    const verified = plan.accounts.some((a) => a.status_note.toLowerCase().includes("verified"));
+    return {
+      leftPct: null,
+      barPct: verified ? 100 : null,
+      label: verified ? "Pay-as-you-go" : "Not read yet",
+      isMetric: false,
+    };
+  }
+  return { leftPct: null, barPct: null, label: "Not read yet", isMetric: false };
+}
+
+export interface PlanUsageResponse {
+  readonly plans: readonly PlanUsageSummary[];
+  readonly worker_defaults: WorkerDefaults;
+  readonly models?: readonly LiveModelInfo[];
+}
+
+export interface ProviderStatus {
+  readonly plan: ProviderPlan;
+  readonly display_name: string;
+  readonly binary: string;
+  readonly harness: string;
+  readonly available: boolean;
+  readonly resolved_path: string | null;
+  readonly detail: string;
+}
+
+export interface Mission {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly project_id: string | null;
+  readonly account_id: string | null;
+  readonly captain_name: string;
+  readonly captain_avatar: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly repo_path: string;
+  readonly target_branch: string;
+  readonly captain_provider: ProviderPlan;
+  readonly captain_model: string;
+  readonly captain_reasoning: ReasoningEffort;
+  readonly usage: TokenUsage;
+  readonly captain_session_id: string | null;
+  readonly status: "active" | "completed" | "archived";
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export interface UpdateMissionRequest {
+  readonly project_id?: string | null;
+  readonly captain_name?: string;
+  readonly captain_avatar?: string;
+}
+
+export interface Worker {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly mission_id: string;
+  readonly parent_worker_id: string | null;
+  readonly account_id: string | null;
+  readonly depth: number;
+  readonly name: string;
+  readonly avatar: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly provider: ProviderPlan;
+  readonly model: string;
+  readonly reasoning_effort: ReasoningEffort;
+  readonly usage: TokenUsage;
+  readonly branch: string;
+  readonly worktree_path: string;
+  readonly session_id: string | null;
+  readonly state: WorkerState;
+  readonly last_summary: string;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export interface WorkerHandoffSummary {
+  readonly worker_id: string;
+  readonly name: string;
+  readonly depth: number;
+  readonly summary: string;
+}
+
+export interface SpindownWorkerResponse {
+  readonly worker: Worker;
+  readonly stopped_ids: readonly string[];
+  readonly handoffs: readonly WorkerHandoffSummary[];
+}
+
+export interface DestroyWorkerResponse {
+  readonly deleted_ids: readonly string[];
+  readonly count: number;
+}
+
+export interface ChatAttachment {
+  readonly rel_path: string;
+  readonly name: string;
+  readonly mime_type: string;
+  readonly size_bytes: number;
+  readonly abs_path?: string;
+}
+
+export interface ChatMessage {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly mission_id: string;
+  readonly room_worker_id: string | null;
+  readonly from_worker_id: string | null;
+  readonly from_mission_id: string | null;
+  readonly to_worker_id?: string | null;
+  readonly to_mission_id?: string | null;
+  readonly sender_name: string;
+  readonly sender_role: string;
+  readonly recipient_name?: string;
+  readonly relation: ChatRelation;
+  readonly body: string;
+  readonly attachments?: readonly ChatAttachment[];
+  readonly created_at: number;
+}
+
+export interface TopologyMissionWorkspace {
+  readonly mission_id: string;
+  readonly shared_dir: string;
+  readonly files: readonly SharedFileMeta[];
+  readonly folders?: readonly string[];
+}
+
+export interface TopologySignal {
+  readonly id: string;
+  readonly mission_id: string;
+  readonly from_mission_id: string | null;
+  readonly from_worker_id: string | null;
+  readonly to_mission_id: string;
+  readonly to_worker_id: string | null;
+  readonly sender_name: string;
+  readonly recipient_name: string;
+  readonly relation: ChatRelation;
+  readonly preview: string;
+  readonly created_at: number;
+}
+
+export interface TopologyResponse {
+  readonly projects: readonly Project[];
+  readonly missions: readonly Mission[];
+  readonly workers: readonly Worker[];
+  readonly captain_run_states: Readonly<Record<string, AgentRunStatus>>;
+  readonly worker_run_states: Readonly<Record<string, AgentRunStatus>>;
+  readonly open_inbox_counts: Readonly<Record<string, number>>;
+  readonly workspaces: readonly TopologyMissionWorkspace[];
+  readonly recent_signals: readonly TopologySignal[];
+}
+
+export interface PeerParticipant {
+  readonly missionId: string;
+  readonly workerId: string | null;
+  readonly name: string;
+  readonly avatar: string;
+  readonly isCaptain: boolean;
+}
+
+export interface PeerConvoTarget {
+  readonly sender: PeerParticipant;
+  readonly receiver: PeerParticipant;
+}
+
+export interface AdminInterjectResponse {
+  readonly message: ChatMessage;
+  readonly delivered_to: readonly string[];
+}
+
+export interface SharedFileMeta {
+  readonly path: string;
+  readonly size_bytes: number;
+  readonly updated_by: string;
+  readonly updated_at: number;
+  readonly read_by?: readonly string[];
+}
+
+export interface SharedFile {
+  readonly mission_id: string;
+  readonly path: string;
+  readonly content: string;
+  readonly size_bytes: number;
+  readonly updated_by: string;
+  readonly updated_at: number;
+  readonly read_by?: readonly string[];
+  readonly is_binary?: boolean;
+  readonly content_truncated?: boolean;
+  readonly mime_type?: string;
+}
+
+export type QueuedTurnKind = "human" | "crew_report" | "peer_message" | "admin_interject";
+
+export interface QueuedTurnSummary {
+  readonly id: string;
+  readonly kind: QueuedTurnKind;
+  readonly sender: string;
+  readonly preview: string;
+  readonly queued_at: number;
+}
+
+export type CancelTurnMode =
+  | "stop_all"
+  | "deliver_queued"
+  | "deliver_human_only"
+  | "clear_auto_backlog";
+
+export interface AgentRunStatus {
+  readonly phase:
+    | "idle"
+    | "queued"
+    | "starting"
+    | "thinking"
+    | "tool"
+    | "waiting_bg"
+    | "streaming"
+    | "retrying"
+    | "error"
+    | string;
+  readonly detail: string;
+  readonly provider: ProviderPlan;
+  readonly model: string;
+  readonly session_active: boolean;
+  readonly updated_at: number;
+  readonly started_at?: number | null;
+  readonly pid?: number | null;
+  readonly last_activity_at?: number | null;
+  readonly queued_turns?: number;
+  readonly queued_human_turns?: number;
+  readonly queued_auto_turns?: number;
+  readonly queued_items?: readonly QueuedTurnSummary[];
+  readonly waiting_on_background?: boolean;
+  readonly last_output_preview?: string | null;
+  readonly pid_alive?: boolean | null;
+}
+
+export interface RunHealthInfo {
+  readonly kind: "active" | "quiet" | "stalled" | "waiting_bg" | "dead" | "queued";
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly quietSecs: number;
+  readonly isStalled: boolean;
+}
+
+export function formatShortDuration(totalSecs: number): string {
+  const secs = Math.max(0, Math.floor(totalSecs));
+  if (secs < 60) {
+    return `${secs}s`;
+  }
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  if (mins < 60) {
+    return rem > 0 ? `${mins}m ${String(rem).padStart(2, "0")}s` : `${mins}m`;
+  }
+  const hrs = Math.floor(mins / 60);
+  const remM = mins % 60;
+  return `${hrs}h ${remM}m`;
+}
+
+export function resolveRunHealth(
+  run: AgentRunStatus | null | undefined,
+  nowMs: number,
+): RunHealthInfo | null {
+  if (!run) {
+    return null;
+  }
+  const phase = run.phase;
+  if (phase === "queued") {
+    return {
+      kind: "queued",
+      label: "Waiting for slot",
+      shortLabel: "Queued",
+      quietSecs: 0,
+      isStalled: false,
+    };
+  }
+  if (
+    phase !== "starting" &&
+    phase !== "thinking" &&
+    phase !== "tool" &&
+    phase !== "waiting_bg" &&
+    phase !== "streaming" &&
+    phase !== "retrying"
+  ) {
+    return null;
+  }
+  const nowSecs = Math.floor(nowMs / 1000);
+  const startedAt = run.started_at ?? run.updated_at;
+  const lastAct = run.last_activity_at ?? run.updated_at ?? startedAt;
+  const elapsedSecs = Math.max(0, nowSecs - startedAt);
+  const quietSecs = Math.max(0, nowSecs - lastAct);
+
+  if (run.pid && run.pid_alive === false) {
+    return {
+      kind: "dead",
+      label: `Process PID ${run.pid} not running`,
+      shortLabel: "Exited",
+      quietSecs,
+      isStalled: true,
+    };
+  }
+  if (phase === "waiting_bg" || run.waiting_on_background) {
+    const pidHint = run.pid ? ` · PID ${run.pid}` : "";
+    return {
+      kind: "waiting_bg",
+      label: `Idle; waiting on lingering background task${pidHint}`,
+      shortLabel: "Bg task wait",
+      quietSecs,
+      isStalled: true,
+    };
+  }
+  if (phase === "starting" && !run.pid && elapsedSecs >= 30) {
+    return {
+      kind: "stalled",
+      label: `Still starting after ${formatShortDuration(elapsedSecs)}`,
+      shortLabel: `Starting ${formatShortDuration(elapsedSecs)}`,
+      quietSecs: elapsedSecs,
+      isStalled: true,
+    };
+  }
+  if (quietSecs >= 180) {
+    const pidHint = run.pid ? ` · PID ${run.pid} alive` : "";
+    return {
+      kind: "stalled",
+      label: `No output for ${formatShortDuration(quietSecs)}${pidHint}`,
+      shortLabel: `Quiet ${Math.floor(quietSecs / 60)}m`,
+      quietSecs,
+      isStalled: true,
+    };
+  }
+  if (quietSecs >= 45) {
+    const pidHint = run.pid ? ` · PID ${run.pid} alive` : "";
+    return {
+      kind: "quiet",
+      label: `Quiet ${formatShortDuration(quietSecs)}${pidHint}`,
+      shortLabel: `Quiet ${formatShortDuration(quietSecs)}`,
+      quietSecs,
+      isStalled: false,
+    };
+  }
+  const actText = quietSecs <= 3 ? "Active just now" : `Active ${quietSecs}s ago`;
+  return {
+    kind: "active",
+    label: run.pid ? `${actText} · PID ${run.pid}` : actText,
+    shortLabel: actText,
+    quietSecs,
+    isStalled: false,
+  };
+}
+
+export function formatElapsedSecs(
+  startedAtUnix: number | null | undefined,
+  nowMs: number,
+): string {
+  if (!startedAtUnix || startedAtUnix <= 0) {
+    return "";
+  }
+  const secs = Math.max(0, Math.floor(nowMs / 1000 - startedAtUnix));
+  if (secs < 60) {
+    return `${secs}s`;
+  }
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `${mins}m ${String(rem).padStart(2, "0")}s`;
+}
+
+export function providerCacheTtlSecs(provider: ProviderPlan): number {
+  switch (provider) {
+    case "claude":
+    case "codex":
+    case "gemini":
+    case "grok":
+    case "opencode":
+    case "opencode-go":
+    case "openrouter":
+      return 300;
+  }
+}
+
+export function formatCountdownMmSs(totalSecs: number): string {
+  const clamped = Math.max(0, Math.floor(totalSecs));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export interface MissionDetail {
+  readonly mission: Mission;
+  readonly workers: readonly Worker[];
+  readonly chat_messages: readonly ChatMessage[];
+  readonly shared_files: readonly SharedFileMeta[];
+  readonly shared_folders?: readonly string[];
+  readonly shared_dir?: string;
+  readonly shared_files_truncated?: boolean;
+  readonly captain_run_state?: AgentRunStatus | null;
+  readonly worker_run_states?: Readonly<Record<string, AgentRunStatus>>;
+}
+
+export interface AuthStatus {
+  readonly bootstrapped: boolean;
+  readonly authenticated: boolean;
+  readonly actor_type: string | null;
+  readonly actor_id: string | null;
+  readonly mode: string;
+  readonly listen: string;
+}
+
+export interface DoctorReport {
+  readonly ok: boolean;
+  readonly version: string;
+  readonly protocol: number;
+  readonly mode: string;
+  readonly listen: string;
+  readonly data_dir: string;
+  readonly db_integrity: string;
+  readonly providers_ready: number;
+  readonly providers_total: number;
+  readonly checks: readonly {
+    readonly name: string;
+    readonly ok: boolean;
+    readonly detail: string;
+  }[];
+}
+
+export interface DaemonConnectionConfig {
+  readonly kind: "local" | "remote";
+  readonly url: string;
+  readonly bearerToken: string;
+}
+
+export type PinScope = "global" | "project" | "mission" | "worker";
+
+export interface PinItem {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly scope: PinScope;
+  readonly project_id: string | null;
+  readonly mission_id: string | null;
+  readonly worker_id: string | null;
+  readonly source_message_id: string | null;
+  readonly title: string;
+  readonly body: string;
+  readonly tags: readonly string[];
+  readonly include_in_agent_context: boolean;
+  readonly pinned_by: string;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export interface CreatePinPayload {
+  readonly scope: PinScope;
+  readonly project_id?: string | null;
+  readonly mission_id?: string | null;
+  readonly worker_id?: string | null;
+  readonly source_message_id?: string | null;
+  readonly title: string;
+  readonly body?: string | null;
+  readonly tags?: readonly string[];
+  readonly include_in_agent_context?: boolean;
+}
+
+export interface UpdatePinPayload {
+  readonly title?: string;
+  readonly body?: string;
+  readonly scope?: PinScope;
+  readonly project_id?: string | null;
+  readonly mission_id?: string | null;
+  readonly worker_id?: string | null;
+  readonly tags?: readonly string[];
+  readonly include_in_agent_context?: boolean;
+}
+
+export interface ListPinsResponse {
+  readonly pins: readonly PinItem[];
+}
+
+export interface DeletePinResponse {
+  readonly deleted: boolean;
+  readonly id: string;
+}
+
+export type ScheduleKind = "interval" | "cron" | "once";
+export type OverlapPolicy = "skip_if_busy" | "queue";
+export type ScheduleStatus = "active" | "paused" | "completed";
+export type ScheduleRunOutcome = "dispatched" | "skipped_busy" | "failed" | "manual";
+
+export interface ScheduledPrompt {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly mission_id: string;
+  readonly worker_id: string | null;
+  readonly name: string;
+  readonly prompt: string;
+  readonly kind: ScheduleKind;
+  readonly interval_secs: number | null;
+  readonly cron_expr: string | null;
+  readonly tz_offset_mins: number;
+  readonly tz_label: string;
+  readonly run_at: number | null;
+  readonly overlap_policy: OverlapPolicy;
+  readonly status: ScheduleStatus;
+  readonly next_run_at: number | null;
+  readonly last_run_at: number | null;
+  readonly last_run_status: ScheduleRunOutcome | null;
+  readonly last_error: string;
+  readonly run_count: number;
+  readonly created_by: string;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export interface ScheduleRun {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly schedule_id: string;
+  readonly scheduled_for: number;
+  readonly fired_at: number;
+  readonly outcome: ScheduleRunOutcome;
+  readonly detail: string;
+  readonly chat_message_id: string | null;
+  readonly created_at: number;
+}
+
+export interface ScheduleWithPreviewResponse {
+  readonly schedule: ScheduledPrompt;
+  readonly next_runs: readonly number[];
+}
+
+export interface PreviewScheduleResponse {
+  readonly valid: boolean;
+  readonly summary: string;
+  readonly next_runs: readonly number[];
+}
+
+export interface RunNowScheduleResponse {
+  readonly schedule: ScheduledPrompt;
+  readonly run: ScheduleRun;
+}
+
+export type SkillAttachmentScope = "global" | "project" | "mission" | "worker";
+
+export interface SkillAttachment {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly skill_id: string;
+  readonly scope: SkillAttachmentScope;
+  readonly target_id: string;
+  readonly created_at: number;
+}
+
+export interface SkillSummary {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly description: string;
+  readonly default_global: boolean;
+  readonly source_path: string;
+  readonly disk_path: string;
+  readonly file_count: number;
+  readonly total_bytes: number;
+  readonly created_by: string;
+  readonly created_at: number;
+  readonly updated_at: number;
+  readonly attachments: readonly SkillAttachment[];
+}
+
+export interface SkillFileMeta {
+  readonly path: string;
+  readonly size_bytes: number;
+  readonly executable: boolean;
+  readonly updated_at: number;
+}
+
+export interface SkillFileContent {
+  readonly skill_id: string;
+  readonly slug: string;
+  readonly path: string;
+  readonly content: string;
+  readonly size_bytes: number;
+  readonly executable: boolean;
+  readonly is_binary: boolean;
+  readonly updated_at: number;
+}
+
+export interface DiscoveredLocalSkill {
+  readonly source_root: string;
+  readonly path: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly description: string;
+  readonly has_skill_md: boolean;
+  readonly already_imported: boolean;
+  readonly file_count: number;
+}
+
+export interface ListSkillsResponse {
+  readonly skills: readonly SkillSummary[];
+  readonly skills_dir: string;
+}
+
+export interface DiscoverSkillsResponse {
+  readonly skills: readonly DiscoveredLocalSkill[];
+}
+
+export interface SkillDetailResponse {
+  readonly skill: SkillSummary;
+  readonly files: readonly SkillFileMeta[];
+}
+
+export interface ListSkillFilesResponse {
+  readonly skill_id: string;
+  readonly slug: string;
+  readonly disk_path: string;
+  readonly files: readonly SkillFileMeta[];
+}
+
+export interface SkillAttachmentResponse {
+  readonly skill: SkillSummary;
+  readonly attachment: SkillAttachment | null;
+  readonly attached: boolean;
+}
+
+export interface DeleteSkillResponse {
+  readonly deleted: boolean;
+  readonly id: string;
+  readonly slug: string;
+}
+
+export interface DeleteSkillFileResponse {
+  readonly deleted: boolean;
+  readonly path: string;
+  readonly skill: SkillSummary;
+}
+
+export type SkillProposalKind = "create_skill" | "update_skill";
+export type SkillProposalStatus = "pending" | "approved" | "rejected";
+
+export interface SkillProposalFileChange {
+  readonly path: string;
+  readonly content?: string | null;
+  readonly executable: boolean;
+  readonly delete: boolean;
+}
+
+export interface CreateSkillProposalPayload {
+  readonly kind: SkillProposalKind;
+  readonly target_skill_id?: string | null;
+  readonly slug?: string | null;
+  readonly name?: string | null;
+  readonly description?: string | null;
+  readonly default_global?: boolean | null;
+  readonly files: readonly SkillProposalFileChange[];
+  readonly rationale?: string | null;
+  readonly mission_id?: string | null;
+  readonly worker_id?: string | null;
+}
+
+export interface SkillProposalSummary {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly kind: SkillProposalKind;
+  readonly target_skill_id: string | null;
+  readonly slug: string;
+  readonly name: string;
+  readonly description: string;
+  readonly default_global: boolean;
+  readonly files: readonly SkillProposalFileChange[];
+  readonly rationale: string;
+  readonly proposed_by: string;
+  readonly mission_id: string | null;
+  readonly worker_id: string | null;
+  readonly status: SkillProposalStatus;
+  readonly reviewed_by: string | null;
+  readonly review_note: string;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export interface ListSkillProposalsResponse {
+  readonly proposals: readonly SkillProposalSummary[];
+}
+
+export interface ApproveSkillProposalResponse {
+  readonly proposal: SkillProposalSummary;
+  readonly skill: SkillSummary;
+}
+
+export interface HealthResponse {
+  readonly ok: boolean;
+  readonly version: string;
+  readonly protocol: number;
+  readonly mode: string;
+  readonly workspace_id: string;
+}
+
+export interface SystemUpdateCheckResponse {
+  readonly current_version: string;
+  readonly latest_version: string;
+  readonly update_available: boolean;
+  readonly target_triple: string;
+  readonly install_dir: string;
+  readonly can_self_update: boolean;
+  readonly cannot_self_update_reason?: string | null;
+  readonly base_url: string;
+  readonly signed_by: string;
+  readonly published_ts: number | null;
+}
+
+export interface ApplySystemUpdateRequest {
+  readonly version?: string;
+  readonly restart?: boolean;
+}
+
+export interface ApplySystemUpdateResponse {
+  readonly previous_version: string;
+  readonly installed_version: string;
+  readonly restarting: boolean;
+  readonly install_dir: string;
+}
+
+export interface RestartDaemonResponse {
+  readonly version: string;
+  readonly restarting: boolean;
+}

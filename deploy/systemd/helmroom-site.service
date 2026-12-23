@@ -1,0 +1,30 @@
+[Unit]
+Description=Helmroom product website
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agentoss-site
+Group=agentoss-site
+UMask=0077
+StateDirectory=agentoss
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/agentoss
+ExecStart=/usr/local/bin/helmroom-site serve --listen 127.0.0.1:8710 --interest-db /var/lib/agentoss/leads.db
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/agentoss
+
+[Install]
+WantedBy=multi-user.target

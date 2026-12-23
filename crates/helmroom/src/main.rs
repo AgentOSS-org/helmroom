@@ -1,0 +1,2504 @@
+#![forbid(unsafe_code)]
+
+mod client;
+mod config;
+mod mcp_bridge;
+mod open_cmd;
+mod pins_cmd;
+mod schedules_cmd;
+mod skills_cmd;
+mod update_cmd;
+
+use std::io::{self, IsTerminal, Read, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::Duration;
+
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::{Shell, generate};
+use helmroom_core::contract::{
+    AskInboxRequest, CreateMissionRequest, DEFAULT_APP_PORT, DestroyWorkerResponse, DoctorReport,
+    HealthResponse, InboxReplyResponse, ListChatResponse, ListInboxResponse, ListMissionsResponse,
+    ListWorkersResponse, ListWorkspaceResponse, MissionDetailResponse, ModelsResponse,
+    PROTOCOL_VERSION, PlanUsageResponse, ProvidersResponse, ReassignWorkerRequest,
+    ReassignWorkerResponse, ReplyInboxRequest, SendChatRequest, SendMissionMessageRequest,
+    SpawnWorkerRequest, SpindownWorkerRequest, SpindownWorkerResponse, SteerWorkerRequest,
+    UpdateMissionRequest, WorkerDiffResponse, WriteWorkspaceFileRequest,
+};
+use helmroom_core::error::{CaptainError, ErrorCode};
+use helmroom_core::provider::{ProviderPlan, ReasoningEffort};
+use helmroom_core::security::{
+    MAX_ATTACHMENT_UPLOAD_BYTES, MAX_CHAT_ATTACHMENTS, redact_secrets, validate_cli_url,
+};
+use helmroom_core::types::{
+    AccountId, ChatMessage, InboxItem, InboxKind, Mission, MissionId, MissionMessage, ProjectId,
+    SharedFile, Worker, WorkerId,
+};
+use reqwest::Method;
+use serde_json::json;
+
+use crate::client::ApiClient;
+use crate::config::{ClientConfig, config_path, load_config, save_config};
+use crate::mcp_bridge::{
+    build_redacted_feedback, render_mcp_client_config, run_mcp_stdio_bridge, submit_feedback,
+};
+use crate::open_cmd::{
+    OpenOptions, default_open_listen, handle_open_cmd, resolve_helmroomd_binary,
+};
+use crate::pins_cmd::{PinCmd, handle_pin_cmd};
+use crate::schedules_cmd::{ScheduleCmd, handle_schedule};
+use crate::skills_cmd::{SkillCmd, handle_skill_cmd};
+use crate::update_cmd::{handle_restart_cmd, handle_update_cmd};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ColorMode {
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "helmroom",
+    version,
+    about = "Coordinate Captains and arbitrarily nested crewmates with scoped chatrooms and a shared workspace",
+    after_help = "Examples:\n  helmroom open\n  helmroom demo\n  helmroom providers --json\n  helmroom mission create --name Nova --title \"Launch Crew\" --goal \"Coordinate API and docs\" --provider claude\n  helmroom crewmate spawn --mission m-1 --name Scout --title \"API research\" --prompt \"Draft spec\" --provider codex\n  helmroom chat send --mission m-1 \"Let's start with the API contract\"\n  helmroom workspace write --mission m-1 brief.md \"# Launch Brief\""
+)]
+struct Cli {
+    #[arg(
+        long,
+        global = true,
+        help = "Daemon base URL (http:// on loopback, https:// off loopback)"
+    )]
+    url: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        help = "Read bearer token from file instead of env or argv"
+    )]
+    token_file: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        default_value_t = false,
+        help = "Read bearer token from stdin"
+    )]
+    token_stdin: bool,
+    #[arg(
+        long,
+        global = true,
+        default_value_t = false,
+        help = "Emit machine-readable JSON to stdout"
+    )]
+    json: bool,
+    #[arg(long, global = true, value_enum, default_value_t = ColorMode::Auto, help = "Color output mode")]
+    color: ColorMode,
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    #[command(
+        visible_alias = "up",
+        about = "Start helmroomd if needed and launch the Helmroom desktop app or browser console"
+    )]
+    Open {
+        #[arg(
+            long,
+            default_value_t = false,
+            conflicts_with = "no_browser",
+            help = "Open in the system web browser even if helmroom-desktop is installed"
+        )]
+        browser: bool,
+        #[arg(
+            long,
+            default_value_t = false,
+            conflicts_with = "browser",
+            help = "Ensure daemon is running and print URL/status without launching any window"
+        )]
+        no_browser: bool,
+        #[arg(
+            long,
+            default_value_t = default_open_listen(),
+            help = "Daemon address to check or bind (default 127.0.0.1:7710)"
+        )]
+        listen: SocketAddr,
+        #[arg(
+            long,
+            help = "Optional data directory override forwarded to `helmroomd serve`"
+        )]
+        data_dir: Option<PathBuf>,
+    },
+    #[command(about = "List the 7 supported user-plan providers and local harness readiness")]
+    Providers,
+    #[command(
+        about = "List exact live runnable models and supported reasoning levels for connected providers"
+    )]
+    Models {
+        #[arg(
+            long,
+            help = "Optional provider filter (claude|codex|gemini|grok|opencode|opencode-go|openrouter)"
+        )]
+        provider: Option<String>,
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Bypass cache and refresh models from connected provider backends"
+        )]
+        refresh: bool,
+    },
+    #[command(
+        about = "Inspect pooled multi-account headroom, cache hit rates, and token usage across all 7 plans"
+    )]
+    Usage {
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Actively query connected provider APIs for live 5-hour and weekly quota"
+        )]
+        refresh: bool,
+    },
+    #[command(about = "Manage Captains and Captain-to-Captain messaging")]
+    Mission {
+        #[command(subcommand)]
+        action: MissionCmd,
+    },
+    #[command(
+        name = "crewmate",
+        visible_alias = "crew",
+        alias = "worker",
+        about = "Spawn, list, steer, or stop nested crewmates"
+    )]
+    Worker {
+        #[command(subcommand)]
+        action: WorkerCmd,
+    },
+    #[command(about = "Read and send scoped Captain and Crewmate chatroom messages")]
+    Chat {
+        #[command(subcommand)]
+        action: ChatCmd,
+    },
+    #[command(about = "Read and write files in a Captain's lightweight shared workspace")]
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceCmd,
+    },
+    #[command(
+        visible_alias = "skills",
+        about = "Manage reusable folder-based skills across Captains and crewmates"
+    )]
+    Skill {
+        #[command(subcommand)]
+        action: SkillCmd,
+    },
+    #[command(about = "Read, post, and answer filtered human inbox items")]
+    Inbox {
+        #[command(subcommand)]
+        action: InboxCmd,
+    },
+    #[command(
+        visible_alias = "pins",
+        about = "Create, search, edit, and delete persistent Helmroom Pins"
+    )]
+    Pin {
+        #[command(subcommand)]
+        action: PinCmd,
+    },
+    #[command(
+        visible_alias = "schedules",
+        alias = "timer",
+        alias = "timers",
+        about = "Manage daemon-owned scheduled prompts on timers"
+    )]
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleCmd,
+    },
+    #[command(about = "Run the stdio MCP bridge or emit harness MCP config snippets")]
+    Mcp {
+        #[command(subcommand)]
+        action: Option<McpCmd>,
+    },
+    #[command(about = "Launch an instant zero-config 3-worker simulated demo (<5s TTFV)")]
+    Demo {
+        #[arg(long, default_value_t = DEFAULT_APP_PORT, help = "Loopback port for ephemeral demo daemon")]
+        port: u16,
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Print seeded demo state and exit immediately (useful for quick checks)"
+        )]
+        once: bool,
+    },
+    #[command(
+        about = "Check daemon connectivity, provider readiness, and print redacted diagnostics"
+    )]
+    Doctor {
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Emit paste-ready redacted diagnostic bundle"
+        )]
+        bundle: bool,
+    },
+    #[command(about = "Inspect or update local Helmroom CLI configuration")]
+    Config {
+        #[command(subcommand)]
+        action: ConfigCmd,
+    },
+    #[command(about = "Opt-in redacted bug and friction reporting (strictly OFF by default)")]
+    Feedback {
+        #[command(subcommand)]
+        action: FeedbackCmd,
+    },
+    #[command(about = "Generate shell completion scripts")]
+    Completions {
+        #[arg(value_enum, help = "Target shell")]
+        shell: Shell,
+    },
+    #[command(about = "Check for or install cryptographically signed Helmroom releases")]
+    Update {
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Check for newer signed releases without modifying installed binaries"
+        )]
+        check: bool,
+        #[arg(
+            long,
+            help = "Install a specific signed release version tag (e.g. v1.1.0); downgrades are always refused"
+        )]
+        version: Option<String>,
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Do not restart a running local daemon after swapping binaries"
+        )]
+        no_restart: bool,
+        #[arg(
+            long,
+            help = "Override release mirror base URL (https:// required off loopback)"
+        )]
+        base_url: Option<String>,
+    },
+    #[command(about = "Gracefully restart the running Helmroom daemon and wait for health")]
+    Restart,
+    #[command(about = "Remove installed Helmroom binaries and completions cleanly")]
+    Uninstall {
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Also delete local config and state directories"
+        )]
+        purge_data: bool,
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Print files that would be removed without deleting them"
+        )]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MissionCmd {
+    #[command(about = "Create a new Captain")]
+    Create {
+        #[arg(long, help = "Captain display name (e.g. Nova)")]
+        name: Option<String>,
+        #[arg(
+            long,
+            help = "Captain avatar ID or emoji (e.g. nova, atlas, or emoji:🦀)"
+        )]
+        avatar: Option<String>,
+        #[arg(long, help = "Short mission or crew title")]
+        title: String,
+        #[arg(long, help = "Instructions or objective for the Captain")]
+        goal: String,
+        #[arg(long, default_value = "", help = "Optional local folder path")]
+        repo: String,
+        #[arg(long, default_value = "", help = "Optional branch label")]
+        branch: String,
+        #[arg(
+            long,
+            default_value = "claude",
+            help = "Provider (claude|codex|gemini|grok|opencode|opencode-go|openrouter)"
+        )]
+        provider: String,
+        #[arg(long, help = "Optional model ID for the Captain")]
+        model: Option<String>,
+        #[arg(long, help = "Optional reasoning effort (off|low|medium|high|max)")]
+        reasoning: Option<String>,
+        #[arg(
+            long,
+            help = "Optional connected account ID (from `helmroom usage --json`) to pin this Captain to a specific seat"
+        )]
+        account: Option<String>,
+    },
+    #[command(about = "List missions in the workspace")]
+    List,
+    #[command(about = "Show mission details, workers, inbox items, and message history")]
+    Get {
+        #[arg(help = "Mission ID")]
+        mission_id: String,
+    },
+    #[command(
+        about = "Send a message to a mission's Captain (supports Human, External Agent, and Captain-to-Captain)"
+    )]
+    Message {
+        #[arg(help = "Target mission ID")]
+        mission_id: String,
+        #[arg(help = "Message text")]
+        body: String,
+        #[arg(long, help = "Sender mission ID for Captain-to-Captain messaging")]
+        from_mission: Option<String>,
+        #[arg(long, help = "Correlation ID for anti-loop thread tracking")]
+        correlation_id: Option<String>,
+        #[arg(long, default_value_t = 0, help = "Current hop depth (0..3)")]
+        hop_depth: u8,
+    },
+    #[command(about = "Archive a mission")]
+    Archive {
+        #[arg(help = "Mission ID")]
+        mission_id: String,
+    },
+    #[command(about = "Move a Captain to a project or to Unassigned")]
+    Move {
+        #[arg(help = "Mission ID")]
+        mission_id: String,
+        #[arg(
+            long,
+            conflicts_with = "unassigned",
+            required_unless_present = "unassigned",
+            help = "Target project ID"
+        )]
+        project: Option<String>,
+        #[arg(
+            long,
+            default_value_t = false,
+            conflicts_with = "project",
+            required_unless_present = "project",
+            help = "Move Captain to Unassigned (no project)"
+        )]
+        unassigned: bool,
+    },
+    #[command(about = "Update a Captain's project, name, or avatar icon")]
+    Update {
+        #[arg(help = "Mission ID")]
+        mission_id: String,
+        #[arg(long, conflicts_with = "unassigned", help = "Target project ID")]
+        project: Option<String>,
+        #[arg(
+            long,
+            default_value_t = false,
+            conflicts_with = "project",
+            help = "Move Captain to Unassigned (no project)"
+        )]
+        unassigned: bool,
+        #[arg(long, help = "New Captain display name")]
+        name: Option<String>,
+        #[arg(long, help = "New Captain avatar ID or emoji (e.g. nova or emoji:🦀)")]
+        avatar: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkerCmd {
+    #[command(about = "Spawn a crewmate under a Captain or recursively under a parent crewmate")]
+    Spawn {
+        #[arg(long, help = "Captain mission ID")]
+        mission: String,
+        #[arg(
+            long = "parent",
+            alias = "parent-worker",
+            help = "Optional parent crewmate ID for nested sub-crewmates"
+        )]
+        parent_worker: Option<String>,
+        #[arg(long, help = "Optional crewmate display name")]
+        name: Option<String>,
+        #[arg(long, help = "Optional crewmate avatar ID")]
+        avatar: Option<String>,
+        #[arg(long, help = "Short task title")]
+        title: String,
+        #[arg(long, help = "Instructions for the crewmate")]
+        prompt: String,
+        #[arg(
+            long,
+            help = "Optional provider (claude|codex|gemini|grok|opencode|opencode-go|openrouter); omit to use workspace default"
+        )]
+        provider: Option<String>,
+        #[arg(
+            long,
+            help = "Optional model ID; omit to use provider or workspace default"
+        )]
+        model: Option<String>,
+        #[arg(long, help = "Optional reasoning effort (off|low|medium|high|max)")]
+        reasoning: Option<String>,
+        #[arg(
+            long,
+            help = "Optional connected account ID (from `helmroom usage --json`) to pin this crewmate to a specific seat"
+        )]
+        account: Option<String>,
+    },
+    #[command(about = "List crewmates and overlap warnings")]
+    List {
+        #[arg(long, help = "Filter by mission ID")]
+        mission: Option<String>,
+    },
+    #[command(about = "Show a crewmate's diff, touched files, overlaps, and logs")]
+    Diff {
+        #[arg(help = "Crewmate ID")]
+        worker_id: String,
+    },
+    #[command(about = "Resume a crewmate's persisted harness session with follow-up instructions")]
+    Steer {
+        #[arg(help = "Crewmate ID")]
+        worker_id: String,
+        #[arg(help = "Follow-up steering message")]
+        message: String,
+    },
+    #[command(
+        visible_alias = "reassign",
+        about = "Assign or move an existing crewmate (and its subtree) under a different parent crewmate or directly under the Captain"
+    )]
+    Assign {
+        #[arg(help = "Crewmate ID to assign or move")]
+        worker_id: String,
+        #[arg(
+            long = "parent",
+            alias = "parent-worker",
+            help = "New parent crewmate ID (omit to assign directly under the Captain)"
+        )]
+        parent_worker: Option<String>,
+    },
+    #[command(
+        about = "Friendly waterfall spin-down: request handoff notes from a crewmate and its sub-crewmates, then stop the subtree"
+    )]
+    Spindown {
+        #[arg(help = "Crewmate ID")]
+        worker_id: String,
+        #[arg(
+            long,
+            help = "Optional reason passed to the crewmate for its handoff note"
+        )]
+        reason: Option<String>,
+    },
+    #[command(
+        visible_alias = "kill",
+        about = "Hard-kill a crewmate and all nested sub-crewmates immediately in their tracks (keeps chat history)"
+    )]
+    Stop {
+        #[arg(help = "Crewmate ID")]
+        worker_id: String,
+    },
+    #[command(
+        visible_alias = "rm",
+        alias = "remove",
+        about = "Hard-kill and permanently delete a crewmate and all nested sub-crewmates"
+    )]
+    Destroy {
+        #[arg(help = "Crewmate ID")]
+        worker_id: String,
+    },
+    #[command(
+        about = "Merge a ready_for_review crewmate branch into the target branch (human operator only)"
+    )]
+    Merge {
+        #[arg(help = "Crewmate ID")]
+        worker_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ChatCmd {
+    #[command(about = "List messages in a Captain or Crewmate chatroom")]
+    List {
+        #[arg(long, help = "Captain mission ID")]
+        mission: String,
+        #[arg(
+            long = "crewmate",
+            alias = "worker",
+            help = "Optional crewmate ID (omit for Captain chatroom)"
+        )]
+        worker: Option<String>,
+    },
+    #[command(about = "Send a message to a Captain or adjacent Crewmate chatroom")]
+    Send {
+        #[arg(long, help = "Captain mission ID")]
+        mission: String,
+        #[arg(
+            long = "crewmate",
+            alias = "worker",
+            help = "Target crewmate ID (omit to message the Captain)"
+        )]
+        worker: Option<String>,
+        #[arg(
+            long = "from-crewmate",
+            alias = "from-worker",
+            help = "Sender crewmate ID for parent/sibling/child chat"
+        )]
+        from_worker: Option<String>,
+        #[arg(long, help = "Sender mission ID for Captain-to-Captain chat")]
+        from_mission: Option<String>,
+        #[arg(
+            long = "attach",
+            value_name = "PATH",
+            help = "Attach a local picture or file (repeatable, up to 16 files)"
+        )]
+        attach: Vec<PathBuf>,
+        #[arg(help = "Message text (optional when --attach is provided)")]
+        body: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkspaceCmd {
+    #[command(about = "List shared files in a Captain's workspace")]
+    List {
+        #[arg(long, help = "Captain mission ID")]
+        mission: String,
+    },
+    #[command(about = "Read a shared workspace file")]
+    Read {
+        #[arg(long, help = "Captain mission ID")]
+        mission: String,
+        #[arg(help = "Relative path inside the shared workspace")]
+        path: String,
+    },
+    #[command(about = "Write or update a shared workspace file")]
+    Write {
+        #[arg(long, help = "Captain mission ID")]
+        mission: String,
+        #[arg(help = "Relative path inside the shared workspace")]
+        path: String,
+        #[arg(help = "UTF-8 file content")]
+        content: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum InboxCmd {
+    #[command(about = "List human inbox items")]
+    List {
+        #[arg(long, help = "Filter by mission ID")]
+        mission: Option<String>,
+        #[arg(long, default_value_t = false, help = "Show only open items")]
+        open: bool,
+    },
+    #[command(about = "Post a question or escalation to the filtered human inbox")]
+    Ask {
+        #[arg(long, help = "Mission ID")]
+        mission: String,
+        #[arg(long = "crewmate", alias = "worker", help = "Optional crewmate ID")]
+        worker: Option<String>,
+        #[arg(
+            long,
+            default_value = "question",
+            help = "Kind (question|review_diff|overlap_alert|captain_escalation)"
+        )]
+        kind: String,
+        #[arg(help = "Blocking question for the human")]
+        question: String,
+    },
+    #[command(about = "Answer an inbox item and resume any waiting worker")]
+    Reply {
+        #[arg(help = "Inbox item ID")]
+        inbox_id: String,
+        #[arg(help = "Human answer")]
+        reply: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpCmd {
+    #[command(about = "Print or install MCP client config for a coding harness")]
+    Config {
+        #[arg(
+            long,
+            help = "Harness name (claude-code|codex|cursor|opencode|antigravity)"
+        )]
+        client: String,
+        #[arg(long, help = "Optional path to token file")]
+        token_file: Option<String>,
+        #[arg(long, help = "Optional token env var name")]
+        token_env: Option<String>,
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Atomically merge config into client config file with backup"
+        )]
+        write: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCmd {
+    #[command(about = "Display exact active non-secret CLI settings")]
+    Show,
+    #[command(about = "Set the default daemon URL (local loopback or remote https://)")]
+    SetUrl {
+        #[arg(help = "Daemon URL")]
+        url: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FeedbackCmd {
+    #[command(about = "Opt in to sending redacted feedback reports")]
+    Enable,
+    #[command(about = "Disable feedback reporting (default)")]
+    Disable,
+    #[command(about = "Show current opt-in status")]
+    Status,
+    #[command(about = "Preview or send a redacted feedback report")]
+    Send {
+        #[arg(help = "Short issue or friction summary")]
+        summary: String,
+        #[arg(
+            long,
+            default_value = "bug",
+            help = "Category (bug|ux|docs|perf|security|other)"
+        )]
+        category: String,
+        #[arg(long, default_value = "", help = "Minimal reproduction steps")]
+        repro: String,
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Print the redacted JSON payload without transmitting"
+        )]
+        dry_run: bool,
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Explicitly transmit this report even if persistent opt-in is off"
+        )]
+        send: bool,
+        #[arg(long, help = "Override collector endpoint URL")]
+        feedback_url: Option<String>,
+    },
+}
+
+fn resolve_token(cli: &Cli) -> Result<Option<String>, CaptainError> {
+    if let Some(path) = &cli.token_file {
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("Failed reading token file {}: {err}", path.display()),
+                "Check the path passed to --token-file.",
+            )
+        })?;
+        let trimmed = raw.trim().to_string();
+        return Ok(if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        });
+    }
+    if cli.token_stdin {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("Failed reading token from stdin: {err}"),
+                "Pipe a bearer token into stdin when passing --token-stdin.",
+            )
+        })?;
+        let trimmed = buf.trim().to_string();
+        return Ok(if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        });
+    }
+    if let Ok(tok) = std::env::var("HELMROOM_TOKEN")
+        && !tok.trim().is_empty()
+    {
+        return Ok(Some(tok.trim().to_string()));
+    }
+    if let Ok(tok) = std::env::var("CAPTAIN_TOKEN")
+        && !tok.trim().is_empty()
+    {
+        return Ok(Some(tok.trim().to_string()));
+    }
+    Ok(None)
+}
+
+fn print_out(text: &str) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{text}");
+}
+
+fn emit_json<T: serde::Serialize>(val: &T) -> Result<(), CaptainError> {
+    let rendered = serde_json::to_string_pretty(val).map_err(|err| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("JSON serialization failed: {err}"),
+            "Retry command.",
+        )
+    })?;
+    print_out(&rendered);
+    Ok(())
+}
+
+fn use_color(mode: ColorMode) -> bool {
+    match mode {
+        ColorMode::Always => true,
+        ColorMode::Never => false,
+        ColorMode::Auto => io::stdout().is_terminal(),
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let mut cli = Cli::parse();
+    if cli.command.is_none() {
+        if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            cli.command = Some(Commands::Open {
+                browser: false,
+                no_browser: false,
+                listen: default_open_listen(),
+                data_dir: None,
+            });
+        } else {
+            let mut cmd = Cli::command();
+            let _ = cmd.write_help(&mut io::stderr());
+            let _ = writeln!(io::stderr());
+            return ExitCode::from(2);
+        }
+    }
+    let json_mode = cli.json;
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            if json_mode {
+                let text = serde_json::to_string(&err.envelope()).unwrap_or_default();
+                let _ = writeln!(io::stderr().lock(), "{text}");
+            } else {
+                let mut stderr = io::stderr().lock();
+                let _ = writeln!(stderr, "error [{}]: {}", err.code.as_str(), err.message);
+                let _ = writeln!(stderr, "hint: {}", err.hint);
+            }
+            ExitCode::from(err.code.cli_exit_code())
+        }
+    }
+}
+
+fn resolve_active_url(cli_url: Option<&str>, env_url: Option<&str>, cfg_url: &str) -> String {
+    cli_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_url.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or(cfg_url)
+        .to_string()
+}
+
+async fn run(mut cli: Cli) -> Result<(), CaptainError> {
+    let Some(command) = cli.command.take() else {
+        return Ok(());
+    };
+    if let Commands::Open {
+        browser,
+        no_browser,
+        listen,
+        data_dir,
+    } = command
+    {
+        return handle_open_cmd(OpenOptions {
+            url_override: cli.url,
+            listen,
+            data_dir,
+            browser,
+            no_browser,
+            json_mode: cli.json,
+        })
+        .await;
+    }
+
+    let cfg = load_config()?;
+    let env_url = std::env::var("HELMROOM_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("CAPTAIN_URL").ok());
+    let active_url = resolve_active_url(cli.url.as_deref(), env_url.as_deref(), &cfg.url);
+    let colored = use_color(cli.color);
+
+    match &command {
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            generate(*shell, &mut cmd, "helmroom", &mut io::stdout());
+            return Ok(());
+        }
+        Commands::Config { action } => match action {
+            ConfigCmd::Show => {
+                let effective = json!({
+                    "config_path": config_path().display().to_string(),
+                    "url": active_url,
+                    "protocol": PROTOCOL_VERSION,
+                    "color": format!("{:?}", cli.color).to_ascii_lowercase(),
+                    "tty": io::stdout().is_terminal(),
+                    "feedback_enabled": cfg.feedback.enabled,
+                    "feedback_url": cfg.feedback.url,
+                    "telemetry": false,
+                });
+                if cli.json {
+                    emit_json(&effective)?;
+                } else {
+                    print_out(&format!("config_path      : {}", config_path().display()));
+                    print_out(&format!("url              : {active_url}"));
+                    print_out(&format!("protocol         : {PROTOCOL_VERSION}"));
+                    print_out(&format!("feedback_enabled : {}", cfg.feedback.enabled));
+                    print_out("telemetry        : off");
+                }
+                return Ok(());
+            }
+            ConfigCmd::SetUrl { url } => {
+                let validated = validate_cli_url(url)?;
+                let mut next: ClientConfig = cfg;
+                next.url = validated.as_str().trim_end_matches('/').to_string();
+                let saved = save_config(&next)?;
+                if cli.json {
+                    emit_json(&json!({ "url": next.url, "saved": saved.display().to_string() }))?;
+                } else {
+                    print_out(&format!(
+                        "Saved daemon URL {} to {}",
+                        next.url,
+                        saved.display()
+                    ));
+                }
+                return Ok(());
+            }
+        },
+        Commands::Feedback { action } => {
+            return handle_feedback(&cli, cfg, action).await;
+        }
+        Commands::Uninstall {
+            purge_data,
+            dry_run,
+        } => {
+            return handle_uninstall(cli.json, *purge_data, *dry_run);
+        }
+        Commands::Update {
+            check,
+            version,
+            no_restart,
+            base_url,
+        } => {
+            let token = resolve_token(&cli)?;
+            return handle_update_cmd(
+                &active_url,
+                token,
+                *check,
+                version.clone(),
+                *no_restart,
+                base_url.clone(),
+                cli.json,
+            )
+            .await;
+        }
+        Commands::Demo { port, once } => {
+            return handle_demo(*port, *once, cli.json).await;
+        }
+        Commands::Mcp {
+            action:
+                Some(McpCmd::Config {
+                    client,
+                    token_file,
+                    token_env,
+                    write,
+                }),
+        } => {
+            let (snippet, target) = render_mcp_client_config(
+                client,
+                &active_url,
+                token_file.as_deref(),
+                token_env.as_deref(),
+            )?;
+            if *write {
+                let path = target.ok_or_else(|| {
+                    CaptainError::new(
+                        ErrorCode::InvalidInput,
+                        "Could not resolve HOME directory for --write.",
+                        "Omit --write and copy the printed JSON snippet manually.",
+                    )
+                })?;
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if path.is_file() {
+                    let backup = path.with_extension("json.helmroom-bak");
+                    let _ = std::fs::copy(&path, &backup);
+                }
+                let mut merged = if path.is_file() {
+                    std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        .unwrap_or_else(|| json!({}))
+                } else {
+                    json!({})
+                };
+                if let (Some(dst), Some(src)) = (merged.as_object_mut(), snippet.as_object()) {
+                    for (k, v) in src {
+                        if let Some(sub_src) = v.as_object() {
+                            let entry = dst.entry(k.clone()).or_insert_with(|| json!({}));
+                            if let Some(sub_dst) = entry.as_object_mut() {
+                                for (sk, sv) in sub_src {
+                                    sub_dst.insert(sk.clone(), sv.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                let tmp = path.with_extension("json.tmp");
+                let encoded = serde_json::to_string_pretty(&merged).unwrap_or_default();
+                std::fs::write(&tmp, encoded).map_err(|err| {
+                    CaptainError::new(
+                        ErrorCode::Internal,
+                        format!("Failed writing {}: {err}", tmp.display()),
+                        "Check file permissions.",
+                    )
+                })?;
+                std::fs::rename(&tmp, &path).map_err(|err| {
+                    CaptainError::new(
+                        ErrorCode::Internal,
+                        format!("Failed replacing {}: {err}", path.display()),
+                        "Check file permissions.",
+                    )
+                })?;
+                if cli.json {
+                    emit_json(
+                        &json!({ "written": path.display().to_string(), "config": snippet }),
+                    )?;
+                } else {
+                    print_out(&format!("Updated MCP config in {}", path.display()));
+                }
+            } else {
+                emit_json(&snippet)?;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let token = resolve_token(&cli)?;
+    let api = ApiClient::new(&active_url, token)?;
+
+    match command {
+        Commands::Mcp { action: None } => run_mcp_stdio_bridge(&api).await,
+        Commands::Providers => {
+            let resp: ProvidersResponse = api
+                .request_json::<(), _>(Method::GET, "/v1/providers", None)
+                .await?;
+            if cli.json {
+                emit_json(&resp)?;
+            } else {
+                print_out(&format!("Providers (mode: {})", resp.mode));
+                for p in resp.providers {
+                    let badge = if p.available { "READY" } else { "MISSING" };
+                    print_out(&format!(
+                        "  {:<12} {:<8} harness={:<20} {}",
+                        p.display_name, badge, p.harness, p.detail
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Commands::Models { provider, refresh } => {
+            let path = if refresh {
+                "/v1/models?refresh=true"
+            } else {
+                "/v1/models"
+            };
+            let mut resp: ModelsResponse =
+                api.request_json::<(), _>(Method::GET, path, None).await?;
+            if let Some(raw_p) = provider {
+                let target_plan = ProviderPlan::parse(&raw_p)?;
+                resp.models.retain(|m| m.provider == target_plan);
+            }
+            if cli.json {
+                emit_json(&resp)?;
+            } else if resp.models.is_empty() {
+                print_out("No runnable models found for connected providers.");
+            } else {
+                for m in resp.models {
+                    let efforts: Vec<&str> =
+                        m.supported_efforts.iter().map(|e| e.as_str()).collect();
+                    print_out(&format!(
+                        "  {:<12} {:<32} efforts=[{}]  ({})",
+                        m.provider.id(),
+                        m.id,
+                        efforts.join(","),
+                        m.display_name
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Commands::Usage { refresh } => {
+            let resp: PlanUsageResponse = if refresh {
+                api.request_json::<(), _>(Method::POST, "/v1/usage/refresh", None)
+                    .await?
+            } else {
+                api.request_json::<(), _>(Method::GET, "/v1/usage", None)
+                    .await?
+            };
+            if cli.json {
+                emit_json(&resp)?;
+            } else {
+                print_out(&format!(
+                    "Default worker profile: {} / {} (reasoning: {}, autonomous selection: {})",
+                    resp.worker_defaults.default_provider.display_name(),
+                    resp.worker_defaults.default_model,
+                    resp.worker_defaults.default_reasoning.as_str(),
+                    if resp.worker_defaults.allow_agent_override {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ));
+                for p in resp.plans {
+                    let quota = match p.pooled_weekly_left_pct.or(p.pooled_five_hour_left_pct) {
+                        Some(pct) => format!("{pct:>3}% left"),
+                        None => "Not read ".to_string(),
+                    };
+                    print_out(&format!(
+                        "  {:<12} {:<10} seats={:<2} tokens={:<8} cache={:>2}%  agents={}  {}",
+                        p.display_name,
+                        quota,
+                        p.account_count,
+                        p.total_tokens,
+                        p.cache_hit_pct,
+                        p.active_agents,
+                        if p.lowest_account_note.is_empty() {
+                            &p.headroom_note
+                        } else {
+                            &p.lowest_account_note
+                        }
+                    ));
+                    for acc in &p.accounts {
+                        let cmd_tag = if acc.cli_command.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [cmd: {}]", acc.cli_command)
+                        };
+                        if !acc.usage_buckets.is_empty() {
+                            let summary = acc
+                                .usage_buckets
+                                .iter()
+                                .map(|b| {
+                                    let val = b.left_pct.map_or_else(
+                                        || {
+                                            if b.detail.is_empty() {
+                                                "active".to_string()
+                                            } else {
+                                                b.detail.clone()
+                                            }
+                                        },
+                                        |v| format!("{v}% left"),
+                                    );
+                                    format!("{}={val}", b.label)
+                                })
+                                .collect::<Vec<_>>()
+                                .join("  ");
+                            print_out(&format!(
+                                "      {:<8} ({}){}  {}  {}",
+                                acc.label,
+                                acc.id.as_str(),
+                                cmd_tag,
+                                summary,
+                                acc.status_note
+                            ));
+                        } else {
+                            let w5 = acc
+                                .five_hour_left_pct
+                                .map_or_else(|| "Not read".to_string(), |v| format!("{v}% left"));
+                            let w7 = acc
+                                .weekly_left_pct
+                                .map_or_else(|| "Not read".to_string(), |v| format!("{v}% left"));
+                            print_out(&format!(
+                                "      {:<8} ({}){}  5h={:<10} weekly={:<10} {}",
+                                acc.label,
+                                acc.id.as_str(),
+                                cmd_tag,
+                                w5,
+                                w7,
+                                acc.status_note
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        Commands::Doctor { bundle } => {
+            let report: DoctorReport = api
+                .request_json::<(), _>(Method::GET, "/v1/doctor", None)
+                .await?;
+            if bundle {
+                let raw = format!(
+                    "helmroom_cli_version={}\nserver_version={}\nprotocol={}\nmode={}\nurl={}\ndb_integrity={}\nproviders_ready={}/{}\nfeedback_enabled={}\ntelemetry=off\n",
+                    env!("CARGO_PKG_VERSION"),
+                    report.version,
+                    report.protocol,
+                    report.mode,
+                    active_url,
+                    report.db_integrity,
+                    report.providers_ready,
+                    report.providers_total,
+                    cfg.feedback.enabled
+                );
+                print_out(&redact_secrets(&raw));
+            } else if cli.json {
+                emit_json(&report)?;
+            } else {
+                print_out(&format!(
+                    "Helmroom doctor: {} (v{}, mode={}, providers={}/{})",
+                    if report.ok { "OK" } else { "DEGRADED" },
+                    report.version,
+                    report.mode,
+                    report.providers_ready,
+                    report.providers_total
+                ));
+                for c in report.checks {
+                    print_out(&format!(
+                        "  [{}] {}: {}",
+                        if c.ok { "PASS" } else { "FAIL" },
+                        c.name,
+                        c.detail
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Commands::Mission { action } => match action {
+            MissionCmd::Create {
+                name,
+                avatar,
+                title,
+                goal,
+                repo,
+                branch,
+                provider,
+                model,
+                reasoning,
+                account,
+            } => {
+                let prov = ProviderPlan::parse(&provider)?;
+                let eff_reasoning = reasoning
+                    .as_deref()
+                    .map(ReasoningEffort::parse)
+                    .transpose()?;
+                let account_id = account.as_deref().map(AccountId::parse).transpose()?;
+                let resolved_repo = if repo.trim().is_empty() {
+                    String::new()
+                } else {
+                    std::fs::canonicalize(&repo)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or(repo)
+                };
+                let payload = CreateMissionRequest {
+                    title,
+                    goal,
+                    repo_path: resolved_repo,
+                    target_branch: if branch.trim().is_empty() {
+                        None
+                    } else {
+                        Some(branch)
+                    },
+                    captain_provider: prov,
+                    captain_model: model,
+                    captain_reasoning: eff_reasoning,
+                    captain_name: name,
+                    captain_avatar: avatar,
+                    project_id: None,
+                    account_id,
+                };
+                let m: Mission = api
+                    .request_json(Method::POST, "/v1/missions", Some(&payload))
+                    .await?;
+                if cli.json {
+                    emit_json(&m)?;
+                } else {
+                    print_out(&format!(
+                        "Captain {} ({}) created on {} / {} ({})",
+                        m.captain_name,
+                        m.id.as_str(),
+                        m.captain_provider.display_name(),
+                        m.captain_model,
+                        m.captain_reasoning.as_str()
+                    ));
+                }
+                Ok(())
+            }
+            MissionCmd::List => {
+                let resp: ListMissionsResponse = api
+                    .request_json::<(), _>(Method::GET, "/v1/missions", None)
+                    .await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else if resp.missions.is_empty() {
+                    print_out(
+                        "No missions yet. Start one with `helmroom mission create` or run `helmroom demo`.",
+                    );
+                } else {
+                    for m in resp.missions {
+                        print_out(&format!(
+                            "{:<14} {:<10} {:<11} {}",
+                            m.id.as_str(),
+                            m.status.as_str(),
+                            m.captain_provider.id(),
+                            m.title
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            MissionCmd::Get { mission_id } => {
+                let mid = MissionId::parse(&mission_id)?;
+                let resp: MissionDetailResponse = api
+                    .request_json::<(), _>(
+                        Method::GET,
+                        &format!("/v1/missions/{}", mid.as_str()),
+                        None,
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else {
+                    print_out(&format!(
+                        "Mission {} [{}]: {} ({})",
+                        resp.mission.id.as_str(),
+                        resp.mission.status.as_str(),
+                        resp.mission.title,
+                        resp.mission.captain_provider.display_name()
+                    ));
+                    print_out(&format!(
+                        "  workers={} inbox={} messages={}",
+                        resp.workers.len(),
+                        resp.inbox.len(),
+                        resp.messages.len()
+                    ));
+                }
+                Ok(())
+            }
+            MissionCmd::Message {
+                mission_id,
+                body,
+                from_mission,
+                correlation_id,
+                hop_depth,
+            } => {
+                let mid = MissionId::parse(&mission_id)?;
+                let from_mid = from_mission.as_deref().map(MissionId::parse).transpose()?;
+                let payload = SendMissionMessageRequest {
+                    body,
+                    from_mission_id: from_mid,
+                    correlation_id,
+                    hop_depth: Some(hop_depth),
+                };
+                let msg: MissionMessage = api
+                    .request_json(
+                        Method::POST,
+                        &format!("/v1/missions/{}/messages", mid.as_str()),
+                        Some(&payload),
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&msg)?;
+                } else {
+                    print_out(&format!(
+                        "Delivered message {} to {} (hop={}, corr={})",
+                        msg.id,
+                        msg.to_mission_id.as_str(),
+                        msg.hop_depth,
+                        msg.correlation_id
+                    ));
+                }
+                Ok(())
+            }
+            MissionCmd::Archive { mission_id } => {
+                let mid = MissionId::parse(&mission_id)?;
+                let m: Mission = api
+                    .request_json::<(), _>(
+                        Method::POST,
+                        &format!("/v1/missions/{}/archive", mid.as_str()),
+                        None,
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&m)?;
+                } else {
+                    print_out(&format!("Archived mission {}", m.id.as_str()));
+                }
+                Ok(())
+            }
+            MissionCmd::Move {
+                mission_id,
+                project,
+                unassigned,
+            } => {
+                let mid = MissionId::parse(&mission_id)?;
+                let project_id = if unassigned {
+                    Some(None)
+                } else if let Some(raw_pid) = project {
+                    Some(Some(ProjectId::parse(&raw_pid)?))
+                } else {
+                    return Err(CaptainError::new(
+                        ErrorCode::InvalidInput,
+                        "Specify either --project <project_id> or --unassigned.",
+                        "Run `helmroom mission move --help` for usage.",
+                    ));
+                };
+                let payload = UpdateMissionRequest {
+                    project_id,
+                    captain_name: None,
+                    captain_avatar: None,
+                };
+                let m: Mission = api
+                    .request_json(
+                        Method::PATCH,
+                        &format!("/v1/missions/{}", mid.as_str()),
+                        Some(&payload),
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&m)?;
+                } else {
+                    let target = m
+                        .project_id
+                        .as_ref()
+                        .map_or("unassigned", ProjectId::as_str);
+                    print_out(&format!(
+                        "Moved Captain {} ({}) to project {}",
+                        m.captain_name,
+                        m.id.as_str(),
+                        target
+                    ));
+                }
+                Ok(())
+            }
+            MissionCmd::Update {
+                mission_id,
+                project,
+                unassigned,
+                name,
+                avatar,
+            } => {
+                let mid = MissionId::parse(&mission_id)?;
+                let project_id = if unassigned {
+                    Some(None)
+                } else if let Some(raw_pid) = project {
+                    Some(Some(ProjectId::parse(&raw_pid)?))
+                } else {
+                    None
+                };
+                if project_id.is_none() && name.is_none() && avatar.is_none() {
+                    return Err(CaptainError::new(
+                        ErrorCode::InvalidInput,
+                        "Specify at least one field to update (--project, --unassigned, --name, or --avatar).",
+                        "Run `helmroom mission update --help` for usage.",
+                    ));
+                }
+                let payload = UpdateMissionRequest {
+                    project_id,
+                    captain_name: name,
+                    captain_avatar: avatar,
+                };
+                let m: Mission = api
+                    .request_json(
+                        Method::PATCH,
+                        &format!("/v1/missions/{}", mid.as_str()),
+                        Some(&payload),
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&m)?;
+                } else {
+                    let target = m
+                        .project_id
+                        .as_ref()
+                        .map_or("unassigned", ProjectId::as_str);
+                    print_out(&format!(
+                        "Updated Captain {} ({}) [project={}, avatar={}]",
+                        m.captain_name,
+                        m.id.as_str(),
+                        target,
+                        m.captain_avatar
+                    ));
+                }
+                Ok(())
+            }
+        },
+        Commands::Worker { action } => match action {
+            WorkerCmd::Spawn {
+                mission,
+                parent_worker,
+                name,
+                avatar,
+                title,
+                prompt,
+                provider,
+                model,
+                reasoning,
+                account,
+            } => {
+                let mid = MissionId::parse(&mission)?;
+                let parent_wid = parent_worker.as_deref().map(WorkerId::parse).transpose()?;
+                let prov = provider.as_deref().map(ProviderPlan::parse).transpose()?;
+                let eff_reasoning = reasoning
+                    .as_deref()
+                    .map(ReasoningEffort::parse)
+                    .transpose()?;
+                let account_id = account.as_deref().map(AccountId::parse).transpose()?;
+                let payload = SpawnWorkerRequest {
+                    mission_id: mid,
+                    parent_worker_id: parent_wid,
+                    name,
+                    avatar,
+                    title,
+                    prompt,
+                    provider: prov,
+                    model,
+                    reasoning_effort: eff_reasoning,
+                    account_id,
+                };
+                let w: Worker = api
+                    .request_json(Method::POST, "/v1/workers", Some(&payload))
+                    .await?;
+                if cli.json {
+                    emit_json(&w)?;
+                } else {
+                    print_out(&format!(
+                        "Crewmate {} ({}) [depth {}, {}] spawned on {} / {} ({})",
+                        w.name,
+                        w.id.as_str(),
+                        w.depth,
+                        w.state.as_str(),
+                        w.provider.display_name(),
+                        w.model,
+                        w.reasoning_effort.as_str()
+                    ));
+                }
+                Ok(())
+            }
+            WorkerCmd::List { mission } => {
+                let path = match mission {
+                    Some(m) => {
+                        let mid = MissionId::parse(&m)?;
+                        format!("/v1/workers?mission_id={}", mid.as_str())
+                    }
+                    None => "/v1/workers".to_string(),
+                };
+                let resp: ListWorkersResponse =
+                    api.request_json::<(), _>(Method::GET, &path, None).await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else {
+                    for w in resp.workers {
+                        let state_label = if colored && w.state.as_str() == "needs_human" {
+                            format!("\x1b[33m{}\x1b[0m", w.state.as_str())
+                        } else {
+                            w.state.as_str().to_string()
+                        };
+                        print_out(&format!(
+                            "{:<12} d{:<2} {:<10} {:<16} {:<11} {}",
+                            w.id.as_str(),
+                            w.depth,
+                            w.name,
+                            state_label,
+                            w.provider.display_name(),
+                            w.title
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            WorkerCmd::Diff { worker_id } => {
+                let wid = WorkerId::parse(&worker_id)?;
+                let resp: WorkerDiffResponse = api
+                    .request_json::<(), _>(
+                        Method::GET,
+                        &format!("/v1/workers/{}/diff", wid.as_str()),
+                        None,
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else {
+                    print_out(&format!(
+                        "Worker {} ({}) +{} -{} ({} files)",
+                        resp.worker_id.as_str(),
+                        resp.branch,
+                        resp.lines_added,
+                        resp.lines_removed,
+                        resp.files_changed
+                    ));
+                    if !resp.diff.is_empty() {
+                        print_out(&resp.diff);
+                    }
+                }
+                Ok(())
+            }
+            WorkerCmd::Steer { worker_id, message } => {
+                let wid = WorkerId::parse(&worker_id)?;
+                let payload = SteerWorkerRequest { message };
+                let w: Worker = api
+                    .request_json(
+                        Method::POST,
+                        &format!("/v1/workers/{}/steer", wid.as_str()),
+                        Some(&payload),
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&w)?;
+                } else {
+                    print_out(&format!(
+                        "Steered worker {} -> {}",
+                        w.id.as_str(),
+                        w.state.as_str()
+                    ));
+                }
+                Ok(())
+            }
+            WorkerCmd::Assign {
+                worker_id,
+                parent_worker,
+            } => {
+                let wid = WorkerId::parse(&worker_id)?;
+                let parent_wid = parent_worker.as_deref().map(WorkerId::parse).transpose()?;
+                let payload = ReassignWorkerRequest {
+                    parent_worker_id: parent_wid,
+                };
+                let resp: ReassignWorkerResponse = api
+                    .request_json(
+                        Method::POST,
+                        &format!("/v1/workers/{}/assign", wid.as_str()),
+                        Some(&payload),
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else {
+                    let parent_label = resp
+                        .worker
+                        .parent_worker_id
+                        .as_ref()
+                        .map_or("Captain", WorkerId::as_str);
+                    print_out(&format!(
+                        "Assigned {} ({}) under {} at depth {} ({} node(s) updated)",
+                        resp.worker.name,
+                        resp.worker.id.as_str(),
+                        parent_label,
+                        resp.worker.depth,
+                        resp.updated_subtree_count
+                    ));
+                }
+                Ok(())
+            }
+            WorkerCmd::Spindown { worker_id, reason } => {
+                let wid = WorkerId::parse(&worker_id)?;
+                let payload = SpindownWorkerRequest { reason };
+                let resp: SpindownWorkerResponse = api
+                    .request_json(
+                        Method::POST,
+                        &format!("/v1/workers/{}/spindown", wid.as_str()),
+                        Some(&payload),
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else {
+                    print_out(&format!(
+                        "Spun down {} ({} crewmate(s) stopped, {} handoff(s))",
+                        resp.worker.name,
+                        resp.stopped_ids.len(),
+                        resp.handoffs.len()
+                    ));
+                    for h in &resp.handoffs {
+                        print_out(&format!("  [{} (d{})] {}", h.name, h.depth, h.summary));
+                    }
+                }
+                Ok(())
+            }
+            WorkerCmd::Stop { worker_id } => {
+                let wid = WorkerId::parse(&worker_id)?;
+                let w: Worker = api
+                    .request_json::<(), _>(
+                        Method::POST,
+                        &format!("/v1/workers/{}/stop", wid.as_str()),
+                        None,
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&w)?;
+                } else {
+                    print_out(&format!(
+                        "Hard-killed crewmate {} ({})",
+                        w.name,
+                        w.id.as_str()
+                    ));
+                }
+                Ok(())
+            }
+            WorkerCmd::Destroy { worker_id } => {
+                let wid = WorkerId::parse(&worker_id)?;
+                let resp: DestroyWorkerResponse = api
+                    .request_json::<(), _>(
+                        Method::DELETE,
+                        &format!("/v1/workers/{}", wid.as_str()),
+                        None,
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else {
+                    print_out(&format!(
+                        "Destroyed {} crewmate(s): {}",
+                        resp.count,
+                        resp.deleted_ids
+                            .iter()
+                            .map(WorkerId::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                Ok(())
+            }
+            WorkerCmd::Merge { worker_id } => {
+                let wid = WorkerId::parse(&worker_id)?;
+                let w: Worker = api
+                    .request_json::<(), _>(
+                        Method::POST,
+                        &format!("/v1/workers/{}/merge", wid.as_str()),
+                        None,
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&w)?;
+                } else {
+                    print_out(&format!(
+                        "Merged worker {} ({}) cleanly.",
+                        w.id.as_str(),
+                        w.branch
+                    ));
+                }
+                Ok(())
+            }
+        },
+        Commands::Chat { action } => match action {
+            ChatCmd::List { mission, worker } => {
+                let mid = MissionId::parse(&mission)?;
+                let path = match worker {
+                    Some(w) => {
+                        let wid = WorkerId::parse(&w)?;
+                        format!(
+                            "/v1/chat?mission_id={}&worker_id={}",
+                            mid.as_str(),
+                            wid.as_str()
+                        )
+                    }
+                    None => format!("/v1/chat?mission_id={}", mid.as_str()),
+                };
+                let resp: ListChatResponse =
+                    api.request_json::<(), _>(Method::GET, &path, None).await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else if resp.messages.is_empty() {
+                    print_out("No messages in this chatroom yet.");
+                } else {
+                    for m in resp.messages {
+                        if m.attachments.is_empty() {
+                            print_out(&format!(
+                                "[{}] {}: {}",
+                                m.relation.as_str(),
+                                m.sender_name,
+                                m.body
+                            ));
+                        } else {
+                            let names: Vec<&str> =
+                                m.attachments.iter().map(|a| a.name.as_str()).collect();
+                            let att_tag = format!("[attachments: {}]", names.join(", "));
+                            if m.body.trim().is_empty() {
+                                print_out(&format!(
+                                    "[{}] {}: {}",
+                                    m.relation.as_str(),
+                                    m.sender_name,
+                                    att_tag
+                                ));
+                            } else {
+                                print_out(&format!(
+                                    "[{}] {}: {} {}",
+                                    m.relation.as_str(),
+                                    m.sender_name,
+                                    m.body,
+                                    att_tag
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ChatCmd::Send {
+                mission,
+                worker,
+                from_worker,
+                from_mission,
+                attach,
+                body,
+            } => {
+                let mid = MissionId::parse(&mission)?;
+                let target_wid = worker.as_deref().map(WorkerId::parse).transpose()?;
+                let from_wid = from_worker.as_deref().map(WorkerId::parse).transpose()?;
+                let from_mid = from_mission.as_deref().map(MissionId::parse).transpose()?;
+                let body_text = body.unwrap_or_default();
+                if body_text.trim().is_empty() && attach.is_empty() {
+                    return Err(CaptainError::new(
+                        ErrorCode::InvalidInput,
+                        "Provide a message body or at least one --attach file.",
+                        "Pass a message string or `--attach <path>` to `helmroom chat send`.",
+                    ));
+                }
+                if attach.len() > MAX_CHAT_ATTACHMENTS {
+                    return Err(CaptainError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "A chat message supports at most {MAX_CHAT_ATTACHMENTS} attachments."
+                        ),
+                        format!("Pass at most {MAX_CHAT_ATTACHMENTS} `--attach` flags."),
+                    ));
+                }
+                let upload_mid = from_mid.as_ref().unwrap_or(&mid);
+                let mut uploaded_paths = Vec::with_capacity(attach.len());
+                for local_path in &attach {
+                    let meta = std::fs::metadata(local_path).map_err(|err| {
+                        CaptainError::new(
+                            ErrorCode::InvalidInput,
+                            format!(
+                                "Failed reading attachment '{}': {err}",
+                                local_path.display()
+                            ),
+                            "Verify the local file path exists and is readable.",
+                        )
+                    })?;
+                    if !meta.is_file() {
+                        return Err(CaptainError::new(
+                            ErrorCode::InvalidInput,
+                            format!(
+                                "Attachment '{}' is not a regular file.",
+                                local_path.display()
+                            ),
+                            "Attach individual files rather than directories.",
+                        ));
+                    }
+                    if meta.len() > u64::try_from(MAX_ATTACHMENT_UPLOAD_BYTES).unwrap_or(u64::MAX) {
+                        return Err(CaptainError::new(
+                            ErrorCode::InvalidInput,
+                            format!(
+                                "Attachment '{}' exceeds 25 MiB upload limit.",
+                                local_path.display()
+                            ),
+                            "Attach a file of 25 MiB or smaller.",
+                        ));
+                    }
+                    let bytes = std::fs::read(local_path).map_err(|err| {
+                        CaptainError::new(
+                            ErrorCode::InvalidInput,
+                            format!(
+                                "Failed reading attachment '{}': {err}",
+                                local_path.display()
+                            ),
+                            "Verify file permissions and try again.",
+                        )
+                    })?;
+                    let filename = local_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("attachment.bin");
+                    let uploaded = api
+                        .upload_workspace_attachment(
+                            upload_mid,
+                            filename,
+                            "application/octet-stream",
+                            bytes,
+                        )
+                        .await?;
+                    uploaded_paths.push(uploaded.rel_path);
+                }
+                let payload = SendChatRequest {
+                    mission_id: mid,
+                    target_worker_id: target_wid,
+                    from_worker_id: from_wid,
+                    from_mission_id: from_mid,
+                    body: body_text,
+                    attachments: uploaded_paths,
+                };
+                let msg: ChatMessage = api
+                    .request_json(Method::POST, "/v1/chat", Some(&payload))
+                    .await?;
+                if cli.json {
+                    emit_json(&msg)?;
+                } else {
+                    print_out(&format!("Sent {} [{}]", msg.id, msg.relation.as_str()));
+                }
+                Ok(())
+            }
+        },
+        Commands::Skill { action } => handle_skill_cmd(&api, action, cli.json).await,
+        Commands::Workspace { action } => match action {
+            WorkspaceCmd::List { mission } => {
+                let mid = MissionId::parse(&mission)?;
+                let resp: ListWorkspaceResponse = api
+                    .request_json::<(), _>(
+                        Method::GET,
+                        &format!("/v1/missions/{}/workspace", mid.as_str()),
+                        None,
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else if resp.files.is_empty() {
+                    print_out("Shared workspace is empty.");
+                } else {
+                    for f in resp.files {
+                        print_out(&format!(
+                            "{:<32} {:>7} B  by {}",
+                            f.path, f.size_bytes, f.updated_by
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            WorkspaceCmd::Read { mission, path } => {
+                let mid = MissionId::parse(&mission)?;
+                let file: SharedFile = api
+                    .request_json::<(), _>(
+                        Method::GET,
+                        &format!("/v1/missions/{}/workspace/file?path={path}", mid.as_str()),
+                        None,
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&file)?;
+                } else {
+                    print_out(&file.content);
+                }
+                Ok(())
+            }
+            WorkspaceCmd::Write {
+                mission,
+                path,
+                content,
+            } => {
+                let mid = MissionId::parse(&mission)?;
+                let payload = WriteWorkspaceFileRequest { path, content };
+                let file: SharedFile = api
+                    .request_json(
+                        Method::PUT,
+                        &format!("/v1/missions/{}/workspace/file", mid.as_str()),
+                        Some(&payload),
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&file)?;
+                } else {
+                    print_out(&format!("Saved {} ({} bytes)", file.path, file.size_bytes));
+                }
+                Ok(())
+            }
+        },
+        Commands::Inbox { action } => match action {
+            InboxCmd::List { mission, open } => {
+                let mut query = Vec::new();
+                if let Some(m) = mission {
+                    let mid = MissionId::parse(&m)?;
+                    query.push(format!("mission_id={}", mid.as_str()));
+                }
+                if open {
+                    query.push("only_open=true".to_string());
+                }
+                let path = if query.is_empty() {
+                    "/v1/inbox".to_string()
+                } else {
+                    format!("/v1/inbox?{}", query.join("&"))
+                };
+                let resp: ListInboxResponse =
+                    api.request_json::<(), _>(Method::GET, &path, None).await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else if resp.items.is_empty() {
+                    print_out("Inbox clear.");
+                } else {
+                    for it in resp.items {
+                        print_out(&format!(
+                            "{:<12} {:<9} {:<10} {}",
+                            it.id.as_str(),
+                            it.status.as_str(),
+                            it.kind.as_str(),
+                            it.question
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            InboxCmd::Ask {
+                mission,
+                worker,
+                kind,
+                question,
+            } => {
+                let mid = MissionId::parse(&mission)?;
+                let wid = worker.as_deref().map(WorkerId::parse).transpose()?;
+                let k = InboxKind::parse(&kind)?;
+                let payload = AskInboxRequest {
+                    mission_id: mid,
+                    worker_id: wid,
+                    kind: Some(k),
+                    question,
+                };
+                let item: InboxItem = api
+                    .request_json(Method::POST, "/v1/inbox", Some(&payload))
+                    .await?;
+                if cli.json {
+                    emit_json(&item)?;
+                } else {
+                    print_out(&format!("Inbox item {} opened.", item.id.as_str()));
+                }
+                Ok(())
+            }
+            InboxCmd::Reply { inbox_id, reply } => {
+                let payload = ReplyInboxRequest { reply };
+                let resp: InboxReplyResponse = api
+                    .request_json(
+                        Method::POST,
+                        &format!("/v1/inbox/{inbox_id}/reply"),
+                        Some(&payload),
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else {
+                    print_out(&format!("Answered inbox item {}", resp.inbox_id.as_str()));
+                }
+                Ok(())
+            }
+        },
+        Commands::Pin { action } => handle_pin_cmd(&api, cli.json, action).await,
+        Commands::Schedule { action } => handle_schedule(&api, action, cli.json).await,
+        Commands::Restart => handle_restart_cmd(&api, cli.json).await,
+        Commands::Open { .. }
+        | Commands::Completions { .. }
+        | Commands::Config { .. }
+        | Commands::Feedback { .. }
+        | Commands::Uninstall { .. }
+        | Commands::Update { .. }
+        | Commands::Demo { .. }
+        | Commands::Mcp { action: Some(_) } => Ok(()),
+    }
+}
+
+async fn handle_feedback(
+    cli: &Cli,
+    mut cfg: ClientConfig,
+    action: &FeedbackCmd,
+) -> Result<(), CaptainError> {
+    match action {
+        FeedbackCmd::Enable => {
+            cfg.feedback.enabled = true;
+            let saved = save_config(&cfg)?;
+            if cli.json {
+                emit_json(
+                    &json!({ "feedback_enabled": true, "config": saved.display().to_string() }),
+                )?;
+            } else {
+                print_out(
+                    "Opt-in feedback enabled. Reports remain redacted and require explicit invocation.",
+                );
+            }
+            Ok(())
+        }
+        FeedbackCmd::Disable => {
+            cfg.feedback.enabled = false;
+            let saved = save_config(&cfg)?;
+            if cli.json {
+                emit_json(
+                    &json!({ "feedback_enabled": false, "config": saved.display().to_string() }),
+                )?;
+            } else {
+                print_out("Feedback reporting disabled.");
+            }
+            Ok(())
+        }
+        FeedbackCmd::Status => {
+            if cli.json {
+                emit_json(&json!({
+                    "feedback_enabled": cfg.feedback.enabled,
+                    "feedback_url": cfg.feedback.url
+                }))?;
+            } else {
+                print_out(&format!(
+                    "Feedback reporting: {} ({})",
+                    if cfg.feedback.enabled {
+                        "ENABLED"
+                    } else {
+                        "DISABLED (default)"
+                    },
+                    cfg.feedback.url
+                ));
+            }
+            Ok(())
+        }
+        FeedbackCmd::Send {
+            summary,
+            category,
+            repro,
+            dry_run,
+            send,
+            feedback_url,
+        } => {
+            let payload = build_redacted_feedback(category, summary, repro, Vec::new(), "");
+            if *dry_run {
+                emit_json(&payload)?;
+                return Ok(());
+            }
+            if !cfg.feedback.enabled && !*send {
+                return Err(CaptainError::feedback_disabled());
+            }
+            let target_url = feedback_url.as_deref().unwrap_or(&cfg.feedback.url);
+            let reply = submit_feedback(target_url, &payload).await?;
+            if cli.json {
+                emit_json(&reply)?;
+            } else {
+                print_out("Redacted feedback report submitted. Thank you.");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn handle_uninstall(json_mode: bool, purge_data: bool, dry_run: bool) -> Result<(), CaptainError> {
+    let mut targets = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        for rel in [
+            ".local/bin/helmroom",
+            ".local/bin/helmroomd",
+            ".local/bin/helmroom-desktop",
+            ".local/share/bash-completion/completions/helmroom",
+            ".zfunc/_helmroom",
+            ".config/fish/completions/helmroom.fish",
+        ] {
+            let p = h.join(rel);
+            if p.exists() {
+                targets.push(p);
+            }
+        }
+        if purge_data {
+            for rel in [".config/helmroom", ".local/state/helmroom"] {
+                let p = h.join(rel);
+                if p.exists() {
+                    targets.push(p);
+                }
+            }
+        }
+    }
+
+    let mut removed = Vec::new();
+    for p in &targets {
+        if !dry_run {
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(p);
+            } else {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        removed.push(p.display().to_string());
+    }
+
+    if json_mode {
+        emit_json(&json!({
+            "dry_run": dry_run,
+            "purge_data": purge_data,
+            "paths": removed
+        }))?;
+    } else if dry_run {
+        print_out(&format!("Dry run: would remove {} path(s).", removed.len()));
+    } else {
+        print_out(&format!(
+            "Uninstalled {} path(s).{}",
+            removed.len(),
+            if purge_data {
+                " User data purged."
+            } else {
+                " User config and data preserved (pass --purge-data to remove)."
+            }
+        ));
+    }
+    Ok(())
+}
+
+async fn handle_demo(port: u16, once: bool, json_mode: bool) -> Result<(), CaptainError> {
+    let daemon_bin = resolve_helmroomd_binary().ok_or_else(|| {
+        CaptainError::new(
+            ErrorCode::NotFound,
+            "Could not find `helmroomd` next to `helmroom` or on PATH.",
+            "Install the Helmroom daemon bundle: curl -fsSL https://helmroom.dev/install.sh | sh",
+        )
+    })?;
+
+    let listen = format!("127.0.0.1:{port}");
+    let base_url = format!("http://{listen}");
+    let mut child = Command::new(&daemon_bin)
+        .args(["demo", "--listen", &listen])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed starting `helmroomd demo`: {err}"),
+                "Check binary permissions on `helmroomd`.",
+            )
+        })?;
+
+    let api = ApiClient::new(&base_url, None)?;
+    let mut ready = false;
+    for _ in 0..50 {
+        if api
+            .request_json::<(), HealthResponse>(Method::GET, "/healthz", None)
+            .await
+            .is_ok()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(CaptainError::new(
+            ErrorCode::Internal,
+            format!("Demo daemon did not become healthy on {base_url}."),
+            "Try a different loopback port with `helmroom demo --port 7711`.",
+        ));
+    }
+
+    let missions: ListMissionsResponse = api
+        .request_json::<(), _>(Method::GET, "/v1/missions", None)
+        .await?;
+    let workers: ListWorkersResponse = api
+        .request_json::<(), _>(Method::GET, "/v1/workers", None)
+        .await?;
+    let inbox: ListInboxResponse = api
+        .request_json::<(), _>(Method::GET, "/v1/inbox?only_open=true", None)
+        .await?;
+
+    if json_mode {
+        emit_json(&json!({
+            "url": base_url,
+            "mode": "simulated-demo",
+            "missions": missions.missions,
+            "workers": workers.workers,
+            "inbox_open": inbox.items
+        }))?;
+    } else {
+        print_out(&format!(
+            "Helmroom demo ready at {base_url} (simulated-demo mode)"
+        ));
+        print_out(&format!(
+            "  Captains: {}  |  Workers: {}  |  Open Inbox: {}",
+            missions.missions.len(),
+            workers.workers.len(),
+            inbox.items.len()
+        ));
+        for w in &workers.workers {
+            let indent = "  ".repeat(usize::try_from(w.depth).unwrap_or(1));
+            print_out(&format!(
+                "{indent}- {:<8} {:<16} {:<11} {}",
+                w.name,
+                w.state.as_str(),
+                w.provider.display_name(),
+                w.title
+            ));
+        }
+        if let Some(m) = missions.missions.first() {
+            print_out(&format!(
+                "  Next: open {base_url} or run `helmroom --url {base_url} chat list --mission {}`",
+                m.id.as_str()
+            ));
+        }
+    }
+
+    if once {
+        let _ = child.kill();
+        let _ = child.wait();
+    } else {
+        eprintln!("Demo running on {base_url}. Press Ctrl-C to stop.");
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{Cli, Commands, PinCmd, resolve_active_url};
+
+    #[test]
+    fn pin_cli_subcommands_parse_cleanly() {
+        let parsed = Cli::try_parse_from([
+            "helmroom",
+            "pin",
+            "list",
+            "--scope",
+            "mission",
+            "--mission",
+            "m-1",
+            "--tag",
+            "ops",
+            "--query",
+            "deploy",
+            "--json",
+        ])
+        .expect("parse pin list");
+        assert!(parsed.json);
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Pin {
+                action: PinCmd::List { .. }
+            })
+        ));
+
+        let add = Cli::try_parse_from([
+            "helmroom",
+            "pin",
+            "add",
+            "--title",
+            "Build cmd",
+            "--body",
+            "cargo test",
+            "--scope",
+            "global",
+            "--tag",
+            "ci",
+            "--tag",
+            "rust",
+            "--agent-context",
+            "--json",
+        ])
+        .expect("parse pin add");
+        match add.command {
+            Some(Commands::Pin {
+                action:
+                    PinCmd::Add {
+                        title,
+                        body,
+                        tags,
+                        agent_context,
+                        ..
+                    },
+            }) => {
+                assert_eq!(title, "Build cmd");
+                assert_eq!(body.as_deref(), Some("cargo test"));
+                assert_eq!(tags, vec!["ci", "rust"]);
+                assert!(agent_context);
+            }
+            _ => panic!("expected pin add"),
+        }
+
+        let edit = Cli::try_parse_from([
+            "helmroom",
+            "pin",
+            "edit",
+            "pin-12345678",
+            "--title",
+            "Updated",
+            "--agent-context",
+            "false",
+        ])
+        .expect("parse pin edit");
+        match edit.command {
+            Some(Commands::Pin {
+                action:
+                    PinCmd::Edit {
+                        pin_id,
+                        title,
+                        agent_context,
+                        ..
+                    },
+            }) => {
+                assert_eq!(pin_id, "pin-12345678");
+                assert_eq!(title.as_deref(), Some("Updated"));
+                assert_eq!(agent_context, Some(false));
+            }
+            _ => panic!("expected pin edit"),
+        }
+
+        let show = Cli::try_parse_from(["helmroom", "pin", "show", "pin-12345678", "--json"])
+            .expect("parse pin show");
+        assert!(matches!(
+            show.command,
+            Some(Commands::Pin {
+                action: PinCmd::Show { .. }
+            })
+        ));
+
+        let del = Cli::try_parse_from(["helmroom", "pin", "delete", "pin-12345678", "--json"])
+            .expect("parse pin delete");
+        assert!(matches!(
+            del.command,
+            Some(Commands::Pin {
+                action: PinCmd::Delete { .. }
+            })
+        ));
+    }
+
+    #[test]
+    fn open_and_up_cli_subcommands_parse_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+        let bare = Cli::try_parse_from(["helmroom"])?;
+        assert!(bare.command.is_none());
+
+        let open_default = Cli::try_parse_from(["helmroom", "open"])?;
+        match open_default.command {
+            Some(Commands::Open {
+                browser,
+                no_browser,
+                listen,
+                data_dir,
+            }) => {
+                assert!(!browser);
+                assert!(!no_browser);
+                assert_eq!(listen, "127.0.0.1:7710".parse()?);
+                assert!(data_dir.is_none());
+            }
+            _ => return Err("expected open command".into()),
+        }
+
+        let up_alias = Cli::try_parse_from([
+            "helmroom",
+            "up",
+            "--no-browser",
+            "--listen",
+            "127.0.0.1:17710",
+            "--data-dir",
+            "/tmp/hr-data",
+            "--json",
+        ])?;
+        assert!(up_alias.json);
+        match up_alias.command {
+            Some(Commands::Open {
+                browser,
+                no_browser,
+                listen,
+                data_dir,
+            }) => {
+                assert!(!browser);
+                assert!(no_browser);
+                assert_eq!(listen, "127.0.0.1:17710".parse()?);
+                assert_eq!(
+                    data_dir.as_deref(),
+                    Some(std::path::Path::new("/tmp/hr-data"))
+                );
+            }
+            _ => return Err("expected open command via up alias".into()),
+        }
+
+        let browser_flag = Cli::try_parse_from(["helmroom", "open", "--browser"])?;
+        assert!(matches!(
+            browser_flag.command,
+            Some(Commands::Open {
+                browser: true,
+                no_browser: false,
+                ..
+            })
+        ));
+
+        assert!(Cli::try_parse_from(["helmroom", "open", "--browser", "--no-browser"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn update_and_restart_cli_subcommands_parse_cleanly() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let check = Cli::try_parse_from(["helmroom", "update", "--check", "--json"])?;
+        assert!(check.json);
+        match check.command {
+            Some(Commands::Update {
+                check,
+                version,
+                no_restart,
+                base_url,
+            }) => {
+                assert!(check);
+                assert!(version.is_none());
+                assert!(!no_restart);
+                assert!(base_url.is_none());
+            }
+            _ => return Err("expected update command".into()),
+        }
+
+        let apply = Cli::try_parse_from([
+            "helmroom",
+            "update",
+            "--version",
+            "v1.2.0",
+            "--no-restart",
+            "--base-url",
+            "http://127.0.0.1:9999",
+        ])?;
+        match apply.command {
+            Some(Commands::Update {
+                check,
+                version,
+                no_restart,
+                base_url,
+            }) => {
+                assert!(!check);
+                assert_eq!(version.as_deref(), Some("v1.2.0"));
+                assert!(no_restart);
+                assert_eq!(base_url.as_deref(), Some("http://127.0.0.1:9999"));
+            }
+            _ => return Err("expected update command".into()),
+        }
+
+        let restart = Cli::try_parse_from(["helmroom", "restart", "--json"])?;
+        assert!(restart.json);
+        assert!(matches!(restart.command, Some(Commands::Restart)));
+        Ok(())
+    }
+
+    #[test]
+    fn active_url_prefers_cli_flag_then_env_then_config() {
+        assert_eq!(
+            resolve_active_url(
+                Some("http://127.0.0.1:9001"),
+                Some("http://127.0.0.1:9002"),
+                "http://127.0.0.1:7710"
+            ),
+            "http://127.0.0.1:9001"
+        );
+        assert_eq!(
+            resolve_active_url(
+                None,
+                Some(" http://127.0.0.1:9002 "),
+                "http://127.0.0.1:7710"
+            ),
+            "http://127.0.0.1:9002"
+        );
+        assert_eq!(
+            resolve_active_url(None, Some("   "), "http://127.0.0.1:7710"),
+            "http://127.0.0.1:7710"
+        );
+        assert_eq!(
+            resolve_active_url(None, None, "http://127.0.0.1:7710"),
+            "http://127.0.0.1:7710"
+        );
+    }
+}

@@ -1,0 +1,30 @@
+[Unit]
+Description=Helmroom daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=helmroom
+Group=helmroom
+UMask=0077
+StateDirectory=helmroom
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/helmroom
+ExecStart=/usr/local/bin/helmroomd serve --listen 127.0.0.1:7710 --data-dir /var/lib/helmroom
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/helmroom
+
+[Install]
+WantedBy=multi-user.target

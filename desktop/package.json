@@ -1,0 +1,9 @@
+{
+  "name": "helmroom-desktop",
+  "private": true,
+  "version": "1.0.3",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev --config src-tauri/tauri.dev.conf.json"
+  }
+}

@@ -1,0 +1,80 @@
+@font-face {
+  font-family: "Instrument Sans";
+  src: url("/fonts/InstrumentSans-Variable.woff2") format("woff2");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Martian Mono";
+  src: url("/fonts/MartianMono-Variable.woff2") format("woff2");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #111214;
+  --rail: #0c0d10;
+  --rail-status-bg: #07080a;
+  --rail-status-hover: #101218;
+  --surface: #181a1f;
+  --surface-elevated: #1c1f26;
+  --surface-hover: #22252d;
+  --surface-active: #272b35;
+  --ink: #eef0f4;
+  --ink-secondary: #b4bac7;
+  --ink-muted: #787f8f;
+  --line: #22252d;
+  --line-strong: #2e323d;
+  --accent: #f05a28;
+  --accent-hover: #ff6b38;
+  --accent-ink: #ffffff;
+  --accent-subtle: rgba(240, 90, 40, 0.14);
+  --ok: #34d399;
+  --ok-subtle: rgba(52, 211, 153, 0.14);
+  --warn: #f59e0b;
+  --danger: #f87171;
+  --danger-subtle: rgba(248, 113, 113, 0.14);
+  --backdrop: rgba(6, 7, 10, 0.72);
+  --shadow-popover: 0 18px 48px rgba(0, 0, 0, 0.54), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.6);
+  --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Martian Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --ease: 130ms;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f8f7f5;
+  --rail: #f1f0ec;
+  --rail-status-bg: #e4e2da;
+  --rail-status-hover: #dad7cd;
+  --surface: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-hover: #f3f1ec;
+  --surface-active: #ebe8e0;
+  --ink: #14171d;
+  --ink-secondary: #3a404c;
+  --ink-muted: #6c7280;
+  --line: #e3e1da;
+  --line-strong: #ccc8be;
+  --accent: #d94c1a;
+  --accent-hover: #bf4014;
+  --accent-ink: #ffffff;
+  --accent-subtle: rgba(217, 76, 26, 0.1);
+  --ok: #15803d;
+  --ok-subtle: rgba(21, 128, 61, 0.1);
+  --warn: #b45309;
+  --danger: #b91c1c;
+  --danger-subtle: rgba(185, 28, 28, 0.1);
+  --backdrop: rgba(16, 20, 28, 0.36);
+  --shadow-popover: 0 14px 36px rgba(15, 20, 30, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.05);
+  --shadow-modal: 0 20px 48px rgba(15, 20, 30, 0.18);
+}

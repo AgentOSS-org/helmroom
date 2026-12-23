@@ -1,0 +1,9 @@
+[[permission]]
+identifier = "allow-daemon-health-probe"
+description = "Allows checking whether the local helmroomd daemon healthz endpoint is ready."
+commands.allow = ["daemon_health_probe"]
+
+[[permission]]
+identifier = "allow-open-external-url"
+description = "Allows opening validated http and https URLs in the default system browser."
+commands.allow = ["open_external_url"]

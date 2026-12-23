@@ -1,0 +1,16 @@
+/target/
+/desktop/src-tauri/target/
+/desktop/src-tauri/binaries/
+/desktop/src-tauri/gen/
+/web/node_modules/
+/web/dist/
+/site/node_modules/
+/site/dist/
+/site/dist-server/
+*.db
+*.db-wal
+*.db-shm
+*.bak
+.DS_Store
+.captain/
+.helmroom/

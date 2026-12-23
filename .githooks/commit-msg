@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# why: only legal human or corporate CLA signatories may appear in commit co-author trailers
+set -euo pipefail
+
+msg_file="${1:?commit-msg hook requires message path}"
+if grep -Eiq '^[[:space:]]*co-authored-by[[:space:]]*:.*(noreply@anthropic\.com|copilot@github\.com|noreply@openai\.com|cursoragent@cursor\.com|aider@aider\.chat|devin-ai-integration|\b(claude|anthropic|copilot|chatgpt|gpt-[3456]|codex|gemini|google[[:space:]]+ai|cursor[[:space:]]*agent|aider|devin|windsurf|codeium|cody|deepseek|mistral|grok|qwen|llm)\b)' "$msg_file"; then
+  echo "ERROR: Remove AI model Co-authored-by trailers before committing." >&2
+  echo "Only legal CLA signatories (humans or corporate entities) may be listed as commit authors/co-authors." >&2
+  exit 1
+fi
+if [ -x /etc/git/hooks/commit-msg ]; then
+  /etc/git/hooks/commit-msg "$msg_file"
+fi

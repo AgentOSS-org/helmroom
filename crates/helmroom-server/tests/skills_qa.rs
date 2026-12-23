@@ -1,0 +1,1367 @@
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+
+use helmroom_core::auth::{ActorType, Principal, Scope};
+use helmroom_core::contract::{
+    CreateMissionRequest, CreateProjectRequest, PROTOCOL_HEADER, PROTOCOL_VERSION,
+    SpawnWorkerRequest,
+};
+use helmroom_core::provider::ProviderPlan;
+use helmroom_core::skills::{
+    ApproveSkillProposalResponse, CreateSkillProposalRequest, CreateSkillRequest,
+    DeleteSkillFileResponse, DeleteSkillResponse, ImportSkillRequest, ListSkillFilesResponse,
+    ListSkillProposalsResponse, ListSkillsResponse, SkillAttachmentRequest,
+    SkillAttachmentResponse, SkillAttachmentScope, SkillDetailResponse, SkillFileContent,
+    SkillProposalFileChange, SkillProposalKind, SkillProposalStatus, SkillProposalSummary,
+    SkillSummary, UpdateSkillRequest, WriteSkillFileRequest,
+};
+use helmroom_core::types::{Mission, Project, Worker, WorkspaceId};
+use helmroom_server::{AppConfig, AppState, RuntimeMode, Supervisor, build_router};
+use helmroom_store::CaptainStore;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+type TestServerHandle = (
+    String,
+    Arc<AppState>,
+    watch::Sender<bool>,
+    tempfile::TempDir,
+);
+
+async fn spawn_test_server() -> Result<TestServerHandle, String> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let store =
+        Arc::new(CaptainStore::open(tmp.path().join("captain.db")).map_err(|e| e.to_string())?);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let url = format!("http://{addr}");
+    let supervisor = Arc::new(Supervisor::new(
+        Arc::clone(&store),
+        RuntimeMode::SimulatedDemo,
+        url.clone(),
+    ));
+    let (tx, rx) = watch::channel(false);
+    let state = Arc::new(
+        AppState::new(
+            store,
+            supervisor,
+            AppConfig {
+                listen: addr,
+                data_dir: tmp.path().to_path_buf(),
+                assets_dir: None,
+                secure_cookies: false,
+                allow_unbootstrapped_loopback: true,
+            },
+            rx,
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    let router =
+        build_router(Arc::clone(&state)).into_make_service_with_connect_info::<SocketAddr>();
+    let mut shut_rx = tx.subscribe();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = shut_rx.changed().await;
+            })
+            .await;
+    });
+    Ok((url, state, tx, tmp))
+}
+
+#[tokio::test]
+async fn skills_http_mcp_cli_parity_auth_events_and_symlink_safety() {
+    let (url, state, tx, _tmp) = spawn_test_server().await.expect("spawn test server");
+    let client = reqwest::Client::new();
+
+    let boot = client
+        .post(format!("{url}/v1/auth/bootstrap"))
+        .json(&json!({ "handle": "dub", "password": "correct-horse-battery-staple" }))
+        .send()
+        .await
+        .expect("bootstrap");
+    assert_eq!(boot.status(), 200);
+
+    let op = Principal::operator(WorkspaceId::default_workspace(), "dub");
+    let (_, op_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "op-cli",
+            ActorType::Operator,
+            "dub",
+            None,
+            None,
+            Scope::operator_scopes(),
+            Some(3600),
+        )
+        .expect("mint op token");
+
+    let proj: Project = client
+        .post(format!("{url}/v1/projects"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&CreateProjectRequest {
+            name: "Platform".to_string(),
+            description: String::new(),
+            workspace_dir: String::new(),
+        })
+        .send()
+        .await
+        .expect("create project")
+        .json()
+        .await
+        .expect("decode project");
+
+    let m1: Mission = client
+        .post(format!("{url}/v1/missions"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&CreateMissionRequest {
+            title: "Alpha".to_string(),
+            goal: "Ship skills".to_string(),
+            repo_path: String::new(),
+            target_branch: None,
+            captain_provider: ProviderPlan::Claude,
+            captain_model: None,
+            captain_reasoning: None,
+            captain_name: Some("Alpha".to_string()),
+            captain_avatar: None,
+            project_id: Some(proj.id.clone()),
+            account_id: None,
+        })
+        .send()
+        .await
+        .expect("create m1")
+        .json()
+        .await
+        .expect("decode m1");
+
+    let m2: Mission = client
+        .post(format!("{url}/v1/missions"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&CreateMissionRequest {
+            title: "Beta".to_string(),
+            goal: "Other mission".to_string(),
+            repo_path: String::new(),
+            target_branch: None,
+            captain_provider: ProviderPlan::Codex,
+            captain_model: None,
+            captain_reasoning: None,
+            captain_name: Some("Beta".to_string()),
+            captain_avatar: None,
+            project_id: None,
+            account_id: None,
+        })
+        .send()
+        .await
+        .expect("create m2")
+        .json()
+        .await
+        .expect("decode m2");
+
+    let w1: Worker = client
+        .post(format!("{url}/v1/workers"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&SpawnWorkerRequest {
+            mission_id: m1.id.clone(),
+            parent_worker_id: None,
+            name: Some("Runner".to_string()),
+            avatar: None,
+            title: "Run checks".to_string(),
+            prompt: "Run qa".to_string(),
+            provider: Some(ProviderPlan::Claude),
+            model: None,
+            reasoning_effort: None,
+            account_id: None,
+        })
+        .send()
+        .await
+        .expect("spawn w1")
+        .json()
+        .await
+        .expect("decode w1");
+
+    let (_, cap1_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "cap-m1",
+            ActorType::Captain,
+            &format!("captain:{}", m1.id.as_str()),
+            Some(&m1.id),
+            None,
+            Scope::captain_scopes(),
+            Some(3600),
+        )
+        .expect("mint cap1");
+    let (_, wrk1_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "wrk-w1",
+            ActorType::Worker,
+            &format!("worker:{}", w1.id.as_str()),
+            Some(&m1.id),
+            Some(&w1.id),
+            Scope::worker_scopes(),
+            Some(3600),
+        )
+        .expect("mint wrk1");
+
+    let created: SkillSummary = client
+        .post(format!("{url}/v1/skills"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&CreateSkillRequest {
+            slug: Some("release-qa".to_string()),
+            name: Some("Release QA".to_string()),
+            description: Some("Initial release checks".to_string()),
+            skill_md: None,
+            default_global: false,
+            files: vec![],
+        })
+        .send()
+        .await
+        .expect("create skill")
+        .json()
+        .await
+        .expect("decode created skill");
+    assert_eq!(created.slug, "release-qa");
+    assert_eq!(created.file_count, 1);
+
+    let script_written: SkillFileContent = client
+        .put(format!(
+            "{url}/v1/skills/release-qa/files/scripts/verify.sh"
+        ))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&WriteSkillFileRequest {
+            content: "#!/usr/bin/env bash\necho ok\n".to_string(),
+            executable: Some(true),
+        })
+        .send()
+        .await
+        .expect("write script")
+        .json()
+        .await
+        .expect("decode written script");
+    assert_eq!(script_written.path, "scripts/verify.sh");
+    #[cfg(unix)]
+    assert!(script_written.executable);
+
+    let _md_updated: SkillFileContent = client
+        .put(format!("{url}/v1/skills/release-qa/files/SKILL.md"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&WriteSkillFileRequest {
+            content: "---\nname: \"Release Gatekeeper\"\ndescription: >-\n  Validates fmt, clippy,\n  and web bundle before tagging.\n---\n# Gatekeeper\n".to_string(),
+            executable: Some(false),
+        })
+        .send()
+        .await
+        .expect("update SKILL.md")
+        .json()
+        .await
+        .expect("decode md");
+
+    let detail: SkillDetailResponse = client
+        .get(format!("{url}/v1/skills/{}", created.id.as_str()))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("get skill")
+        .json()
+        .await
+        .expect("decode detail");
+    assert_eq!(detail.skill.name, "Release Gatekeeper");
+    assert_eq!(
+        detail.skill.description,
+        "Validates fmt, clippy, and web bundle before tagging."
+    );
+    assert_eq!(detail.files.len(), 2);
+
+    let patched: SkillSummary = client
+        .patch(format!("{url}/v1/skills/release-qa"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&UpdateSkillRequest {
+            name: None,
+            description: None,
+            default_global: Some(true),
+        })
+        .send()
+        .await
+        .expect("patch skill")
+        .json()
+        .await
+        .expect("decode patched");
+    assert!(patched.default_global);
+
+    let import_src = tempfile::tempdir().expect("import src");
+    let outside = tempfile::tempdir().expect("outside");
+    fs::write(outside.path().join("pw.txt"), "secret").expect("secret");
+
+    let clean_dir = import_src.path().join("Docs_Helper");
+    fs::create_dir_all(clean_dir.join("references")).expect("mkdir");
+    fs::write(
+        clean_dir.join("SKILL.md"),
+        "---\nname: Docs Helper\ndescription: Generates API docs\n---\n# Docs\n",
+    )
+    .expect("write md");
+    fs::write(clean_dir.join("references/style.md"), "# Style\n").expect("write ref");
+
+    let imported: SkillSummary = client
+        .post(format!("{url}/v1/skills/import"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&ImportSkillRequest {
+            path: clean_dir.display().to_string(),
+            slug: None,
+            default_global: false,
+        })
+        .send()
+        .await
+        .expect("import clean")
+        .json()
+        .await
+        .expect("decode imported");
+    assert_eq!(imported.slug, "docs-helper");
+    assert_eq!(imported.file_count, 2);
+
+    #[cfg(unix)]
+    {
+        let bad_dir = import_src.path().join("bad-link");
+        fs::create_dir_all(&bad_dir).expect("mkdir");
+        fs::write(bad_dir.join("SKILL.md"), "# Bad\n").expect("md");
+        std::os::unix::fs::symlink(outside.path().join("pw.txt"), bad_dir.join("leak.txt"))
+            .expect("symlink");
+        let bad_resp = client
+            .post(format!("{url}/v1/skills/import"))
+            .bearer_auth(&op_tok)
+            .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+            .json(&ImportSkillRequest {
+                path: bad_dir.display().to_string(),
+                slug: None,
+                default_global: false,
+            })
+            .send()
+            .await
+            .expect("import bad");
+        assert_eq!(bad_resp.status(), 400);
+        let body: Value = bad_resp.json().await.expect("err json");
+        assert_eq!(body["error"]["code"], "E_WORKTREE_ESCAPE");
+    }
+
+    let trav = client
+        .get(format!("{url}/v1/skills/docs-helper/files/%2e%2e%2fsecret"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("traversal req");
+    assert_eq!(trav.status(), 400);
+
+    let cap_discover = client
+        .get(format!("{url}/v1/skills/discover"))
+        .bearer_auth(&cap1_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("cap discover");
+    assert_eq!(cap_discover.status(), 403);
+
+    let cap_import = client
+        .post(format!("{url}/v1/skills/import"))
+        .bearer_auth(&cap1_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&ImportSkillRequest {
+            path: clean_dir.display().to_string(),
+            slug: Some("other-slug".to_string()),
+            default_global: false,
+        })
+        .send()
+        .await
+        .expect("cap import");
+    assert_eq!(cap_import.status(), 403);
+
+    let cap_del_global = client
+        .delete(format!("{url}/v1/skills/release-qa"))
+        .bearer_auth(&cap1_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("cap del global");
+    assert_eq!(cap_del_global.status(), 403);
+
+    let wrk_write_global = client
+        .put(format!("{url}/v1/skills/release-qa/files/SKILL.md"))
+        .bearer_auth(&wrk1_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&WriteSkillFileRequest {
+            content: "pwned".to_string(),
+            executable: None,
+        })
+        .send()
+        .await
+        .expect("wrk write global");
+    assert_eq!(wrk_write_global.status(), 403);
+
+    let cap_attach_ok: SkillAttachmentResponse = client
+        .post(format!("{url}/v1/skills/docs-helper/attach"))
+        .bearer_auth(&cap1_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&SkillAttachmentRequest {
+            scope: SkillAttachmentScope::Mission,
+            target_id: Some(m1.id.as_str().to_string()),
+        })
+        .send()
+        .await
+        .expect("cap attach own mission")
+        .json()
+        .await
+        .expect("decode attach");
+    assert!(cap_attach_ok.attached);
+
+    let cap_attach_other = client
+        .post(format!("{url}/v1/skills/docs-helper/attach"))
+        .bearer_auth(&cap1_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&SkillAttachmentRequest {
+            scope: SkillAttachmentScope::Mission,
+            target_id: Some(m2.id.as_str().to_string()),
+        })
+        .send()
+        .await
+        .expect("cap attach other mission");
+    assert_eq!(cap_attach_other.status(), 403);
+
+    let m1_skills: ListSkillsResponse = client
+        .get(format!("{url}/v1/skills?mission_id={}", m1.id.as_str()))
+        .bearer_auth(&cap1_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("list m1 skills")
+        .json()
+        .await
+        .expect("decode m1 skills");
+    let m1_slugs: Vec<&str> = m1_skills.skills.iter().map(|s| s.slug.as_str()).collect();
+    assert_eq!(m1_slugs, vec!["docs-helper", "release-qa"]);
+
+    let mcp_init = client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .expect("mcp init");
+    let mcp_sid = mcp_init
+        .headers()
+        .get("Mcp-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        .expect("mcp session id")
+        .to_string();
+
+    let tools_list: Value = client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .header("Mcp-Session-Id", &mcp_sid)
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .expect("mcp tools/list")
+        .json()
+        .await
+        .expect("decode tools/list");
+    let tool_names: Vec<&str> = tools_list["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "skill_list",
+        "skill_get",
+        "skill_files",
+        "skill_read_file",
+        "skill_create",
+        "skill_write_file",
+        "skill_attach",
+        "skill_detach",
+    ] {
+        assert!(
+            tool_names.contains(&expected),
+            "MCP tools/list missing {expected}"
+        );
+    }
+
+    let mcp_create: Value = client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .header("Mcp-Session-Id", &mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "skill_create",
+                "arguments": {
+                    "slug": "mcp-audit",
+                    "name": "MCP Audit",
+                    "description": "Created over MCP"
+                }
+            }
+        }))
+        .send()
+        .await
+        .expect("mcp skill_create")
+        .json()
+        .await
+        .expect("decode mcp skill_create");
+    assert_eq!(mcp_create["result"]["isError"], false);
+    assert_eq!(
+        mcp_create["result"]["structuredContent"]["slug"],
+        "mcp-audit"
+    );
+
+    let mcp_write: Value = client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .header("Mcp-Session-Id", &mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "skill_write_file",
+                "arguments": {
+                    "skill": "mcp-audit",
+                    "path": "scripts/run.sh",
+                    "content": "#!/bin/sh\necho audit\n",
+                    "executable": true
+                }
+            }
+        }))
+        .send()
+        .await
+        .expect("mcp write")
+        .json()
+        .await
+        .expect("decode mcp write");
+    assert_eq!(mcp_write["result"]["isError"], false);
+
+    let mcp_read: Value = client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .header("Mcp-Session-Id", &mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "skill_read_file",
+                "arguments": { "skill": "mcp-audit", "path": "scripts/run.sh" }
+            }
+        }))
+        .send()
+        .await
+        .expect("mcp read")
+        .json()
+        .await
+        .expect("decode mcp read");
+    assert_eq!(
+        mcp_read["result"]["structuredContent"]["content"],
+        "#!/bin/sh\necho audit\n"
+    );
+
+    let del_file: DeleteSkillFileResponse = client
+        .delete(format!(
+            "{url}/v1/skills/docs-helper/files/references/style.md"
+        ))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("delete file")
+        .json()
+        .await
+        .expect("decode delete file");
+    assert!(del_file.deleted);
+    assert_eq!(del_file.skill.file_count, 1);
+
+    let files_after: ListSkillFilesResponse = client
+        .get(format!("{url}/v1/skills/docs-helper/files"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("list files")
+        .json()
+        .await
+        .expect("decode files");
+    assert_eq!(files_after.files.len(), 1);
+
+    let del_skill: DeleteSkillResponse = client
+        .delete(format!("{url}/v1/skills/mcp-audit"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("delete skill")
+        .json()
+        .await
+        .expect("decode delete skill");
+    assert!(del_skill.deleted);
+
+    let events = state
+        .store
+        .list_events_since(&op, 0, 200)
+        .expect("list events");
+    let event_kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+    for expected_kind in [
+        "skill.created",
+        "skill.updated",
+        "skill.attached",
+        "skill.deleted",
+    ] {
+        assert!(
+            event_kinds.contains(&expected_kind),
+            "missing SSE event {expected_kind}; got {event_kinds:?}"
+        );
+    }
+
+    let bin_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/helmroom");
+    if bin_path.exists() {
+        let run_cli = |args: &[&str]| {
+            let bin = bin_path.clone();
+            let base = url.clone();
+            let tok = op_tok.clone();
+            let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            async move {
+                let out = tokio::process::Command::new(&bin)
+                    .args(["--url", &base, "--json"])
+                    .args(&owned_args)
+                    .env("HELMROOM_TOKEN", &tok)
+                    .output()
+                    .await
+                    .expect("run helmroom cli");
+                assert!(
+                    out.status.success(),
+                    "CLI {:?} failed: {}",
+                    owned_args,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                serde_json::from_slice::<Value>(&out.stdout).expect("decode CLI json")
+            }
+        };
+
+        let cli_created = run_cli(&[
+            "skill",
+            "create",
+            "--slug",
+            "cli-helper",
+            "--name",
+            "CLI Helper",
+            "--description",
+            "Created from CLI",
+        ])
+        .await;
+        assert_eq!(cli_created["slug"], "cli-helper");
+
+        let cli_written = run_cli(&[
+            "skill",
+            "write",
+            "cli-helper",
+            "scripts/run.sh",
+            "--content",
+            "#!/bin/sh\necho hi\n",
+            "--executable",
+        ])
+        .await;
+        assert_eq!(cli_written["path"], "scripts/run.sh");
+        #[cfg(unix)]
+        assert_eq!(cli_written["executable"], true);
+
+        let cli_read = run_cli(&["skill", "read", "cli-helper", "scripts/run.sh"]).await;
+        assert_eq!(cli_read["content"], "#!/bin/sh\necho hi\n");
+
+        let cli_files = run_cli(&["skill", "files", "cli-helper"]).await;
+        assert_eq!(cli_files["files"].as_array().expect("files").len(), 2);
+
+        let cli_show = run_cli(&["skill", "show", "cli-helper"]).await;
+        assert_eq!(cli_show["skill"]["slug"], "cli-helper");
+
+        let cli_attach =
+            run_cli(&["skill", "attach", "cli-helper", "--mission", m1.id.as_str()]).await;
+        assert_eq!(cli_attach["attached"], true);
+
+        let cli_list = run_cli(&["skill", "list", "--mission", m1.id.as_str()]).await;
+        let cli_slugs: Vec<&str> = cli_list["skills"]
+            .as_array()
+            .expect("skills array")
+            .iter()
+            .filter_map(|s| s["slug"].as_str())
+            .collect();
+        assert!(cli_slugs.contains(&"cli-helper"));
+        assert!(cli_slugs.contains(&"release-qa"));
+
+        let cli_detach =
+            run_cli(&["skill", "detach", "cli-helper", "--mission", m1.id.as_str()]).await;
+        assert_eq!(cli_detach["attached"], false);
+
+        let cli_del = run_cli(&["skill", "delete", "cli-helper"]).await;
+        assert_eq!(cli_del["deleted"], true);
+
+        let post_cli_events = state
+            .store
+            .list_events_since(&op, 0, 200)
+            .expect("list post-cli events");
+        assert!(
+            post_cli_events.iter().any(|e| e.kind == "skill.detached"),
+            "missing SSE event skill.detached"
+        );
+    }
+
+    let _ = tx.send(true);
+}
+
+#[test]
+fn dynamic_agent_prompt_injection_and_post_briefing_refresh() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(CaptainStore::open(dir.path().join("captain.db")).expect("open store"));
+    let sup = Supervisor::new(
+        Arc::clone(&store),
+        RuntimeMode::SimulatedDemo,
+        "http://127.0.0.1:7710".to_string(),
+    );
+    let ws = WorkspaceId::default_workspace();
+    let op = Principal::operator(ws, "dub");
+
+    let mission = store
+        .create_mission(&op, "Nova", "Coordinate", "", "main", ProviderPlan::Codex)
+        .expect("mission");
+
+    let initial_no_skills = sup.render_node_system_prompt(&mission, None, None, None);
+    assert!(
+        !initial_no_skills.contains("<helmroom_skills>"),
+        "must not bloat prompt when zero skills are attached"
+    );
+    assert!(initial_no_skills.contains("HELMROOM_SKILLS_DIR"));
+    assert!(initial_no_skills.contains("helmroom skill propose"));
+
+    let (sec0, fp0) = sup.resolve_skills_prompt_for_node(&mission, None);
+    let resume0 = sup.resolve_resume_system_prompt(
+        ProviderPlan::Codex,
+        &mission.id,
+        None,
+        true,
+        false,
+        &initial_no_skills,
+        &sec0,
+        &fp0,
+    );
+    assert_eq!(resume0, None);
+
+    let skill = store
+        .create_skill(
+            &op,
+            &CreateSkillRequest {
+                slug: Some("perf-profiler".to_string()),
+                name: Some("Perf Profiler".to_string()),
+                description: Some("Profiles Rust flamegraphs".to_string()),
+                skill_md: None,
+                default_global: false,
+                files: vec![],
+            },
+        )
+        .expect("create skill");
+    store
+        .attach_skill(
+            &op,
+            &skill.slug,
+            SkillAttachmentScope::Mission,
+            Some(mission.id.as_str()),
+        )
+        .expect("attach");
+
+    let (sec1, fp1) = sup.resolve_skills_prompt_for_node(&mission, None);
+    let resume1 = sup.resolve_resume_system_prompt(
+        ProviderPlan::Codex,
+        &mission.id,
+        None,
+        true,
+        false,
+        &initial_no_skills,
+        &sec1,
+        &fp1,
+    );
+    let injected = resume1.expect("must inject updated skills on resumed turn");
+    assert!(injected.contains("<helmroom_skills>"));
+    assert!(injected.contains("perf-profiler (Perf Profiler)"));
+    assert!(injected.contains("SKILL.md"));
+
+    let resume_same = sup.resolve_resume_system_prompt(
+        ProviderPlan::Codex,
+        &mission.id,
+        None,
+        true,
+        false,
+        &initial_no_skills,
+        &sec1,
+        &fp1,
+    );
+    assert_eq!(resume_same, None);
+
+    store
+        .write_skill_file(
+            &op,
+            "perf-profiler",
+            "SKILL.md",
+            "---\nname: Perf Profiler\ndescription: Updated CPU and heap profiling guide\n---\n# Perf\n",
+            None,
+        )
+        .expect("update SKILL.md");
+    let (sec2, fp2) = sup.resolve_skills_prompt_for_node(&mission, None);
+    let resume_edited = sup.resolve_resume_system_prompt(
+        ProviderPlan::Codex,
+        &mission.id,
+        None,
+        true,
+        false,
+        &initial_no_skills,
+        &sec2,
+        &fp2,
+    );
+    assert!(
+        resume_edited
+            .expect("must refresh after SKILL.md edit")
+            .contains("Updated CPU and heap profiling guide")
+    );
+
+    store
+        .detach_skill(
+            &op,
+            "perf-profiler",
+            SkillAttachmentScope::Mission,
+            Some(mission.id.as_str()),
+        )
+        .expect("detach");
+    let (sec3, fp3) = sup.resolve_skills_prompt_for_node(&mission, None);
+    let resume_detached = sup.resolve_resume_system_prompt(
+        ProviderPlan::Codex,
+        &mission.id,
+        None,
+        true,
+        false,
+        &initial_no_skills,
+        &sec3,
+        &fp3,
+    );
+    assert!(
+        resume_detached
+            .expect("must notify detachment")
+            .contains("detached")
+    );
+    let resume_clean = sup.resolve_resume_system_prompt(
+        ProviderPlan::Codex,
+        &mission.id,
+        None,
+        true,
+        false,
+        &initial_no_skills,
+        &sec3,
+        &fp3,
+    );
+    assert_eq!(resume_clean, None);
+}
+
+#[tokio::test]
+async fn skills_auto_slug_and_agent_proposals_http_qa() {
+    let (url, state, tx, _tmp) = spawn_test_server().await.expect("spawn test server");
+    let client = reqwest::Client::new();
+
+    let boot = client
+        .post(format!("{url}/v1/auth/bootstrap"))
+        .json(&json!({ "handle": "dub", "password": "correct-horse-battery-staple" }))
+        .send()
+        .await
+        .expect("bootstrap");
+    assert_eq!(boot.status(), 200);
+
+    let op = Principal::operator(WorkspaceId::default_workspace(), "dub");
+    let (_, op_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "op-cli",
+            ActorType::Operator,
+            "dub",
+            None,
+            None,
+            Scope::operator_scopes(),
+            Some(3600),
+        )
+        .expect("mint op token");
+
+    let m1: Mission = client
+        .post(format!("{url}/v1/missions"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&CreateMissionRequest {
+            title: "Proposals QA".to_string(),
+            goal: "Verify auto-slug and proposals".to_string(),
+            repo_path: String::new(),
+            target_branch: None,
+            captain_provider: ProviderPlan::Claude,
+            captain_model: None,
+            captain_reasoning: None,
+            captain_name: Some("Forge".to_string()),
+            captain_avatar: None,
+            project_id: None,
+            account_id: None,
+        })
+        .send()
+        .await
+        .expect("create m1")
+        .json()
+        .await
+        .expect("decode m1");
+
+    let w1: Worker = client
+        .post(format!("{url}/v1/workers"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&SpawnWorkerRequest {
+            mission_id: m1.id.clone(),
+            parent_worker_id: None,
+            name: Some("Smith".to_string()),
+            avatar: None,
+            title: "Propose skill".to_string(),
+            prompt: "Submit proposals".to_string(),
+            provider: Some(ProviderPlan::Claude),
+            model: None,
+            reasoning_effort: None,
+            account_id: None,
+        })
+        .send()
+        .await
+        .expect("spawn w1")
+        .json()
+        .await
+        .expect("decode w1");
+
+    let (_, cap_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "cap-m1",
+            ActorType::Captain,
+            &format!("captain:{}", m1.id.as_str()),
+            Some(&m1.id),
+            None,
+            Scope::captain_scopes(),
+            Some(3600),
+        )
+        .expect("mint cap token");
+
+    let (_, wrk_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "wrk-w1",
+            ActorType::Worker,
+            &format!("worker:{}", w1.id.as_str()),
+            Some(&m1.id),
+            Some(&w1.id),
+            Scope::worker_scopes(),
+            Some(3600),
+        )
+        .expect("mint wrk token");
+
+    let auto_1: SkillSummary = client
+        .post(format!("{url}/v1/skills"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({
+            "name": "Deploy Ops Checklist",
+            "description": "First auto-slugged skill"
+        }))
+        .send()
+        .await
+        .expect("create auto 1")
+        .json()
+        .await
+        .expect("decode auto 1");
+    assert_eq!(auto_1.slug, "deploy-ops-checklist");
+
+    let auto_2: SkillSummary = client
+        .post(format!("{url}/v1/skills"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({
+            "name": "Deploy Ops Checklist!",
+            "description": "Second disambiguated skill"
+        }))
+        .send()
+        .await
+        .expect("create auto 2")
+        .json()
+        .await
+        .expect("decode auto 2");
+    assert_eq!(auto_2.slug, "deploy-ops-checklist-2");
+
+    let created_prop: SkillProposalSummary = client
+        .post(format!("{url}/v1/skills/proposals"))
+        .bearer_auth(&wrk_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&CreateSkillProposalRequest {
+            kind: SkillProposalKind::CreateSkill,
+            target_skill_id: None,
+            slug: None,
+            name: Some("Global Release Guard".to_string()),
+            description: Some("Shared release guardrails".to_string()),
+            default_global: Some(true),
+            files: vec![SkillProposalFileChange {
+                path: "scripts/guard.sh".to_string(),
+                content: Some("#!/usr/bin/env bash\necho guard-v1\n".to_string()),
+                executable: true,
+                delete: false,
+            }],
+            rationale: Some("Prevents unverified tags across all crews".to_string()),
+            mission_id: Some(m1.id.clone()),
+            worker_id: None,
+        })
+        .send()
+        .await
+        .expect("crewmate propose create")
+        .json()
+        .await
+        .expect("decode create proposal");
+    assert_eq!(created_prop.slug, "global-release-guard");
+    assert_eq!(created_prop.status, SkillProposalStatus::Pending);
+    assert!(created_prop.default_global);
+
+    let wrk_approve = client
+        .post(format!(
+            "{url}/v1/skills/proposals/{}/approve",
+            created_prop.id.as_str()
+        ))
+        .bearer_auth(&wrk_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "note": "self-approve attempt" }))
+        .send()
+        .await
+        .expect("wrk approve attempt");
+    assert_eq!(wrk_approve.status(), 403);
+
+    let wrk_reject = client
+        .post(format!(
+            "{url}/v1/skills/proposals/{}/reject",
+            created_prop.id.as_str()
+        ))
+        .bearer_auth(&wrk_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("wrk reject attempt");
+    assert_eq!(wrk_reject.status(), 403);
+
+    let cap_approve = client
+        .post(format!(
+            "{url}/v1/skills/proposals/{}/approve",
+            created_prop.id.as_str()
+        ))
+        .bearer_auth(&cap_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("cap approve attempt");
+    assert_eq!(cap_approve.status(), 403);
+
+    let pending_list: ListSkillProposalsResponse = client
+        .get(format!("{url}/v1/skills/proposals?status=pending"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("list pending proposals")
+        .json()
+        .await
+        .expect("decode pending list");
+    assert_eq!(pending_list.proposals.len(), 1);
+    assert_eq!(pending_list.proposals[0].id, created_prop.id);
+
+    let approved_resp: ApproveSkillProposalResponse = client
+        .post(format!(
+            "{url}/v1/skills/proposals/{}/approve",
+            created_prop.id.as_str()
+        ))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "note": "Approved for all crews" }))
+        .send()
+        .await
+        .expect("op approve create")
+        .json()
+        .await
+        .expect("decode approve response");
+    assert_eq!(approved_resp.proposal.status, SkillProposalStatus::Approved);
+    assert_eq!(approved_resp.skill.slug, "global-release-guard");
+    assert!(approved_resp.skill.default_global);
+
+    let guard_disk = Path::new(&approved_resp.skill.disk_path).join("scripts/guard.sh");
+    assert_eq!(
+        fs::read_to_string(&guard_disk).expect("read guard.sh on disk"),
+        "#!/usr/bin/env bash\necho guard-v1\n"
+    );
+
+    let direct_mutate = client
+        .put(format!(
+            "{url}/v1/skills/global-release-guard/files/scripts/guard.sh"
+        ))
+        .bearer_auth(&wrk_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&WriteSkillFileRequest {
+            content: "direct overwrite".to_string(),
+            executable: Some(true),
+        })
+        .send()
+        .await
+        .expect("direct mutate global");
+    assert_eq!(direct_mutate.status(), 403);
+
+    let update_prop: SkillProposalSummary = client
+        .post(format!("{url}/v1/skills/proposals"))
+        .bearer_auth(&wrk_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&CreateSkillProposalRequest {
+            kind: SkillProposalKind::UpdateSkill,
+            target_skill_id: Some("global-release-guard".to_string()),
+            slug: None,
+            name: None,
+            description: Some("Updated global guardrails v2".to_string()),
+            default_global: None,
+            files: vec![
+                SkillProposalFileChange {
+                    path: "scripts/guard.sh".to_string(),
+                    content: Some("#!/usr/bin/env bash\necho guard-v2\n".to_string()),
+                    executable: true,
+                    delete: false,
+                },
+                SkillProposalFileChange {
+                    path: "references/policy.md".to_string(),
+                    content: Some("# Policy\nAlways audit before release.\n".to_string()),
+                    executable: false,
+                    delete: false,
+                },
+            ],
+            rationale: Some("Add release policy doc and upgrade script".to_string()),
+            mission_id: Some(m1.id.clone()),
+            worker_id: None,
+        })
+        .send()
+        .await
+        .expect("crewmate propose update")
+        .json()
+        .await
+        .expect("decode update proposal");
+    assert_eq!(update_prop.kind, SkillProposalKind::UpdateSkill);
+
+    let approved_upd: ApproveSkillProposalResponse = client
+        .post(format!(
+            "{url}/v1/skills/proposals/{}/approve",
+            update_prop.id.as_str()
+        ))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("op approve update")
+        .json()
+        .await
+        .expect("decode approved update");
+    assert!(approved_upd.skill.default_global);
+    assert_eq!(
+        approved_upd.skill.description,
+        "Updated global guardrails v2"
+    );
+    assert_eq!(
+        fs::read_to_string(&guard_disk).expect("read updated guard.sh"),
+        "#!/usr/bin/env bash\necho guard-v2\n"
+    );
+    let policy_disk = Path::new(&approved_upd.skill.disk_path).join("references/policy.md");
+    assert!(
+        fs::read_to_string(&policy_disk)
+            .expect("read policy.md")
+            .contains("Always audit before release.")
+    );
+
+    let reject_prop: SkillProposalSummary = client
+        .post(format!("{url}/v1/skills/proposals"))
+        .bearer_auth(&cap_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&CreateSkillProposalRequest {
+            kind: SkillProposalKind::CreateSkill,
+            target_skill_id: None,
+            slug: None,
+            name: Some("Temp Scratch Skill".to_string()),
+            description: Some("Should be rejected".to_string()),
+            default_global: Some(false),
+            files: vec![],
+            rationale: Some("Test rejection path".to_string()),
+            mission_id: None,
+            worker_id: None,
+        })
+        .send()
+        .await
+        .expect("cap propose rejectable")
+        .json()
+        .await
+        .expect("decode rejectable");
+
+    let rejected: SkillProposalSummary = client
+        .post(format!(
+            "{url}/v1/skills/proposals/{}/reject",
+            reject_prop.id.as_str()
+        ))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "note": "Not needed" }))
+        .send()
+        .await
+        .expect("op reject")
+        .json()
+        .await
+        .expect("decode rejected");
+    assert_eq!(rejected.status, SkillProposalStatus::Rejected);
+    assert_eq!(rejected.review_note, "Not needed");
+    assert!(state.store.get_skill(&op, "temp-scratch-skill").is_err());
+
+    let events = state
+        .store
+        .list_events_since(&op, 0, 200)
+        .expect("list proposal events");
+    let event_kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+    for expected in [
+        "skill.proposal.created",
+        "skill.proposal.approved",
+        "skill.proposal.rejected",
+    ] {
+        assert!(
+            event_kinds.contains(&expected),
+            "missing SSE event {expected}; got {event_kinds:?}"
+        );
+    }
+
+    let bin_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/helmroom");
+    if bin_path.exists() {
+        let local_script_dir = tempfile::tempdir().expect("local script dir");
+        let local_script = local_script_dir.path().join("check.sh");
+        fs::write(&local_script, "#!/usr/bin/env bash\necho cli-propose\n")
+            .expect("write local script");
+
+        let create_out = tokio::process::Command::new(&bin_path)
+            .args([
+                "--url",
+                &url,
+                "--json",
+                "skill",
+                "create",
+                "--name",
+                "Auto Slug CLI Skill",
+                "--description",
+                "Created without --slug",
+            ])
+            .env("HELMROOM_TOKEN", &op_tok)
+            .output()
+            .await
+            .expect("cli skill create without slug");
+        assert!(
+            create_out.status.success(),
+            "cli create without slug failed: {}",
+            String::from_utf8_lossy(&create_out.stderr)
+        );
+        let create_json: Value =
+            serde_json::from_slice(&create_out.stdout).expect("decode cli auto-slug");
+        assert_eq!(create_json["slug"], "auto-slug-cli-skill");
+
+        let file_arg = format!("scripts/check.sh={}", local_script.display());
+        let propose_out = tokio::process::Command::new(&bin_path)
+            .args([
+                "--url",
+                &url,
+                "--json",
+                "skill",
+                "propose",
+                "--name",
+                "CLI Proposed Skill",
+                "--description",
+                "Proposed via CLI",
+                "--file",
+                &file_arg,
+                "--global",
+                "--rationale",
+                "Useful across missions",
+            ])
+            .env("HELMROOM_TOKEN", &wrk_tok)
+            .env("HELMROOM_MISSION_ID", m1.id.as_str())
+            .env("HELMROOM_CREWMATE_ID", w1.id.as_str())
+            .output()
+            .await
+            .expect("cli skill propose");
+        assert!(
+            propose_out.status.success(),
+            "cli propose failed: {}",
+            String::from_utf8_lossy(&propose_out.stderr)
+        );
+        let prop_json: Value =
+            serde_json::from_slice(&propose_out.stdout).expect("decode cli proposal");
+        assert_eq!(prop_json["slug"], "cli-proposed-skill");
+        assert_eq!(prop_json["default_global"], true);
+
+        let list_props_out = tokio::process::Command::new(&bin_path)
+            .args([
+                "--url",
+                &url,
+                "--json",
+                "skill",
+                "proposals",
+                "--status",
+                "pending",
+            ])
+            .env("HELMROOM_TOKEN", &op_tok)
+            .output()
+            .await
+            .expect("cli skill proposals");
+        assert!(
+            list_props_out.status.success(),
+            "cli proposals list failed: {}",
+            String::from_utf8_lossy(&list_props_out.stderr)
+        );
+        let list_json: Value =
+            serde_json::from_slice(&list_props_out.stdout).expect("decode cli proposals list");
+        let props_arr = list_json["proposals"].as_array().expect("proposals array");
+        assert!(
+            props_arr
+                .iter()
+                .any(|p| p["slug"].as_str() == Some("cli-proposed-skill")),
+            "expected cli-proposed-skill in pending proposals"
+        );
+    }
+
+    let _ = tx.send(true);
+}

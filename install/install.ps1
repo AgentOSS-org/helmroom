@@ -1,0 +1,156 @@
+# why: detached-signature-verified PowerShell installer pulling from https://get.helmroom.dev
+param(
+  [string]$Version = "latest",
+  [string]$BinDir = "$env:LOCALAPPDATA\helmroom\bin",
+  [switch]$NoRunDemo,
+  [switch]$Uninstall,
+  [switch]$PurgeData
+)
+
+$ErrorActionPreference = "Stop"
+
+$Slug = "helmroom"
+$BaseUrl = "https://get.helmroom.dev"
+$SignerIdentity = "release@agentoss.org"
+$SignNamespace = "agentoss-release"
+$AllowedSigners = @'
+release@agentoss.org namespaces="agentoss-release" ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBMrdSYLBZWaQgO4WOl00abt04bTMEe2we2Z8uOQH/rYv/XVSTiK42z2TlhLn3ZYpcekBecAFqTJuVkOJ5JvOvLU=
+release@agentoss.org namespaces="agentoss-release" ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBPgbvJxlLB1rXyDaTJ2s2CBWQrOzMBv7tqCkdUP9Eo9whoEuFv6HIR+iTS2xruaj7oGCwD0fZz81Mxs/HSFnjiM=
+'@
+$WindowsBins = @("helmroom.exe", "helmroomd.exe")
+$OptionalWindowsBins = @("helmroom-desktop.exe")
+
+if ($Uninstall) {
+  foreach ($b in ($WindowsBins + $OptionalWindowsBins)) {
+    $target = Join-Path $BinDir $b
+    if (Test-Path $target) {
+      Remove-Item -Force $target
+      Write-Host "Removed $target"
+    }
+  }
+  $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+  if ($userPath) {
+    $filtered = ($userPath -split ";" | Where-Object { $_ -and $_ -ne $BinDir }) -join ";"
+    if ($filtered -ne $userPath) {
+      [Environment]::SetEnvironmentVariable("Path", $filtered, "User")
+      Write-Host "Removed $BinDir from user PATH"
+    }
+  }
+  if ($PurgeData) {
+    foreach ($dir in @((Join-Path $env:APPDATA $Slug), (Join-Path $env:LOCALAPPDATA $Slug), (Join-Path $env:APPDATA "org.agentoss.$Slug"))) {
+      if (Test-Path $dir) {
+        Remove-Item -Recurse -Force $dir
+        Write-Host "Purged $dir"
+      }
+    }
+  } else {
+    Write-Host "Preserved local config/state directories (pass -PurgeData to remove them)."
+  }
+  exit 0
+}
+
+$sshKeygen = Get-Command ssh-keygen -ErrorAction SilentlyContinue
+if (-not $sshKeygen) {
+  throw "OpenSSH ssh-keygen is required to verify signed releases (built into Windows 10/11)."
+}
+
+$WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("$Slug-" + [System.Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+
+function Verify-SshSig([string]$DataFile, [string]$SigFile, [string]$SignersFile) {
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $sshKeygen.Source
+  $psi.Arguments = "-Y verify -f `"$SignersFile`" -I $SignerIdentity -n $SignNamespace -s `"$SigFile`""
+  $psi.RedirectStandardInput = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.UseShellExecute = $false
+  $proc = [System.Diagnostics.Process]::Start($psi)
+  $bytes = [System.IO.File]::ReadAllBytes($DataFile)
+  $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+  $proc.StandardInput.Close()
+  $stderr = $proc.StandardError.ReadToEnd()
+  $proc.WaitForExit()
+  if ($proc.ExitCode -ne 0) {
+    throw "OpenSSH signature verification failed for ${DataFile}: $stderr"
+  }
+}
+
+try {
+  $SignersFile = Join-Path $WorkDir "allowed_signers"
+  Set-Content -Path $SignersFile -Value $AllowedSigners -Encoding Ascii
+
+  if ($Version -eq "latest") {
+    $RelJson = Join-Path $WorkDir "releases.json"
+    $RelSig = Join-Path $WorkDir "releases.json.sig"
+    Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/releases.json" -OutFile $RelJson
+    Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/releases.json.sig" -OutFile $RelSig
+    Verify-SshSig $RelJson $RelSig $SignersFile
+    $doc = Get-Content -Raw $RelJson | ConvertFrom-Json
+    $Version = $doc.latest
+    if (-not $Version) { throw "Signed releases.json missing latest version." }
+  }
+  if (-not $Version.StartsWith("v")) {
+    $Version = "v$Version"
+  }
+
+  $Archive = "$Slug-x86_64-pc-windows-msvc.zip"
+  $RelUrl = "$BaseUrl/$Version"
+  $SumsFile = Join-Path $WorkDir "SHA256SUMS"
+  $SumsSig = Join-Path $WorkDir "SHA256SUMS.sig"
+  $ArchiveFile = Join-Path $WorkDir $Archive
+
+  Write-Host "Downloading $Archive ($Version) from $BaseUrl..."
+  Invoke-WebRequest -UseBasicParsing -Uri "$RelUrl/SHA256SUMS" -OutFile $SumsFile
+  Invoke-WebRequest -UseBasicParsing -Uri "$RelUrl/SHA256SUMS.sig" -OutFile $SumsSig
+  Invoke-WebRequest -UseBasicParsing -Uri "$RelUrl/$Archive" -OutFile $ArchiveFile
+
+  Verify-SshSig $SumsFile $SumsSig $SignersFile
+
+  $ExpectedSha = $null
+  foreach ($line in Get-Content $SumsFile) {
+    $parts = $line.Trim() -split "\s+"
+    if ($parts.Length -ge 2 -and ($parts[1].TrimStart("*") -eq $Archive)) {
+      $ExpectedSha = $parts[0].ToLowerInvariant()
+      break
+    }
+  }
+  if (-not $ExpectedSha) { throw "$Archive not listed in signed SHA256SUMS." }
+
+  $ActualSha = (Get-FileHash -Path $ArchiveFile -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($ActualSha -ne $ExpectedSha) {
+    throw "SHA-256 mismatch for $Archive (expected $ExpectedSha, got $ActualSha)."
+  }
+
+  $UnpackDir = Join-Path $WorkDir "unpack"
+  Expand-Archive -Path $ArchiveFile -DestinationPath $UnpackDir -Force
+  New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+
+  foreach ($b in $WindowsBins) {
+    $src = Join-Path $UnpackDir $b
+    if (-not (Test-Path $src)) { throw "Expected binary $b missing from $Archive." }
+    Copy-Item -Force $src (Join-Path $BinDir $b)
+  }
+
+  foreach ($b in $OptionalWindowsBins) {
+    $src = Join-Path $UnpackDir $b
+    if (Test-Path $src) {
+      Copy-Item -Force $src (Join-Path $BinDir $b)
+    }
+  }
+
+  $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+  if (-not $userPath -or ($userPath -split ";" -notcontains $BinDir)) {
+    $newPath = if ($userPath) { "$userPath;$BinDir" } else { $BinDir }
+    [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+    Write-Host "Added $BinDir to your user PATH (open a new terminal to use $Slug directly)."
+  }
+
+  Write-Host "Verified OpenSSH signature + SHA-256 and installed $Slug $Version into $BinDir"
+  if (-not $NoRunDemo) {
+    & (Join-Path $BinDir "$Slug.exe") --version
+    Write-Host "`nOpen Helmroom:`n  $Slug open`n`nOr try a 5-second demo:`n  $Slug demo --once"
+  }
+} finally {
+  Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
+}
