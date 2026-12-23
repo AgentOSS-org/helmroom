@@ -10011,7 +10011,8 @@ textarea:focus-visible {
   .app-columns.app-columns-left-collapsed {
     grid-template-columns: minmax(0, 1fr) min(var(--right-rail-w, 240px), 340px);
   }
-  .app-columns.app-columns-right-collapsed {
+  .app-columns.app-columns-right-collapsed,
+  .app-columns.app-columns-map {
     grid-template-columns: 214px minmax(0, 1fr);
   }
   .app-columns.app-columns-both-collapsed,
@@ -10027,7 +10028,8 @@ textarea:focus-visible {
   .app-columns.app-columns-left-collapsed {
     grid-template-columns: minmax(0, 1fr) min(var(--right-rail-w, 220px), 300px);
   }
-  .app-columns.app-columns-right-collapsed {
+  .app-columns.app-columns-right-collapsed,
+  .app-columns.app-columns-map {
     grid-template-columns: 198px minmax(0, 1fr);
   }
   .app-columns.app-columns-both-collapsed,
@@ -10074,7 +10076,8 @@ textarea:focus-visible {
   .app-columns.app-columns-left-collapsed {
     grid-template-columns: minmax(0, 1fr) min(var(--right-rail-w, 204px), 260px);
   }
-  .app-columns.app-columns-right-collapsed {
+  .app-columns.app-columns-right-collapsed,
+  .app-columns.app-columns-map {
     grid-template-columns: 188px minmax(0, 1fr);
   }
   .app-columns.app-columns-both-collapsed,

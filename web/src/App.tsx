@@ -37,6 +37,7 @@ import type {
 } from "./api/types";
 import { HelmroomLogo } from "./components/Avatars";
 import { CaptainSidebar } from "./components/CaptainSidebar";
+import { revokePendingPreview, type PendingAttachment } from "./components/ChatAttachments";
 import { ChatRoom } from "./components/ChatRoom";
 import { CrewRail } from "./components/CrewRail";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -125,6 +126,29 @@ function mergeChatPages(
   return [...existing.filter((m) => !incomingIds.has(m.id)), ...incoming];
 }
 
+const CHAT_DRAFTS_STORAGE_KEY = "helmroom.chatDrafts.v1";
+
+function loadChatDrafts(): Readonly<Record<string, string>> {
+  try {
+    const parsed: unknown = JSON.parse(sessionStorage.getItem(CHAT_DRAFTS_STORAGE_KEY) ?? "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    return Object.fromEntries(
+      Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+    );
+  } catch {
+    return {};
+  }
+}
+
+function releaseFocus(): void {
+  // why: these dialogs do not take focus, so Enter and Ctrl+V would otherwise still reach the chat behind them
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
+}
+
 export function App() {
   const [daemonConfig, setDaemonConfig] = useState<DaemonConnectionConfig>(() =>
     loadDaemonConfig(),
@@ -154,6 +178,34 @@ export function App() {
   const [topology, setTopology] = useState<TopologyResponse | null>(null);
   const [planeFocusMissionId, setPlaneFocusMissionId] = useState<string | null>(null);
   const [fileModalMissionId, setFileModalMissionId] = useState<string | null>(null);
+
+  // why: composer state lives here because ChatRoom unmounts whenever Timers, Skills, Map, or Settings is shown
+  const [draftsByRoom, setDraftsByRoom] =
+    useState<Readonly<Record<string, string>>>(loadChatDrafts);
+  const [sendingByRoom, setSendingByRoom] = useState<Readonly<Record<string, boolean>>>({});
+  const [pendingAttachmentsByRoom, setPendingAttachmentsByRoom] = useState<
+    Readonly<Record<string, readonly PendingAttachment[]>>
+  >({});
+  const pendingAttachmentsRef = useRef(pendingAttachmentsByRoom);
+  pendingAttachmentsRef.current = pendingAttachmentsByRoom;
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(CHAT_DRAFTS_STORAGE_KEY, JSON.stringify(draftsByRoom));
+    } catch {
+      return;
+    }
+  }, [draftsByRoom]);
+
+  useEffect(() => {
+    return () => {
+      for (const list of Object.values(pendingAttachmentsRef.current)) {
+        for (const item of list) {
+          revokePendingPreview(item);
+        }
+      }
+    };
+  }, []);
 
   const [chatMessages, setChatMessages] = useState<readonly ChatMessage[]>([]);
   const [loadedRoomKey, setLoadedRoomKey] = useState("");
@@ -249,8 +301,13 @@ export function App() {
   const [pinsOpenSeq, setPinsOpenSeq] = useState(0);
   const [pinDraft, setPinDraft] = useState<PinDraft | null>(null);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
+  const [schedulesDisplayMode, setSchedulesDisplayMode] = useState<"page" | "modal">("page");
+  const [schedulesOpenSeq, setSchedulesOpenSeq] = useState(0);
+  const schedulesPageOpen = schedulesOpen && schedulesDisplayMode === "page";
   const [schedules, setSchedules] = useState<readonly ScheduledPrompt[]>([]);
   const [skillsOpen, setSkillsOpen] = useState(false);
+  const [skillsDisplayMode, setSkillsDisplayMode] = useState<"page" | "modal">("page");
+  const skillsPageOpen = skillsOpen && skillsDisplayMode === "page";
   const [skills, setSkills] = useState<readonly SkillSummary[]>([]);
   const [skillsDir, setSkillsDir] = useState("");
   const [skillsRevision, setSkillsRevision] = useState(0);
@@ -534,6 +591,7 @@ export function App() {
           const usageSeq = ++planUsageSeqRef.current;
           const missionReorderSeqAtStart = reorderSeqRef.current;
           const projectReorderSeqAtStart = projectReorderSeqRef.current;
+          const missionDetailSeqAtStart = missionDetailSeqCounterRef.current;
           const [projRes, mRes, pRes, allWorkersRes, usageRes, pinsRes, schedRes, skillsRes] =
             await Promise.all([
               client.listProjects(),
@@ -575,7 +633,20 @@ export function App() {
             list.push(w);
             grouped.set(w.mission_id, list);
           }
-          setWorkersByMission(grouped);
+          const activeMissionIds = new Set(mRes.missions.map((m) => m.id));
+          setWorkersByMission((prev) => {
+            const next = new Map<string, readonly Worker[]>(grouped);
+            for (const [mid, prevList] of prev.entries()) {
+              if (!activeMissionIds.has(mid)) {
+                continue;
+              }
+              const detailSeq = missionDetailSeqMapRef.current.get(mid) ?? 0;
+              if (detailSeq > missionDetailSeqAtStart) {
+                next.set(mid, prevList);
+              }
+            }
+            return next;
+          });
 
           setSelectedMissionId((prev) => {
             if (prev && mRes.missions.some((m) => m.id === prev)) {
@@ -1350,6 +1421,7 @@ export function App() {
   );
 
   const openPinsModal = useCallback((scope: PinScopeTab) => {
+    releaseFocus();
     setSettingsOpen(false);
     setSchedulesOpen(false);
     setSkillsOpen(false);
@@ -1359,10 +1431,12 @@ export function App() {
   }, []);
 
   const openRoomTimers = useCallback(() => {
+    releaseFocus();
     setSettingsOpen(false);
     setPinsOpen(false);
     setSkillsOpen(false);
-    setActivePeerConvo(null);
+    setSchedulesDisplayMode("modal");
+    setSchedulesOpenSeq((n) => n + 1);
     setSchedulesOpen(true);
     void refreshSchedules();
   }, [refreshSchedules]);
@@ -1371,7 +1445,7 @@ export function App() {
     setSettingsOpen(false);
     setPinsOpen(false);
     setSchedulesOpen(false);
-    setActivePeerConvo(null);
+    setSkillsDisplayMode("modal");
     setSkillsOpen(true);
     void refreshSkills();
   }, [refreshSkills]);
@@ -1773,7 +1847,7 @@ export function App() {
           <div
             className={[
               "app-columns",
-              viewMode === "map" || schedulesOpen || skillsOpen ? "app-columns-map" : "",
+              viewMode === "map" || schedulesPageOpen || skillsPageOpen ? "app-columns-map" : "",
               leftRailCollapsed ? "app-columns-left-collapsed" : "",
               rightRailCollapsed ? "app-columns-right-collapsed" : "",
               leftRailCollapsed && rightRailCollapsed ? "app-columns-both-collapsed" : "",
@@ -1793,9 +1867,9 @@ export function App() {
                 planUsage={planUsage}
                 selectedMissionId={selectedMissionId}
                 viewMode={viewMode}
-                schedulesOpen={schedulesOpen}
+                schedulesOpen={schedulesPageOpen}
                 activeScheduleCount={activeScheduleCount}
-                skillsOpen={skillsOpen}
+                skillsOpen={skillsPageOpen}
                 skillsCount={skills.length}
                 daemonConfig={daemonConfig}
                 theme={theme}
@@ -1831,6 +1905,7 @@ export function App() {
                   setPinsOpen(false);
                   setSkillsOpen(false);
                   setActivePeerConvo(null);
+                  setSchedulesDisplayMode("page");
                   setSchedulesOpen((prev) => {
                     const next = !prev;
                     if (next) {
@@ -1844,6 +1919,7 @@ export function App() {
                   setPinsOpen(false);
                   setSchedulesOpen(false);
                   setActivePeerConvo(null);
+                  setSkillsDisplayMode("page");
                   setSkillsOpen((prev) => {
                     const next = !prev;
                     if (next) {
@@ -1918,41 +1994,7 @@ export function App() {
               />
             )}
 
-            {schedulesOpen ? (
-              <SchedulesPanel
-                client={client}
-                missions={missions}
-                workersByMission={workersByMission}
-                selectedMissionId={selectedMissionId}
-                schedules={schedules}
-                leftRailCollapsed={leftRailCollapsed}
-                onExpandLeftRail={() => setLeftRailCollapsed(false)}
-                onRefreshSchedules={refreshSchedules}
-                onJumpToTarget={(mid, wid) => {
-                  setSchedulesOpen(false);
-                  setActivePeerConvo(null);
-                  setViewMode("chat");
-                  setSelectedMissionId(mid);
-                  setActiveWorkerId(wid);
-                }}
-                onClose={() => setSchedulesOpen(false)}
-              />
-            ) : skillsOpen ? (
-              <SkillsPanel
-                client={client}
-                skills={skills}
-                skillsDir={skillsDir}
-                skillsRevision={skillsRevision}
-                projects={projects}
-                missions={missions}
-                selectedMission={selectedMission}
-                selectedMissionWorkers={missionWorkers}
-                leftRailCollapsed={leftRailCollapsed}
-                onExpandLeftRail={() => setLeftRailCollapsed(false)}
-                onRefreshSkills={refreshSkills}
-                onClose={() => setSkillsOpen(false)}
-              />
-            ) : viewMode === "map" ? (
+            {schedulesPageOpen || skillsPageOpen ? null : viewMode === "map" ? (
               <FleetPlane
                 topology={topology}
                 client={client}
@@ -2059,6 +2101,12 @@ export function App() {
                     onUploadAttachment={(missionId, file) =>
                       client.uploadWorkspaceAttachment(missionId, file)
                     }
+                    draftsByRoom={draftsByRoom}
+                    setDraftsByRoom={setDraftsByRoom}
+                    sendingByRoom={sendingByRoom}
+                    setSendingByRoom={setSendingByRoom}
+                    pendingAttachmentsByRoom={pendingAttachmentsByRoom}
+                    setPendingAttachmentsByRoom={setPendingAttachmentsByRoom}
                     pinnedMessageIds={pinnedMessageIds}
                     onPinMessage={handlePinChatMessage}
                     pinsOpen={pinsOpen}
@@ -2399,6 +2447,58 @@ export function App() {
                   />
                 )}
               </>
+            )}
+
+            {schedulesOpen && (
+              <SchedulesPanel
+                mode={schedulesDisplayMode}
+                {...(schedulesDisplayMode === "modal"
+                  ? { initialFilter: "captain" as const }
+                  : {})}
+                openSeq={schedulesOpenSeq}
+                onExpandToFullPage={() => {
+                  setActivePeerConvo(null);
+                  setSchedulesDisplayMode("page");
+                }}
+                client={client}
+                missions={missions}
+                workersByMission={workersByMission}
+                selectedMissionId={selectedMissionId}
+                schedules={schedules}
+                leftRailCollapsed={leftRailCollapsed}
+                onExpandLeftRail={() => setLeftRailCollapsed(false)}
+                onRefreshSchedules={refreshSchedules}
+                onJumpToTarget={(mid, wid) => {
+                  setSchedulesOpen(false);
+                  setActivePeerConvo(null);
+                  setViewMode("chat");
+                  setSelectedMissionId(mid);
+                  setActiveWorkerId(wid);
+                }}
+                onClose={() => setSchedulesOpen(false)}
+              />
+            )}
+
+            {skillsOpen && (
+              <SkillsPanel
+                mode={skillsDisplayMode}
+                onExpandToFullPage={() => {
+                  setActivePeerConvo(null);
+                  setSkillsDisplayMode("page");
+                }}
+                client={client}
+                skills={skills}
+                skillsDir={skillsDir}
+                skillsRevision={skillsRevision}
+                projects={projects}
+                missions={missions}
+                selectedMission={selectedMission}
+                selectedMissionWorkers={missionWorkers}
+                leftRailCollapsed={leftRailCollapsed}
+                onExpandLeftRail={() => setLeftRailCollapsed(false)}
+                onRefreshSkills={refreshSkills}
+                onClose={() => setSkillsOpen(false)}
+              />
             )}
           </div>
         )}

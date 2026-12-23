@@ -538,3 +538,58 @@ async fn workspace_pdf_info_page_render_cache_openapi_and_security() {
 
     let _ = tx.send(true);
 }
+
+#[tokio::test]
+async fn inline_workspace_files_never_run_scripts_on_the_console_origin() {
+    let (url, state, tx, _tmp) = spawn_test_server().await.expect("spawn server");
+    let client = reqwest::Client::new();
+    let mission = create_mission(&client, &url, "SandboxSmith")
+        .await
+        .expect("create mission");
+    let mid = mission.id.as_str().to_string();
+    let shared_dir = state.store.shared_workspace_dir(&mission.id);
+    fs::create_dir_all(&shared_dir).expect("mkdir shared");
+
+    let sandboxed = [
+        "a.xml", "a.svg", "a.html", "a.js", "a.css", "a.json", "a.md", "a.txt", "a.csv", "a.xhtml",
+        "a.bin",
+    ];
+    let unrestricted = ["a.png", "a.mp4", "a.mp3", "a.pdf"];
+    for rel in sandboxed.iter().chain(&unrestricted) {
+        fs::write(shared_dir.join(rel), b"<x/>").expect("write sample");
+        for route in [
+            format!("{url}/v1/missions/{mid}/workspace/raw?path={rel}"),
+            format!("{url}/v1/missions/{mid}/workspace/asset/{rel}"),
+        ] {
+            for range in [None, Some("bytes=0-1")] {
+                let mut req = client.get(&route);
+                if let Some(range) = range {
+                    req = req.header("Range", range);
+                }
+                let resp = req.send().await.expect("fetch inline file");
+                assert!(
+                    resp.status().is_success(),
+                    "{route} {range:?}: {}",
+                    resp.status()
+                );
+                let csp = resp
+                    .headers()
+                    .get("content-security-policy")
+                    .and_then(|v| v.to_str().ok());
+                if unrestricted.contains(rel) {
+                    assert_eq!(csp, None, "{route} {range:?}");
+                } else {
+                    let csp = csp.unwrap_or_else(|| panic!("{route} {range:?} has no policy"));
+                    let allows_scripts = csp.contains("allow-scripts");
+                    assert!(
+                        csp.starts_with("sandbox") && csp.contains("default-src 'none'"),
+                        "{route}: {csp}"
+                    );
+                    assert!(!csp.contains("allow-same-origin"), "{route}: {csp}");
+                    assert_eq!(allows_scripts, *rel == "a.html", "{route}: {csp}");
+                }
+            }
+        }
+    }
+    let _ = tx.send(true);
+}

@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useRef } from "react";
 import type { ChatAttachment } from "../api/types";
 
 export const MAX_CHAT_ATTACHMENTS = 16;
@@ -172,60 +173,259 @@ function formatPasteStamp(): string {
   return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
 }
 
+const CLIPBOARD_IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const PASTE_EVENT_GRACE_MS = 60;
+const GENERIC_PASTE_NAMES = ["", "image.png", "image.jpg", "image.jpeg", "blob"];
+
+function pastedImageFile(blob: Blob, mimeType: string, suffix = ""): File {
+  return new File([blob], `pasted-image-${formatPasteStamp()}${suffix}.${extensionForMime(mimeType)}`, {
+    type: mimeType,
+    lastModified: Date.now(),
+  });
+}
+
+function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function isSameClipboardFile(a: File, b: File): boolean {
+  // why: engines mint a new File per accessor and stamp unknown modification times with "now", so the two views can differ by a few ms
+  return (
+    a.name === b.name &&
+    a.size === b.size &&
+    a.type === b.type &&
+    Math.abs(a.lastModified - b.lastModified) < 1000
+  );
+}
+
+function collectRawClipboardFiles(data: DataTransfer): File[] {
+  const files: File[] = [];
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind !== "file" && !item.type.startsWith("image/")) {
+      continue;
+    }
+    const file = item.getAsFile();
+    if (file) {
+      files.push(file);
+    }
+  }
+  const unmatched = [...files];
+  for (const file of Array.from(data.files ?? [])) {
+    const match = unmatched.findIndex((other) => isSameClipboardFile(other, file));
+    if (match >= 0) {
+      unmatched.splice(match, 1);
+    } else {
+      files.push(file);
+    }
+  }
+  return files;
+}
+
+function embeddedHtmlImage(data: DataTransfer): File | null {
+  // why: rich-text copies that also carry plain text must keep pasting as text
+  if (data.getData("text/plain").trim().length > 0) {
+    return null;
+  }
+  const html = data.getData("text/html");
+  if (!html) {
+    return null;
+  }
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  for (const img of Array.from(doc.querySelectorAll("img"))) {
+    const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i.exec(
+      img.getAttribute("src") ?? "",
+    );
+    if (!match?.[1] || !match[2]) {
+      continue;
+    }
+    try {
+      const mimeType = match[1].toLowerCase();
+      return pastedImageFile(new Blob([base64ToBytes(match[2].replace(/\s+/g, ""))]), mimeType);
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 export function extractClipboardFiles(data: DataTransfer | null): File[] {
   if (!data) {
     return [];
   }
-  const files: File[] = [];
-  const stamp = formatPasteStamp();
-  let pasteIndex = 0;
-
-  if (data.items && data.items.length > 0) {
-    for (const item of Array.from(data.items)) {
-      if (item.kind !== "file") {
-        continue;
-      }
-      const rawFile = item.getAsFile();
-      if (!rawFile) {
-        continue;
-      }
-      const trimmedName = rawFile.name.trim();
-      const isGenericPastedImage =
-        rawFile.type.startsWith("image/") &&
-        (trimmedName.length === 0 ||
-          trimmedName.toLowerCase() === "image.png" ||
-          trimmedName.toLowerCase() === "image.jpg" ||
-          trimmedName.toLowerCase() === "image.jpeg" ||
-          trimmedName.toLowerCase() === "blob");
-      if (isGenericPastedImage) {
-        pasteIndex += 1;
-        const ext = extensionForMime(rawFile.type);
-        const suffix = pasteIndex > 1 ? `-${pasteIndex}` : "";
-        files.push(
-          new File([rawFile], `pasted-image-${stamp}${suffix}.${ext}`, {
-            type: rawFile.type || "image/png",
-            lastModified: rawFile.lastModified || Date.now(),
-          }),
-        );
-      } else if (trimmedName.length === 0) {
-        pasteIndex += 1;
-        const ext = extensionForMime(rawFile.type);
-        files.push(
-          new File([rawFile], `pasted-file-${stamp}-${pasteIndex}.${ext}`, {
-            type: rawFile.type || "application/octet-stream",
-            lastModified: rawFile.lastModified || Date.now(),
-          }),
-        );
-      } else {
-        files.push(rawFile);
-      }
+  let imageIndex = 0;
+  let otherIndex = 0;
+  const files = collectRawClipboardFiles(data).map((file) => {
+    const name = file.name.trim();
+    if (file.type.startsWith("image/") && GENERIC_PASTE_NAMES.includes(name.toLowerCase())) {
+      imageIndex += 1;
+      return pastedImageFile(file, file.type, imageIndex > 1 ? `-${imageIndex}` : "");
     }
-  } else if (data.files && data.files.length > 0) {
-    for (const f of Array.from(data.files)) {
-      files.push(f);
+    if (name.length === 0) {
+      otherIndex += 1;
+      return new File(
+        [file],
+        `pasted-file-${formatPasteStamp()}-${otherIndex}.${extensionForMime(file.type)}`,
+        { type: file.type || "application/octet-stream", lastModified: file.lastModified || Date.now() },
+      );
+    }
+    return file;
+  });
+  if (files.length > 0) {
+    return files;
+  }
+  const embedded = embeddedHtmlImage(data);
+  return embedded ? [embedded] : [];
+}
+
+interface TauriClipboardWindow {
+  readonly __TAURI_INTERNALS__?: {
+    readonly invoke?: (cmd: string) => Promise<unknown>;
+  };
+}
+
+interface NativeClipboardImage {
+  readonly mime_type: string;
+  readonly base64: string;
+}
+
+export async function readSystemClipboardImageFallback(): Promise<File | null> {
+  const invoke = (window as TauriClipboardWindow).__TAURI_INTERNALS__?.invoke;
+  if (invoke) {
+    try {
+      const image = (await invoke("read_clipboard_image")) as NativeClipboardImage | null;
+      return image
+        ? pastedImageFile(new Blob([base64ToBytes(image.base64)]), image.mime_type)
+        : null;
+    } catch {
+      // why: helmroomd can serve this UI into an older desktop shell without the native command, so fall through to the web API
     }
   }
-  return files;
+  try {
+    const items = (await navigator.clipboard?.read?.()) ?? [];
+    for (const item of items) {
+      const mimeType = CLIPBOARD_IMAGE_MIMES.find((mime) => item.types.includes(mime));
+      if (mimeType) {
+        return pastedImageFile(await item.getType(mimeType), mimeType);
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+interface PasteLike {
+  readonly clipboardData: DataTransfer | null;
+  preventDefault(): void;
+}
+
+interface ShortcutLike {
+  readonly ctrlKey: boolean;
+  readonly metaKey: boolean;
+  readonly shiftKey: boolean;
+  readonly altKey: boolean;
+  readonly repeat: boolean;
+  readonly key: string;
+}
+
+function isUnfocusedPage(target: EventTarget | null): boolean {
+  return target === document.body && !document.querySelector('[aria-modal="true"]');
+}
+
+export function useClipboardImagePaste(attach: ((files: readonly File[]) => void) | null) {
+  const timerRef = useRef<number | null>(null);
+
+  const cancelFallback = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => cancelFallback, [cancelFallback]);
+
+  function attachSystemImage(target: (files: readonly File[]) => void) {
+    void readSystemClipboardImageFallback().then((file) => {
+      if (file) {
+        target([file]);
+      }
+    });
+  }
+
+  function onPaste(e: PasteLike) {
+    cancelFallback();
+    if (!attach) {
+      return;
+    }
+    const files = extractClipboardFiles(e.clipboardData);
+    if (files.length > 0) {
+      e.preventDefault();
+      attach(files);
+    } else if (!e.clipboardData?.getData("text/plain")) {
+      attachSystemImage(attach);
+    }
+  }
+
+  function onKeyDown(e: ShortcutLike) {
+    if (
+      !attach ||
+      e.repeat ||
+      !(e.ctrlKey || e.metaKey) ||
+      e.shiftKey ||
+      e.altKey ||
+      e.key.toLowerCase() !== "v"
+    ) {
+      return;
+    }
+    cancelFallback();
+    // why: Linux WebKitGTK often fires no paste event at all when the clipboard holds only an image
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      attachSystemImage(attach);
+    }, PASTE_EVENT_GRACE_MS);
+  }
+
+  const handlersRef = useRef({ onPaste, onKeyDown });
+  handlersRef.current = { onPaste, onKeyDown };
+
+  useEffect(() => {
+    // why: clicking non-focusable room content leaves focus on body, which no element-level handler ever sees
+    const paste = (e: ClipboardEvent) => {
+      if (isUnfocusedPage(e.target)) {
+        handlersRef.current.onPaste(e);
+      }
+    };
+    const keydown = (e: KeyboardEvent) => {
+      if (isUnfocusedPage(e.target)) {
+        handlersRef.current.onKeyDown(e);
+      }
+    };
+    document.addEventListener("paste", paste);
+    document.addEventListener("keydown", keydown);
+    return () => {
+      document.removeEventListener("paste", paste);
+      document.removeEventListener("keydown", keydown);
+    };
+  }, []);
+
+  return { onPaste, onKeyDown };
+}
+
+export function isRoomPasteTarget(e: {
+  readonly target: EventTarget;
+  readonly currentTarget: HTMLElement;
+}): boolean {
+  return (
+    !document.querySelector('[aria-modal="true"]') &&
+    e.target instanceof Element &&
+    e.currentTarget.contains(e.target) &&
+    !e.target.closest("input, textarea, select, [contenteditable]")
+  );
 }
 
 export function hasDraggedFiles(data: DataTransfer | null): boolean {
