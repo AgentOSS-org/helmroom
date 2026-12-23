@@ -2541,9 +2541,8 @@ export function FleetPlane({
                 const ext = fileExtTag(chip.file.path);
                 const readCount = chip.file.read_by?.length ?? 0;
                 return (
-                  <button
+                  <div
                     key={chip.id}
-                    type="button"
                     data-plane-file={chip.file.path}
                     className={`plane-file-chip ${isLit ? "plane-file-chip-lit" : ""} ${isPinned ? "plane-file-chip-pinned" : ""}`}
                     style={{
@@ -2554,33 +2553,65 @@ export function FleetPlane({
                     }}
                     onMouseEnter={() => setHoveredFileId(chip.id)}
                     onMouseLeave={() => setHoveredFileId((prev) => (prev === chip.id ? null : prev))}
-                    onClick={() => {
-                      if (
-                        isPinned &&
-                        openedMapFile?.path === chip.file.path &&
-                        openedMapFile?.mission_id === chip.missionId
-                      ) {
-                        setPinnedFileId(null);
-                        setOpenedMapFile(null);
-                        setOpenedMapFileLoading(false);
-                      } else {
-                        void openMapFilePane(chip.missionId, chip.file.path, chip.id);
-                      }
-                    }}
-                    onDoubleClick={() => onOpenFile(chip.missionId, chip.file.path)}
-                    title={`Click to open ${chip.file.path} and inspect which agents can see or have read it`}
                   >
-                    <span className={`file-ext-badge file-ext-${ext.kind} file-ext-mini`}>
-                      {ext.label}
-                    </span>
-                    <span className="plane-file-meta">
-                      <span className="plane-file-name">{chip.file.path}</span>
-                      <span className="plane-file-sub">
-                        {chip.file.updated_by} · {formatBytes(chip.file.size_bytes)}
-                        {readCount > 0 ? ` · 👁 ${readCount}` : ""}
+                    <button
+                      type="button"
+                      className="plane-file-chip-main"
+                      onClick={() => {
+                        if (
+                          isPinned &&
+                          openedMapFile?.path === chip.file.path &&
+                          openedMapFile?.mission_id === chip.missionId
+                        ) {
+                          setPinnedFileId(null);
+                          setOpenedMapFile(null);
+                          setOpenedMapFileLoading(false);
+                        } else {
+                          void openMapFilePane(chip.missionId, chip.file.path, chip.id);
+                        }
+                      }}
+                      onDoubleClick={() => onOpenFile(chip.missionId, chip.file.path)}
+                      title={`Click to open ${chip.file.path} and inspect which agents can see or have read it`}
+                    >
+                      <span className={`file-ext-badge file-ext-${ext.kind} file-ext-mini`}>
+                        {ext.label}
                       </span>
-                    </span>
-                  </button>
+                      <span className="plane-file-meta">
+                        <span className="plane-file-name">{chip.file.path}</span>
+                        <span className="plane-file-sub">
+                          {chip.file.updated_by} · {formatBytes(chip.file.size_bytes)}
+                          {readCount > 0 ? ` · 👁 ${readCount}` : ""}
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="plane-file-dl-btn"
+                      data-action="download-plane-file"
+                      aria-label={`Download ${chip.file.path}`}
+                      title={`Download ${chip.file.path}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void client.downloadWorkspaceFile(chip.missionId, chip.file.path);
+                      }}
+                    >
+                      <svg
+                        width="12"
+                        height="12"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M8 2.5v7.5" />
+                        <path d="m4.75 7.25 3.25 3.25 3.25-3.25" />
+                        <path d="M2.75 13h10.5" />
+                      </svg>
+                    </button>
+                  </div>
                 );
               }),
             )}
@@ -3307,6 +3338,7 @@ export function FleetPlane({
             return (
               <WorkspaceFilePane
                 file={openedMapFile}
+                client={client}
                 loading={openedMapFileLoading}
                 previewUrl={
                   openedMapFile

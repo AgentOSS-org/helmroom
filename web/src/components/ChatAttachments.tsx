@@ -57,8 +57,20 @@ export function attachmentKindBadge(
   if (mime.includes("pdf") || lower.endsWith(".pdf")) {
     return { label: "PDF", tone: "pdf" };
   }
+  if (lower.endsWith(".xlsx") || mime.includes("spreadsheetml")) {
+    return { label: "XLSX", tone: "sheet" };
+  }
+  if (lower.endsWith(".ods") || mime.includes("opendocument.spreadsheet")) {
+    return { label: "ODS", tone: "sheet" };
+  }
+  if (lower.endsWith(".xls") || mime === "application/vnd.ms-excel") {
+    return { label: "XLS", tone: "sheet" };
+  }
+  if (mime.includes("tab-separated") || lower.endsWith(".tsv")) {
+    return { label: "TSV", tone: "sheet" };
+  }
   if (mime.includes("csv") || lower.endsWith(".csv")) {
-    return { label: "CSV", tone: "data" };
+    return { label: "CSV", tone: "sheet" };
   }
   if (mime.includes("json") || lower.endsWith(".json")) {
     return { label: "JSON", tone: "data" };

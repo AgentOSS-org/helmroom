@@ -297,12 +297,19 @@ async fn dispatch_tool(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let parent_project_id = args
+                .get("parent_project_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ProjectId::parse)
+                .transpose()?;
             let project = state.store.create_project(
                 principal,
                 &CreateProjectRequest {
                     name: name.to_string(),
                     description,
                     workspace_dir,
+                    parent_project_id,
                 },
             )?;
             state.supervisor.publish_latest_events(principal, 0);

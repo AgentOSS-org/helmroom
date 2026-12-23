@@ -30,11 +30,13 @@ use helmroom_core::contract::{
     ListMissionsResponse, ListProjectsResponse, ListWorkersResponse, ListWorkspaceResponse,
     LoginRequest, MintTokenRequest, MintTokenResponse, MissionDetailResponse, ModelsResponse,
     PROTOCOL_HEADER, PROTOCOL_VERSION, PlanUsageResponse, ProvidersResponse, ReassignWorkerRequest,
-    ReplyInboxRequest, RestartDaemonResponse, SendChatRequest, SendMissionMessageRequest,
-    SpawnWorkerRequest, SpindownWorkerRequest, StartProviderAuthRequest, SteerWorkerRequest,
-    TopologyMissionWorkspace, TopologyResponse, TopologySignal, UpdateAccountRequest,
-    UpdateMissionRequest, UpdateNodeProfileRequest, UpdateWorkerDefaultsRequest,
-    WorkerDiffResponse, WriteWorkspaceFileRequest, validate_protocol_header,
+    ReorderMissionsRequest, ReorderMissionsResponse, ReorderProjectsRequest,
+    ReorderProjectsResponse, ReplyInboxRequest, RestartDaemonResponse, SendChatRequest,
+    SendMissionMessageRequest, SpawnWorkerRequest, SpindownWorkerRequest, StartProviderAuthRequest,
+    SteerWorkerRequest, TopologyMissionWorkspace, TopologyResponse, TopologySignal,
+    UpdateAccountRequest, UpdateMissionRequest, UpdateNodeProfileRequest, UpdateProjectRequest,
+    UpdateWorkerDefaultsRequest, WorkerDiffResponse, WriteWorkspaceFileRequest,
+    validate_protocol_header,
 };
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::provider::{LiveModelInfo, ProviderPlan, ReasoningEffort, catalog_live_models};
@@ -53,8 +55,7 @@ use tokio::time::interval;
 
 use crate::auth_flows::{AuthFlowManager, extract_claude_setup_token};
 use crate::live_probe::{
-    LiveModelCache, discover_live_models_with_remote, probe_accounts_local,
-    refresh_accounts_live_api,
+    LiveModelCache, LiveUsageRefresher, discover_live_models_with_remote, refresh_accounts_live_api,
 };
 use crate::mcp::handle_mcp;
 use crate::supervisor::{CrewReportKind, RuntimeMode, Supervisor, WorkerReplyDestination};
@@ -89,6 +90,7 @@ pub struct AppState {
     pub supervisor: Arc<Supervisor>,
     pub auth_flows: Arc<AuthFlowManager>,
     pub model_cache: Arc<LiveModelCache>,
+    pub usage_refresher: Arc<LiveUsageRefresher>,
     pub config: AppConfig,
     pub mcp_hmac_key: [u8; 32],
     pub inflight: Arc<Semaphore>,
@@ -101,6 +103,8 @@ pub struct AppState {
     pub update_check_cache: Arc<parking_lot::Mutex<CachedUpdateCheck>>,
     pub requests_total: AtomicU64,
     pub media_transcode_locks:
+        Arc<parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub pdf_render_locks:
         Arc<parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
@@ -128,9 +132,11 @@ impl AppState {
                 "Check OS entropy availability.",
             )
         })?;
+        let usage_refresher = Arc::clone(supervisor.usage_refresher());
         Ok(Self {
             store,
             supervisor,
+            usage_refresher,
             auth_flows: Arc::new(AuthFlowManager::new()),
             model_cache: Arc::new(LiveModelCache::new()),
             config,
@@ -147,6 +153,7 @@ impl AppState {
             media_transcode_locks: Arc::new(parking_lot::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            pdf_render_locks: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
         })
     }
 
@@ -179,7 +186,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/usage", get(plan_usage))
         .route("/v1/usage/refresh", post(refresh_plan_usage))
         .route("/v1/projects", get(list_projects).post(create_project))
-        .route("/v1/projects/{id}", delete(delete_project))
+        .route("/v1/projects/reorder", post(reorder_projects))
+        .route(
+            "/v1/projects/{id}",
+            patch(update_project).delete(delete_project),
+        )
         .route(
             "/v1/projects/{id}/worker-defaults",
             put(set_project_worker_defaults).delete(reset_project_worker_defaults),
@@ -218,6 +229,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/auth/tokens", get(list_tokens).post(mint_token))
         .route("/v1/auth/tokens/{id}/revoke", post(revoke_token))
         .route("/v1/missions", get(list_missions).post(create_mission))
+        .route("/v1/missions/reorder", post(reorder_missions))
         .route("/v1/topology", get(get_topology))
         .route(
             "/v1/missions/{id}",
@@ -252,6 +264,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(preview_workspace_file),
         )
         .route("/v1/missions/{id}/workspace/raw", get(raw_workspace_file))
+        .route(
+            "/v1/missions/{id}/workspace/pdf-info",
+            get(pdf_workspace_info),
+        )
+        .route(
+            "/v1/missions/{id}/workspace/pdf-page",
+            get(pdf_workspace_page),
+        )
         .route(
             "/v1/missions/{id}/workspace/asset/{*path}",
             get(asset_workspace_file),
@@ -641,8 +661,15 @@ async fn openapi_json() -> Response {
             json!({ "get": { "summary": "List projects grouping Captains" }, "post": { "summary": "Create a project" } }),
         ),
         (
+            "/v1/projects/reorder",
+            json!({ "post": { "summary": "Atomically reorder projects and optionally change their parent project" } }),
+        ),
+        (
             "/v1/projects/{id}",
-            json!({ "delete": { "summary": "Delete a project" } }),
+            json!({
+                "patch": { "summary": "Rename a project, update its description, or reparent it" },
+                "delete": { "summary": "Delete a project (promotes child sub-projects safely)" }
+            }),
         ),
         (
             "/v1/accounts",
@@ -713,6 +740,10 @@ async fn openapi_json() -> Response {
             json!({ "get": { "summary": "List missions" }, "post": { "summary": "Create mission" } }),
         ),
         (
+            "/v1/missions/reorder",
+            json!({ "post": { "summary": "Atomically reorder Captains and optionally assign them to a target project or Unassigned" } }),
+        ),
+        (
             "/v1/missions/{id}",
             json!({
                 "get": { "summary": "Get mission detail, workers, inbox, and messages" },
@@ -735,6 +766,14 @@ async fn openapi_json() -> Response {
         (
             "/v1/missions/{id}/workspace/upload",
             json!({ "post": { "summary": "Upload a binary picture or file attachment into the mission shared workspace" } }),
+        ),
+        (
+            "/v1/missions/{id}/workspace/pdf-info",
+            json!({ "get": { "summary": "Inspect a workspace PDF for page count, title, and server-side renderer availability" } }),
+        ),
+        (
+            "/v1/missions/{id}/workspace/pdf-page",
+            json!({ "get": { "summary": "Render a single workspace PDF page to a cached PNG image" } }),
         ),
         (
             "/v1/workers",
@@ -913,11 +952,6 @@ async fn plan_usage(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         Ok(p) => p,
         Err(err) => return err_response(err),
     };
-    if state.supervisor.mode() == RuntimeMode::Live {
-        let store = Arc::clone(&state.store);
-        let ws = principal.workspace_id.clone();
-        let _ = tokio::task::spawn_blocking(move || probe_accounts_local(&store, &ws)).await;
-    }
     let providers = state.supervisor.probe_providers();
     let plans = match state
         .store
@@ -951,7 +985,10 @@ async fn refresh_plan_usage(State(state): State<Arc<AppState>>, headers: HeaderM
     let ((), models) = tokio::join!(
         async {
             if state.supervisor.mode() == RuntimeMode::Live {
-                refresh_accounts_live_api(&state.store, &principal.workspace_id).await;
+                state
+                    .usage_refresher
+                    .refresh_now(&principal.workspace_id)
+                    .await;
             }
         },
         discover_live_models_with_remote(&state.store, &principal.workspace_id),
@@ -1014,6 +1051,61 @@ async fn create_project(
         Ok(project) => {
             state.supervisor.publish_latest_events(&principal, 0);
             ok_json(project)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn update_project(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateProjectRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let pid = match ProjectId::parse(&id) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.store.update_project(&principal, &pid, &req) {
+        Ok(project) => {
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(project)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
+async fn reorder_projects(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ReorderProjectsRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.store.reorder_projects(&principal, &req) {
+        Ok(projects) => {
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(ReorderProjectsResponse { projects })
         }
         Err(err) => err_response(err),
     }
@@ -2202,6 +2294,31 @@ async fn create_mission(
     }
 }
 
+async fn reorder_missions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ReorderMissionsRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    match state.store.reorder_missions(&principal, &req) {
+        Ok(missions) => {
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(ReorderMissionsResponse { missions })
+        }
+        Err(err) => err_response(err),
+    }
+}
+
 async fn update_mission(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -2747,6 +2864,22 @@ struct WorkspaceFileQuery {
     path: String,
     #[serde(default)]
     transcode: Option<String>,
+    #[serde(default)]
+    download: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspacePdfInfoQuery {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspacePdfPageQuery {
+    path: String,
+    #[serde(default)]
+    page: Option<u32>,
+    #[serde(default)]
+    dpi: Option<u32>,
 }
 
 async fn list_chat(
@@ -3364,7 +3497,75 @@ fn normalize_svg_xmlns(bytes: Vec<u8>) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn build_range_chunk_response(mut chunk: SharedFileRangeChunk) -> Response {
+fn is_truthy_query_flag(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true")
+    )
+}
+
+fn sanitize_content_disposition_filename(raw_path: &str) -> (String, String) {
+    let base = raw_path.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let mut clean_utf8 = String::with_capacity(base.len());
+    for ch in base.chars() {
+        if ch.is_control() || matches!(ch, '"' | '\\' | '/' | '\0') {
+            continue;
+        }
+        clean_utf8.push(ch);
+    }
+    let trimmed_utf8 = clean_utf8.trim();
+    let utf8_name = if trimmed_utf8.is_empty()
+        || trimmed_utf8 == "."
+        || trimmed_utf8 == ".."
+        || trimmed_utf8.chars().all(|c| c == '.')
+    {
+        "download".to_string()
+    } else {
+        trimmed_utf8.chars().take(180).collect()
+    };
+
+    let mut ascii_name = String::with_capacity(utf8_name.len());
+    for ch in utf8_name.chars() {
+        if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u32)) && !matches!(ch, '"' | '\\' | ';')
+        {
+            ascii_name.push(ch);
+        } else {
+            ascii_name.push('_');
+        }
+    }
+    let ascii_trimmed = ascii_name.trim();
+    let safe_ascii = if ascii_trimmed.is_empty()
+        || ascii_trimmed == "."
+        || ascii_trimmed == ".."
+        || ascii_trimmed.chars().all(|c| c == '_' || c == '.')
+    {
+        "download".to_string()
+    } else {
+        ascii_trimmed.to_string()
+    };
+
+    let mut rfc5987 = String::with_capacity(utf8_name.len() * 3);
+    for byte in utf8_name.as_bytes() {
+        let is_attr_char = byte.is_ascii_alphanumeric()
+            || matches!(
+                *byte,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if is_attr_char {
+            rfc5987.push(*byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(rfc5987, "%{byte:02X}");
+        }
+    }
+    (safe_ascii, rfc5987)
+}
+
+fn build_range_chunk_response(
+    mut chunk: SharedFileRangeChunk,
+    download: bool,
+    rel_path: &str,
+) -> Response {
     let mut resp_headers = HeaderMap::new();
     let ct = HeaderValue::from_str(&chunk.mime_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
@@ -3388,22 +3589,36 @@ fn build_range_chunk_response(mut chunk: SharedFileRangeChunk) -> Response {
         }
         return (StatusCode::RANGE_NOT_SATISFIABLE, resp_headers).into_response();
     }
-    if chunk.mime_type == "image/svg+xml" && chunk.range.is_none() {
-        chunk.bytes = normalize_svg_xmlns(chunk.bytes);
+    if download {
+        let (safe_ascii, rfc5987) = sanitize_content_disposition_filename(rel_path);
+        let disp = format!("attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{rfc5987}");
+        if let Ok(hv) = HeaderValue::from_str(&disp) {
+            resp_headers.insert(header::CONTENT_DISPOSITION, hv);
+        }
+    } else {
+        if chunk.mime_type == "image/svg+xml" && chunk.range.is_none() {
+            chunk.bytes = normalize_svg_xmlns(chunk.bytes);
+        }
+        if chunk.mime_type.starts_with("text/html") {
+            resp_headers.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(HTML_PREVIEW_CSP),
+            );
+        } else if chunk.mime_type == "image/svg+xml" {
+            resp_headers.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(SVG_PREVIEW_CSP),
+            );
+        } else if chunk.mime_type == "application/pdf" {
+            let (safe_ascii, _) = sanitize_content_disposition_filename(rel_path);
+            let disp = format!("inline; filename=\"{safe_ascii}\"");
+            if let Ok(hv) = HeaderValue::from_str(&disp) {
+                resp_headers.insert(header::CONTENT_DISPOSITION, hv);
+            }
+        }
     }
     if let Ok(hv) = HeaderValue::from_str(&chunk.bytes.len().to_string()) {
         resp_headers.insert(header::CONTENT_LENGTH, hv);
-    }
-    if chunk.mime_type.starts_with("text/html") {
-        resp_headers.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(HTML_PREVIEW_CSP),
-        );
-    } else if chunk.mime_type == "image/svg+xml" {
-        resp_headers.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(SVG_PREVIEW_CSP),
-        );
     }
     if let Some((start, end)) = chunk.range {
         if let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{end}/{}", chunk.total_len)) {
@@ -3420,12 +3635,13 @@ fn serve_workspace_asset_bytes(
     mid: &MissionId,
     raw_path: &str,
     range_header: Option<&str>,
+    download: bool,
 ) -> Response {
     match state
         .store
         .read_shared_file_range(principal, mid, raw_path, range_header)
     {
-        Ok(chunk) => build_range_chunk_response(chunk),
+        Ok(chunk) => build_range_chunk_response(chunk, download, raw_path),
         Err(err) => err_response(err),
     }
 }
@@ -3627,11 +3843,13 @@ async fn raw_workspace_file(
         Err(err) => return err_response(err),
     };
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    if let Some(target) = q
-        .transcode
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let is_download = is_truthy_query_flag(q.download.as_deref());
+    if !is_download
+        && let Some(target) = q
+            .transcode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         let (src_path, rel, size_bytes, mtime_nanos) = match state
             .store
@@ -3655,11 +3873,480 @@ async fn raw_workspace_file(
             Err(err) => return err_response(err),
         };
         return match read_disk_file_range(&cached_path, &rel, mime_type, range_hdr) {
-            Ok(chunk) => build_range_chunk_response(chunk),
+            Ok(chunk) => build_range_chunk_response(chunk, false, &rel),
             Err(err) => err_response(err),
         };
     }
-    serve_workspace_asset_bytes(&state, &principal, &mid, &q.path, range_hdr)
+    serve_workspace_asset_bytes(&state, &principal, &mid, &q.path, range_hdr, is_download)
+}
+
+const PDF_MAX_RENDER_PAGES: u32 = 50;
+const PDF_HARD_MAX_PAGE: u32 = 200;
+const PDF_DEFAULT_DPI: u32 = 144;
+const PDF_MIN_DPI: u32 = 72;
+const PDF_MAX_DPI: u32 = 200;
+
+fn find_executable_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn detect_pdf_renderer() -> Option<&'static str> {
+    if find_executable_in_path("pdftoppm").is_some() {
+        Some("pdftoppm")
+    } else if find_executable_in_path("gs").is_some() {
+        Some("gs")
+    } else if find_executable_in_path("mutool").is_some() {
+        Some("mutool")
+    } else {
+        None
+    }
+}
+
+fn validate_pdf_disk_file(src_path: &Path, rel: &str) -> Result<(), CaptainError> {
+    use std::io::Read;
+    if !rel.to_ascii_lowercase().ends_with(".pdf") {
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("Shared file '{rel}' is not a PDF document."),
+            "Only .pdf files can be inspected with the PDF viewer endpoints.",
+        ));
+    }
+    let mut f = std::fs::File::open(src_path).map_err(|err| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed opening PDF '{rel}': {err}"),
+            "Verify permissions on the mission shared workspace.",
+        )
+    })?;
+    let mut header_buf = [0u8; 1024];
+    let n = f.read(&mut header_buf).map_err(|err| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed reading PDF header for '{rel}': {err}"),
+            "Verify the file is readable.",
+        )
+    })?;
+    if !header_buf[..n].windows(5).any(|w| w == b"%PDF-") {
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("Shared file '{rel}' does not have a valid %PDF- header."),
+            "Verify the file is a valid PDF document.",
+        ));
+    }
+    Ok(())
+}
+
+fn estimate_pdf_page_count_rust(src_path: &Path) -> u32 {
+    use std::io::Read;
+    const MAX_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+    let Ok(f) = std::fs::File::open(src_path) else {
+        return 1;
+    };
+    let mut buf = Vec::new();
+    if f.take(MAX_SCAN_BYTES).read_to_end(&mut buf).is_err() {
+        return 1;
+    }
+    let mut page_markers: u32 = 0;
+    let mut i = 0;
+    while i + 10 <= buf.len() {
+        if &buf[i..i + 5] == b"/Type" {
+            let mut j = i + 5;
+            while j < buf.len() && buf[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j + 5 <= buf.len() && &buf[j..j + 5] == b"/Page" {
+                let next = buf.get(j + 5).copied();
+                let is_pages_node = matches!(
+                    next,
+                    Some(b's' | b'S') | Some(b'A'..=b'Z') | Some(b'a'..=b'z')
+                );
+                if !is_pages_node {
+                    page_markers = page_markers.saturating_add(1);
+                }
+            }
+        }
+        i += 1;
+    }
+    page_markers.max(1)
+}
+
+async fn probe_pdf_metadata(src_path: &Path) -> (u32, Option<String>) {
+    if find_executable_in_path("pdfinfo").is_some() {
+        let mut cmd = tokio::process::Command::new("pdfinfo");
+        cmd.arg(src_path);
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await
+            && out.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut pages: Option<u32> = None;
+            let mut title: Option<String> = None;
+            for line in stdout.lines() {
+                if let Some(rest) = line.strip_prefix("Pages:") {
+                    if let Ok(n) = rest.trim().parse::<u32>()
+                        && n > 0
+                    {
+                        pages = Some(n);
+                    }
+                } else if let Some(rest) = line.strip_prefix("Title:") {
+                    let t = rest.trim();
+                    if !t.is_empty() {
+                        title = Some(t.to_string());
+                    }
+                }
+            }
+            if let Some(p) = pages {
+                return (p, title);
+            }
+        }
+    }
+    if find_executable_in_path("mutool").is_some() {
+        let mut cmd = tokio::process::Command::new("mutool");
+        cmd.arg("info").arg(src_path);
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await
+            && out.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if let Some(rest) = line.strip_prefix("Pages:")
+                    && let Ok(n) = rest.trim().parse::<u32>()
+                    && n > 0
+                {
+                    return (n, None);
+                }
+            }
+        }
+    }
+    (estimate_pdf_page_count_rust(src_path), None)
+}
+
+struct PdfPageRenderSpec<'a> {
+    src_path: &'a Path,
+    mid: &'a MissionId,
+    rel: &'a str,
+    size_bytes: u64,
+    mtime_nanos: u128,
+    page: u32,
+    dpi: u32,
+}
+
+async fn ensure_rendered_pdf_page_cache(
+    state: &Arc<AppState>,
+    spec: PdfPageRenderSpec<'_>,
+) -> Result<PathBuf, CaptainError> {
+    let PdfPageRenderSpec {
+        src_path,
+        mid,
+        rel,
+        size_bytes,
+        mtime_nanos,
+        page,
+        dpi,
+    } = spec;
+    let Some(renderer) = detect_pdf_renderer() else {
+        return Err(CaptainError::new(
+            ErrorCode::Internal,
+            "No server-side PDF renderer (pdftoppm, gs, or mutool) is installed.",
+            "Install poppler-utils (pdftoppm) or open the PDF in a native browser viewer.",
+        ));
+    };
+
+    let key_input = format!(
+        "pdf-v1|{}|{rel}|{size_bytes}|{mtime_nanos}|p{page}|d{dpi}|{renderer}",
+        mid.as_str()
+    );
+    let cache_key = blake3::hash(key_input.as_bytes()).to_hex().to_string();
+    let cache_dir = state.config.data_dir.join("pdf_cache");
+    let cached_path = cache_dir.join(format!("{cache_key}.png"));
+
+    if let Ok(meta) = std::fs::metadata(&cached_path)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        return Ok(cached_path);
+    }
+
+    let lock = {
+        let mut map = state.pdf_render_locks.lock();
+        Arc::clone(
+            map.entry(cache_key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    let _guard = lock.lock().await;
+
+    if let Ok(meta) = std::fs::metadata(&cached_path)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        return Ok(cached_path);
+    }
+
+    std::fs::create_dir_all(&cache_dir).map_err(|err| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed creating PDF cache directory: {err}"),
+            "Verify permissions on the Helmroom data directory.",
+        )
+    })?;
+
+    let nonce = state.requests_total.fetch_add(1, Ordering::Relaxed);
+    let tmp_prefix = cache_dir.join(format!("{cache_key}.tmp.{}.{nonce}", std::process::id()));
+    let tmp_png = cache_dir.join(format!(
+        "{cache_key}.tmp.{}.{nonce}.png",
+        std::process::id()
+    ));
+
+    // why: Linux WebKitGTK does not render PDFs inside <iframe>, so rendering individual pages to cached PNGs provides universal inline viewing
+    let mut cmd = match renderer {
+        "pdftoppm" => {
+            let mut c = tokio::process::Command::new("pdftoppm");
+            c.args([
+                "-png",
+                "-r",
+                &dpi.to_string(),
+                "-f",
+                &page.to_string(),
+                "-l",
+                &page.to_string(),
+                "-singlefile",
+            ])
+            .arg(src_path)
+            .arg(&tmp_prefix);
+            c
+        }
+        "gs" => {
+            let mut c = tokio::process::Command::new("gs");
+            c.args([
+                "-q",
+                "-dSAFER",
+                "-dBATCH",
+                "-dNOPAUSE",
+                "-sDEVICE=png16m",
+                &format!("-r{dpi}"),
+                &format!("-dFirstPage={page}"),
+                &format!("-dLastPage={page}"),
+                &format!("-sOutputFile={}", tmp_png.to_string_lossy()),
+            ])
+            .arg(src_path);
+            c
+        }
+        _ => {
+            let mut c = tokio::process::Command::new("mutool");
+            c.args(["draw", "-q", "-r", &dpi.to_string(), "-o"])
+                .arg(&tmp_png)
+                .arg(src_path)
+                .arg(page.to_string());
+            c
+        }
+    };
+
+    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| {
+            let _ = std::fs::remove_file(&tmp_png);
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Timed out rendering page {page} of '{rel}'."),
+                "Download the PDF to view it in a local PDF reader.",
+            )
+        })?
+        .map_err(|err| {
+            let _ = std::fs::remove_file(&tmp_png);
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed running {renderer} for '{rel}': {err}"),
+                "Verify poppler-utils (pdftoppm) is installed and executable.",
+            )
+        })?;
+
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&tmp_png);
+        let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr_text.is_empty() {
+            format!("{renderer} exited with {}", output.status)
+        } else {
+            stderr_text
+        };
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("Unable to render page {page} of '{rel}': {detail}"),
+            "Verify the PDF file and requested page number are valid.",
+        ));
+    }
+
+    let rendered_ok = std::fs::metadata(&tmp_png)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false);
+    if !rendered_ok {
+        let _ = std::fs::remove_file(&tmp_png);
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("Requested page {page} is out of range for '{rel}'."),
+            "Query /workspace/pdf-info first to obtain the PDF page count.",
+        ));
+    }
+
+    std::fs::rename(&tmp_png, &cached_path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_png);
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed finalizing cached PDF page for '{rel}': {err}"),
+            "Verify permissions on the Helmroom data directory.",
+        )
+    })?;
+    prune_media_cache_dir(&cache_dir, 256);
+    Ok(cached_path)
+}
+
+async fn pdf_workspace_info(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<WorkspacePdfInfoQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let (src_path, rel, _size_bytes, _mtime_nanos) = match state
+        .store
+        .resolve_shared_disk_file(&principal, &mid, &q.path)
+    {
+        Ok(v) => v,
+        Err(err) => return err_response(err),
+    };
+    if let Err(err) = validate_pdf_disk_file(&src_path, &rel) {
+        return err_response(err);
+    }
+    let renderer = detect_pdf_renderer();
+    let (page_count, title) = probe_pdf_metadata(&src_path).await;
+    ok_json(json!({
+        "page_count": page_count,
+        "renderer_available": renderer.is_some(),
+        "renderer": renderer,
+        "max_render_pages": PDF_MAX_RENDER_PAGES,
+        "title": title,
+    }))
+}
+
+async fn pdf_workspace_page(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<WorkspacePdfPageQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mid = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    let page = q.page.unwrap_or(1);
+    if page == 0 || page > PDF_HARD_MAX_PAGE {
+        return err_response(CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("PDF page must be between 1 and {PDF_HARD_MAX_PAGE}."),
+            "Pass a 1-based page number within the PDF page count.",
+        ));
+    }
+    let dpi = q
+        .dpi
+        .unwrap_or(PDF_DEFAULT_DPI)
+        .clamp(PDF_MIN_DPI, PDF_MAX_DPI);
+    let (src_path, rel, size_bytes, mtime_nanos) = match state
+        .store
+        .resolve_shared_disk_file(&principal, &mid, &q.path)
+    {
+        Ok(v) => v,
+        Err(err) => return err_response(err),
+    };
+    if let Err(err) = validate_pdf_disk_file(&src_path, &rel) {
+        return err_response(err);
+    }
+    let (page_count, _) = probe_pdf_metadata(&src_path).await;
+    if page > page_count {
+        return err_response(CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("Requested page {page} exceeds PDF page count ({page_count})."),
+            "Pass a 1-based page number within the PDF page count.",
+        ));
+    }
+    let cached_path = match ensure_rendered_pdf_page_cache(
+        &state,
+        PdfPageRenderSpec {
+            src_path: &src_path,
+            mid: &mid,
+            rel: &rel,
+            size_bytes,
+            mtime_nanos,
+            page,
+            dpi,
+        },
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let bytes = match std::fs::read(&cached_path) {
+        Ok(b) => b,
+        Err(err) => {
+            return err_response(CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed reading cached PDF page PNG: {err}"),
+                "Retry rendering the PDF page.",
+            ));
+        }
+    };
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    resp_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp_headers.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("cross-origin"),
+    );
+    if let Ok(hv) = HeaderValue::from_str(&bytes.len().to_string()) {
+        resp_headers.insert(header::CONTENT_LENGTH, hv);
+    }
+    (StatusCode::OK, resp_headers, bytes).into_response()
 }
 
 async fn asset_workspace_file(
@@ -3681,7 +4368,7 @@ async fn asset_workspace_file(
     };
     let clean_path = path.trim_start_matches('/');
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    serve_workspace_asset_bytes(&state, &principal, &mid, clean_path, range_hdr)
+    serve_workspace_asset_bytes(&state, &principal, &mid, clean_path, range_hdr, false)
 }
 
 async fn write_workspace_file(
@@ -4873,4 +5560,39 @@ async fn system_restart(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         version,
         restarting: true,
     })
+}
+
+#[cfg(test)]
+mod content_disposition_tests {
+    use super::sanitize_content_disposition_filename;
+
+    #[test]
+    fn sanitizes_paths_quotes_crlf_utf8_and_fallbacks() {
+        assert_eq!(
+            sanitize_content_disposition_filename("reports/Q4 \"Budget\"\\test\r\n.pdf"),
+            ("test.pdf".to_string(), "test.pdf".to_string(),)
+        );
+        assert_eq!(
+            sanitize_content_disposition_filename("dir/Q4 \"Budget\" café.pdf"),
+            (
+                "Q4 Budget caf_.pdf".to_string(),
+                "Q4%20Budget%20caf%C3%A9.pdf".to_string(),
+            )
+        );
+        assert_eq!(
+            sanitize_content_disposition_filename("evil\r\nX-Injected: 1.txt"),
+            (
+                "evilX-Injected: 1.txt".to_string(),
+                "evilX-Injected%3A%201.txt".to_string(),
+            )
+        );
+        assert_eq!(
+            sanitize_content_disposition_filename("../.."),
+            ("download".to_string(), "download".to_string())
+        );
+        assert_eq!(
+            sanitize_content_disposition_filename("\"\"\\\r\n"),
+            ("download".to_string(), "download".to_string())
+        );
+    }
 }

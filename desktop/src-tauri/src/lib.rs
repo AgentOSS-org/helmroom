@@ -8,11 +8,13 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use tauri::Manager;
+use tauri::webview::{DownloadEvent, WebviewWindowBuilder};
 
 const DEFAULT_LOCAL_ADDR: &str = "127.0.0.1:7710";
 const DEFAULT_LOCAL_URL: &str = "http://127.0.0.1:7710/";
 const DAEMON_START_TIMEOUT_SECS: u64 = 12;
 const HEALTHZ_READ_LIMIT: u64 = 8192;
+const MAX_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
 
 fn local_daemon_url() -> &'static str {
     DEFAULT_LOCAL_URL
@@ -297,6 +299,216 @@ fn validate_external_url(url: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
+fn resolve_downloads_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if let Ok(dir) = app.path().download_dir() {
+        return Ok(dir);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DOWNLOAD_DIR").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg));
+    }
+    if let Some(home) = user_home_dir() {
+        return Ok(home.join("Downloads"));
+    }
+    Err("Could not determine the Downloads directory on this system.".to_string())
+}
+
+fn sanitize_download_filename(raw: &str) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err("Filename contains a NUL byte.".to_string());
+    }
+    let trimmed_input = raw.trim();
+    if trimmed_input.contains('/') || trimmed_input.contains('\\') || trimmed_input == ".." {
+        return Err("Filename must not contain path separators or traversal segments.".to_string());
+    }
+    if trimmed_input.contains("..") && trimmed_input.split('.').all(str::is_empty) {
+        return Err("Filename must not be a dot traversal segment.".to_string());
+    }
+    if trimmed_input.len() >= 2
+        && trimmed_input.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed_input.as_bytes()[1] == b':'
+    {
+        return Err("Filename must not include a drive prefix.".to_string());
+    }
+
+    let mut cleaned = String::with_capacity(trimmed_input.len());
+    for ch in trimmed_input.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+            cleaned.push('_');
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    let cleaned = cleaned.trim().trim_end_matches('.');
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return Ok("download".to_string());
+    }
+
+    let capped: String = if cleaned.chars().count() > 180 {
+        if let Some((stem, ext)) = cleaned.rsplit_once('.')
+            && !stem.is_empty()
+            && !ext.is_empty()
+            && ext.chars().count() <= 16
+        {
+            let ext_len = ext.chars().count() + 1;
+            let keep = 180usize.saturating_sub(ext_len).max(1);
+            let stem_cut: String = stem.chars().take(keep).collect();
+            format!("{stem_cut}.{ext}")
+        } else {
+            cleaned.chars().take(180).collect()
+        }
+    } else {
+        cleaned.to_string()
+    };
+    Ok(capped)
+}
+
+fn split_stem_and_ext(filename: &str) -> (&str, &str) {
+    if let Some(dot_idx) = filename.rfind('.')
+        && dot_idx > 0
+        && dot_idx + 1 < filename.len()
+    {
+        (&filename[..dot_idx], &filename[dot_idx..])
+    } else {
+        (filename, "")
+    }
+}
+
+fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
+    let direct = dir.join(filename);
+    if !direct.exists() {
+        return direct;
+    }
+    let (stem, ext) = split_stem_and_ext(filename);
+    for n in 1..=10_000u32 {
+        let candidate = dir.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    dir.join(format!("{stem} ({stamp}){ext}"))
+}
+
+fn decode_base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut filtered: Vec<u8> = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        if !b.is_ascii_whitespace() {
+            filtered.push(b);
+        }
+    }
+    if filtered.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !filtered.len().is_multiple_of(4) {
+        return Err("Invalid base64 payload length.".to_string());
+    }
+    let padding = if filtered.ends_with(b"==") {
+        2
+    } else if filtered.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let expected_len = (filtered.len() / 4)
+        .checked_mul(3)
+        .and_then(|n| n.checked_sub(padding))
+        .ok_or_else(|| "Base64 payload size overflow.".to_string())?;
+    if expected_len > max_decoded_bytes {
+        return Err(format!(
+            "Download exceeds maximum allowed size of {} MiB.",
+            max_decoded_bytes / (1024 * 1024)
+        ));
+    }
+
+    let mut out = Vec::with_capacity(expected_len);
+    let total_chunks = filtered.len() / 4;
+    for (idx, chunk) in filtered.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let v0 =
+            decode_base64_value(chunk[0]).ok_or_else(|| "Invalid base64 character.".to_string())?;
+        let v1 =
+            decode_base64_value(chunk[1]).ok_or_else(|| "Invalid base64 character.".to_string())?;
+
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("Invalid base64 padding.".to_string());
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            continue;
+        }
+        let v2 =
+            decode_base64_value(chunk[2]).ok_or_else(|| "Invalid base64 character.".to_string())?;
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err("Invalid base64 padding.".to_string());
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+            continue;
+        }
+        let v3 =
+            decode_base64_value(chunk[3]).ok_or_else(|| "Invalid base64 character.".to_string())?;
+        out.push((v0 << 2) | (v1 >> 4));
+        out.push((v1 << 4) | (v2 >> 2));
+        out.push((v2 << 6) | v3);
+    }
+    Ok(out)
+}
+
+fn save_bytes_to_dir(dir: &Path, filename: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let clean_name = sanitize_download_filename(filename)?;
+    std::fs::create_dir_all(dir)
+        .map_err(|err| format!("Failed creating Downloads directory: {err}"))?;
+    for _ in 0..32 {
+        let target = unique_download_path(dir, &clean_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)
+                    .map_err(|err| format!("Failed writing downloaded file: {err}"))?;
+                file.flush()
+                    .map_err(|err| format!("Failed flushing downloaded file: {err}"))?;
+                return Ok(target);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Failed creating downloaded file: {err}")),
+        }
+    }
+    Err("Failed allocating a unique filename in Downloads.".to_string())
+}
+
+#[tauri::command]
+fn save_download_to_downloads(
+    app: tauri::AppHandle,
+    filename: String,
+    bytes_base64: String,
+) -> Result<String, String> {
+    let clean_name = sanitize_download_filename(&filename)?;
+    let bytes = decode_base64(&bytes_base64, MAX_DOWNLOAD_BYTES)?;
+    let downloads_dir = resolve_downloads_dir(&app)?;
+    let saved_path = save_bytes_to_dir(&downloads_dir, &clean_name, &bytes)?;
+    Ok(saved_path.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = validate_external_url(&url)?;
@@ -355,7 +567,8 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
             daemon_health_probe,
-            open_external_url
+            open_external_url,
+            save_download_to_downloads
         ])
         .setup(|app| {
             let mut healthy = local_daemon_healthz_ok();
@@ -374,8 +587,45 @@ pub fn run() {
                     }
                 }
             }
+            let main_window = if let Some(existing) = app.get_webview_window("main") {
+                Some(existing)
+            } else if let Some(win_cfg) = app.config().app.windows.first() {
+                let dl_app = app.handle().clone();
+                // why: build the main window programmatically so on_download routes every native webview download safely into the user's Downloads folder without clobbering existing files
+                WebviewWindowBuilder::from_config(app.handle(), win_cfg)
+                    .ok()
+                    .and_then(|builder| {
+                        builder
+                            .on_download(move |_webview, event| {
+                                if let DownloadEvent::Requested { url, destination } = event {
+                                    let suggested = destination
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| {
+                                            url.path_segments()
+                                                .and_then(Iterator::last)
+                                                .filter(|s| !s.trim().is_empty())
+                                        })
+                                        .unwrap_or("download");
+                                    let clean_name = sanitize_download_filename(suggested)
+                                        .unwrap_or_else(|_| "download".to_string());
+                                    if let Ok(downloads_dir) = resolve_downloads_dir(&dl_app) {
+                                        let _ = std::fs::create_dir_all(&downloads_dir);
+                                        *destination =
+                                            unique_download_path(&downloads_dir, &clean_name);
+                                    }
+                                }
+                                true
+                            })
+                            .build()
+                            .ok()
+                    })
+            } else {
+                None
+            };
             if healthy
-                && let Some(window) = app.get_webview_window("main")
+                && let Some(window) = main_window
                 && let Ok(url) = tauri::Url::parse(local_daemon_url())
             {
                 // why: serve the live UI from local helmroomd so one-click Update & Restart reloads directly into the new console without reinstalling helmroom-desktop
@@ -399,8 +649,9 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        daemon_healthz_ok_at, helmroomd_bin_name, local_daemon_url, parse_healthz_http_response,
-        resolve_helmroomd_binary_from, validate_external_url,
+        daemon_healthz_ok_at, decode_base64, helmroomd_bin_name, local_daemon_url,
+        parse_healthz_http_response, resolve_helmroomd_binary_from, sanitize_download_filename,
+        save_bytes_to_dir, unique_download_path, validate_external_url,
     };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -572,6 +823,82 @@ mod tests {
         assert!(validate_external_url("javascript:alert(1)").is_err());
         assert!(validate_external_url("file:///etc/passwd").is_err());
         assert!(validate_external_url("https://opencode.ai/console\n--bad").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn download_filename_sanitization_and_traversal_rejection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(sanitize_download_filename("report.pdf")?, "report.pdf");
+        assert_eq!(
+            sanitize_download_filename("  Q4 Budget (Final).xlsx  ")?,
+            "Q4 Budget (Final).xlsx"
+        );
+        assert_eq!(
+            sanitize_download_filename("bad:name*with?chars.txt")?,
+            "bad_name_with_chars.txt"
+        );
+        assert_eq!(
+            sanitize_download_filename("line\r\nbreak\tfile.csv")?,
+            "linebreakfile.csv"
+        );
+        assert_eq!(sanitize_download_filename("   ")?, "download");
+        assert_eq!(sanitize_download_filename(".")?, "download");
+
+        assert!(sanitize_download_filename("../secret.txt").is_err());
+        assert!(sanitize_download_filename("..").is_err());
+        assert!(sanitize_download_filename("dir/report.pdf").is_err());
+        assert!(sanitize_download_filename(r"dir\report.pdf").is_err());
+        assert!(sanitize_download_filename("/etc/passwd").is_err());
+        assert!(sanitize_download_filename("C:evil.exe").is_err());
+        assert!(sanitize_download_filename("nul\0byte.bin").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unique_download_path_deduplicates_without_clobbering()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempTestDir::new("desktop-unique-dl")?;
+        let first = save_bytes_to_dir(dir.path(), "report.pdf", b"v1")?;
+        assert_eq!(first, dir.path().join("report.pdf"));
+
+        let second = save_bytes_to_dir(dir.path(), "report.pdf", b"v2")?;
+        assert_eq!(second, dir.path().join("report (1).pdf"));
+
+        let third = save_bytes_to_dir(dir.path(), "report.pdf", b"v3")?;
+        assert_eq!(third, dir.path().join("report (2).pdf"));
+
+        assert_eq!(fs::read(&first)?, b"v1");
+        assert_eq!(fs::read(&second)?, b"v2");
+        assert_eq!(fs::read(&third)?, b"v3");
+
+        let no_ext_first = save_bytes_to_dir(dir.path(), "README", b"a")?;
+        let no_ext_second = save_bytes_to_dir(dir.path(), "README", b"b")?;
+        assert_eq!(no_ext_first, dir.path().join("README"));
+        assert_eq!(no_ext_second, dir.path().join("README (1)"));
+        assert_eq!(
+            unique_download_path(dir.path(), "README"),
+            dir.path().join("README (2)")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn base64_decoder_handles_padding_whitespace_errors_and_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(decode_base64("", 1024)?, b"");
+        assert_eq!(decode_base64("SGVsbG8=", 1024)?, b"Hello");
+        assert_eq!(
+            decode_base64("SGVsbG8sIHdvcmxkIQ==", 1024)?,
+            b"Hello, world!"
+        );
+        assert_eq!(decode_base64("SGVs\r\nbG8=", 1024)?, b"Hello");
+        assert_eq!(decode_base64("YWJj", 1024)?, b"abc");
+
+        assert!(decode_base64("SGVsb", 1024).is_err());
+        assert!(decode_base64("SGVs=G8=", 1024).is_err());
+        assert!(decode_base64("SGV$bG8=", 1024).is_err());
+        assert!(decode_base64("SGVsbG8sIHdvcmxkIQ==", 5).is_err());
         Ok(())
     }
 }

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-23
+
+### Added
+- **Workspace File Downloads:** Download any workspace file straight to your Downloads folder from the file inspector header, binary fallback cards, right-hand workspace list, and 2D Fleet Map chips (`?download=1` sanitized RFC 5987 `Content-Disposition: attachment`, plus native Tauri `on_download` and `save_download_to_downloads` IPC with collision-safe naming).
+- **Inline PDF Viewer:** Render multi-page PDFs directly inside the workspace file pane with page navigation and zoom controls via a cached server-side renderer (`/workspace/pdf-info`, `/workspace/pdf-page`) that works in Linux WebKitGTK desktop as well as browsers, with automatic native PDF iframe fallback.
+- **Interactive Spreadsheet Viewer:** Zero-dependency client-side viewer for `.xlsx`, `.ods`, `.csv`, and `.tsv` files with sheet switcher tabs, sticky column/row headers, Excel date formatting, row filter search, click-to-copy cells, `Preview | Source` toggle for CSV/TSV, and a clean download card for legacy `.xls` files.
+- **Drag-to-Reorder Captains & Projects, Rename Projects, & Nested Projects (`024_sidebar_sort_order.sql`):** Drag Captains above/below one another within or across projects, rename projects inline via the sidebar pencil button (`PATCH /v1/projects/{id}`), drag projects to reorder siblings or nest up to 4 levels deep (`POST /v1/projects/reorder`), use `Alt+ArrowUp`/`Alt+ArrowDown` keyboard reordering, and manage order/nesting from the CLI (`helmroom mission reorder`, `helmroom project rename|reorder|create --parent`).
+- Added a light-mode walkthrough GIF (`docs/assets/helmroom-walkthrough-light.gif`) to `README.md`.
+
+### Fixed
+- **Live Plan Usage Accuracy & Background Auto-Refresh:**
+  - Fixed Codex usage jitter and ChatGPT Pro 7-day weekly window misclassification by reading the latest tail `rate_limits` event, classifying windows by actual duration (`window_minutes` / `limit_window_seconds`), preventing local rollout scans from overwriting fresher remote `wham/usage` values, and excluding optional `codex-code-review` quota from the main coding headline.
+  - Fixed Grok Build quota remaining stale at 100% on cold leader startup by raising the CLI probe timeout to 15s with retry and surfacing `payAsYouGo` details and real error diagnostics.
+  - Fixed Claude multi-seat HTTP 429 bursts by serializing same-provider seat probes with stagger, retrying 429s, and falling back to unified headers on manual/post-turn refreshes (never opening 5h windows on idle polls).
+  - Removed destructive local overwrites from `GET /v1/usage` and added a single-flight background `LiveUsageRefresher` (startup, 90s periodic, and debounced post-turn refresh) broadcasting live `usage.updated` SSE updates to the sidebar.
+- **MP4 Playback Fallback:** Automatically switch `.mp4`/`.m4v`/`.mov` videos to cached WebM transcode when a WebView loads the container with `videoWidth === 0` (missing H.264 decoder) in both `WorkspaceFilePane` and inline chat `MarkdownBody`, with a live conversion pill.
+
 ## [1.0.3] - 2026-12-23
 
 ### Added

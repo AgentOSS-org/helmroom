@@ -992,6 +992,8 @@ fn grok_provider_store_roundtrip_accounts_missions_workers_and_defaults() {
                 name: "grok-lab".to_string(),
                 description: "Grok roundtrip".to_string(),
                 workspace_dir: String::new(),
+
+                parent_project_id: None,
             },
         )
         .expect("create project");

@@ -16,7 +16,10 @@ pub mod update;
 
 pub use auth::{ActorType, Principal, Scope};
 pub use clock::{Clock, FixedClock, SystemClock, Timestamp};
-pub use contract::{LEGACY_PROTOCOL_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION};
+pub use contract::{
+    LEGACY_PROTOCOL_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION, ReorderMissionsRequest,
+    ReorderMissionsResponse, ReorderProjectsRequest, ReorderProjectsResponse, UpdateProjectRequest,
+};
 pub use error::{CaptainError, ErrorCode, ErrorDetail, ErrorEnvelope};
 pub use pins::{
     AGENT_CONTEXT_PINS_MAX_BYTES, CreatePinRequest, DeletePinResponse, ListPinsResponse,
@@ -56,9 +59,9 @@ pub use state::{
 };
 pub use types::{
     AccountId, AuditEntry, ChatMessage, ChatRelation, Event, InboxId, InboxItem, InboxKind,
-    InboxStatus, Mission, MissionId, MissionMessage, MissionStatus, PlanUsageSummary, Project,
-    ProjectId, ProviderAccount, SharedFile, SharedFileMeta, TokenUsage, Worker, WorkerDefaults,
-    WorkerId, WorkspaceId,
+    InboxStatus, MAX_PROJECT_NESTING_DEPTH, Mission, MissionId, MissionMessage, MissionStatus,
+    PlanUsageSummary, Project, ProjectId, ProviderAccount, SharedFile, SharedFileMeta, TokenUsage,
+    Worker, WorkerDefaults, WorkerId, WorkspaceId,
 };
 pub use update::{
     ApplySystemUpdateRequest, ApplySystemUpdateResponse, DEFAULT_UPDATE_BASE_URL,

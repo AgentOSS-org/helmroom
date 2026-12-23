@@ -18,13 +18,15 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use helmroom_core::contract::{
-    AskInboxRequest, CreateMissionRequest, DEFAULT_APP_PORT, DestroyWorkerResponse, DoctorReport,
-    HealthResponse, InboxReplyResponse, ListChatResponse, ListInboxResponse, ListMissionsResponse,
-    ListWorkersResponse, ListWorkspaceResponse, MissionDetailResponse, ModelsResponse,
-    PROTOCOL_VERSION, PlanUsageResponse, ProvidersResponse, ReassignWorkerRequest,
-    ReassignWorkerResponse, ReplyInboxRequest, SendChatRequest, SendMissionMessageRequest,
+    AskInboxRequest, CreateMissionRequest, CreateProjectRequest, DEFAULT_APP_PORT,
+    DestroyWorkerResponse, DoctorReport, HealthResponse, InboxReplyResponse, ListChatResponse,
+    ListInboxResponse, ListMissionsResponse, ListProjectsResponse, ListWorkersResponse,
+    ListWorkspaceResponse, MissionDetailResponse, ModelsResponse, PROTOCOL_VERSION,
+    PlanUsageResponse, ProvidersResponse, ReassignWorkerRequest, ReassignWorkerResponse,
+    ReorderMissionsRequest, ReorderMissionsResponse, ReorderProjectsRequest,
+    ReorderProjectsResponse, ReplyInboxRequest, SendChatRequest, SendMissionMessageRequest,
     SpawnWorkerRequest, SpindownWorkerRequest, SpindownWorkerResponse, SteerWorkerRequest,
-    UpdateMissionRequest, WorkerDiffResponse, WriteWorkspaceFileRequest,
+    UpdateMissionRequest, UpdateProjectRequest, WorkerDiffResponse, WriteWorkspaceFileRequest,
 };
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::provider::{ProviderPlan, ReasoningEffort};
@@ -32,8 +34,8 @@ use helmroom_core::security::{
     MAX_ATTACHMENT_UPLOAD_BYTES, MAX_CHAT_ATTACHMENTS, redact_secrets, validate_cli_url,
 };
 use helmroom_core::types::{
-    AccountId, ChatMessage, InboxItem, InboxKind, Mission, MissionId, MissionMessage, ProjectId,
-    SharedFile, Worker, WorkerId,
+    AccountId, ChatMessage, InboxItem, InboxKind, Mission, MissionId, MissionMessage, Project,
+    ProjectId, SharedFile, Worker, WorkerId,
 };
 use reqwest::Method;
 use serde_json::json;
@@ -159,6 +161,14 @@ enum Commands {
             help = "Actively query connected provider APIs for live 5-hour and weekly quota"
         )]
         refresh: bool,
+    },
+    #[command(
+        visible_alias = "projects",
+        about = "Create, rename, nest, reorder, and delete sidebar projects"
+    )]
+    Project {
+        #[command(subcommand)]
+        action: ProjectCmd,
     },
     #[command(about = "Manage Captains and Captain-to-Captain messaging")]
     Mission {
@@ -303,6 +313,64 @@ enum Commands {
 }
 
 #[derive(Debug, Subcommand)]
+enum ProjectCmd {
+    #[command(about = "Create a new project (optionally nested under a parent project)")]
+    Create {
+        #[arg(long, help = "Project display name")]
+        name: String,
+        #[arg(long, default_value = "", help = "Optional short description")]
+        description: String,
+        #[arg(long, default_value = "", help = "Optional workspace folder path")]
+        workspace_dir: String,
+        #[arg(long, help = "Optional parent project ID to nest this project under")]
+        parent: Option<String>,
+    },
+    #[command(about = "List projects in sidebar order")]
+    List,
+    #[command(
+        visible_alias = "update",
+        about = "Rename a project, update its description, or change its parent project"
+    )]
+    Rename {
+        #[arg(help = "Project ID")]
+        project_id: String,
+        #[arg(long, help = "New project display name")]
+        name: Option<String>,
+        #[arg(long, help = "New project description")]
+        description: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "top_level",
+            help = "Parent project ID to nest under"
+        )]
+        parent: Option<String>,
+        #[arg(
+            long,
+            default_value_t = false,
+            conflicts_with = "parent",
+            help = "Promote project to top-level (no parent)"
+        )]
+        top_level: bool,
+    },
+    #[command(about = "Reorder projects at top-level or under a parent project")]
+    Reorder {
+        #[arg(long, help = "Optional parent project ID (omit for top-level)")]
+        parent: Option<String>,
+        #[arg(
+            required = true,
+            num_args = 1..,
+            help = "Project IDs in desired order"
+        )]
+        project_ids: Vec<String>,
+    },
+    #[command(about = "Delete a project (promotes child sub-projects safely)")]
+    Delete {
+        #[arg(help = "Project ID")]
+        project_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum MissionCmd {
     #[command(about = "Create a new Captain")]
     Create {
@@ -401,6 +469,17 @@ enum MissionCmd {
         name: Option<String>,
         #[arg(long, help = "New Captain avatar ID or emoji (e.g. nova or emoji:🦀)")]
         avatar: Option<String>,
+    },
+    #[command(about = "Reorder Captains within a project or Unassigned")]
+    Reorder {
+        #[arg(long, help = "Target project ID (omit for Unassigned)")]
+        project: Option<String>,
+        #[arg(
+            required = true,
+            num_args = 1..,
+            help = "Captain mission IDs in desired order"
+        )]
+        mission_ids: Vec<String>,
     },
 }
 
@@ -1172,6 +1251,163 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
             }
             Ok(())
         }
+        Commands::Project { action } => match action {
+            ProjectCmd::Create {
+                name,
+                description,
+                workspace_dir,
+                parent,
+            } => {
+                let parent_project_id = parent.as_deref().map(ProjectId::parse).transpose()?;
+                let payload = CreateProjectRequest {
+                    name,
+                    description,
+                    workspace_dir,
+                    parent_project_id,
+                };
+                let proj: Project = api
+                    .request_json(Method::POST, "/v1/projects", Some(&payload))
+                    .await?;
+                if cli.json {
+                    emit_json(&proj)?;
+                } else {
+                    let parent_txt = proj
+                        .parent_project_id
+                        .as_ref()
+                        .map_or("top-level", ProjectId::as_str);
+                    print_out(&format!(
+                        "Project {} ({}) created [parent={}]",
+                        proj.name,
+                        proj.id.as_str(),
+                        parent_txt
+                    ));
+                }
+                Ok(())
+            }
+            ProjectCmd::List => {
+                let resp: ListProjectsResponse = api
+                    .request_json::<(), _>(Method::GET, "/v1/projects", None)
+                    .await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else if resp.projects.is_empty() {
+                    print_out(
+                        "No projects yet. Create one with `helmroom project create --name <name>`.",
+                    );
+                } else {
+                    for p in resp.projects {
+                        let parent_txt =
+                            p.parent_project_id.as_ref().map_or("-", ProjectId::as_str);
+                        print_out(&format!(
+                            "{:<12} {:<12} {:<4} {}",
+                            p.id.as_str(),
+                            parent_txt,
+                            p.sort_order,
+                            p.name
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            ProjectCmd::Rename {
+                project_id,
+                name,
+                description,
+                parent,
+                top_level,
+            } => {
+                let pid = ProjectId::parse(&project_id)?;
+                let parent_project_id = if top_level {
+                    Some(None)
+                } else if let Some(raw_parent) = parent {
+                    Some(Some(ProjectId::parse(&raw_parent)?))
+                } else {
+                    None
+                };
+                if name.is_none() && description.is_none() && parent_project_id.is_none() {
+                    return Err(CaptainError::new(
+                        ErrorCode::InvalidInput,
+                        "Specify at least one field to update (--name, --description, --parent, or --top-level).",
+                        "Run `helmroom project rename --help` for usage.",
+                    ));
+                }
+                let payload = UpdateProjectRequest {
+                    name,
+                    description,
+                    parent_project_id,
+                };
+                let proj: Project = api
+                    .request_json(
+                        Method::PATCH,
+                        &format!("/v1/projects/{}", pid.as_str()),
+                        Some(&payload),
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&proj)?;
+                } else {
+                    let parent_txt = proj
+                        .parent_project_id
+                        .as_ref()
+                        .map_or("top-level", ProjectId::as_str);
+                    print_out(&format!(
+                        "Updated project {} ({}) [parent={}]",
+                        proj.name,
+                        proj.id.as_str(),
+                        parent_txt
+                    ));
+                }
+                Ok(())
+            }
+            ProjectCmd::Reorder {
+                parent,
+                project_ids,
+            } => {
+                let parent_project_id = parent.as_deref().map(ProjectId::parse).transpose()?;
+                let parsed_ids = project_ids
+                    .iter()
+                    .map(|raw| ProjectId::parse(raw))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let payload = ReorderProjectsRequest {
+                    parent_project_id,
+                    project_ids: parsed_ids,
+                };
+                let resp: ReorderProjectsResponse = api
+                    .request_json(Method::POST, "/v1/projects/reorder", Some(&payload))
+                    .await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else {
+                    let parent_txt = payload
+                        .parent_project_id
+                        .as_ref()
+                        .map_or("top-level", ProjectId::as_str);
+                    print_out(&format!(
+                        "Reordered {} project(s) under {} ({} total in workspace)",
+                        payload.project_ids.len(),
+                        parent_txt,
+                        resp.projects.len()
+                    ));
+                }
+                Ok(())
+            }
+            ProjectCmd::Delete { project_id } => {
+                let pid = ProjectId::parse(&project_id)?;
+                let resp: serde_json::Value = api
+                    .request_json::<(), _>(
+                        Method::DELETE,
+                        &format!("/v1/projects/{}", pid.as_str()),
+                        None,
+                    )
+                    .await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else {
+                    print_out(&format!("Deleted project {}", pid.as_str()));
+                }
+                Ok(())
+            }
+        },
         Commands::Mission { action } => match action {
             MissionCmd::Create {
                 name,
@@ -1426,6 +1662,38 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                         m.id.as_str(),
                         target,
                         m.captain_avatar
+                    ));
+                }
+                Ok(())
+            }
+            MissionCmd::Reorder {
+                project,
+                mission_ids,
+            } => {
+                let project_id = project.as_deref().map(ProjectId::parse).transpose()?;
+                let parsed_ids = mission_ids
+                    .iter()
+                    .map(|raw| MissionId::parse(raw))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let payload = ReorderMissionsRequest {
+                    project_id,
+                    mission_ids: parsed_ids,
+                };
+                let resp: ReorderMissionsResponse = api
+                    .request_json(Method::POST, "/v1/missions/reorder", Some(&payload))
+                    .await?;
+                if cli.json {
+                    emit_json(&resp)?;
+                } else {
+                    let target = payload
+                        .project_id
+                        .as_ref()
+                        .map_or("unassigned", ProjectId::as_str);
+                    print_out(&format!(
+                        "Reordered {} Captain(s) in {} ({} total in workspace)",
+                        payload.mission_ids.len(),
+                        target,
+                        resp.missions.len()
                     ));
                 }
                 Ok(())
