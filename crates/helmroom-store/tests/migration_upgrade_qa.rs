@@ -243,6 +243,8 @@ fn migration_018_repairs_corrupt_codex_context_tokens_and_delete_project_preserv
                 name: "Temp Project".to_string(),
                 description: "To be deleted".to_string(),
                 workspace_dir: String::new(),
+
+                parent_project_id: None,
             },
         )
         .expect("create project");
@@ -347,6 +349,8 @@ fn migration_019_pins_upgrade_idempotency_crud_search_and_context_order() {
                 name: "Alpha".to_string(),
                 description: "Core project".to_string(),
                 workspace_dir: String::new(),
+
+                parent_project_id: None,
             },
         )
         .expect("create project");
@@ -1177,4 +1181,261 @@ fn migration_023_skill_proposals_upgrades_from_v22_idempotently() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, created_prop.id);
     assert_eq!(listed[0].slug, "legacy-skill");
+}
+
+#[test]
+fn pre_v24_db_upgrades_cleanly_backfills_sort_order_and_is_idempotent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("captain.db");
+
+    let migrations_1_to_23: &[(i64, &str)] = &[
+        (1, include_str!("../migrations/001_init.sql")),
+        (2, include_str!("../migrations/002_tree_chat_workspace.sql")),
+        (
+            3,
+            include_str!("../migrations/003_models_usage_defaults.sql"),
+        ),
+        (
+            4,
+            include_str!("../migrations/004_projects_and_accounts.sql"),
+        ),
+        (
+            5,
+            include_str!("../migrations/005_account_auth_metadata.sql"),
+        ),
+        (
+            6,
+            include_str!("../migrations/006_clean_placeholder_accounts.sql"),
+        ),
+        (
+            7,
+            include_str!("../migrations/007_remove_local_folder_accounts.sql"),
+        ),
+        (
+            8,
+            include_str!("../migrations/008_migrate_gemini_to_agy.sql"),
+        ),
+        (9, include_str!("../migrations/009_briefing_version.sql")),
+        (10, include_str!("../migrations/010_context_tokens.sql")),
+        (11, include_str!("../migrations/011_usage_buckets.sql")),
+        (
+            12,
+            include_str!("../migrations/012_chat_routing_targets.sql"),
+        ),
+        (
+            13,
+            include_str!("../migrations/013_max_concurrent_workers.sql"),
+        ),
+        (
+            14,
+            include_str!("../migrations/014_shared_file_activity.sql"),
+        ),
+        (
+            15,
+            include_str!("../migrations/015_project_worker_defaults.sql"),
+        ),
+        (
+            16,
+            include_str!("../migrations/016_persistent_agent_runs.sql"),
+        ),
+        (
+            17,
+            include_str!("../migrations/017_account_cli_command.sql"),
+        ),
+        (
+            18,
+            include_str!("../migrations/018_repair_corrupt_context_tokens.sql"),
+        ),
+        (19, include_str!("../migrations/019_pins.sql")),
+        (20, include_str!("../migrations/020_schedules.sql")),
+        (21, include_str!("../migrations/021_skills.sql")),
+        (22, include_str!("../migrations/022_chat_attachments.sql")),
+        (23, include_str!("../migrations/023_skill_proposals.sql")),
+    ];
+
+    {
+        let raw = Connection::open(&db_path).expect("raw sqlite");
+        raw.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+        )
+        .expect("create schema_migrations");
+        for (version, sql) in migrations_1_to_23 {
+            raw.execute_batch(sql).expect("apply pre-v24 migration");
+            raw.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 1700000000)",
+                params![version],
+            )
+            .expect("record pre-v24 migration");
+        }
+        raw.execute(
+            "INSERT INTO missions (id, workspace_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, status, created_at, updated_at) VALUES ('m-first', 'default', 'First', 'nova', 'First', '', '', '', 'claude', 'claude-sonnet-4-6', 'medium', 'active', 1700000100, 1700000100)",
+            [],
+        )
+        .expect("seed first mission");
+        raw.execute(
+            "INSERT INTO missions (id, workspace_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, status, created_at, updated_at) VALUES ('m-second', 'default', 'Second', 'nova', 'Second', '', '', '', 'claude', 'claude-sonnet-4-6', 'medium', 'active', 1700000200, 1700000200)",
+            [],
+        )
+        .expect("seed second mission");
+        raw.execute(
+            "INSERT INTO missions (id, workspace_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, status, created_at, updated_at) VALUES ('m-third', 'default', 'Third', 'nova', 'Third', '', '', '', 'claude', 'claude-sonnet-4-6', 'medium', 'active', 1700000200, 1700000200)",
+            [],
+        )
+        .expect("seed third mission");
+        raw.execute(
+            "INSERT INTO missions (id, workspace_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, status, created_at, updated_at) VALUES ('m-otherws', 'ws-beta', 'OtherWS', 'nova', 'OtherWS', '', '', '', 'claude', 'claude-sonnet-4-6', 'medium', 'active', 1700000050, 1700000050)",
+            [],
+        )
+        .expect("seed other workspace mission");
+        raw.execute(
+            "INSERT INTO projects (id, workspace_id, name, slug, description, workspace_dir, created_at, updated_at) VALUES ('p-first', 'default', 'FirstProj', 'firstproj', '', '', 1700000100, 1700000100)",
+            [],
+        )
+        .expect("seed first project");
+        raw.execute(
+            "INSERT INTO projects (id, workspace_id, name, slug, description, workspace_dir, created_at, updated_at) VALUES ('p-second', 'default', 'SecondProj', 'secondproj', '', '', 1700000200, 1700000200)",
+            [],
+        )
+        .expect("seed second project");
+        raw.execute(
+            "INSERT INTO projects (id, workspace_id, name, slug, description, workspace_dir, created_at, updated_at) VALUES ('p-third', 'default', 'ThirdProj', 'thirdproj', '', '', 1700000200, 1700000200)",
+            [],
+        )
+        .expect("seed third project");
+    }
+
+    let store = CaptainStore::open(&db_path).expect("upgrade pre-v24 db through migration 024");
+    let op = Principal::operator(WorkspaceId::default_workspace(), "dub");
+    let missions = store
+        .list_missions(&op)
+        .expect("list missions after v24 upgrade");
+    let ids: Vec<&str> = missions.iter().map(|m| m.id.as_str()).collect();
+    let orders: Vec<i64> = missions.iter().map(|m| m.sort_order).collect();
+    assert_eq!(ids, vec!["m-first", "m-second", "m-third"]);
+    assert_eq!(orders, vec![0, 1, 2]);
+
+    let projects = store
+        .list_projects(&op)
+        .expect("list projects after v24 upgrade");
+    assert_eq!(
+        projects.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        vec!["p-first", "p-second", "p-third"]
+    );
+    assert_eq!(
+        projects.iter().map(|p| p.sort_order).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert!(projects.iter().all(|p| p.parent_project_id.is_none()));
+
+    let other_op = Principal::operator(WorkspaceId::parse("ws-beta").expect("ws"), "dub");
+    let other_missions = store
+        .list_missions(&other_op)
+        .expect("list other workspace missions");
+    assert_eq!(other_missions.len(), 1);
+    assert_eq!(other_missions[0].id.as_str(), "m-otherws");
+    assert_eq!(other_missions[0].sort_order, 0);
+
+    let reordered = store
+        .reorder_missions(
+            &op,
+            &helmroom_core::contract::ReorderMissionsRequest {
+                project_id: None,
+                mission_ids: vec![
+                    helmroom_core::types::MissionId::parse("m-third").expect("mid"),
+                    helmroom_core::types::MissionId::parse("m-first").expect("mid"),
+                    helmroom_core::types::MissionId::parse("m-second").expect("mid"),
+                ],
+            },
+        )
+        .expect("reorder upgraded missions");
+    assert_eq!(
+        reordered.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["m-third", "m-first", "m-second"]
+    );
+
+    let reordered_projs = store
+        .reorder_projects(
+            &op,
+            &helmroom_core::contract::ReorderProjectsRequest {
+                parent_project_id: None,
+                project_ids: vec![
+                    helmroom_core::types::ProjectId::parse("p-third").expect("pid"),
+                    helmroom_core::types::ProjectId::parse("p-first").expect("pid"),
+                ],
+            },
+        )
+        .expect("reorder upgraded projects");
+    assert_eq!(
+        reordered_projs
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["p-third", "p-first", "p-second"]
+    );
+    let nested_second = store
+        .update_project(
+            &op,
+            &helmroom_core::types::ProjectId::parse("p-second").expect("pid"),
+            &helmroom_core::contract::UpdateProjectRequest {
+                name: Some("Second Nested".to_string()),
+                description: None,
+                parent_project_id: Some(Some(
+                    helmroom_core::types::ProjectId::parse("p-third").expect("pid"),
+                )),
+            },
+        )
+        .expect("nest upgraded project");
+    assert_eq!(
+        nested_second
+            .parent_project_id
+            .as_ref()
+            .map(helmroom_core::types::ProjectId::as_str),
+        Some("p-third")
+    );
+
+    drop(store);
+    {
+        let raw = Connection::open(&db_path).expect("raw rewind");
+        raw.execute("DELETE FROM schema_migrations WHERE version >= 24", [])
+            .expect("rewind migration 24");
+    }
+    let reopened = CaptainStore::open(&db_path).expect("reopen idempotent migration 24");
+    let after_reopen = reopened
+        .list_missions(&op)
+        .expect("list missions after idempotent reopen");
+    assert_eq!(
+        after_reopen
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m-third", "m-first", "m-second"]
+    );
+    assert_eq!(
+        after_reopen
+            .iter()
+            .map(|m| m.sort_order)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    let projs_after_reopen = reopened
+        .list_projects(&op)
+        .expect("list projects after idempotent reopen");
+    let top_after: Vec<&str> = projs_after_reopen
+        .iter()
+        .filter(|p| p.parent_project_id.is_none())
+        .map(|p| p.id.as_str())
+        .collect();
+    assert_eq!(top_after, vec!["p-third", "p-first"]);
+    let nested_after = projs_after_reopen
+        .iter()
+        .find(|p| p.id.as_str() == "p-second")
+        .expect("p-second preserved");
+    assert_eq!(nested_after.name, "Second Nested");
+    assert_eq!(
+        nested_after
+            .parent_project_id
+            .as_ref()
+            .map(helmroom_core::types::ProjectId::as_str),
+        Some("p-third")
+    );
 }

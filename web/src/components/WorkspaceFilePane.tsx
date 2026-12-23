@@ -4,12 +4,16 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import type { CaptainClient } from "../api/client";
 import type { SharedFile } from "../api/types";
 import { AvatarPortrait } from "./Avatars";
 import { MarkdownBody, svgMarkupToDataUri } from "./MarkdownBody";
+import { PdfViewer } from "./PdfViewer";
+import { SpreadsheetViewer } from "./SpreadsheetViewer";
 
 interface Props {
   readonly file: SharedFile | null;
+  readonly client: CaptainClient;
   readonly loading?: boolean;
   readonly previewUrl?: string | undefined;
   readonly rawUrl?: string | undefined;
@@ -24,10 +28,38 @@ interface Props {
   readonly onSave: (path: string, content: string) => Promise<void>;
 }
 
-export type FileExtKind = "html" | "svg" | "image" | "video" | "audio" | "md" | "code" | "text";
+export type FileExtKind =
+  | "html"
+  | "svg"
+  | "image"
+  | "video"
+  | "audio"
+  | "pdf"
+  | "sheet"
+  | "md"
+  | "code"
+  | "text";
 
 export function fileExtTag(path: string): { readonly label: string; readonly kind: FileExtKind } {
   const lower = path.toLowerCase();
+  if (lower.endsWith(".pdf")) {
+    return { label: "PDF", kind: "pdf" };
+  }
+  if (lower.endsWith(".xlsx")) {
+    return { label: "XLSX", kind: "sheet" };
+  }
+  if (lower.endsWith(".ods")) {
+    return { label: "ODS", kind: "sheet" };
+  }
+  if (lower.endsWith(".csv")) {
+    return { label: "CSV", kind: "sheet" };
+  }
+  if (lower.endsWith(".tsv")) {
+    return { label: "TSV", kind: "sheet" };
+  }
+  if (lower.endsWith(".xls")) {
+    return { label: "XLS", kind: "sheet" };
+  }
   if (lower.endsWith(".html") || lower.endsWith(".htm")) {
     return { label: "HTML", kind: "html" };
   }
@@ -148,8 +180,29 @@ function browserLacksH264Mp4Support(): boolean {
   return v.canPlayType('video/mp4; codecs="avc1.42E01E"') === "";
 }
 
+function DownloadIcon({ size = 13 }: { readonly size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M8 2.5v7.5" />
+      <path d="m4.75 7.25 3.25 3.25 3.25-3.25" />
+      <path d="M2.75 13h10.5" />
+    </svg>
+  );
+}
+
 export function WorkspaceFilePane({
   file,
+  client,
   loading = false,
   previewUrl,
   rawUrl,
@@ -190,17 +243,23 @@ export function WorkspaceFilePane({
   const [savedFlash, setSavedFlash] = useState(false);
   const [previewRev, setPreviewRev] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadedNotice, setDownloadedNotice] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const lastPathRef = useRef<string>("");
 
   const ext = file ? fileExtTag(file.path) : { label: "FILE", kind: "text" as FileExtKind };
+  const isEditableSheet = ext.kind === "sheet" && (ext.label === "CSV" || ext.label === "TSV");
   const isBinaryFile =
     Boolean(file?.is_binary) ||
     ext.kind === "image" ||
     ext.kind === "video" ||
-    ext.kind === "audio";
+    ext.kind === "audio" ||
+    ext.kind === "pdf" ||
+    (ext.kind === "sheet" && !isEditableSheet);
   const supportsPreviewToggle =
-    !isBinaryFile && (ext.kind === "html" || ext.kind === "svg" || ext.kind === "md");
+    !isBinaryFile &&
+    (ext.kind === "html" || ext.kind === "svg" || ext.kind === "md" || isEditableSheet);
 
   useEffect(() => {
     if (!file) {
@@ -210,6 +269,7 @@ export function WorkspaceFilePane({
     setDraft(file.content);
     setErr(null);
     setSavedFlash(false);
+    setDownloadedNotice(null);
     setMediaErr(false);
     setMediaTranscode(false);
     setMediaTranscoding(false);
@@ -224,7 +284,9 @@ export function WorkspaceFilePane({
           info.kind === "md" ||
           info.kind === "image" ||
           info.kind === "video" ||
-          info.kind === "audio"
+          info.kind === "audio" ||
+          info.kind === "pdf" ||
+          info.kind === "sheet"
           ? "preview"
           : "source",
       );
@@ -355,6 +417,26 @@ export function WorkspaceFilePane({
     });
   }
 
+  async function handleDownload() {
+    if (!file || downloading) {
+      return;
+    }
+    setErr(null);
+    setDownloading(true);
+    try {
+      const res = await client.downloadWorkspaceFile(file.mission_id, file.path, fileName);
+      const notice = res.savedPath ? `Saved to ${res.savedPath}` : `Downloaded ${res.filename}`;
+      setDownloadedNotice(notice);
+      window.setTimeout(() => {
+        setDownloadedNotice((prev) => (prev === notice ? null : prev));
+      }, 2800);
+    } catch (eObj) {
+      setErr(eObj instanceof Error ? eObj.message : "Failed downloading file.");
+    } finally {
+      setDownloading(false);
+    }
+  }
+
   return (
     <aside
       className={`file-inspector-pane ${variant === "map" ? "file-inspector-pane-map" : "file-inspector-pane-chat"} ${resizing ? "panel-resizing" : ""}`}
@@ -415,6 +497,19 @@ export function WorkspaceFilePane({
                 Source
               </button>
             </div>
+          )}
+          {file && (
+            <button
+              type="button"
+              className="btn-pill btn-pill-subtle file-dl-btn"
+              data-action="download-workspace-file"
+              disabled={downloading}
+              onClick={() => void handleDownload()}
+              title={downloadedNotice ?? `Download ${fileName} to Downloads`}
+            >
+              <DownloadIcon size={12} />
+              <span>{downloading ? "Saving..." : downloadedNotice ? "Saved" : "Download"}</span>
+            </button>
           )}
           {file && !isBinaryFile && (
             <button
@@ -623,8 +718,13 @@ export function WorkspaceFilePane({
                     preload="metadata"
                     src={effectiveVideoSrc}
                     onLoadedMetadata={(e) => {
-                      setMediaTranscoding(false);
                       const v = e.currentTarget;
+                      if (!useVideoTranscode && canServerTranscode && v.videoWidth === 0) {
+                        setMediaTranscode(true);
+                        setMediaTranscoding(true);
+                        return;
+                      }
+                      setMediaTranscoding(false);
                       if (v.videoWidth > 0 && v.videoHeight > 0) {
                         setNaturalDims({ w: v.videoWidth, h: v.videoHeight });
                       }
@@ -632,6 +732,7 @@ export function WorkspaceFilePane({
                         setMediaDuration(v.duration);
                       }
                     }}
+                    onLoadedData={() => setMediaTranscoding(false)}
                     onCanPlay={() => setMediaTranscoding(false)}
                     onError={() => {
                       if (!useVideoTranscode && canServerTranscode) {
@@ -701,10 +802,49 @@ export function WorkspaceFilePane({
               )}
             </div>
           </div>
+        ) : file && ext.kind === "pdf" ? (
+          <PdfViewer
+            missionId={file.mission_id}
+            path={file.path}
+            fileName={fileName}
+            rev={previewRev}
+            client={client}
+            onDownload={() => void handleDownload()}
+            downloading={downloading}
+          />
+        ) : file && ext.kind === "sheet" && (mode === "preview" || isBinaryFile) ? (
+          <SpreadsheetViewer
+            missionId={file.mission_id}
+            path={file.path}
+            fileName={fileName}
+            extLabel={ext.label}
+            sizeBytes={file.size_bytes}
+            rev={previewRev}
+            textContent={isEditableSheet ? activeDraft : undefined}
+            isTruncated={isTruncated}
+            client={client}
+            onDownload={() => void handleDownload()}
+            downloading={downloading}
+          />
         ) : file && isBinaryFile ? (
-          <div className="plane-chat-empty">
-            Binary artifact ({file.mime_type || "application/octet-stream"}, {formatBytes(file.size_bytes)}).
-            Open directly from the shared workspace folder.
+          <div className="file-binary-fallback-card" data-binary-fallback>
+            <span className="file-ext-badge file-ext-text">{ext.label}</span>
+            <div className="file-binary-fallback-title mono">{fileName}</div>
+            <div className="file-binary-fallback-sub">
+              Binary artifact ({file.mime_type || "application/octet-stream"},{" "}
+              {formatBytes(file.size_bytes)}). Download a copy or open it directly from the shared
+              workspace folder.
+            </div>
+            <button
+              type="button"
+              className="btn-pill btn-pill-accent file-dl-btn"
+              data-action="binary-fallback-download"
+              disabled={downloading}
+              onClick={() => void handleDownload()}
+            >
+              <DownloadIcon size={13} />
+              <span>{downloading ? "Saving..." : "Download file"}</span>
+            </button>
           </div>
         ) : file && mode === "preview" && ext.kind === "md" ? (
           <div className="file-pane-md-wrap">

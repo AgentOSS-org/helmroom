@@ -110,6 +110,8 @@ async fn skills_http_mcp_cli_parity_auth_events_and_symlink_safety() {
             name: "Platform".to_string(),
             description: String::new(),
             workspace_dir: String::new(),
+
+            parent_project_id: None,
         })
         .send()
         .await

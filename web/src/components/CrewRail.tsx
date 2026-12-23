@@ -48,6 +48,7 @@ interface Props {
     readonly truncated: boolean;
   }>;
   readonly onOpenFile: (path: string) => void;
+  readonly onDownloadFile?: ((path: string) => Promise<void> | void) | undefined;
   readonly onRefreshWorkspace?: () => void;
   readonly onCollapseRightRail?: (() => void) | undefined;
   readonly resizingRightRail?: boolean;
@@ -441,6 +442,7 @@ export function CrewRail({
   onLoadWorkspaceDir,
   onSearchWorkspace,
   onOpenFile,
+  onDownloadFile,
   onRefreshWorkspace,
   onCollapseRightRail,
   resizingRightRail = false,
@@ -1127,34 +1129,69 @@ export function CrewRail({
                     : f.path;
                   const readCount = f.read_by?.length ?? 0;
                   return (
-                    <button
+                    <div
                       key={f.path}
-                      type="button"
-                      className="file-row"
-                      data-workspace-file={f.path}
-                      style={depth > 0 ? { paddingLeft: `${depth * 14 + 9}px` } : undefined}
-                      onClick={() => onOpenFile(f.path)}
+                      className="file-row-wrap"
+                      data-workspace-file-row={f.path}
                     >
-                      <span className={`file-ext-badge file-ext-${ext.kind} file-ext-mini`}>
-                        {ext.label}
-                      </span>
-                      <div className="file-info">
-                        <span className="file-name">{baseName}</span>
-                        <span className="file-meta">
-                          <span>{f.updated_by}</span>
-                          <span>·</span>
-                          <span>{formatBytes(f.size_bytes)}</span>
-                          {readCount > 0 && (
-                            <span
-                              className="file-readers-pill"
-                              title={`Read by: ${f.read_by?.join(", ")}`}
-                            >
-                              👁 {readCount}
-                            </span>
-                          )}
+                      <button
+                        type="button"
+                        className="file-row"
+                        data-workspace-file={f.path}
+                        style={depth > 0 ? { paddingLeft: `${depth * 14 + 9}px` } : undefined}
+                        onClick={() => onOpenFile(f.path)}
+                      >
+                        <span className={`file-ext-badge file-ext-${ext.kind} file-ext-mini`}>
+                          {ext.label}
                         </span>
-                      </div>
-                    </button>
+                        <div className="file-info">
+                          <span className="file-name">{baseName}</span>
+                          <span className="file-meta">
+                            <span>{f.updated_by}</span>
+                            <span>·</span>
+                            <span>{formatBytes(f.size_bytes)}</span>
+                            {readCount > 0 && (
+                              <span
+                                className="file-readers-pill"
+                                title={`Read by: ${f.read_by?.join(", ")}`}
+                              >
+                                👁 {readCount}
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                      </button>
+                      {onDownloadFile && (
+                        <button
+                          type="button"
+                          className="file-row-dl-btn"
+                          data-action="download-workspace-row"
+                          data-download-path={f.path}
+                          aria-label={`Download ${baseName}`}
+                          title={`Download ${baseName}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onDownloadFile(f.path);
+                          }}
+                        >
+                          <svg
+                            width="13"
+                            height="13"
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.6"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M8 2.5v7.5" />
+                            <path d="m4.75 7.25 3.25 3.25 3.25-3.25" />
+                            <path d="M2.75 13h10.5" />
+                          </svg>
+                        </button>
+                      )}
+                    </div>
                   );
                 };
 

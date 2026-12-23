@@ -22,6 +22,7 @@ import type {
   Mission,
   PeerConvoTarget,
   PinItem,
+  PlanUsageResponse,
   PlanUsageSummary,
   Project,
   ProviderStatus,
@@ -50,6 +51,7 @@ import {
 } from "./components/PinsPanel";
 import {
   EditCaptainModal,
+  EditProjectModal,
   NewCaptainModal,
   NewProjectModal,
   NewWorkerModal,
@@ -167,9 +169,13 @@ export function App() {
   const roomChatSeqCounterRef = useRef(0);
   const missionDetailSeqMapRef = useRef<Map<string, number>>(new Map());
   const missionDetailSeqCounterRef = useRef(0);
+  const reorderSeqRef = useRef(0);
+  const projectReorderSeqRef = useRef(0);
   const missionInFlightRef = useRef<Set<string>>(new Set());
   const missionPendingRef = useRef<Set<string>>(new Set());
   const lastPlanUsageFetchAtRef = useRef(0);
+  const planUsageSeqRef = useRef(0);
+  const planUsageAppliedSeqRef = useRef(0);
   const desiredMissionIdRef = useRef<string | null>(selectedMissionId);
   const activeWorkerIdRef = useRef<string | null>(activeWorkerId);
   const viewModeRef = useRef<"chat" | "map">(viewMode);
@@ -231,6 +237,8 @@ export function App() {
   const [newCaptainProjectId, setNewCaptainProjectId] = useState<string | null>(null);
   const [editingCaptain, setEditingCaptain] = useState<Mission | null>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [newProjectParentId, setNewProjectParentId] = useState<string | null>(null);
+  const [editingProject, setEditingProject] = useState<Project | null>(null);
   const [newWorkerOpen, setNewWorkerOpen] = useState(false);
   const [spawnParentId, setSpawnParentId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -478,6 +486,26 @@ export function App() {
     void checkSystemUpdate(false).catch(() => {});
   }, [auth?.authenticated, client, checkSystemUpdate]);
 
+  // why: overlapping usage reads can resolve out of order, so an older response must never replace newer numbers
+  const applyPlanUsage = useCallback((seq: number, res: PlanUsageResponse) => {
+    if (seq <= planUsageAppliedSeqRef.current) {
+      return;
+    }
+    planUsageAppliedSeqRef.current = seq;
+    lastPlanUsageFetchAtRef.current = Date.now();
+    setPlanUsage(res.plans);
+    setWorkerDefaults(res.worker_defaults);
+  }, []);
+
+  const refreshPlanUsage = useCallback(async () => {
+    const seq = ++planUsageSeqRef.current;
+    try {
+      applyPlanUsage(seq, await client.planUsage());
+    } catch {
+      return;
+    }
+  }, [client, applyPlanUsage]);
+
   const refreshWorkspace = useCallback(async () => {
     if (workspaceInFlightRef.current) {
       if (!workspacePendingRef.current) {
@@ -503,6 +531,9 @@ export function App() {
           if (!status.authenticated) {
             return;
           }
+          const usageSeq = ++planUsageSeqRef.current;
+          const missionReorderSeqAtStart = reorderSeqRef.current;
+          const projectReorderSeqAtStart = projectReorderSeqRef.current;
           const [projRes, mRes, pRes, allWorkersRes, usageRes, pinsRes, schedRes, skillsRes] =
             await Promise.all([
               client.listProjects(),
@@ -518,8 +549,12 @@ export function App() {
                 .listSkills()
                 .catch(() => ({ skills: [] as readonly SkillSummary[], skills_dir: "" })),
             ]);
-          setProjects(projRes.projects);
-          setMissions(mRes.missions);
+          if (projectReorderSeqAtStart === projectReorderSeqRef.current) {
+            setProjects(projRes.projects);
+          }
+          if (missionReorderSeqAtStart === reorderSeqRef.current) {
+            setMissions(mRes.missions);
+          }
           setPins(pinsRes.pins);
           setSchedules(schedRes.schedules);
           setSkills(skillsRes.skills);
@@ -532,9 +567,7 @@ export function App() {
           }
           setProviderMode(pRes.mode);
           setProviderStatuses(pRes.providers);
-          setPlanUsage(usageRes.plans);
-          setWorkerDefaults(usageRes.worker_defaults);
-          lastPlanUsageFetchAtRef.current = Date.now();
+          applyPlanUsage(usageSeq, usageRes);
 
           const grouped = new Map<string, Worker[]>();
           for (const w of allWorkersRes.workers) {
@@ -570,7 +603,7 @@ export function App() {
         void refreshWorkspace().finally(() => pending.resolve());
       }
     }
-  }, [client]);
+  }, [client, applyPlanUsage]);
 
   const refreshSchedules = useCallback(async () => {
     try {
@@ -708,22 +741,14 @@ export function App() {
 
       const detailTask = refreshMissionDetail(missionId);
 
-      const now = Date.now();
       const usageTask =
-        now - lastPlanUsageFetchAtRef.current >= 2000
-          ? client
-              .planUsage()
-              .then((usageRes) => {
-                lastPlanUsageFetchAtRef.current = Date.now();
-                setPlanUsage(usageRes.plans);
-                setWorkerDefaults(usageRes.worker_defaults);
-              })
-              .catch(() => undefined)
+        Date.now() - lastPlanUsageFetchAtRef.current >= 2000
+          ? refreshPlanUsage()
           : Promise.resolve();
 
       await Promise.allSettled([chatTask, detailTask, usageTask]);
     },
-    [client, cacheRoomPage, refreshMissionDetail],
+    [client, cacheRoomPage, refreshMissionDetail, refreshPlanUsage],
   );
 
   const handleLoadOlderChat = useCallback(async () => {
@@ -765,8 +790,7 @@ export function App() {
     setRefreshingUsage(true);
     try {
       const res = await client.refreshUsage();
-      setPlanUsage(res.plans);
-      setWorkerDefaults(res.worker_defaults);
+      applyPlanUsage(++planUsageSeqRef.current, res);
       if (res.models && res.models.length > 0) {
         setLiveModels(res.models);
       }
@@ -775,7 +799,7 @@ export function App() {
     } finally {
       setRefreshingUsage(false);
     }
-  }, [client]);
+  }, [client, applyPlanUsage]);
 
   const handleRefreshModels = useCallback(async () => {
     setSyncingModels(true);
@@ -1058,7 +1082,12 @@ export function App() {
     };
     es.addEventListener("mission.created", onAny);
     es.addEventListener("mission.updated", onAny);
+    es.addEventListener("missions.reordered", onAny);
     es.addEventListener("mission.deleted", onAny);
+    es.addEventListener("project.created", onAny);
+    es.addEventListener("project.updated", onAny);
+    es.addEventListener("projects.reordered", onAny);
+    es.addEventListener("project.deleted", onAny);
     es.addEventListener("mission.profile_updated", onAny);
     es.addEventListener("worker.spawned", onAny);
     es.addEventListener("worker.reassigned", onAny);
@@ -1106,6 +1135,16 @@ export function App() {
     es.addEventListener("pin.created", onPinsChanged);
     es.addEventListener("pin.updated", onPinsChanged);
     es.addEventListener("pin.deleted", onPinsChanged);
+    let usageTimer: number | null = null;
+    const onUsageUpdated = () => {
+      if (usageTimer === null) {
+        usageTimer = window.setTimeout(() => {
+          usageTimer = null;
+          void refreshPlanUsage();
+        }, 250);
+      }
+    };
+    es.addEventListener("usage.updated", onUsageUpdated);
     return () => {
       if (anyTimer !== null) {
         window.clearTimeout(anyTimer);
@@ -1122,6 +1161,9 @@ export function App() {
       if (skillsTimer !== null) {
         window.clearTimeout(skillsTimer);
       }
+      if (usageTimer !== null) {
+        window.clearTimeout(usageTimer);
+      }
       if (workspaceSyncTimer !== null) {
         window.clearTimeout(workspaceSyncTimer);
       }
@@ -1136,6 +1178,7 @@ export function App() {
     refreshActiveRoom,
     refreshMissionWorkspace,
     refreshPins,
+    refreshPlanUsage,
     refreshTopology,
     refreshPeerConvo,
   ]);
@@ -1479,6 +1522,171 @@ export function App() {
     );
   }
 
+  async function handleReorderCaptains(
+    targetProjectId: string | null,
+    orderedMissionIds: readonly string[],
+  ) {
+    if (orderedMissionIds.length === 0) {
+      return;
+    }
+    const seq = ++reorderSeqRef.current;
+    const prevMissions = missions;
+    const projectIds = new Set(projects.map((p) => p.id));
+    const orderRank = new Map<string, number>();
+    orderedMissionIds.forEach((id, idx) => orderRank.set(id, idx));
+
+    const belongsToTarget = (m: Mission): boolean => {
+      const effectiveProj = m.project_id && projectIds.has(m.project_id) ? m.project_id : null;
+      return effectiveProj === targetProjectId;
+    };
+
+    setMissions((prev) => {
+      const updated = prev.map((m) => {
+        const rank = orderRank.get(m.id);
+        if (rank === undefined) {
+          return m;
+        }
+        return { ...m, project_id: targetProjectId, sort_order: rank };
+      });
+      const targetGroup = updated.filter(belongsToTarget).sort((a, b) => {
+        const ra = orderRank.get(a.id);
+        const rb = orderRank.get(b.id);
+        if (ra !== undefined && rb !== undefined) {
+          return ra - rb;
+        }
+        if (ra !== undefined) {
+          return -1;
+        }
+        if (rb !== undefined) {
+          return 1;
+        }
+        return (a.sort_order ?? 0) - (b.sort_order ?? 0);
+      });
+      let cursor = 0;
+      const merged: Mission[] = [];
+      for (const m of updated) {
+        if (belongsToTarget(m)) {
+          const next = targetGroup[cursor];
+          if (next) {
+            merged.push(next);
+            cursor += 1;
+          }
+        } else {
+          merged.push(m);
+        }
+      }
+      while (cursor < targetGroup.length) {
+        const next = targetGroup[cursor];
+        if (next) {
+          merged.push(next);
+        }
+        cursor += 1;
+      }
+      return merged;
+    });
+
+    try {
+      const res = await client.reorderMissions(targetProjectId, orderedMissionIds);
+      if (seq === reorderSeqRef.current) {
+        setMissions(res.missions);
+        setLoadErr(null);
+      }
+      if (viewMode === "map") {
+        await refreshTopology();
+      }
+    } catch (err) {
+      if (seq === reorderSeqRef.current) {
+        setMissions(prevMissions);
+        setLoadErr(
+          err instanceof Error ? err.message : "Failed to reorder Captains.",
+        );
+      }
+    }
+  }
+
+  async function handleReorderProjects(
+    parentProjectId: string | null,
+    orderedProjectIds: readonly string[],
+  ) {
+    if (orderedProjectIds.length === 0) {
+      return;
+    }
+    const seq = ++projectReorderSeqRef.current;
+    const prevProjects = projects;
+    const projectIds = new Set(projects.map((p) => p.id));
+    const orderRank = new Map<string, number>();
+    orderedProjectIds.forEach((id, idx) => orderRank.set(id, idx));
+
+    const belongsToParent = (p: Project): boolean => {
+      const effectiveParent =
+        p.parent_project_id && projectIds.has(p.parent_project_id) ? p.parent_project_id : null;
+      return effectiveParent === parentProjectId;
+    };
+
+    setProjects((prev) => {
+      const updated = prev.map((p) => {
+        const rank = orderRank.get(p.id);
+        if (rank === undefined) {
+          return p;
+        }
+        return { ...p, parent_project_id: parentProjectId, sort_order: rank };
+      });
+      const targetSiblings = updated.filter(belongsToParent).sort((a, b) => {
+        const ra = orderRank.get(a.id);
+        const rb = orderRank.get(b.id);
+        if (ra !== undefined && rb !== undefined) {
+          return ra - rb;
+        }
+        if (ra !== undefined) {
+          return -1;
+        }
+        if (rb !== undefined) {
+          return 1;
+        }
+        return (a.sort_order ?? 0) - (b.sort_order ?? 0);
+      });
+      let cursor = 0;
+      const merged: Project[] = [];
+      for (const p of updated) {
+        if (belongsToParent(p)) {
+          const next = targetSiblings[cursor];
+          if (next) {
+            merged.push(next);
+            cursor += 1;
+          }
+        } else {
+          merged.push(p);
+        }
+      }
+      while (cursor < targetSiblings.length) {
+        const next = targetSiblings[cursor];
+        if (next) {
+          merged.push(next);
+        }
+        cursor += 1;
+      }
+      return merged;
+    });
+
+    try {
+      const res = await client.reorderProjects(parentProjectId, orderedProjectIds);
+      if (seq === projectReorderSeqRef.current) {
+        setProjects(res.projects);
+        setLoadErr(null);
+      }
+      if (viewMode === "map") {
+        await refreshTopology();
+      }
+    } catch (err) {
+      if (seq === projectReorderSeqRef.current) {
+        setProjects(prevProjects);
+        setLoadErr(
+          err instanceof Error ? err.message : "Failed to reorder projects.",
+        );
+      }
+    }
+  }
+
   return (
     <ErrorBoundary>
       <div className="app-frame">
@@ -1648,7 +1856,12 @@ export function App() {
                   setNewCaptainProjectId(projId ?? projects[0]?.id ?? null);
                   setNewCaptainOpen(true);
                 }}
-                onOpenNewProject={() => setNewProjectOpen(true)}
+                onOpenNewProject={(parentId) => {
+                  setNewProjectParentId(parentId ?? null);
+                  setNewProjectOpen(true);
+                }}
+                onEditProject={(proj) => setEditingProject(proj)}
+                onReorderProjects={handleReorderProjects}
                 onDeleteProject={async (projectId) => {
                   await client.deleteProject(projectId);
                   await refreshWorkspace();
@@ -1657,6 +1870,7 @@ export function App() {
                   }
                 }}
                 onEditCaptain={(mission) => setEditingCaptain(mission)}
+                onReorderCaptains={handleReorderCaptains}
                 onMoveCaptain={async (missionId, projectId) => {
                   const updated = await client.updateMission(missionId, { project_id: projectId });
                   setMissions((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
@@ -2089,6 +2303,11 @@ export function App() {
                       };
                     }}
                     onOpenFile={(path) => void handleOpenFile(path)}
+                    onDownloadFile={(path) => {
+                      if (selectedMissionId) {
+                        void client.downloadWorkspaceFile(selectedMissionId, path);
+                      }
+                    }}
                     onRefreshWorkspace={() => {
                       if (selectedMissionId) {
                         void refreshMissionWorkspace(selectedMissionId, true);
@@ -2103,6 +2322,7 @@ export function App() {
                 {(openedFilePane || filePaneLoading) && (
                   <WorkspaceFilePane
                     file={openedFilePane}
+                    client={client}
                     loading={filePaneLoading}
                     previewUrl={
                       openedFilePane
@@ -2238,10 +2458,30 @@ export function App() {
 
         <NewProjectModal
           open={newProjectOpen}
-          onClose={() => setNewProjectOpen(false)}
+          projects={projects}
+          initialParentProjectId={newProjectParentId}
+          onClose={() => {
+            setNewProjectOpen(false);
+            setNewProjectParentId(null);
+          }}
           onCreate={async (payload) => {
             await client.createProject(payload);
             await refreshWorkspace();
+          }}
+        />
+
+        <EditProjectModal
+          open={editingProject !== null}
+          project={editingProject}
+          projects={projects}
+          onClose={() => setEditingProject(null)}
+          onSave={async (projectId, payload) => {
+            const updated = await client.updateProject(projectId, payload);
+            setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+            await refreshWorkspace();
+            if (viewMode === "map") {
+              await refreshTopology();
+            }
           }}
         />
 

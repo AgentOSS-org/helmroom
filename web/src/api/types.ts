@@ -504,6 +504,8 @@ export interface TokenUsage {
   readonly estimated_cost_micros: number;
 }
 
+export const MAX_PROJECT_NESTING_DEPTH = 4;
+
 export interface Project {
   readonly id: string;
   readonly workspace_id: string;
@@ -511,9 +513,204 @@ export interface Project {
   readonly slug: string;
   readonly description: string;
   readonly workspace_dir: string;
+  readonly parent_project_id?: string | null;
+  readonly sort_order?: number;
   readonly worker_defaults?: WorkerDefaults | null;
   readonly created_at: number;
   readonly updated_at: number;
+}
+
+export interface UpdateProjectRequest {
+  readonly name?: string;
+  readonly description?: string;
+  readonly parent_project_id?: string | null;
+}
+
+export interface ReorderProjectsResponse {
+  readonly projects: readonly Project[];
+}
+
+export interface ProjectHierarchyOption {
+  readonly id: string;
+  readonly project: Project;
+  readonly depth: number;
+  readonly pathLabel: string;
+}
+
+export function effectiveParentProjectId(
+  project: Project,
+  byId: ReadonlyMap<string, Project>,
+): string | null {
+  const raw = project.parent_project_id ?? null;
+  return raw && byId.has(raw) && raw !== project.id ? raw : null;
+}
+
+export function getProjectDepth(
+  projectId: string,
+  byId: ReadonlyMap<string, Project>,
+): number {
+  let depth = 1;
+  let cur = byId.get(projectId);
+  const visited = new Set<string>([projectId]);
+  while (cur) {
+    const parentId = effectiveParentProjectId(cur, byId);
+    if (!parentId || visited.has(parentId)) {
+      break;
+    }
+    visited.add(parentId);
+    depth += 1;
+    cur = byId.get(parentId);
+  }
+  return depth;
+}
+
+export function getProjectSubtreeHeight(
+  projectId: string,
+  projects: readonly Project[],
+): number {
+  const byId = new Map(projects.map((p) => [p.id, p]));
+  const childrenMap = new Map<string, string[]>();
+  for (const p of projects) {
+    const parentId = effectiveParentProjectId(p, byId);
+    if (parentId) {
+      const list = childrenMap.get(parentId);
+      if (list) {
+        list.push(p.id);
+      } else {
+        childrenMap.set(parentId, [p.id]);
+      }
+    }
+  }
+  const visited = new Set<string>();
+  function measure(id: string): number {
+    if (visited.has(id)) {
+      return 0;
+    }
+    visited.add(id);
+    const kids = childrenMap.get(id) ?? [];
+    let maxChild = 0;
+    for (const kid of kids) {
+      const h = measure(kid);
+      if (h > maxChild) {
+        maxChild = h;
+      }
+    }
+    return 1 + maxChild;
+  }
+  return measure(projectId);
+}
+
+export function isProjectDescendant(
+  candidateId: string,
+  ancestorId: string,
+  byId: ReadonlyMap<string, Project>,
+): boolean {
+  let cur = byId.get(candidateId);
+  const visited = new Set<string>([candidateId]);
+  while (cur) {
+    const parentId = effectiveParentProjectId(cur, byId);
+    if (!parentId || visited.has(parentId)) {
+      return false;
+    }
+    if (parentId === ancestorId) {
+      return true;
+    }
+    visited.add(parentId);
+    cur = byId.get(parentId);
+  }
+  return false;
+}
+
+export function canNestProject(
+  projects: readonly Project[],
+  sourceId: string,
+  targetParentId: string | null,
+): boolean {
+  if (targetParentId === null) {
+    return true;
+  }
+  if (targetParentId === sourceId) {
+    return false;
+  }
+  const byId = new Map(projects.map((p) => [p.id, p]));
+  if (!byId.has(targetParentId)) {
+    return false;
+  }
+  if (isProjectDescendant(targetParentId, sourceId, byId)) {
+    return false;
+  }
+  const parentDepth = getProjectDepth(targetParentId, byId);
+  const subtreeHeight = getProjectSubtreeHeight(sourceId, projects);
+  return parentDepth + subtreeHeight <= MAX_PROJECT_NESTING_DEPTH;
+}
+
+export function getProjectPathLabel(
+  projects: readonly Project[],
+  projectId: string | null | undefined,
+): string {
+  if (!projectId) {
+    return "";
+  }
+  const byId = new Map(projects.map((p) => [p.id, p]));
+  const parts: string[] = [];
+  const visited = new Set<string>();
+  let cur = byId.get(projectId);
+  while (cur && !visited.has(cur.id)) {
+    visited.add(cur.id);
+    parts.unshift(cur.name);
+    const parentId = effectiveParentProjectId(cur, byId);
+    cur = parentId ? byId.get(parentId) : undefined;
+  }
+  return parts.join(" / ");
+}
+
+export function buildProjectHierarchyOptions(
+  projects: readonly Project[],
+  opts?: {
+    readonly excludeSubtreeOfId?: string;
+    readonly movingSubtreeHeight?: number;
+  },
+): readonly ProjectHierarchyOption[] {
+  const byId = new Map(projects.map((p) => [p.id, p]));
+  const childrenMap = new Map<string | null, Project[]>();
+  for (const p of projects) {
+    const parentId = effectiveParentProjectId(p, byId);
+    const list = childrenMap.get(parentId);
+    if (list) {
+      list.push(p);
+    } else {
+      childrenMap.set(parentId, [p]);
+    }
+  }
+  const out: ProjectHierarchyOption[] = [];
+  const visited = new Set<string>();
+  const movingHeight = opts?.movingSubtreeHeight ?? 0;
+
+  function visit(parentId: string | null, depth: number, prefix: readonly string[]) {
+    const kids = childrenMap.get(parentId) ?? [];
+    for (const proj of kids) {
+      if (visited.has(proj.id)) {
+        continue;
+      }
+      if (opts?.excludeSubtreeOfId && proj.id === opts.excludeSubtreeOfId) {
+        continue;
+      }
+      visited.add(proj.id);
+      const nextParts = [...prefix, proj.name];
+      if (movingHeight === 0 || depth + movingHeight <= MAX_PROJECT_NESTING_DEPTH) {
+        out.push({
+          id: proj.id,
+          project: proj,
+          depth,
+          pathLabel: nextParts.join(" / "),
+        });
+      }
+      visit(proj.id, depth + 1, nextParts);
+    }
+  }
+
+  visit(null, 1, []);
+  return out;
 }
 
 export interface UsageBucket {
@@ -729,13 +926,20 @@ export function resolvePlanHeadline(plan: PlanUsageSummary): {
   if (plan.account_count === 0) {
     return { leftPct: null, barPct: null, label: "", isMetric: false };
   }
-  const bucketPcts = (plan.usage_buckets ?? [])
+  const primaryBucketPcts = (plan.usage_buckets ?? [])
+    .filter((b) => b.id !== "codex-code-review")
     .map((b) => b.left_pct)
     .filter((v): v is number => v !== null);
-  const leftPct =
-    plan.pooled_weekly_left_pct ??
-    plan.pooled_five_hour_left_pct ??
-    (bucketPcts.length > 0 ? Math.min(...bucketPcts) : null);
+  const allBucketPcts = (plan.usage_buckets ?? [])
+    .map((b) => b.left_pct)
+    .filter((v): v is number => v !== null);
+  const windowPcts = [
+    plan.pooled_five_hour_left_pct,
+    plan.pooled_weekly_left_pct,
+    ...(primaryBucketPcts.length > 0 ? primaryBucketPcts : allBucketPcts),
+  ].filter((v): v is number => v !== null);
+  // why: the tightest primary coding window decides whether a plan is usable, matching utilization_pct from the daemon
+  const leftPct = windowPcts.length > 0 ? Math.min(...windowPcts) : null;
   if (leftPct !== null) {
     return { leftPct, barPct: leftPct, label: `${leftPct}% left`, isMetric: true };
   }
@@ -795,6 +999,7 @@ export interface Mission {
   readonly captain_reasoning: ReasoningEffort;
   readonly usage: TokenUsage;
   readonly captain_session_id: string | null;
+  readonly sort_order?: number;
   readonly status: "active" | "completed" | "archived";
   readonly created_at: number;
   readonly updated_at: number;
@@ -804,6 +1009,10 @@ export interface UpdateMissionRequest {
   readonly project_id?: string | null;
   readonly captain_name?: string;
   readonly captain_avatar?: string;
+}
+
+export interface ReorderMissionsResponse {
+  readonly missions: readonly Mission[];
 }
 
 export interface Worker {
@@ -943,6 +1152,20 @@ export interface SharedFile {
   readonly is_binary?: boolean;
   readonly content_truncated?: boolean;
   readonly mime_type?: string;
+}
+
+export interface WorkspacePdfInfo {
+  readonly page_count: number;
+  readonly renderer_available: boolean;
+  readonly renderer: string | null;
+  readonly max_render_pages: number;
+  readonly title: string | null;
+}
+
+export interface DownloadWorkspaceFileResult {
+  readonly filename: string;
+  readonly savedPath: string | null;
+  readonly bytes: number;
 }
 
 export type QueuedTurnKind = "human" | "crew_report" | "peer_message" | "admin_interject";

@@ -1,6 +1,6 @@
 [package]
 name = "helmroom-desktop"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2024"
 license = "Apache-2.0"
 description = "Native Tauri 2 desktop shell for Helmroom sharing the web console and bundled helmroomd sidecar"
