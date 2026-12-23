@@ -3468,6 +3468,8 @@ mod tests {
                     name: "Core".to_string(),
                     description: String::new(),
                     workspace_dir: String::new(),
+
+                    parent_project_id: None,
                 },
             )
             .expect("project");

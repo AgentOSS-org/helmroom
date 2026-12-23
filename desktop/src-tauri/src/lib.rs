@@ -5,14 +5,20 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use tauri::Manager;
+use tauri::webview::{DownloadEvent, WebviewWindowBuilder};
 
 const DEFAULT_LOCAL_ADDR: &str = "127.0.0.1:7710";
 const DEFAULT_LOCAL_URL: &str = "http://127.0.0.1:7710/";
 const DAEMON_START_TIMEOUT_SECS: u64 = 12;
 const HEALTHZ_READ_LIMIT: u64 = 8192;
+const MAX_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+const MAX_CLIPBOARD_LISTING_BYTES: usize = 64 * 1024;
+const CLIPBOARD_CHILD_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn local_daemon_url() -> &'static str {
     DEFAULT_LOCAL_URL
@@ -297,6 +303,216 @@ fn validate_external_url(url: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
+fn resolve_downloads_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if let Ok(dir) = app.path().download_dir() {
+        return Ok(dir);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DOWNLOAD_DIR").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg));
+    }
+    if let Some(home) = user_home_dir() {
+        return Ok(home.join("Downloads"));
+    }
+    Err("Could not determine the Downloads directory on this system.".to_string())
+}
+
+fn sanitize_download_filename(raw: &str) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err("Filename contains a NUL byte.".to_string());
+    }
+    let trimmed_input = raw.trim();
+    if trimmed_input.contains('/') || trimmed_input.contains('\\') || trimmed_input == ".." {
+        return Err("Filename must not contain path separators or traversal segments.".to_string());
+    }
+    if trimmed_input.contains("..") && trimmed_input.split('.').all(str::is_empty) {
+        return Err("Filename must not be a dot traversal segment.".to_string());
+    }
+    if trimmed_input.len() >= 2
+        && trimmed_input.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed_input.as_bytes()[1] == b':'
+    {
+        return Err("Filename must not include a drive prefix.".to_string());
+    }
+
+    let mut cleaned = String::with_capacity(trimmed_input.len());
+    for ch in trimmed_input.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+            cleaned.push('_');
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    let cleaned = cleaned.trim().trim_end_matches('.');
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return Ok("download".to_string());
+    }
+
+    let capped: String = if cleaned.chars().count() > 180 {
+        if let Some((stem, ext)) = cleaned.rsplit_once('.')
+            && !stem.is_empty()
+            && !ext.is_empty()
+            && ext.chars().count() <= 16
+        {
+            let ext_len = ext.chars().count() + 1;
+            let keep = 180usize.saturating_sub(ext_len).max(1);
+            let stem_cut: String = stem.chars().take(keep).collect();
+            format!("{stem_cut}.{ext}")
+        } else {
+            cleaned.chars().take(180).collect()
+        }
+    } else {
+        cleaned.to_string()
+    };
+    Ok(capped)
+}
+
+fn split_stem_and_ext(filename: &str) -> (&str, &str) {
+    if let Some(dot_idx) = filename.rfind('.')
+        && dot_idx > 0
+        && dot_idx + 1 < filename.len()
+    {
+        (&filename[..dot_idx], &filename[dot_idx..])
+    } else {
+        (filename, "")
+    }
+}
+
+fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
+    let direct = dir.join(filename);
+    if !direct.exists() {
+        return direct;
+    }
+    let (stem, ext) = split_stem_and_ext(filename);
+    for n in 1..=10_000u32 {
+        let candidate = dir.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    dir.join(format!("{stem} ({stamp}){ext}"))
+}
+
+fn decode_base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut filtered: Vec<u8> = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        if !b.is_ascii_whitespace() {
+            filtered.push(b);
+        }
+    }
+    if filtered.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !filtered.len().is_multiple_of(4) {
+        return Err("Invalid base64 payload length.".to_string());
+    }
+    let padding = if filtered.ends_with(b"==") {
+        2
+    } else if filtered.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let expected_len = (filtered.len() / 4)
+        .checked_mul(3)
+        .and_then(|n| n.checked_sub(padding))
+        .ok_or_else(|| "Base64 payload size overflow.".to_string())?;
+    if expected_len > max_decoded_bytes {
+        return Err(format!(
+            "Download exceeds maximum allowed size of {} MiB.",
+            max_decoded_bytes / (1024 * 1024)
+        ));
+    }
+
+    let mut out = Vec::with_capacity(expected_len);
+    let total_chunks = filtered.len() / 4;
+    for (idx, chunk) in filtered.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let v0 =
+            decode_base64_value(chunk[0]).ok_or_else(|| "Invalid base64 character.".to_string())?;
+        let v1 =
+            decode_base64_value(chunk[1]).ok_or_else(|| "Invalid base64 character.".to_string())?;
+
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("Invalid base64 padding.".to_string());
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            continue;
+        }
+        let v2 =
+            decode_base64_value(chunk[2]).ok_or_else(|| "Invalid base64 character.".to_string())?;
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err("Invalid base64 padding.".to_string());
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+            continue;
+        }
+        let v3 =
+            decode_base64_value(chunk[3]).ok_or_else(|| "Invalid base64 character.".to_string())?;
+        out.push((v0 << 2) | (v1 >> 4));
+        out.push((v1 << 4) | (v2 >> 2));
+        out.push((v2 << 6) | v3);
+    }
+    Ok(out)
+}
+
+fn save_bytes_to_dir(dir: &Path, filename: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let clean_name = sanitize_download_filename(filename)?;
+    std::fs::create_dir_all(dir)
+        .map_err(|err| format!("Failed creating Downloads directory: {err}"))?;
+    for _ in 0..32 {
+        let target = unique_download_path(dir, &clean_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)
+                    .map_err(|err| format!("Failed writing downloaded file: {err}"))?;
+                file.flush()
+                    .map_err(|err| format!("Failed flushing downloaded file: {err}"))?;
+                return Ok(target);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Failed creating downloaded file: {err}")),
+        }
+    }
+    Err("Failed allocating a unique filename in Downloads.".to_string())
+}
+
+#[tauri::command]
+fn save_download_to_downloads(
+    app: tauri::AppHandle,
+    filename: String,
+    bytes_base64: String,
+) -> Result<String, String> {
+    let clean_name = sanitize_download_filename(&filename)?;
+    let bytes = decode_base64(&bytes_base64, MAX_DOWNLOAD_BYTES)?;
+    let downloads_dir = resolve_downloads_dir(&app)?;
+    let saved_path = save_bytes_to_dir(&downloads_dir, &clean_name, &bytes)?;
+    Ok(saved_path.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = validate_external_url(&url)?;
@@ -347,6 +563,195 @@ fn open_external_url(url: String) -> Result<(), String> {
     }
 }
 
+#[derive(Debug, serde::Serialize)]
+struct ClipboardImagePayload {
+    mime_type: String,
+    base64: String,
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let sextets = [
+            b0 >> 2,
+            ((b0 & 0x03) << 4) | (b1 >> 4),
+            ((b1 & 0x0f) << 2) | (b2 >> 6),
+            b2 & 0x3f,
+        ];
+        for (idx, sextet) in sextets.iter().enumerate() {
+            if idx <= chunk.len() {
+                out.push(char::from(ALPHABET[usize::from(*sextet)]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn capture_child_stdout(
+    mut cmd: Command,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Option<Vec<u8>>, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + timeout;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(None);
+    };
+    let (tx, rx) = mpsc::channel();
+    // why: drain stdout off-thread so a large image cannot fill the pipe and stall the child past the deadline
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let read = stdout.take(max_bytes as u64 + 1).read_to_end(&mut buf);
+        let _ = tx.send(read.ok().map(|_| buf));
+    });
+    let output = rx.recv_timeout(timeout).ok().flatten();
+    if output.as_ref().is_some_and(|buf| buf.len() > max_bytes) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "Clipboard image exceeds maximum allowed size of {} MiB.",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    let succeeded = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    Ok(output.filter(|buf| succeeded && !buf.is_empty()))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn preferred_clipboard_image_mime(listing: &str) -> Option<&'static str> {
+    ["image/png", "image/jpeg", "image/webp"]
+        .into_iter()
+        .find(|mime| listing.lines().any(|line| line.trim() == *mime))
+}
+
+#[cfg(target_os = "linux")]
+fn read_clipboard_image_via(
+    program: &str,
+    list_args: &[&str],
+    read_args: &[&str],
+) -> Result<Option<(&'static str, Vec<u8>)>, String> {
+    let mut list = Command::new(program);
+    list.args(list_args);
+    let Some(listing) =
+        capture_child_stdout(list, MAX_CLIPBOARD_LISTING_BYTES, CLIPBOARD_CHILD_TIMEOUT)?
+    else {
+        return Ok(None);
+    };
+    let Some(mime) = preferred_clipboard_image_mime(&String::from_utf8_lossy(&listing)) else {
+        return Ok(None);
+    };
+    let mut read = Command::new(program);
+    read.args(read_args.iter().map(|arg| arg.replace("{mime}", mime)));
+    let bytes = capture_child_stdout(read, MAX_CLIPBOARD_IMAGE_BYTES, CLIPBOARD_CHILD_TIMEOUT)?;
+    Ok(bytes.map(|data| (mime, data)))
+}
+
+#[cfg(target_os = "linux")]
+fn read_platform_clipboard_image() -> Result<Option<(&'static str, Vec<u8>)>, String> {
+    let has_env = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    if has_env("WAYLAND_DISPLAY")
+        && let Some(image) = read_clipboard_image_via(
+            "wl-paste",
+            &["--list-types"],
+            &["--no-newline", "--type", "{mime}"],
+        )?
+    {
+        return Ok(Some(image));
+    }
+    if has_env("DISPLAY") {
+        // why: ask for TARGETS first because requesting an image from a text-only X11 clipboard can block
+        return read_clipboard_image_via(
+            "xclip",
+            &["-selection", "clipboard", "-t", "TARGETS", "-o"],
+            &["-selection", "clipboard", "-t", "{mime}", "-o"],
+        );
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn read_platform_clipboard_image() -> Result<Option<(&'static str, Vec<u8>)>, String> {
+    // why: apps launched from Finder get a minimal PATH that omits the Homebrew prefixes
+    for program in [
+        "pngpaste",
+        "/opt/homebrew/bin/pngpaste",
+        "/usr/local/bin/pngpaste",
+    ] {
+        let mut cmd = Command::new(program);
+        cmd.arg("-");
+        if let Some(bytes) =
+            capture_child_stdout(cmd, MAX_CLIPBOARD_IMAGE_BYTES, CLIPBOARD_CHILD_TIMEOUT)?
+        {
+            return Ok(Some(("image/png", bytes)));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "windows")]
+fn read_platform_clipboard_image() -> Result<Option<(&'static str, Vec<u8>)>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+        $img = [System.Windows.Forms.Clipboard]::GetImage(); \
+        if ($null -ne $img) { \
+        $ms = New-Object System.IO.MemoryStream; \
+        $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); \
+        $bytes = $ms.ToArray(); \
+        $out = [Console]::OpenStandardOutput(); \
+        $out.Write($bytes, 0, $bytes.Length); \
+        $out.Flush() }";
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", SCRIPT])
+        .creation_flags(CREATE_NO_WINDOW);
+    let bytes = capture_child_stdout(cmd, MAX_CLIPBOARD_IMAGE_BYTES, CLIPBOARD_CHILD_TIMEOUT)?;
+    Ok(bytes.map(|data| ("image/png", data)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn read_platform_clipboard_image() -> Result<Option<(&'static str, Vec<u8>)>, String> {
+    Ok(None)
+}
+
+#[tauri::command]
+async fn read_clipboard_image() -> Result<Option<ClipboardImagePayload>, String> {
+    // why: clipboard helpers can be served by this very webview, so waiting on the main thread would deadlock them
+    tauri::async_runtime::spawn_blocking(|| {
+        let image = read_platform_clipboard_image()?;
+        Ok(image.map(|(mime, bytes)| ClipboardImagePayload {
+            mime_type: mime.to_string(),
+            base64: encode_base64(&bytes),
+        }))
+    })
+    .await
+    .map_err(|err| format!("Failed reading the clipboard: {err}"))?
+}
+
 pub fn run() {
     cleanup_stale_windows_old_desktop_binary();
 
@@ -355,7 +760,9 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
             daemon_health_probe,
-            open_external_url
+            open_external_url,
+            save_download_to_downloads,
+            read_clipboard_image
         ])
         .setup(|app| {
             let mut healthy = local_daemon_healthz_ok();
@@ -374,8 +781,45 @@ pub fn run() {
                     }
                 }
             }
+            let main_window = if let Some(existing) = app.get_webview_window("main") {
+                Some(existing)
+            } else if let Some(win_cfg) = app.config().app.windows.first() {
+                let dl_app = app.handle().clone();
+                // why: build the main window programmatically so on_download routes every native webview download safely into the user's Downloads folder without clobbering existing files
+                WebviewWindowBuilder::from_config(app.handle(), win_cfg)
+                    .ok()
+                    .and_then(|builder| {
+                        builder
+                            .on_download(move |_webview, event| {
+                                if let DownloadEvent::Requested { url, destination } = event {
+                                    let suggested = destination
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| {
+                                            url.path_segments()
+                                                .and_then(Iterator::last)
+                                                .filter(|s| !s.trim().is_empty())
+                                        })
+                                        .unwrap_or("download");
+                                    let clean_name = sanitize_download_filename(suggested)
+                                        .unwrap_or_else(|_| "download".to_string());
+                                    if let Ok(downloads_dir) = resolve_downloads_dir(&dl_app) {
+                                        let _ = std::fs::create_dir_all(&downloads_dir);
+                                        *destination =
+                                            unique_download_path(&downloads_dir, &clean_name);
+                                    }
+                                }
+                                true
+                            })
+                            .build()
+                            .ok()
+                    })
+            } else {
+                None
+            };
             if healthy
-                && let Some(window) = app.get_webview_window("main")
+                && let Some(window) = main_window
                 && let Ok(url) = tauri::Url::parse(local_daemon_url())
             {
                 // why: serve the live UI from local helmroomd so one-click Update & Restart reloads directly into the new console without reinstalling helmroom-desktop
@@ -398,9 +842,12 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(unix)]
+    use super::capture_child_stdout;
     use super::{
-        daemon_healthz_ok_at, helmroomd_bin_name, local_daemon_url, parse_healthz_http_response,
-        resolve_helmroomd_binary_from, validate_external_url,
+        daemon_healthz_ok_at, decode_base64, encode_base64, helmroomd_bin_name, local_daemon_url,
+        parse_healthz_http_response, preferred_clipboard_image_mime, resolve_helmroomd_binary_from,
+        sanitize_download_filename, save_bytes_to_dir, unique_download_path, validate_external_url,
     };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -572,6 +1019,150 @@ mod tests {
         assert!(validate_external_url("javascript:alert(1)").is_err());
         assert!(validate_external_url("file:///etc/passwd").is_err());
         assert!(validate_external_url("https://opencode.ai/console\n--bad").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn download_filename_sanitization_and_traversal_rejection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(sanitize_download_filename("report.pdf")?, "report.pdf");
+        assert_eq!(
+            sanitize_download_filename("  Q4 Budget (Final).xlsx  ")?,
+            "Q4 Budget (Final).xlsx"
+        );
+        assert_eq!(
+            sanitize_download_filename("bad:name*with?chars.txt")?,
+            "bad_name_with_chars.txt"
+        );
+        assert_eq!(
+            sanitize_download_filename("line\r\nbreak\tfile.csv")?,
+            "linebreakfile.csv"
+        );
+        assert_eq!(sanitize_download_filename("   ")?, "download");
+        assert_eq!(sanitize_download_filename(".")?, "download");
+
+        assert!(sanitize_download_filename("../secret.txt").is_err());
+        assert!(sanitize_download_filename("..").is_err());
+        assert!(sanitize_download_filename("dir/report.pdf").is_err());
+        assert!(sanitize_download_filename(r"dir\report.pdf").is_err());
+        assert!(sanitize_download_filename("/etc/passwd").is_err());
+        assert!(sanitize_download_filename("C:evil.exe").is_err());
+        assert!(sanitize_download_filename("nul\0byte.bin").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unique_download_path_deduplicates_without_clobbering()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempTestDir::new("desktop-unique-dl")?;
+        let first = save_bytes_to_dir(dir.path(), "report.pdf", b"v1")?;
+        assert_eq!(first, dir.path().join("report.pdf"));
+
+        let second = save_bytes_to_dir(dir.path(), "report.pdf", b"v2")?;
+        assert_eq!(second, dir.path().join("report (1).pdf"));
+
+        let third = save_bytes_to_dir(dir.path(), "report.pdf", b"v3")?;
+        assert_eq!(third, dir.path().join("report (2).pdf"));
+
+        assert_eq!(fs::read(&first)?, b"v1");
+        assert_eq!(fs::read(&second)?, b"v2");
+        assert_eq!(fs::read(&third)?, b"v3");
+
+        let no_ext_first = save_bytes_to_dir(dir.path(), "README", b"a")?;
+        let no_ext_second = save_bytes_to_dir(dir.path(), "README", b"b")?;
+        assert_eq!(no_ext_first, dir.path().join("README"));
+        assert_eq!(no_ext_second, dir.path().join("README (1)"));
+        assert_eq!(
+            unique_download_path(dir.path(), "README"),
+            dir.path().join("README (2)")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn base64_decoder_handles_padding_whitespace_errors_and_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(decode_base64("", 1024)?, b"");
+        assert_eq!(decode_base64("SGVsbG8=", 1024)?, b"Hello");
+        assert_eq!(
+            decode_base64("SGVsbG8sIHdvcmxkIQ==", 1024)?,
+            b"Hello, world!"
+        );
+        assert_eq!(decode_base64("SGVs\r\nbG8=", 1024)?, b"Hello");
+        assert_eq!(decode_base64("YWJj", 1024)?, b"abc");
+
+        assert!(decode_base64("SGVsb", 1024).is_err());
+        assert!(decode_base64("SGVs=G8=", 1024).is_err());
+        assert!(decode_base64("SGV$bG8=", 1024).is_err());
+        assert!(decode_base64("SGVsbG8sIHdvcmxkIQ==", 5).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn base64_encoder_matches_vectors_and_round_trips() -> Result<(), Box<dyn std::error::Error>> {
+        for (raw, encoded) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+            (&[0xfb, 0xff, 0xfe], "+//+"),
+        ] {
+            assert_eq!(encode_base64(raw), encoded);
+        }
+        let every_byte: Vec<u8> = (0..=u8::MAX).collect();
+        for len in [254, 255, 256] {
+            let slice = &every_byte[..len];
+            assert_eq!(decode_base64(&encode_base64(slice), 1024)?, slice);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_mime_picker_prefers_png_and_ignores_text_targets() {
+        assert_eq!(
+            preferred_clipboard_image_mime("TARGETS\nimage/webp\nimage/png\n"),
+            Some("image/png")
+        );
+        assert_eq!(
+            preferred_clipboard_image_mime("image/webp\r\nimage/jpeg\r\n"),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            preferred_clipboard_image_mime("UTF8_STRING\ntext/plain\nimage/svg+xml\n"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_child_capture_enforces_timeout_size_and_exit_status()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sh = |script: &str| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", script]);
+            cmd
+        };
+        let limit = std::time::Duration::from_secs(2);
+
+        assert_eq!(
+            capture_child_stdout(sh("printf image"), 16, limit)?,
+            Some(b"image".to_vec())
+        );
+        assert_eq!(capture_child_stdout(sh("printf x; exit 1"), 16, limit)?, None);
+        assert_eq!(capture_child_stdout(sh("true"), 16, limit)?, None);
+        assert!(capture_child_stdout(sh("head -c 4096 /dev/zero"), 1024, limit).is_err());
+        let missing = std::process::Command::new("helmroom-no-such-clipboard-tool");
+        assert_eq!(capture_child_stdout(missing, 16, limit)?, None);
+
+        for hang in ["exec sleep 30", "exec >&-; exec sleep 30"] {
+            let started = std::time::Instant::now();
+            let short = std::time::Duration::from_millis(300);
+            assert_eq!(capture_child_stdout(sh(hang), 16, short)?, None);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        }
         Ok(())
     }
 }

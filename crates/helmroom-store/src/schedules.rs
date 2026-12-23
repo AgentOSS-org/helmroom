@@ -20,6 +20,8 @@ use crate::db::{
     truncate_chars, verify_principal_alive_tx,
 };
 
+pub const COMPLETED_SCHEDULE_RETENTION_SECS: i64 = 24 * 60 * 60;
+
 const SCHEDULE_SELECT_COLS: &str = "id, workspace_id, mission_id, worker_id, name, prompt, kind, interval_secs, cron_expr, tz_offset_mins, tz_label, run_at, overlap_policy, status, next_run_at, last_run_at, last_run_status, last_error, run_count, created_by, created_at, updated_at";
 
 const SCHEDULE_RUN_SELECT_COLS: &str = "id, workspace_id, schedule_id, scheduled_for, fired_at, outcome, detail, chat_message_id, created_at";
@@ -926,6 +928,30 @@ impl CaptainStore {
         )?;
         tx.commit().map_err(map_sql_err)?;
         Ok(existing)
+    }
+
+    pub fn purge_expired_schedules(&self, now_unix: i64) -> Result<usize, CaptainError> {
+        let cutoff = now_unix.saturating_sub(COMPLETED_SCHEDULE_RETENTION_SECS);
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        // why: permanently prune completed and past-due one-shot schedules after 24h while preserving active/paused recurring and future one-shot timers
+        let deleted = tx
+            .execute(
+                "DELETE FROM scheduled_prompts
+                 WHERE (status = 'completed' AND COALESCE(last_run_at, updated_at, created_at) <= ?1)
+                    OR (
+                        kind = 'once'
+                        AND run_at IS NOT NULL
+                        AND run_at <= ?1
+                        AND (status = 'completed' OR status = 'paused' OR next_run_at IS NULL)
+                    )",
+                params![cutoff],
+            )
+            .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(deleted)
     }
 
     pub fn claim_due_schedules(
@@ -1851,5 +1877,263 @@ mod tests {
             resumed.next_run_at,
             Some(Timestamp::from_unix_secs(1_760_005_600))
         );
+    }
+
+    #[test]
+    fn purge_expired_schedules_retains_under_24h_and_purges_completed_or_past_once_after_24h() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base_ts = 1_760_000_000_i64;
+        let clock = Arc::new(FixedClock::new(base_ts));
+        let clock_dyn: Arc<dyn helmroom_core::clock::Clock> = Arc::clone(&clock) as _;
+        let store = CaptainStore::open_with_clock(tmp.path().join("captain.db"), clock_dyn)
+            .expect("open store");
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws.clone(), "dub");
+        let m = store
+            .create_mission(
+                &op,
+                "Nova",
+                "Retention test",
+                "",
+                "main",
+                ProviderPlan::Claude,
+            )
+            .expect("mission");
+
+        let once_completed = store
+            .create_schedule(
+                &op,
+                &CreateScheduleRequest {
+                    mission_id: m.id.clone(),
+                    worker_id: None,
+                    name: "Completed Once".to_string(),
+                    prompt: "Run once".to_string(),
+                    kind: ScheduleKind::Once,
+                    interval_secs: None,
+                    cron_expr: None,
+                    tz_offset_mins: Some(0),
+                    tz_label: Some("UTC".to_string()),
+                    run_at: Some(Timestamp::from_unix_secs(base_ts + 300)),
+                    overlap_policy: Some(OverlapPolicy::SkipIfBusy),
+                },
+            )
+            .expect("once completed");
+
+        let once_paused_past = store
+            .create_schedule(
+                &op,
+                &CreateScheduleRequest {
+                    mission_id: m.id.clone(),
+                    worker_id: None,
+                    name: "Paused Past Once".to_string(),
+                    prompt: "Never ran".to_string(),
+                    kind: ScheduleKind::Once,
+                    interval_secs: None,
+                    cron_expr: None,
+                    tz_offset_mins: Some(0),
+                    tz_label: Some("UTC".to_string()),
+                    run_at: Some(Timestamp::from_unix_secs(base_ts + 300)),
+                    overlap_policy: Some(OverlapPolicy::SkipIfBusy),
+                },
+            )
+            .expect("once paused past");
+        store
+            .set_schedule_status(&op, &once_paused_past.id, ScheduleStatus::Paused)
+            .expect("pause once");
+
+        let once_future = store
+            .create_schedule(
+                &op,
+                &CreateScheduleRequest {
+                    mission_id: m.id.clone(),
+                    worker_id: None,
+                    name: "Future Once".to_string(),
+                    prompt: "Runs in 72h".to_string(),
+                    kind: ScheduleKind::Once,
+                    interval_secs: None,
+                    cron_expr: None,
+                    tz_offset_mins: Some(0),
+                    tz_label: Some("UTC".to_string()),
+                    run_at: Some(Timestamp::from_unix_secs(
+                        base_ts + 3 * COMPLETED_SCHEDULE_RETENTION_SECS,
+                    )),
+                    overlap_policy: Some(OverlapPolicy::Queue),
+                },
+            )
+            .expect("once future");
+
+        let active_interval = store
+            .create_schedule(
+                &op,
+                &CreateScheduleRequest {
+                    mission_id: m.id.clone(),
+                    worker_id: None,
+                    name: "Active Interval".to_string(),
+                    prompt: "Recurring active".to_string(),
+                    kind: ScheduleKind::Interval,
+                    interval_secs: Some(3600),
+                    cron_expr: None,
+                    tz_offset_mins: Some(0),
+                    tz_label: Some("UTC".to_string()),
+                    run_at: None,
+                    overlap_policy: Some(OverlapPolicy::SkipIfBusy),
+                },
+            )
+            .expect("active interval");
+
+        let paused_interval = store
+            .create_schedule(
+                &op,
+                &CreateScheduleRequest {
+                    mission_id: m.id.clone(),
+                    worker_id: None,
+                    name: "Paused Interval".to_string(),
+                    prompt: "Recurring paused".to_string(),
+                    kind: ScheduleKind::Interval,
+                    interval_secs: Some(3600),
+                    cron_expr: None,
+                    tz_offset_mins: Some(0),
+                    tz_label: Some("UTC".to_string()),
+                    run_at: None,
+                    overlap_policy: Some(OverlapPolicy::SkipIfBusy),
+                },
+            )
+            .expect("paused interval");
+        store
+            .set_schedule_status(&op, &paused_interval.id, ScheduleStatus::Paused)
+            .expect("pause interval");
+
+        let active_cron = store
+            .create_schedule(
+                &op,
+                &CreateScheduleRequest {
+                    mission_id: m.id.clone(),
+                    worker_id: None,
+                    name: "Active Cron".to_string(),
+                    prompt: "Cron active".to_string(),
+                    kind: ScheduleKind::Cron,
+                    interval_secs: None,
+                    cron_expr: Some("0 9 * * *".to_string()),
+                    tz_offset_mins: Some(0),
+                    tz_label: Some("UTC".to_string()),
+                    run_at: None,
+                    overlap_policy: Some(OverlapPolicy::SkipIfBusy),
+                },
+            )
+            .expect("active cron");
+
+        let paused_cron = store
+            .create_schedule(
+                &op,
+                &CreateScheduleRequest {
+                    mission_id: m.id,
+                    worker_id: None,
+                    name: "Paused Cron".to_string(),
+                    prompt: "Cron paused".to_string(),
+                    kind: ScheduleKind::Cron,
+                    interval_secs: None,
+                    cron_expr: Some("0 9 * * 1-5".to_string()),
+                    tz_offset_mins: Some(0),
+                    tz_label: Some("UTC".to_string()),
+                    run_at: None,
+                    overlap_policy: Some(OverlapPolicy::SkipIfBusy),
+                },
+            )
+            .expect("paused cron");
+        store
+            .set_schedule_status(&op, &paused_cron.id, ScheduleStatus::Paused)
+            .expect("pause cron");
+
+        let fired_ts = base_ts + 300;
+        clock.set(fired_ts);
+        let claimed = store.claim_due_schedules(fired_ts).expect("claim due once");
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].schedule.id, once_completed.id);
+        store
+            .finalize_claimed_schedule_run(
+                &ws,
+                &once_completed.id,
+                &claimed[0].run_id,
+                ScheduleRunOutcome::Dispatched,
+                "Dispatched scheduled prompt.",
+                None,
+                false,
+            )
+            .expect("finalize completed once");
+
+        let under_24h = fired_ts + COMPLETED_SCHEDULE_RETENTION_SECS - 1;
+        assert_eq!(
+            store
+                .purge_expired_schedules(under_24h)
+                .expect("purge under 24h"),
+            0,
+            "completed and past-due one-shot timers under 24h must remain for audit view"
+        );
+        assert!(store.get_schedule(&op, &once_completed.id).is_ok());
+        assert!(store.get_schedule(&op, &once_paused_past.id).is_ok());
+        assert_eq!(
+            store
+                .list_schedule_runs(&op, &once_completed.id, 10)
+                .expect("runs under 24h")
+                .len(),
+            1
+        );
+
+        let at_24h = fired_ts + COMPLETED_SCHEDULE_RETENTION_SECS;
+        assert_eq!(
+            store.purge_expired_schedules(at_24h).expect("purge at 24h"),
+            2,
+            "completed one-shot and past-due paused one-shot timers >= 24h must be purged"
+        );
+        assert_eq!(
+            store
+                .get_schedule(&op, &once_completed.id)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            store
+                .get_schedule(&op, &once_paused_past.id)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        let remaining_runs_for_purged: i64 = {
+            let conn = store.lock_conn();
+            conn.query_row(
+                "SELECT COUNT(*) FROM scheduled_prompt_runs WHERE schedule_id = ?1",
+                params![once_completed.id.as_str()],
+                |r| r.get(0),
+            )
+            .expect("count cascaded runs")
+        };
+        assert_eq!(
+            remaining_runs_for_purged, 0,
+            "deleting expired schedule must cascade to scheduled_prompt_runs"
+        );
+
+        let far_later = base_ts + 2 * COMPLETED_SCHEDULE_RETENTION_SECS;
+        assert_eq!(
+            store
+                .purge_expired_schedules(far_later)
+                .expect("purge far later"),
+            0,
+            "active/paused recurring timers and future one-shot timers must survive"
+        );
+        for surviving_id in [
+            &once_future.id,
+            &active_interval.id,
+            &paused_interval.id,
+            &active_cron.id,
+            &paused_cron.id,
+        ] {
+            assert!(
+                store.get_schedule(&op, surviving_id).is_ok(),
+                "schedule {} must survive purge",
+                surviving_id.as_str()
+            );
+        }
     }
 }

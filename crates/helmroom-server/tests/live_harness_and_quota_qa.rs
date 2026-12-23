@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::fs;
 use std::net::TcpListener as StdTcpListener;
 use std::os::unix::fs::PermissionsExt;
@@ -1356,7 +1358,10 @@ exit 1
     assert_eq!(grok.usage_buckets[0].id, "grok-weekly");
     assert_eq!(grok.usage_buckets[0].label, "7-day weekly");
     assert_eq!(grok.usage_buckets[0].left_pct, Some(100));
-    assert_eq!(grok.usage_buckets[0].detail, "Premium");
+    assert_eq!(
+        grok.usage_buckets[0].detail,
+        "Premium · Pay-as-you-go unlimited"
+    );
     assert!(!grok.usage_buckets[0].resets_at.is_empty());
 
     let opencode = accounts
@@ -3950,6 +3955,8 @@ async fn live_project_worker_defaults_inherit_global_override_and_reset() {
             name: "alpha-proj".to_string(),
             description: "Custom defaults project".to_string(),
             workspace_dir: String::new(),
+
+            parent_project_id: None,
         })
         .send()
         .await
@@ -3964,6 +3971,8 @@ async fn live_project_worker_defaults_inherit_global_override_and_reset() {
             name: "beta-proj".to_string(),
             description: "Global inheriting project".to_string(),
             workspace_dir: String::new(),
+
+            parent_project_id: None,
         })
         .send()
         .await

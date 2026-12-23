@@ -1,8 +1,12 @@
-import { useState, type DragEvent } from "react";
+import { useState, type DragEvent, type KeyboardEvent } from "react";
 import { AvatarPortrait, EditPencilIcon, HelmroomLogo, PanelLeftIcon } from "./Avatars";
+import { BroadcastIcon } from "./BroadcastModal";
 import { Modal } from "./Modal";
 import { PinIcon } from "./PinsPanel";
 import {
+  canNestProject,
+  effectiveParentProjectId,
+  isProjectDescendant,
   resolvePlanHeadline,
   resolveRunHealth,
   type AgentRunStatus,
@@ -42,10 +46,19 @@ interface Props {
   readonly onToggleSchedules?: () => void;
   readonly onToggleSkills?: () => void;
   readonly onOpenNewCaptain: (projectId?: string | null) => void;
-  readonly onOpenNewProject: () => void;
+  readonly onOpenNewProject: (parentProjectId?: string | null) => void;
+  readonly onEditProject?: (project: Project) => void;
+  readonly onReorderProjects?: (
+    parentProjectId: string | null,
+    orderedProjectIds: readonly string[],
+  ) => Promise<void>;
   readonly onDeleteProject?: (projectId: string) => Promise<void>;
   readonly onEditCaptain?: (mission: Mission) => void;
   readonly onMoveCaptain?: (missionId: string, projectId: string | null) => Promise<void>;
+  readonly onReorderCaptains?: (
+    targetProjectId: string | null,
+    orderedMissionIds: readonly string[],
+  ) => Promise<void>;
   readonly onDeleteCaptain?: (missionId: string) => Promise<void>;
   readonly onRefreshUsage: () => void;
   readonly onOpenSettings: (section?: SettingsSection) => void;
@@ -54,6 +67,8 @@ interface Props {
   readonly pinsCount?: number;
   readonly pinsOpen?: boolean;
   readonly onTogglePins?: (() => void) | undefined;
+  readonly broadcastOpen?: boolean;
+  readonly onOpenBroadcast?: (() => void) | undefined;
 }
 
 type SidebarStatusTone = "busy" | "attention" | "error" | "working" | "review" | "prompt" | "ready" | "muted";
@@ -207,9 +222,12 @@ export function CaptainSidebar({
   onToggleSkills,
   onOpenNewCaptain,
   onOpenNewProject,
+  onEditProject,
+  onReorderProjects,
   onDeleteProject,
   onEditCaptain,
   onMoveCaptain,
+  onReorderCaptains,
   onDeleteCaptain,
   onRefreshUsage,
   onOpenSettings,
@@ -218,10 +236,24 @@ export function CaptainSidebar({
   pinsCount = 0,
   pinsOpen = false,
   onTogglePins,
+  broadcastOpen = false,
+  onOpenBroadcast,
 }: Props) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [draggingMissionId, setDraggingMissionId] = useState<string | null>(null);
+  const [draggingProjectId, setDraggingProjectId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const [dropIndicator, setDropIndicator] = useState<{
+    readonly missionId: string;
+    readonly position: "before" | "after";
+    readonly projectId: string | null;
+  } | null>(null);
+  const [projectDropIndicator, setProjectDropIndicator] = useState<{
+    readonly projectId: string;
+    readonly mode: "before" | "inside" | "after";
+    readonly parentProjectId: string | null;
+  } | null>(null);
+  const [topLevelHeaderDrop, setTopLevelHeaderDrop] = useState(false);
   const [pendingDeleteCaptain, setPendingDeleteCaptain] = useState<Mission | null>(null);
   const [deletingCaptain, setDeletingCaptain] = useState(false);
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
@@ -236,19 +268,64 @@ export function CaptainSidebar({
   const connectedPlans = new Set(
     planUsage.filter((p) => p.account_count > 0).map((p) => p.plan),
   );
-  const projectIds = new Set(projects.map((p) => p.id));
+  const projectMap = new Map(projects.map((p) => [p.id, p]));
+  const projectIds = new Set(projectMap.keys());
+  const childrenByParent = new Map<string | null, Project[]>();
+  for (const proj of projects) {
+    const parentId = effectiveParentProjectId(proj, projectMap);
+    const list = childrenByParent.get(parentId);
+    if (list) {
+      list.push(proj);
+    } else {
+      childrenByParent.set(parentId, [proj]);
+    }
+  }
+  const topLevelProjects = childrenByParent.get(null) ?? [];
   const unassignedMissions = missions.filter(
     (m) => !m.project_id || !projectIds.has(m.project_id),
   );
   const draggingMission = draggingMissionId
     ? missions.find((m) => m.id === draggingMissionId) ?? null
     : null;
+  const draggingProject = draggingProjectId
+    ? projectMap.get(draggingProjectId) ?? null
+    : null;
+  const canDragReorder = Boolean(onReorderCaptains || onMoveCaptain);
+  const canDragProjects = Boolean(onReorderProjects);
 
   function toggleProject(id: string) {
     setCollapsed((prev) => ({ ...prev, [id]: !prev[id] }));
   }
 
+  function groupMissionsFor(targetProjectId: string | null): readonly Mission[] {
+    if (targetProjectId === null) {
+      return unassignedMissions;
+    }
+    return missions.filter((m) => m.project_id === targetProjectId);
+  }
+
+  function effectiveProjectId(m: Mission): string | null {
+    return m.project_id && projectIds.has(m.project_id) ? m.project_id : null;
+  }
+
+  function isProjectDragEvent(e: DragEvent): boolean {
+    if (draggingProjectId !== null) {
+      return true;
+    }
+    if (draggingMissionId !== null) {
+      return false;
+    }
+    return Array.from(e.dataTransfer.types).includes("text/x-captain-project-id");
+  }
+
+  function extractDraggedProjectId(e: DragEvent): string | null {
+    return draggingProjectId || e.dataTransfer.getData("text/x-captain-project-id") || null;
+  }
+
   function extractDraggedMissionId(e: DragEvent): string | null {
+    if (isProjectDragEvent(e)) {
+      return null;
+    }
     return (
       draggingMissionId ||
       e.dataTransfer.getData("text/x-captain-mission-id") ||
@@ -257,25 +334,296 @@ export function CaptainSidebar({
     );
   }
 
-  function handleDropToProject(e: DragEvent, targetProjectId: string | null) {
-    e.preventDefault();
-    const movedId = extractDraggedMissionId(e);
+  function clearDragState() {
     setDraggingMissionId(null);
+    setDraggingProjectId(null);
     setDropTarget(null);
-    if (!movedId || !onMoveCaptain) {
+    setDropIndicator(null);
+    setProjectDropIndicator(null);
+    setTopLevelHeaderDrop(false);
+  }
+
+  function resolveProjectDropMode(
+    rect: DOMRect,
+    clientY: number,
+    draggedId: string | null,
+    targetProj: Project,
+    targetParentId: string | null,
+  ): "before" | "inside" | "after" | null {
+    if (draggedId) {
+      if (draggedId === targetProj.id || isProjectDescendant(targetProj.id, draggedId, projectMap)) {
+        return null;
+      }
+    }
+    const relY = rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5;
+    const canNestInside = !draggedId || canNestProject(projects, draggedId, targetProj.id);
+    const canPlaceSibling = !draggedId || canNestProject(projects, draggedId, targetParentId);
+
+    if (relY < 0.28) {
+      return canPlaceSibling ? "before" : canNestInside ? "inside" : null;
+    }
+    if (relY > 0.72) {
+      return canPlaceSibling ? "after" : canNestInside ? "inside" : null;
+    }
+    if (canNestInside) {
+      return "inside";
+    }
+    if (canPlaceSibling) {
+      return relY < 0.5 ? "before" : "after";
+    }
+    return null;
+  }
+
+  function handleDropToProject(e: DragEvent, targetProjectId: string | null) {
+    if (isProjectDragEvent(e)) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    const movedId = extractDraggedMissionId(e);
+    clearDragState();
+    if (!movedId || !canDragReorder) {
       return;
     }
     const existing = missions.find((m) => m.id === movedId);
     if (!existing) {
       return;
     }
-    const currentProj = existing.project_id && projectIds.has(existing.project_id)
-      ? existing.project_id
-      : null;
+    const currentProj = effectiveProjectId(existing);
     if (currentProj === targetProjectId) {
       return;
     }
-    void onMoveCaptain(movedId, targetProjectId);
+    if (onReorderCaptains) {
+      const currentGroupIds = groupMissionsFor(targetProjectId)
+        .map((m) => m.id)
+        .filter((id) => id !== movedId);
+      void onReorderCaptains(targetProjectId, [...currentGroupIds, movedId]);
+    } else if (onMoveCaptain) {
+      void onMoveCaptain(movedId, targetProjectId);
+    }
+  }
+
+  function handleDropOnProjectRow(
+    e: DragEvent<HTMLDivElement>,
+    targetProj: Project,
+    targetParentId: string | null,
+  ) {
+    if (!isProjectDragEvent(e)) {
+      handleDropToProject(e, targetProj.id);
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    const movedId = extractDraggedProjectId(e);
+    const rect = e.currentTarget.getBoundingClientRect();
+    const mode =
+      e.clientY === 0 && projectDropIndicator?.projectId === targetProj.id
+        ? projectDropIndicator.mode
+        : resolveProjectDropMode(rect, e.clientY, movedId, targetProj, targetParentId);
+    clearDragState();
+    if (!movedId || !mode || !onReorderProjects) {
+      return;
+    }
+    const movedProj = projectMap.get(movedId);
+    if (!movedProj) {
+      return;
+    }
+    const currentParent = effectiveParentProjectId(movedProj, projectMap);
+
+    if (mode === "inside") {
+      if (!canNestProject(projects, movedId, targetProj.id)) {
+        return;
+      }
+      const existingKids = (childrenByParent.get(targetProj.id) ?? []).map((p) => p.id);
+      const nextIds = [...existingKids.filter((id) => id !== movedId), movedId];
+      const unchanged =
+        currentParent === targetProj.id &&
+        existingKids.length === nextIds.length &&
+        existingKids.every((id, idx) => id === nextIds[idx]);
+      if (unchanged) {
+        return;
+      }
+      setCollapsed((prev) => (prev[targetProj.id] ? { ...prev, [targetProj.id]: false } : prev));
+      void onReorderProjects(targetProj.id, nextIds);
+      return;
+    }
+
+    if (!canNestProject(projects, movedId, targetParentId)) {
+      return;
+    }
+    const siblingIds = (childrenByParent.get(targetParentId) ?? []).map((p) => p.id);
+    const withoutMoved = siblingIds.filter((id) => id !== movedId);
+    const targetIdx = withoutMoved.indexOf(targetProj.id);
+    if (targetIdx === -1) {
+      return;
+    }
+    const insertIdx = mode === "before" ? targetIdx : targetIdx + 1;
+    const nextIds = [
+      ...withoutMoved.slice(0, insertIdx),
+      movedId,
+      ...withoutMoved.slice(insertIdx),
+    ];
+    const unchanged =
+      currentParent === targetParentId &&
+      siblingIds.length === nextIds.length &&
+      siblingIds.every((id, idx) => id === nextIds[idx]);
+    if (unchanged) {
+      return;
+    }
+    void onReorderProjects(targetParentId, nextIds);
+  }
+
+  function handleDropProjectToTopLevel(e: DragEvent) {
+    if (!isProjectDragEvent(e)) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    const movedId = extractDraggedProjectId(e);
+    clearDragState();
+    if (!movedId || !onReorderProjects) {
+      return;
+    }
+    const movedProj = projectMap.get(movedId);
+    if (!movedProj) {
+      return;
+    }
+    const currentParent = effectiveParentProjectId(movedProj, projectMap);
+    if (currentParent === null) {
+      return;
+    }
+    const nextIds = [
+      ...topLevelProjects.map((p) => p.id).filter((id) => id !== movedId),
+      movedId,
+    ];
+    void onReorderProjects(null, nextIds);
+  }
+
+  function handleProjectRowKeyDown(
+    e: KeyboardEvent<HTMLButtonElement>,
+    proj: Project,
+    parentId: string | null,
+  ) {
+    if (!onReorderProjects || !e.altKey) {
+      return;
+    }
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") {
+      return;
+    }
+    const siblingIds = (childrenByParent.get(parentId) ?? []).map((p) => p.id);
+    const idx = siblingIds.indexOf(proj.id);
+    if (idx === -1) {
+      return;
+    }
+    const swapIdx = e.key === "ArrowUp" ? idx - 1 : idx + 1;
+    if (swapIdx < 0 || swapIdx >= siblingIds.length) {
+      return;
+    }
+    e.preventDefault();
+    const nextIds = [...siblingIds];
+    const moving = nextIds[idx];
+    const neighbor = nextIds[swapIdx];
+    if (!moving || !neighbor) {
+      return;
+    }
+    nextIds[idx] = neighbor;
+    nextIds[swapIdx] = moving;
+    const btnEl = e.currentTarget;
+    void onReorderProjects(parentId, nextIds);
+    window.requestAnimationFrame(() => {
+      btnEl.focus();
+    });
+  }
+
+  function handleDropOnCaptainRow(
+    e: DragEvent<HTMLDivElement>,
+    targetMission: Mission,
+    targetProjectId: string | null,
+  ) {
+    if (isProjectDragEvent(e)) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    const movedId = extractDraggedMissionId(e);
+    const rect = e.currentTarget.getBoundingClientRect();
+    const position: "before" | "after" =
+      e.clientY === 0 && dropIndicator?.missionId === targetMission.id
+        ? dropIndicator.position
+        : e.clientY < rect.top + rect.height / 2
+          ? "before"
+          : "after";
+    clearDragState();
+    if (!movedId || movedId === targetMission.id || !canDragReorder) {
+      return;
+    }
+    const existing = missions.find((m) => m.id === movedId);
+    if (!existing) {
+      return;
+    }
+    const currentProj = effectiveProjectId(existing);
+    const currentGroupIds = groupMissionsFor(targetProjectId).map((m) => m.id);
+    const withoutMoved = currentGroupIds.filter((id) => id !== movedId);
+    const targetIdx = withoutMoved.indexOf(targetMission.id);
+    if (targetIdx === -1) {
+      return;
+    }
+    const insertIdx = position === "before" ? targetIdx : targetIdx + 1;
+    const nextIds = [
+      ...withoutMoved.slice(0, insertIdx),
+      movedId,
+      ...withoutMoved.slice(insertIdx),
+    ];
+
+    const unchanged =
+      currentProj === targetProjectId &&
+      currentGroupIds.length === nextIds.length &&
+      currentGroupIds.every((id, idx) => id === nextIds[idx]);
+    if (unchanged) {
+      return;
+    }
+
+    if (onReorderCaptains) {
+      void onReorderCaptains(targetProjectId, nextIds);
+    } else if (onMoveCaptain && currentProj !== targetProjectId) {
+      void onMoveCaptain(movedId, targetProjectId);
+    }
+  }
+
+  function handleCaptainRowKeyDown(
+    e: KeyboardEvent<HTMLButtonElement>,
+    mission: Mission,
+    groupProjectId: string | null,
+  ) {
+    if (!onReorderCaptains || !e.altKey) {
+      return;
+    }
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") {
+      return;
+    }
+    const currentGroupIds = groupMissionsFor(groupProjectId).map((m) => m.id);
+    const idx = currentGroupIds.indexOf(mission.id);
+    if (idx === -1) {
+      return;
+    }
+    const swapIdx = e.key === "ArrowUp" ? idx - 1 : idx + 1;
+    if (swapIdx < 0 || swapIdx >= currentGroupIds.length) {
+      return;
+    }
+    e.preventDefault();
+    const nextIds = [...currentGroupIds];
+    const moving = nextIds[idx];
+    const neighbor = nextIds[swapIdx];
+    if (!moving || !neighbor) {
+      return;
+    }
+    nextIds[idx] = neighbor;
+    nextIds[swapIdx] = moving;
+    const rowEl = e.currentTarget;
+    void onReorderCaptains(groupProjectId, nextIds);
+    window.requestAnimationFrame(() => {
+      rowEl.focus();
+    });
   }
 
   async function handleConfirmDeleteCaptain() {
@@ -310,7 +658,7 @@ export function CaptainSidebar({
     }
   }
 
-  function renderCaptainRow(m: Mission, indented: boolean) {
+  function renderCaptainRow(m: Mission, indented: boolean, groupProjectId: string | null) {
     const active = m.id === selectedMissionId;
     const crew = workersByMission.get(m.id) ?? [];
     const liveCount = crew.filter(
@@ -323,20 +671,27 @@ export function CaptainSidebar({
       openInboxCounts[m.id] ?? 0,
       connectedPlans,
     );
+    const indicatorPos =
+      dropIndicator && dropIndicator.missionId === m.id ? dropIndicator.position : null;
     return (
       <div
         key={m.id}
+        data-mission-id={m.id}
+        data-project-id={groupProjectId ?? ""}
+        data-drop-position={indicatorPos ?? undefined}
         className={[
           "captain-row-wrap",
           indented ? "captain-row-wrap-nested" : "",
           onEditCaptain ? "captain-row-wrap-editable" : "",
           draggingMissionId === m.id ? "captain-row-wrap-dragging" : "",
+          indicatorPos === "before" ? "captain-drop-before" : "",
+          indicatorPos === "after" ? "captain-drop-after" : "",
         ]
           .filter(Boolean)
           .join(" ")}
-        draggable={Boolean(onMoveCaptain)}
+        draggable={canDragReorder}
         onDragStart={(e) => {
-          if (!onMoveCaptain) {
+          if (!canDragReorder) {
             return;
           }
           e.dataTransfer.setData("text/x-captain-mission-id", m.id);
@@ -344,16 +699,52 @@ export function CaptainSidebar({
           e.dataTransfer.effectAllowed = "move";
           setDraggingMissionId(m.id);
         }}
-        onDragEnd={() => {
-          setDraggingMissionId(null);
-          setDropTarget(null);
+        onDragOver={(e) => {
+          if (!canDragReorder || isProjectDragEvent(e)) {
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          e.dataTransfer.dropEffect = "move";
+          if (dropTarget !== null) {
+            setDropTarget(null);
+          }
+          if (draggingMissionId === m.id) {
+            if (dropIndicator !== null) {
+              setDropIndicator(null);
+            }
+            return;
+          }
+          const rect = e.currentTarget.getBoundingClientRect();
+          const position: "before" | "after" =
+            e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+          setDropIndicator((prev) =>
+            prev &&
+            prev.missionId === m.id &&
+            prev.position === position &&
+            prev.projectId === groupProjectId
+              ? prev
+              : { missionId: m.id, position, projectId: groupProjectId },
+          );
         }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDropIndicator((prev) => (prev && prev.missionId === m.id ? null : prev));
+          }
+        }}
+        onDrop={(e) => handleDropOnCaptainRow(e, m, groupProjectId)}
+        onDragEnd={clearDragState}
       >
         <button
           type="button"
           className={`captain-row ${active ? "captain-row-active" : ""} ${indented ? "captain-row-nested" : ""}`}
           onClick={() => onSelectCaptain(m.id)}
-          title={status.title}
+          onKeyDown={(e) => handleCaptainRowKeyDown(e, m, groupProjectId)}
+          title={
+            onReorderCaptains
+              ? `${status.title} · Drag or Alt+↑/↓ to reorder`
+              : status.title
+          }
         >
           <AvatarPortrait
             avatarId={m.captain_avatar}
@@ -400,6 +791,221 @@ export function CaptainSidebar({
           >
             ×
           </button>
+        )}
+      </div>
+    );
+  }
+
+  function renderProjectNode(proj: Project, depth: number) {
+    const isCollapsed = Boolean(collapsed[proj.id]);
+    const parentId = effectiveParentProjectId(proj, projectMap);
+    const projMissions = missions.filter((m) => m.project_id === proj.id);
+    const childProjects = childrenByParent.get(proj.id) ?? [];
+    const isDropHere = dropTarget === proj.id;
+    const isDraggingThis = draggingProjectId === proj.id;
+    const projIndicatorMode =
+      projectDropIndicator && projectDropIndicator.projectId === proj.id
+        ? projectDropIndicator.mode
+        : null;
+
+    return (
+      <div
+        key={proj.id}
+        data-project-group={proj.id}
+        data-project-depth={depth}
+        className={`project-group ${depth > 1 ? "project-group-nested" : ""} ${isDropHere ? "project-group-drop-target" : ""}`}
+        onDragOver={(e) => {
+          if (isProjectDragEvent(e)) {
+            return;
+          }
+          if (!canDragReorder) {
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          e.dataTransfer.dropEffect = "move";
+          if (dropIndicator !== null) {
+            setDropIndicator(null);
+          }
+          if (dropTarget !== proj.id) {
+            setDropTarget(proj.id);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (isProjectDragEvent(e)) {
+            return;
+          }
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDropTarget((prev) => (prev === proj.id ? null : prev));
+          }
+        }}
+        onDrop={(e) => {
+          if (isProjectDragEvent(e)) {
+            return;
+          }
+          handleDropToProject(e, proj.id);
+        }}
+      >
+        <div
+          data-project-row={proj.id}
+          data-project-parent={parentId ?? ""}
+          data-project-depth={depth}
+          data-project-drop-mode={projIndicatorMode ?? undefined}
+          className={[
+            "project-row",
+            isDraggingThis ? "project-row-dragging" : "",
+            projIndicatorMode === "before" ? "project-row-drop-before" : "",
+            projIndicatorMode === "after" ? "project-row-drop-after" : "",
+            projIndicatorMode === "inside" ? "project-row-drop-inside" : "",
+          ]
+            .filter(Boolean)
+            .join(" ")}
+          draggable={canDragProjects}
+          onDragStart={(e) => {
+            if (!canDragProjects) {
+              return;
+            }
+            e.stopPropagation();
+            e.dataTransfer.setData("text/x-captain-project-id", proj.id);
+            e.dataTransfer.setData("text/plain", proj.id);
+            e.dataTransfer.effectAllowed = "move";
+            setDraggingProjectId(proj.id);
+          }}
+          onDragOver={(e) => {
+            if (!isProjectDragEvent(e)) {
+              return;
+            }
+            if (!canDragProjects) {
+              return;
+            }
+            e.preventDefault();
+            e.stopPropagation();
+            if (dropTarget !== null) {
+              setDropTarget(null);
+            }
+            if (dropIndicator !== null) {
+              setDropIndicator(null);
+            }
+            if (topLevelHeaderDrop) {
+              setTopLevelHeaderDrop(false);
+            }
+            const rect = e.currentTarget.getBoundingClientRect();
+            const mode = resolveProjectDropMode(
+              rect,
+              e.clientY,
+              draggingProjectId,
+              proj,
+              parentId,
+            );
+            if (!mode) {
+              e.dataTransfer.dropEffect = "none";
+              if (projectDropIndicator !== null) {
+                setProjectDropIndicator(null);
+              }
+              return;
+            }
+            e.dataTransfer.dropEffect = "move";
+            const targetParent = mode === "inside" ? proj.id : parentId;
+            setProjectDropIndicator((prev) =>
+              prev &&
+              prev.projectId === proj.id &&
+              prev.mode === mode &&
+              prev.parentProjectId === targetParent
+                ? prev
+                : { projectId: proj.id, mode, parentProjectId: targetParent },
+            );
+          }}
+          onDragLeave={(e) => {
+            if (!isProjectDragEvent(e)) {
+              return;
+            }
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setProjectDropIndicator((prev) =>
+                prev && prev.projectId === proj.id ? null : prev,
+              );
+            }
+          }}
+          onDrop={(e) => handleDropOnProjectRow(e, proj, parentId)}
+          onDragEnd={clearDragState}
+        >
+          <button
+            type="button"
+            className="project-toggle"
+            onClick={() => toggleProject(proj.id)}
+            onKeyDown={(e) => handleProjectRowKeyDown(e, proj, parentId)}
+            aria-expanded={!isCollapsed}
+            title={
+              canDragProjects
+                ? `${proj.name} · Drag or Alt+↑/↓ to reorder, drop onto another project to nest`
+                : proj.name
+            }
+          >
+            <span className="project-caret" aria-hidden="true">
+              {isCollapsed ? "▸" : "▾"}
+            </span>
+            <span className="project-name">{proj.name}</span>
+          </button>
+          <div className="project-row-actions">
+            {onEditProject && (
+              <button
+                type="button"
+                className="project-edit-btn"
+                data-action="edit-project"
+                aria-label={`Edit or rename project ${proj.name}`}
+                title={`Edit or rename project ${proj.name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onEditProject(proj);
+                }}
+              >
+                <EditPencilIcon size={11} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="project-add-btn"
+              onClick={() => onOpenNewCaptain(proj.id)}
+              aria-label={`New Captain in ${proj.name}`}
+              title={`New Captain in ${proj.name}`}
+            >
+              +
+            </button>
+            {onDeleteProject && (
+              <button
+                type="button"
+                className="project-delete-btn"
+                data-action="delete-project"
+                aria-label={`Remove project ${proj.name}`}
+                title={`Remove project ${proj.name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setDeleteProjectErr(null);
+                  setPendingDeleteProject(proj);
+                }}
+              >
+                ×
+              </button>
+            )}
+          </div>
+        </div>
+        {!isCollapsed && (
+          <div className="project-captains">
+            {projMissions.map((m) => renderCaptainRow(m, true, proj.id))}
+            {childProjects.length > 0 && (
+              <div className="project-children">
+                {childProjects.map((child) => renderProjectNode(child, depth + 1))}
+              </div>
+            )}
+            {projMissions.length === 0 && childProjects.length === 0 && (
+              <button
+                type="button"
+                className="project-empty-cta"
+                onClick={() => onOpenNewCaptain(proj.id)}
+              >
+                + Add Captain
+              </button>
+            )}
+          </div>
         )}
       </div>
     );
@@ -460,7 +1066,7 @@ export function CaptainSidebar({
         </button>
       </div>
 
-      {(onTogglePins || onToggleSchedules || onToggleSkills) && (
+      {(onTogglePins || onToggleSchedules || onToggleSkills || onOpenBroadcast) && (
         <div className="sidebar-tools-bar" role="navigation" aria-label="Workspace tools">
           {onTogglePins && (
             <button
@@ -506,15 +1112,54 @@ export function CaptainSidebar({
               {skillsCount > 0 && <span className="sidebar-tool-badge">{skillsCount}</span>}
             </button>
           )}
+          {onOpenBroadcast && (
+            <button
+              type="button"
+              data-tool-btn="broadcast"
+              aria-pressed={broadcastOpen}
+              className={`sidebar-tool-btn ${broadcastOpen ? "sidebar-tool-btn-active" : ""}`}
+              onClick={onOpenBroadcast}
+              title="Broadcast a message to all Captains (Alt+B)"
+            >
+              <BroadcastIcon size={12} className="sidebar-tool-icon" />
+              <span>Broadcast</span>
+            </button>
+          )}
         </div>
       )}
 
-      <div className="rail-section-head">
+      <div
+        className={`rail-section-head ${topLevelHeaderDrop ? "rail-section-head-drop-target" : ""}`}
+        data-projects-top-header="true"
+        onDragOver={(e) => {
+          if (!canDragProjects || !isProjectDragEvent(e)) {
+            return;
+          }
+          if (draggingProject && effectiveParentProjectId(draggingProject, projectMap) === null) {
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          e.dataTransfer.dropEffect = "move";
+          if (projectDropIndicator !== null) {
+            setProjectDropIndicator(null);
+          }
+          if (!topLevelHeaderDrop) {
+            setTopLevelHeaderDrop(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setTopLevelHeaderDrop(false);
+          }
+        }}
+        onDrop={handleDropProjectToTopLevel}
+      >
         <span className="rail-section-title">Projects</span>
         <button
           type="button"
           className="rail-icon-add"
-          onClick={onOpenNewProject}
+          onClick={() => onOpenNewProject(null)}
           aria-label="New project"
           title="New project"
         >
@@ -523,100 +1168,21 @@ export function CaptainSidebar({
       </div>
 
       <div className="rail-scroll">
-        {projects.map((proj) => {
-          const isCollapsed = Boolean(collapsed[proj.id]);
-          const projMissions = missions.filter((m) => m.project_id === proj.id);
-          const isDropHere = dropTarget === proj.id;
-          return (
-            <div
-              key={proj.id}
-              className={`project-group ${isDropHere ? "project-group-drop-target" : ""}`}
-              onDragOver={(e) => {
-                if (!onMoveCaptain) {
-                  return;
-                }
-                e.preventDefault();
-                e.dataTransfer.dropEffect = "move";
-                if (dropTarget !== proj.id) {
-                  setDropTarget(proj.id);
-                }
-              }}
-              onDragLeave={(e) => {
-                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                  setDropTarget((prev) => (prev === proj.id ? null : prev));
-                }
-              }}
-              onDrop={(e) => handleDropToProject(e, proj.id)}
-            >
-              <div className="project-row">
-                <button
-                  type="button"
-                  className="project-toggle"
-                  onClick={() => toggleProject(proj.id)}
-                  aria-expanded={!isCollapsed}
-                  title={proj.name}
-                >
-                  <span className="project-caret" aria-hidden="true">
-                    {isCollapsed ? "▸" : "▾"}
-                  </span>
-                  <span className="project-name">{proj.name}</span>
-                </button>
-                <div className="project-row-actions">
-                  <button
-                    type="button"
-                    className="project-add-btn"
-                    onClick={() => onOpenNewCaptain(proj.id)}
-                    aria-label={`New Captain in ${proj.name}`}
-                    title={`New Captain in ${proj.name}`}
-                  >
-                    +
-                  </button>
-                  {onDeleteProject && (
-                    <button
-                      type="button"
-                      className="project-delete-btn"
-                      data-action="delete-project"
-                      aria-label={`Remove project ${proj.name}`}
-                      title={`Remove project ${proj.name}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setDeleteProjectErr(null);
-                        setPendingDeleteProject(proj);
-                      }}
-                    >
-                      ×
-                    </button>
-                  )}
-                </div>
-              </div>
-              {!isCollapsed && (
-                <div className="project-captains">
-                  {projMissions.length === 0 ? (
-                    <button
-                      type="button"
-                      className="project-empty-cta"
-                      onClick={() => onOpenNewCaptain(proj.id)}
-                    >
-                      + Add Captain
-                    </button>
-                  ) : (
-                    projMissions.map((m) => renderCaptainRow(m, true))
-                  )}
-                </div>
-              )}
-            </div>
-          );
-        })}
+        {topLevelProjects.map((proj) => renderProjectNode(proj, 1))}
 
         {unassignedMissions.length > 0 && (
           <div
+            data-project-group="__unassigned__"
             className={`project-group ${dropTarget === "__unassigned__" ? "project-group-drop-target" : ""}`}
             onDragOver={(e) => {
-              if (!onMoveCaptain) {
+              if (!canDragReorder || isProjectDragEvent(e)) {
                 return;
               }
               e.preventDefault();
               e.dataTransfer.dropEffect = "move";
+              if (dropIndicator !== null) {
+                setDropIndicator(null);
+              }
               if (dropTarget !== "__unassigned__") {
                 setDropTarget("__unassigned__");
               }
@@ -630,21 +1196,25 @@ export function CaptainSidebar({
           >
             {projects.length > 0 && <div className="rail-sub-label">Captains</div>}
             <div className="project-captains">
-              {unassignedMissions.map((m) => renderCaptainRow(m, false))}
+              {unassignedMissions.map((m) => renderCaptainRow(m, false, null))}
             </div>
           </div>
         )}
 
-        {onMoveCaptain &&
+        {canDragReorder &&
           projects.length > 0 &&
           unassignedMissions.length === 0 &&
           draggingMission &&
           draggingMission.project_id && (
             <div
+              data-unassigned-drop-zone="true"
               className={`unassigned-drop-hint ${dropTarget === "__unassigned__" ? "unassigned-drop-hint-active" : ""}`}
               onDragOver={(e) => {
                 e.preventDefault();
                 e.dataTransfer.dropEffect = "move";
+                if (dropIndicator !== null) {
+                  setDropIndicator(null);
+                }
                 if (dropTarget !== "__unassigned__") {
                   setDropTarget("__unassigned__");
                 }
@@ -933,6 +1503,7 @@ export function CaptainSidebar({
         >
           {(() => {
             const projCaptains = missions.filter((m) => m.project_id === pendingDeleteProject.id);
+            const childSubProjects = childrenByParent.get(pendingDeleteProject.id) ?? [];
             return (
               <>
                 <p className="kill-modal-copy">
@@ -946,6 +1517,14 @@ export function CaptainSidebar({
                     </>
                   ) : (
                     <>This project currently has no Captains assigned.</>
+                  )}
+                  {childSubProjects.length > 0 && (
+                    <>
+                      {" "}
+                      Its <strong>{childSubProjects.length}</strong>{" "}
+                      {childSubProjects.length === 1 ? "sub-project" : "sub-projects"} will stay
+                      intact and move up one level.
+                    </>
                   )}
                 </p>
 

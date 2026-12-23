@@ -7,3 +7,13 @@ commands.allow = ["daemon_health_probe"]
 identifier = "allow-open-external-url"
 description = "Allows opening validated http and https URLs in the default system browser."
 commands.allow = ["open_external_url"]
+
+[[permission]]
+identifier = "allow-read-clipboard-image"
+description = "Allows reading an image from the OS clipboard when the webview paste event cannot deliver it."
+commands.allow = ["read_clipboard_image"]
+
+[[permission]]
+identifier = "allow-save-download-to-downloads"
+description = "Allows saving a downloaded workspace file into the user's Downloads folder."
+commands.allow = ["save_download_to_downloads"]

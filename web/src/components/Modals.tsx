@@ -4,8 +4,10 @@ import { Modal } from "./Modal";
 import {
   PROVIDER_PLANS,
   REASONING_LABELS,
+  buildProjectHierarchyOptions,
   defaultModelSpec,
   findModelSpec,
+  getProjectSubtreeHeight,
   modelsForProvider,
   providerLabel,
   type LiveModelInfo,
@@ -192,9 +194,9 @@ export function NewCaptainModal({
             }}
           >
             <option value="">No project</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
+            {buildProjectHierarchyOptions(projects).map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.pathLabel}
               </option>
             ))}
             <option value={CREATE_NEW_PROJECT_SENTINEL}>+ New project...</option>
@@ -420,9 +422,9 @@ export function EditCaptainModal({
             }}
           >
             <option value="">No project (Unassigned)</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
+            {buildProjectHierarchyOptions(projects).map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.pathLabel}
               </option>
             ))}
             <option value={CREATE_NEW_PROJECT_SENTINEL}>+ Create new project...</option>
@@ -476,20 +478,26 @@ export function EditCaptainModal({
 
 export function NewProjectModal({
   open,
+  projects = [],
+  initialParentProjectId = null,
   onClose,
   onCreate,
 }: {
   readonly open: boolean;
+  readonly projects?: readonly Project[];
+  readonly initialParentProjectId?: string | null;
   readonly onClose: () => void;
   readonly onCreate: (payload: {
     readonly name: string;
     readonly description: string;
     readonly workspace_dir: string;
+    readonly parent_project_id: string | null;
   }) => Promise<void>;
 }) {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [workspaceDir, setWorkspaceDir] = useState("");
+  const [parentProjectId, setParentProjectId] = useState<string>(initialParentProjectId ?? "");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -498,9 +506,12 @@ export function NewProjectModal({
       setName("");
       setDescription("");
       setWorkspaceDir("");
+      setParentProjectId(initialParentProjectId ?? "");
       setErr(null);
     }
-  }, [open]);
+  }, [open, initialParentProjectId]);
+
+  const parentOptions = buildProjectHierarchyOptions(projects, { movingSubtreeHeight: 1 });
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -511,6 +522,7 @@ export function NewProjectModal({
         name: name.trim(),
         description: description.trim(),
         workspace_dir: workspaceDir.trim(),
+        parent_project_id: parentProjectId || null,
       });
       onClose();
     } catch (eObj) {
@@ -542,6 +554,26 @@ export function NewProjectModal({
             autoFocus
           />
         </div>
+        {parentOptions.length > 0 && (
+          <div className="m-field">
+            <label htmlFor="proj-parent" className="m-label">
+              Parent project
+            </label>
+            <select
+              id="proj-parent"
+              className="m-select"
+              value={parentProjectId}
+              onChange={(e) => setParentProjectId(e.target.value)}
+            >
+              <option value="">None (Top-level)</option>
+              {parentOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.pathLabel}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         <div className="m-field">
           <label htmlFor="proj-desc" className="m-label">
             Description (optional)
@@ -579,6 +611,163 @@ export function NewProjectModal({
             disabled={busy || name.trim().length === 0}
           >
             {busy ? "Creating..." : "Create Project"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+export function EditProjectModal({
+  open,
+  project,
+  projects,
+  onClose,
+  onSave,
+}: {
+  readonly open: boolean;
+  readonly project: Project | null;
+  readonly projects: readonly Project[];
+  readonly onClose: () => void;
+  readonly onSave: (
+    projectId: string,
+    payload: {
+      readonly name: string;
+      readonly description: string;
+      readonly parent_project_id: string | null;
+    },
+  ) => Promise<void>;
+}) {
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [parentProjectId, setParentProjectId] = useState<string>("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const loadedKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const key = open && project ? project.id : null;
+    if (key && loadedKeyRef.current !== key && project) {
+      setName(project.name);
+      setDescription(project.description);
+      setParentProjectId(project.parent_project_id ?? "");
+      setErr(null);
+    }
+    loadedKeyRef.current = key;
+  }, [open, project]);
+
+  if (!open || !project) {
+    return null;
+  }
+
+  const subtreeHeight = getProjectSubtreeHeight(project.id, projects);
+  const parentOptions = buildProjectHierarchyOptions(projects, {
+    excludeSubtreeOfId: project.id,
+    movingSubtreeHeight: subtreeHeight,
+  });
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!project) {
+      return;
+    }
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setErr("Project name cannot be empty.");
+      return;
+    }
+    setErr(null);
+    setBusy(true);
+    try {
+      await onSave(project.id, {
+        name: trimmed,
+        description: description.trim(),
+        parent_project_id: parentProjectId || null,
+      });
+      onClose();
+    } catch (eObj) {
+      setErr(eObj instanceof Error ? eObj.message : "Failed updating project.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      title="Edit Project"
+      subtitle="Rename this project or change where it sits in your sidebar hierarchy."
+      onClose={() => {
+        if (!busy) {
+          onClose();
+        }
+      }}
+    >
+      <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
+        <div className="m-field">
+          <label htmlFor="edit-proj-name" className="m-label">
+            Project name
+          </label>
+          <input
+            id="edit-proj-name"
+            className="m-input"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="mobile-launch"
+            maxLength={80}
+            required
+            autoFocus
+          />
+        </div>
+        <div className="m-field">
+          <label htmlFor="edit-proj-parent" className="m-label">
+            Parent project
+          </label>
+          <select
+            id="edit-proj-parent"
+            className="m-select"
+            value={parentProjectId}
+            onChange={(e) => setParentProjectId(e.target.value)}
+          >
+            <option value="">None (Top-level)</option>
+            {parentOptions.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.pathLabel}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="m-field">
+          <label htmlFor="edit-proj-desc" className="m-label">
+            Description (optional)
+          </label>
+          <input
+            id="edit-proj-desc"
+            className="m-input"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="Release planning, API specs, and launch docs"
+          />
+        </div>
+
+        {err && <div className="m-banner m-banner-err">{err}</div>}
+
+        <div className="modal-actions">
+          <button
+            type="button"
+            className="btn-pill btn-pill-ghost"
+            disabled={busy}
+            onClick={onClose}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="btn-pill btn-pill-accent"
+            data-action="save-project-edit"
+            disabled={busy || name.trim().length === 0}
+          >
+            {busy ? "Saving..." : "Save Changes"}
           </button>
         </div>
       </form>

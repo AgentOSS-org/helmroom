@@ -109,8 +109,10 @@ pub async fn handle_mcp(
     out_headers.insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL_VERSION));
 
     if req.method == "initialize" {
-        let nonce = helmroom_store::random_hex(12)
-            .unwrap_or_else(|_| "000000000000000000000000".to_string());
+        let nonce = match helmroom_store::random_hex(12) {
+            Ok(n) => n,
+            Err(err) => return mcp_http_err(err),
+        };
         let sid = derive_session_id(&state.mcp_hmac_key, &binding, &nonce);
         if let Ok(hv) = HeaderValue::from_str(&sid) {
             out_headers.insert(MCP_SESSION_HEADER, hv);
@@ -297,12 +299,19 @@ async fn dispatch_tool(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let parent_project_id = args
+                .get("parent_project_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ProjectId::parse)
+                .transpose()?;
             let project = state.store.create_project(
                 principal,
                 &CreateProjectRequest {
                     name: name.to_string(),
                     description,
                     workspace_dir,
+                    parent_project_id,
                 },
             )?;
             state.supervisor.publish_latest_events(principal, 0);

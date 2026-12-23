@@ -520,12 +520,6 @@ async fn serve_daemon(
         let warm_state = Arc::clone(&state);
         tokio::spawn(async move {
             let ws = WorkspaceId::default_workspace();
-            let store = Arc::clone(&warm_state.store);
-            let ws_local = ws.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                helmroom_server::live_probe::probe_accounts_local(&store, &ws_local);
-            })
-            .await;
             let models = helmroom_server::live_probe::discover_live_models_with_remote(
                 &warm_state.store,
                 &ws,
@@ -533,6 +527,10 @@ async fn serve_daemon(
             .await;
             warm_state.model_cache.set(models);
         });
+        tokio::spawn(
+            Arc::clone(&state.usage_refresher)
+                .run_background_loop(WorkspaceId::default_workspace(), state.shutdown_rx.clone()),
+        );
     }
 
     let router =
