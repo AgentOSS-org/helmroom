@@ -1,6 +1,10 @@
 # Contributing to Helmroom
 
-Thank you for helping improve **Helmroom**. Contributions target the `develop` branch and ship under Apache-2.0.
+**Bug reports and ideas are welcome. We are not taking pull requests from outside yet.** [Open an issue](https://github.com/AgentOSS-org/helmroom/issues/new/choose) and tell us what happened. Report security problems [privately](SECURITY.md).
+
+We will announce when pull requests open. You will need to agree to a [contributor license agreement](CLA.md) first. There is nothing to sign today, so please hold off on writing a patch for us.
+
+The rest of this guide is for maintainers. Changes target the `develop` branch and ship under Apache-2.0.
 
 ## Crate and Directory Map
 
@@ -38,11 +42,4 @@ Install the repository commit hook or verify commits follow our rule:
 git config core.hooksPath .githooks
 ```
 
-You are welcome to use coding agents to help author patches, but **only legal humans or corporate CLA signatories may appear as commit authors or co-authors**. Sign off every commit (`git commit -s` to add a `Signed-off-by:` trailer matching the commit author) and remove any AI model `Co-authored-by:` trailers before opening a pull request.
-
-## Contributor License Agreement (Plain-English Summary)
-
-Contributions are covered by the Harmony Individual CLA ([CLA.md](./CLA.md)):
-1. You keep copyright in your contribution and grant a broad Apache-2.0 / OSI-approved open-source license plus patent license so Helmroom stays permanently open source.
-2. Only people (or companies under the Entity agreement) sign; AI tools are never listed as authors.
-3. On your first pull request, the CLA check walks you through signing once in seconds. Corporate inquiries: `licensing@agentoss.org`.
+You are welcome to use coding agents, but **only people may appear as commit authors or co-authors**. Remove any AI model `Co-authored-by:` trailers before you push. GitHub refuses commits that have one.
