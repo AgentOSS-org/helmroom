@@ -19,7 +19,10 @@ use helmroom_core::provider::{
     parse_stream_frame,
 };
 use helmroom_core::security::redact_secrets;
-use helmroom_core::skills::{render_skills_prompt_section, skills_fingerprint};
+use helmroom_core::skills::{
+    AttachedSkillRef, detect_pulled_skill_slugs_from_tool_frame, render_skills_prompt_section,
+    skills_fingerprint,
+};
 use helmroom_core::state::{WorkerState, WorkerTransition};
 use helmroom_core::types::{
     AgentRunStatus, ChatAttachment, ChatMessage, ChatRelation, Event, InboxKind, Mission,
@@ -549,6 +552,7 @@ impl Supervisor {
             };
             let pid_slot = run.worker_id.as_ref().map(|wid| (&sup.running_pids, wid));
             let tail_res = tail_detached_harness(
+                &run.id,
                 None,
                 pid_val,
                 &stdout_path,
@@ -4920,6 +4924,7 @@ impl Supervisor {
             &handle.exit_path.display().to_string(),
         );
         let first_tail = tail_detached_harness(
+            &run_id,
             handle.child,
             handle.pid,
             &handle.stdout_path,
@@ -4983,6 +4988,7 @@ impl Supervisor {
                     &lock_retry_handle.exit_path.display().to_string(),
                 );
                 let lock_retry_tail = tail_detached_harness(
+                    &run_id,
                     lock_retry_handle.child,
                     lock_retry_handle.pid,
                     &lock_retry_handle.stdout_path,
@@ -5036,6 +5042,7 @@ impl Supervisor {
                     &retry_handle.exit_path.display().to_string(),
                 );
                 let retry_tail = tail_detached_harness(
+                    &run_id,
                     retry_handle.child,
                     retry_handle.pid,
                     &retry_handle.stdout_path,
@@ -5470,6 +5477,7 @@ impl Supervisor {
             &handle.exit_path.display().to_string(),
         );
         let first_tail = tail_detached_harness(
+            &run_id,
             handle.child,
             handle.pid,
             &handle.stdout_path,
@@ -5535,6 +5543,7 @@ impl Supervisor {
                     &lock_retry_handle.exit_path.display().to_string(),
                 );
                 let lock_retry_tail = tail_detached_harness(
+                    &run_id,
                     lock_retry_handle.child,
                     lock_retry_handle.pid,
                     &lock_retry_handle.stdout_path,
@@ -5584,6 +5593,7 @@ impl Supervisor {
                     &retry_handle.exit_path.display().to_string(),
                 );
                 let retry_tail = tail_detached_harness(
+                    &run_id,
                     retry_handle.child,
                     retry_handle.pid,
                     &retry_handle.stdout_path,
@@ -6199,6 +6209,7 @@ impl Supervisor {
                 &handle.exit_path.display().to_string(),
             );
             let first_tail = tail_detached_harness(
+                &run_id,
                 handle.child,
                 handle.pid,
                 &handle.stdout_path,
@@ -6277,6 +6288,7 @@ impl Supervisor {
                         &lock_retry_handle.exit_path.display().to_string(),
                     );
                     let lock_retry_tail = tail_detached_harness(
+                        &run_id,
                         lock_retry_handle.child,
                         lock_retry_handle.pid,
                         &lock_retry_handle.stdout_path,
@@ -6326,6 +6338,7 @@ impl Supervisor {
                         &retry_handle.exit_path.display().to_string(),
                     );
                     let retry_tail = tail_detached_harness(
+                        &run_id,
                         retry_handle.child,
                         retry_handle.pid,
                         &retry_handle.stdout_path,
@@ -7964,10 +7977,34 @@ fn should_retry_without_session(outcome: &HarnessRunOutcome) -> bool {
         || (combined.contains("session") && combined.contains("does not exist"))
 }
 
+fn resolve_attached_skills_for_target(state_target: &RunStateTarget<'_>) -> Vec<AttachedSkillRef> {
+    let sys = Principal::operator(state_target.workspace_id.clone(), "system:supervisor");
+    let project_id = state_target
+        .sup
+        .store
+        .get_mission(&sys, state_target.mission_id)
+        .ok()
+        .and_then(|m| m.project_id);
+    state_target
+        .sup
+        .store
+        .resolve_skills_for_node(
+            state_target.workspace_id,
+            project_id.as_ref(),
+            Some(state_target.mission_id),
+            state_target.worker_id,
+        )
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_harness_line(
     line: &str,
     provider: ProviderPlan,
+    run_id: Option<&str>,
+    skills_dir: &str,
+    attached_skills: &[AttachedSkillRef],
+    observed_pulled_skills: &mut std::collections::BTreeSet<String>,
     pre_paths: &[String],
     observed_read_paths: &mut std::collections::BTreeSet<String>,
     out: &mut HarnessRunOutcome,
@@ -7975,6 +8012,32 @@ fn process_harness_line(
     state_target: &mut RunStateTarget<'_>,
 ) {
     state_target.touch();
+    if !attached_skills.is_empty() {
+        let matched_slugs =
+            detect_pulled_skill_slugs_from_tool_frame(line, skills_dir, attached_skills);
+        let mut recorded_any = false;
+        for slug in matched_slugs {
+            if observed_pulled_skills.insert(slug.clone())
+                && matches!(
+                    state_target.sup.store.record_skill_pull(
+                        state_target.workspace_id,
+                        &slug,
+                        state_target.mission_id,
+                        state_target.worker_id,
+                        run_id,
+                        "harness_tool",
+                    ),
+                    Ok(true)
+                )
+            {
+                recorded_any = true;
+            }
+        }
+        if recorded_any {
+            let sys = Principal::operator(state_target.workspace_id.clone(), "system:supervisor");
+            state_target.sup.publish_latest_events(&sys, 0);
+        }
+    }
     if !pre_paths.is_empty()
         && (line.contains("tool")
             || line.contains("file")
@@ -8279,6 +8342,10 @@ fn drain_stdout_file(
     stdout_path: &Path,
     pending: &mut Vec<u8>,
     provider: ProviderPlan,
+    run_id: Option<&str>,
+    skills_dir: &str,
+    attached_skills: &[AttachedSkillRef],
+    observed_pulled_skills: &mut std::collections::BTreeSet<String>,
     pre_paths: &[String],
     observed_read_paths: &mut std::collections::BTreeSet<String>,
     out: &mut HarnessRunOutcome,
@@ -8311,6 +8378,10 @@ fn drain_stdout_file(
         process_harness_line(
             &line,
             provider,
+            run_id,
+            skills_dir,
+            attached_skills,
+            observed_pulled_skills,
             pre_paths,
             observed_read_paths,
             out,
@@ -8327,6 +8398,10 @@ fn drain_stdout_file(
         process_harness_line(
             &line,
             provider,
+            run_id,
+            skills_dir,
+            attached_skills,
+            observed_pulled_skills,
             pre_paths,
             observed_read_paths,
             out,
@@ -8461,6 +8536,7 @@ fn record_post_run_disk_activity(
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn tail_detached_harness(
+    run_id: &str,
     mut child: Option<std::process::Child>,
     pid: u32,
     stdout_path: &Path,
@@ -8473,6 +8549,10 @@ async fn tail_detached_harness(
     state_target: &mut RunStateTarget<'_>,
 ) -> DetachedTailOutcome {
     let owned_child = child.is_some();
+    let skills_dir = state_target.sup.store.skills_dir().display().to_string();
+    let attached_skills = resolve_attached_skills_for_target(state_target);
+    let mut observed_pulled_skills: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let pre_paths: Vec<String> = pre_files
         .as_ref()
         .map(|m| m.keys().cloned().collect())
@@ -8528,6 +8608,10 @@ async fn tail_detached_harness(
             stdout_path,
             &mut pending,
             provider,
+            Some(run_id),
+            &skills_dir,
+            &attached_skills,
+            &mut observed_pulled_skills,
             &pre_paths,
             &mut observed_read_paths,
             &mut out,
@@ -8581,6 +8665,10 @@ async fn tail_detached_harness(
                 stdout_path,
                 &mut pending,
                 provider,
+                Some(run_id),
+                &skills_dir,
+                &attached_skills,
+                &mut observed_pulled_skills,
                 &pre_paths,
                 &mut observed_read_paths,
                 &mut out,
@@ -8619,6 +8707,10 @@ async fn tail_detached_harness(
                     stdout_path,
                     &mut pending,
                     provider,
+                    Some(run_id),
+                    &skills_dir,
+                    &attached_skills,
+                    &mut observed_pulled_skills,
                     &pre_paths,
                     &mut observed_read_paths,
                     &mut out,
@@ -8687,6 +8779,10 @@ async fn tail_detached_harness(
         stdout_path,
         &mut pending,
         provider,
+        Some(run_id),
+        &skills_dir,
+        &attached_skills,
+        &mut observed_pulled_skills,
         &pre_paths,
         &mut observed_read_paths,
         &mut out,
@@ -8729,6 +8825,10 @@ async fn run_harness_once(
 ) -> Result<HarnessRunOutcome, std::io::Error> {
     let (pre_files, _) = helmroom_store::scan_shared_workspace_disk(workdir);
     let pre_paths: Vec<String> = pre_files.keys().cloned().collect();
+    let skills_dir = state_target.sup.store.skills_dir().display().to_string();
+    let attached_skills = resolve_attached_skills_for_target(state_target);
+    let mut observed_pulled_skills: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let mut observed_read_paths: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
 
@@ -8779,6 +8879,10 @@ async fn run_harness_once(
             process_harness_line(
                 &line,
                 provider,
+                None,
+                &skills_dir,
+                &attached_skills,
+                &mut observed_pulled_skills,
                 &pre_paths,
                 &mut observed_read_paths,
                 &mut out,

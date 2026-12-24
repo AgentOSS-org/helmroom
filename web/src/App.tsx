@@ -49,7 +49,6 @@ import {
   derivePinTitleFromMessage,
   isPinInRoom,
   type PinDraft,
-  type PinScopeTab,
 } from "./components/PinsPanel";
 import {
   EditCaptainModal,
@@ -298,8 +297,8 @@ export function App() {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("usage");
   const [pins, setPins] = useState<readonly PinItem[]>([]);
   const [pinsOpen, setPinsOpen] = useState(false);
-  const [pinsOpenScope, setPinsOpenScope] = useState<PinScopeTab>("all");
-  const [pinsOpenSeq, setPinsOpenSeq] = useState(0);
+  const [pinsDisplayMode, setPinsDisplayMode] = useState<"page" | "modal">("page");
+  const pinsPageOpen = pinsOpen && pinsDisplayMode === "page";
   const [pinDraft, setPinDraft] = useState<PinDraft | null>(null);
   const [broadcastOpen, setBroadcastOpen] = useState(false);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
@@ -310,6 +309,7 @@ export function App() {
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [skillsDisplayMode, setSkillsDisplayMode] = useState<"page" | "modal">("page");
   const skillsPageOpen = skillsOpen && skillsDisplayMode === "page";
+  const toolPageOpen = pinsPageOpen || schedulesPageOpen || skillsPageOpen;
   const [skills, setSkills] = useState<readonly SkillSummary[]>([]);
   const [skillsDir, setSkillsDir] = useState("");
   const [skillsRevision, setSkillsRevision] = useState(0);
@@ -974,6 +974,7 @@ export function App() {
       if (e.altKey && (e.key === "m" || e.key === "M")) {
         e.preventDefault();
         setSettingsOpen(false);
+        setPinsOpen(false);
         setViewMode((prev) => (prev === "map" ? "chat" : "map"));
         return;
       }
@@ -1219,6 +1220,7 @@ export function App() {
     es.addEventListener("skill.deleted", onSkillsUpdated);
     es.addEventListener("skill.attached", onSkillsUpdated);
     es.addEventListener("skill.detached", onSkillsUpdated);
+    es.addEventListener("skill.pulled", onSkillsUpdated);
     es.addEventListener("workspace.updated", onWorkspaceUpdated);
     es.addEventListener("agent.state", onRoomState);
     es.addEventListener("pin.created", onPinsChanged);
@@ -1438,15 +1440,45 @@ export function App() {
     [roomAttachedSkills],
   );
 
-  const openPinsModal = useCallback((scope: PinScopeTab) => {
-    releaseFocus();
+  const openRoomPins = useCallback(() => {
     setSettingsOpen(false);
     setSchedulesOpen(false);
     setSkillsOpen(false);
-    setPinsOpenScope(scope);
-    setPinsOpenSeq((n) => n + 1);
+    setPinsDisplayMode("modal");
     setPinsOpen(true);
   }, []);
+
+  const togglePinsPage = useCallback(() => {
+    setSettingsOpen(false);
+    setSchedulesOpen(false);
+    setSkillsOpen(false);
+    setActivePeerConvo(null);
+    setPinsDisplayMode("page");
+    setPinsOpen(!pinsPageOpen);
+  }, [pinsPageOpen]);
+
+  useEffect(() => {
+    function onPinsShortcut(e: globalThis.KeyboardEvent) {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.key.toLowerCase() !== "p") {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest("input, textarea, select") ||
+        target?.isContentEditable ||
+        document.querySelector('[aria-modal="true"]')
+      ) {
+        return;
+      }
+      e.preventDefault();
+      togglePinsPage();
+    }
+    window.addEventListener("keydown", onPinsShortcut);
+    return () => window.removeEventListener("keydown", onPinsShortcut);
+  }, [togglePinsPage]);
+
+  const clearPinDraft = useCallback(() => setPinDraft(null), []);
+  const closePins = useCallback(() => setPinsOpen(false), []);
 
   const openRoomTimers = useCallback(() => {
     releaseFocus();
@@ -1478,24 +1510,19 @@ export function App() {
 
   const handlePinChatMessage = useCallback(
     (msg: ChatMessage) => {
-      setSettingsOpen(false);
-      setSchedulesOpen(false);
-      setSkillsOpen(false);
+      openRoomPins();
       setPinDraft({
         title: derivePinTitleFromMessage(msg.body, msg.sender_name),
         body: msg.body,
-        scope: activeWorkerId ? "worker" : selectedMissionId ? "mission" : "global",
+        scope: "mission",
         project_id: selectedProject?.id ?? null,
         mission_id: selectedMissionId,
         worker_id: activeWorkerId,
         source_message_id: msg.id,
         source_sender: msg.sender_name,
       });
-      setPinsOpenScope(selectedMissionId ? "room" : "global");
-      setPinsOpenSeq((n) => n + 1);
-      setPinsOpen(true);
     },
-    [selectedMissionId, selectedProject, activeWorkerId],
+    [openRoomPins, selectedMissionId, selectedProject, activeWorkerId],
   );
 
   async function handleAuthSubmit(e: FormEvent) {
@@ -1865,7 +1892,7 @@ export function App() {
           <div
             className={[
               "app-columns",
-              viewMode === "map" || schedulesPageOpen || skillsPageOpen ? "app-columns-map" : "",
+              viewMode === "map" || toolPageOpen ? "app-columns-map" : "",
               leftRailCollapsed ? "app-columns-left-collapsed" : "",
               rightRailCollapsed ? "app-columns-right-collapsed" : "",
               leftRailCollapsed && rightRailCollapsed ? "app-columns-both-collapsed" : "",
@@ -1900,6 +1927,7 @@ export function App() {
                   void checkSystemUpdate(true).catch(() => {});
                 }}
                 onSelectCaptain={(id) => {
+                  setPinsOpen(false);
                   setSchedulesOpen(false);
                   setSkillsOpen(false);
                   setActivePeerConvo(null);
@@ -1910,6 +1938,7 @@ export function App() {
                   }
                 }}
                 onChangeViewMode={(mode) => {
+                  setPinsOpen(false);
                   setSchedulesOpen(false);
                   setSkillsOpen(false);
                   setActivePeerConvo(null);
@@ -2001,14 +2030,8 @@ export function App() {
                 onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
                 onCollapseLeftRail={() => setLeftRailCollapsed(true)}
                 pinsCount={pins.length}
-                pinsOpen={pinsOpen}
-                onTogglePins={() => {
-                  if (pinsOpen) {
-                    setPinsOpen(false);
-                    return;
-                  }
-                  openPinsModal(selectedMissionId ? "all" : "global");
-                }}
+                pinsOpen={pinsPageOpen}
+                onTogglePins={togglePinsPage}
                 broadcastOpen={broadcastOpen}
                 onOpenBroadcast={() => {
                   setSettingsOpen(false);
@@ -2017,7 +2040,7 @@ export function App() {
               />
             )}
 
-            {schedulesPageOpen || skillsPageOpen ? null : viewMode === "map" ? (
+            {toolPageOpen ? null : viewMode === "map" ? (
               <FleetPlane
                 topology={topology}
                 client={client}
@@ -2132,19 +2155,13 @@ export function App() {
                     setPendingAttachmentsByRoom={setPendingAttachmentsByRoom}
                     pinnedMessageIds={pinnedMessageIds}
                     onPinMessage={handlePinChatMessage}
-                    pinsOpen={pinsOpen}
+                    pinsOpen={pinsOpen && pinsDisplayMode === "modal"}
                     roomPinCount={roomPinCount}
                     roomActiveTimerCount={roomTimerMeta.activeCount}
                     roomNextTimerRunAt={roomTimerMeta.nextRunAt}
                     roomSkillCount={roomAttachedSkills.length}
                     roomSkillNames={roomSkillNames}
-                    onOpenRoomPins={() => {
-                      if (pinsOpen && pinsOpenScope === "room") {
-                        setPinsOpen(false);
-                        return;
-                      }
-                      openPinsModal("room");
-                    }}
+                    onOpenRoomPins={openRoomPins}
                     onOpenRoomTimers={openRoomTimers}
                     onOpenRoomSkills={openRoomSkills}
                     globalWorkerDefaults={workerDefaults}
@@ -2472,6 +2489,40 @@ export function App() {
               </>
             )}
 
+            {pinsOpen && (
+              <PinsPanel
+                mode={pinsDisplayMode}
+                leftRailCollapsed={leftRailCollapsed}
+                onExpandLeftRail={() => setLeftRailCollapsed(false)}
+                onExpandToFullPage={() => {
+                  setActivePeerConvo(null);
+                  setPinsDisplayMode("page");
+                }}
+                pins={pins}
+                projects={projects}
+                missions={missions}
+                workersByMission={workersByMission}
+                activeProject={selectedProject}
+                activeMission={selectedMission}
+                activeWorker={activeWorker}
+                initialDraft={pinDraft}
+                onClearDraft={clearPinDraft}
+                onClose={closePins}
+                onCreatePin={async (payload) => {
+                  const created = await client.createPin(payload);
+                  setPins((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
+                }}
+                onUpdatePin={async (pinId, payload) => {
+                  const updated = await client.updatePin(pinId, payload);
+                  setPins((prev) => [updated, ...prev.filter((p) => p.id !== updated.id)]);
+                }}
+                onDeletePin={async (pinId) => {
+                  await client.deletePin(pinId);
+                  setPins((prev) => prev.filter((p) => p.id !== pinId));
+                }}
+              />
+            )}
+
             {schedulesOpen && (
               <SchedulesPanel
                 mode={schedulesDisplayMode}
@@ -2517,6 +2568,8 @@ export function App() {
                 missions={missions}
                 selectedMission={selectedMission}
                 selectedMissionWorkers={missionWorkers}
+                activeWorker={activeWorker}
+                workersByMission={workersByMission}
                 leftRailCollapsed={leftRailCollapsed}
                 onExpandLeftRail={() => setLeftRailCollapsed(false)}
                 onRefreshSkills={refreshSkills}
@@ -2659,34 +2712,6 @@ export function App() {
           }}
         />
 
-        <PinsPanel
-          open={pinsOpen}
-          openSeq={pinsOpenSeq}
-          initialScopeTab={pinsOpenScope}
-          pins={pins}
-          projects={projects}
-          missions={missions}
-          workersByMission={workersByMission}
-          activeProject={selectedProject}
-          activeMission={selectedMission}
-          activeWorker={activeWorker}
-          initialDraft={pinDraft}
-          onClearDraft={() => setPinDraft(null)}
-          onClose={() => setPinsOpen(false)}
-          onCreatePin={async (payload) => {
-            const created = await client.createPin(payload);
-            setPins((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
-          }}
-          onUpdatePin={async (pinId, payload) => {
-            const updated = await client.updatePin(pinId, payload);
-            setPins((prev) => [updated, ...prev.filter((p) => p.id !== updated.id)]);
-          }}
-          onDeletePin={async (pinId) => {
-            await client.deletePin(pinId);
-            setPins((prev) => prev.filter((p) => p.id !== pinId));
-          }}
-        />
-
         <BroadcastModal
           open={broadcastOpen}
           missions={missions}
@@ -2708,6 +2733,7 @@ export function App() {
             return res;
           }}
           onSelectRecipient={(missionId, workerId) => {
+            setPinsOpen(false);
             setSchedulesOpen(false);
             setSkillsOpen(false);
             setSettingsOpen(false);

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Agent-Visible Skills View & Deterministic Skill Pull Tracking:** Added migration `026` (`skill_pulls` and per-turn `skill_pull_runs` deduplication) to deterministically increment skill pulls when a Captain or crewmate reads a skill via HTTP/MCP (`helmroom skill show`/`files`/`read`) or via structured harness tool calls across all 7 providers (excluding operator UI clicks and plain assistant prose), streaming live `skill.pulled` SSE updates. Both the full-page Skills workbench and chatbox Skills modal now provide `Visible` / `All` / `Pulled` filters, an agent perspective selector, provenance badges (`Global`, `Project`, `Captain`, `Crewmate`), per-row `Pulled ×N` / `Not pulled` pills, and a Pull Activity breakdown.
+- **Crewmate Visibility for Pins:** Every Captain, project, and global pin now has an explicit `visible_to_crewmates` setting (migration `025`, existing pins stay visible). Captain-only pins are hidden from crewmates in HTTP, MCP, CLI, event summaries, and prompt context, and crewmates cannot edit or delete them. Set it with `helmroom pin add --captain-only` or `--crewmates-visible <true|false>`, `visible_to_crewmates` in the HTTP and MCP APIs, or the `Captain only` / `Captain & Crewmates` control in the console.
+- **Full-Page Pins:** Sidebar `Pins` (`Alt+P`) now opens a full-width workspace with scope tabs, project and Captain filters, visibility filters, tags, and search across every pin.
+
+### Changed
+- **Chatbox Pins Modal:** `Pins` in the chat header and `Pin` on a message open a modal scoped to the current Captain or crewmate room and its project, with a `Full view` button. New Captain pins default to `Captain only`; new project pins default to `Captain & Crewmates`.
+
 ## [1.0.6] - 2026-12-23
 
 ### Added

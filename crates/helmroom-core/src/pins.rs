@@ -108,6 +108,10 @@ impl fmt::Display for PinScope {
     }
 }
 
+const fn default_visible_to_crewmates() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinItem {
     pub id: PinId,
@@ -121,12 +125,21 @@ pub struct PinItem {
     pub body: String,
     pub tags: Vec<String>,
     pub include_in_agent_context: bool,
+    #[serde(default = "default_visible_to_crewmates")]
+    pub visible_to_crewmates: bool,
     pub pinned_by: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+impl PinItem {
+    #[must_use]
+    pub const fn is_captain_only(&self) -> bool {
+        !self.visible_to_crewmates && !matches!(self.scope, PinScope::Worker)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreatePinRequest {
     #[serde(default)]
     pub scope: PinScope,
@@ -145,6 +158,25 @@ pub struct CreatePinRequest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub include_in_agent_context: bool,
+    #[serde(default = "default_visible_to_crewmates")]
+    pub visible_to_crewmates: bool,
+}
+
+impl Default for CreatePinRequest {
+    fn default() -> Self {
+        Self {
+            scope: PinScope::default(),
+            project_id: None,
+            mission_id: None,
+            worker_id: None,
+            source_message_id: None,
+            title: String::new(),
+            body: None,
+            tags: Vec::new(),
+            include_in_agent_context: false,
+            visible_to_crewmates: default_visible_to_crewmates(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -165,6 +197,8 @@ pub struct UpdatePinRequest {
     pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub include_in_agent_context: Option<bool>,
+    #[serde(default)]
+    pub visible_to_crewmates: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -181,6 +215,8 @@ pub struct PinFilter {
     pub tag: Option<String>,
     #[serde(default)]
     pub q: Option<String>,
+    #[serde(default)]
+    pub visible_to_crewmates: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,6 +502,21 @@ mod tests {
     }
 
     #[test]
+    fn crewmate_visibility_defaults_to_true_when_omitted() {
+        assert!(CreatePinRequest::default().visible_to_crewmates);
+        let legacy: CreatePinRequest =
+            serde_json::from_str(r#"{"title":"Legacy","body":"x"}"#).expect("legacy create");
+        assert!(legacy.visible_to_crewmates);
+        let explicit: CreatePinRequest =
+            serde_json::from_str(r#"{"title":"Private","body":"x","visible_to_crewmates":false}"#)
+                .expect("explicit create");
+        assert!(!explicit.visible_to_crewmates);
+        let patch: UpdatePinRequest =
+            serde_json::from_str(r#"{"title":"Renamed"}"#).expect("legacy patch");
+        assert_eq!(patch.visible_to_crewmates, None);
+    }
+
+    #[test]
     fn context_pins_section_is_bounded_and_deterministic() {
         let ws = WorkspaceId::default_workspace();
         let make_pin = |id: &str, title: &str, body: &str| PinItem {
@@ -480,6 +531,7 @@ mod tests {
             body: body.to_string(),
             tags: vec!["ops".to_string()],
             include_in_agent_context: true,
+            visible_to_crewmates: true,
             pinned_by: "dub".to_string(),
             created_at: 1_700_000_000,
             updated_at: 1_700_000_000,

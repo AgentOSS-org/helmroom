@@ -119,6 +119,7 @@ helmroom workspace list --mission <mission_id>
 
 ```bash
 helmroom pin add --mission <mission_id> --title "Test command" --body "cargo test --workspace"
+helmroom pin add --mission <mission_id> --captain-only --title "Release notes" --body "Hold the announcement until Friday"
 helmroom schedule create --mission <mission_id> --name "Morning check-in" --cron "0 9 * * 1-5" --prompt "Summarize open work"
 helmroom schedule create --mission <mission_id> --name "Follow up" --in 30m --prompt "Check on the API draft"
 helmroom skill create --name "Release QA" --description "Steps to check a release"
