@@ -25,6 +25,7 @@ import type {
   PlanUsageResponse,
   PlanUsageSummary,
   Project,
+  PromptCacheTelemetry,
   ProviderStatus,
   ScheduledPrompt,
   SharedFile,
@@ -145,6 +146,16 @@ function parseSsePayload(e: Event): SseEventPayload | null {
   }
 }
 
+function sameCacheTelemetry(a: PromptCacheTelemetry, b: PromptCacheTelemetry): boolean {
+  return (
+    a.cache_ttl_secs === b.cache_ttl_secs &&
+    a.cache_touched_at === b.cache_touched_at &&
+    a.last_turn_cache_read_tokens === b.last_turn_cache_read_tokens &&
+    a.last_turn_cache_write_tokens === b.last_turn_cache_write_tokens &&
+    a.last_turn_input_tokens === b.last_turn_input_tokens
+  );
+}
+
 function sameRunStatus(
   a: AgentRunStatus | null | undefined,
   b: AgentRunStatus | null | undefined,
@@ -170,7 +181,8 @@ function sameRunStatus(
     a.queued_auto_turns !== b.queued_auto_turns ||
     a.waiting_on_background !== b.waiting_on_background ||
     a.last_output_preview !== b.last_output_preview ||
-    a.pid_alive !== b.pid_alive
+    a.pid_alive !== b.pid_alive ||
+    !sameCacheTelemetry(a, b)
   ) {
     return false;
   }
@@ -274,7 +286,8 @@ function sameWorkerSummary(a: Worker, b: Worker): boolean {
     a.usage.reasoning_tokens === b.usage.reasoning_tokens &&
     a.usage.cache_read_tokens === b.usage.cache_read_tokens &&
     a.usage.cache_write_tokens === b.usage.cache_write_tokens &&
-    a.usage.context_tokens === b.usage.context_tokens
+    a.usage.context_tokens === b.usage.context_tokens &&
+    sameCacheTelemetry(a, b)
   );
 }
 

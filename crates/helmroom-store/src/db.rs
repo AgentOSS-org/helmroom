@@ -28,8 +28,9 @@ use helmroom_core::state::{
 use helmroom_core::types::{
     AccountId, AuditEntry, ChatAttachment, ChatMessage, ChatRelation, Event, InboxId, InboxItem,
     InboxKind, InboxStatus, MAX_PROJECT_NESTING_DEPTH, Mission, MissionId, MissionMessage,
-    MissionStatus, PlanUsageSummary, Project, ProjectId, ProviderAccount, SharedFile,
-    SharedFileMeta, TokenUsage, UsageBucket, Worker, WorkerDefaults, WorkerId, WorkspaceId,
+    MissionStatus, PlanUsageSummary, Project, ProjectId, PromptCacheTelemetry, ProviderAccount,
+    SharedFile, SharedFileMeta, TokenUsage, UsageBucket, Worker, WorkerDefaults, WorkerId,
+    WorkspaceId,
 };
 use parking_lot::Mutex;
 use rusqlite::{
@@ -113,16 +114,17 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/025_pin_crewmate_visibility.sql"),
     ),
     (26, include_str!("../migrations/026_skill_pulls.sql")),
+    (27, include_str!("../migrations/027_prompt_cache_ttl.sql")),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
 
-const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order";
+const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens";
 
-const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens";
+const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens";
 
 // why: list views never render full prompts, summaries, or touched files, which are nearly all of the bytes in a large fleet
-const WORKER_LITE_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, '' AS prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, '[]' AS touched_files_json, overlap_with_json, substr(last_summary, 1, 240) AS last_summary, created_at, updated_at, briefing_version, context_tokens";
+const WORKER_LITE_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, '' AS prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, '[]' AS touched_files_json, overlap_with_json, substr(last_summary, 1, 240) AS last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens";
 
 const ACCOUNT_SELECT_COLS: &str = "id, workspace_id, provider, label, config_dir, env_var_name, secret_value, enabled, is_default, five_hour_left_pct, five_hour_resets_at, weekly_left_pct, weekly_resets_at, credit_balance_micros, local_tokens_5h, local_tokens_7d, cache_hit_pct, estimated_cost_micros, status_note, last_probed_at, created_at, updated_at, auth_method, workspace_ref, usage_buckets_json, cli_command";
 
@@ -417,6 +419,7 @@ impl CaptainStore {
                 let skip_sql = match target_version {
                     22 => table_has_column(&tx, "chat_messages", "attachments_json")?,
                     25 => table_has_column(&tx, "pins", "visible_to_crewmates")?,
+                    27 => table_has_column(&tx, "missions", "cache_ttl_secs")?,
                     _ => false,
                 };
                 if !skip_sql {
@@ -1319,6 +1322,11 @@ impl CaptainStore {
             captain_session_id: None,
             briefing_version: 0,
             sort_order: next_sort_order,
+            cache_ttl_secs: None,
+            cache_touched_at: None,
+            last_turn_cache_read_tokens: 0,
+            last_turn_cache_write_tokens: 0,
+            last_turn_input_tokens: 0,
             status: MissionStatus::Active,
             created_at: now,
             updated_at: now,
@@ -1422,7 +1430,7 @@ impl CaptainStore {
             prev_provider != provider.id() || prev_account_id.as_deref() != next_account_str;
         if reset_session {
             tx.execute(
-                "UPDATE missions SET captain_provider = ?1, captain_model = ?2, captain_reasoning = ?3, account_id = ?4, captain_session_id = NULL, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = 0, estimated_cost_micros = 0, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
+                "UPDATE missions SET captain_provider = ?1, captain_model = ?2, captain_reasoning = ?3, account_id = ?4, captain_session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = 0, estimated_cost_micros = 0, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
                 params![
                     provider.id(),
                     clean_model,
@@ -1436,7 +1444,7 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
         } else {
             tx.execute(
-                "UPDATE missions SET captain_provider = ?1, captain_model = ?2, captain_reasoning = ?3, account_id = ?4, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
+                "UPDATE missions SET cache_ttl_secs = CASE WHEN captain_model <> ?2 THEN NULL ELSE cache_ttl_secs END, cache_touched_at = CASE WHEN captain_model <> ?2 THEN NULL ELSE cache_touched_at END, last_turn_cache_read_tokens = CASE WHEN captain_model <> ?2 THEN 0 ELSE last_turn_cache_read_tokens END, last_turn_cache_write_tokens = CASE WHEN captain_model <> ?2 THEN 0 ELSE last_turn_cache_write_tokens END, last_turn_input_tokens = CASE WHEN captain_model <> ?2 THEN 0 ELSE last_turn_input_tokens END, captain_provider = ?1, captain_model = ?2, captain_reasoning = ?3, account_id = ?4, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
                 params![
                     provider.id(),
                     clean_model,
@@ -1803,7 +1811,7 @@ impl CaptainStore {
         let now = self.clock.now().unix_secs();
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE missions SET captain_session_id = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+            "UPDATE missions SET cache_ttl_secs = CASE WHEN captain_session_id <> ?1 THEN NULL ELSE cache_ttl_secs END, cache_touched_at = CASE WHEN captain_session_id <> ?1 THEN NULL ELSE cache_touched_at END, last_turn_cache_read_tokens = CASE WHEN captain_session_id <> ?1 THEN 0 ELSE last_turn_cache_read_tokens END, last_turn_cache_write_tokens = CASE WHEN captain_session_id <> ?1 THEN 0 ELSE last_turn_cache_write_tokens END, last_turn_input_tokens = CASE WHEN captain_session_id <> ?1 THEN 0 ELSE last_turn_input_tokens END, captain_session_id = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
             params![session_id, now, workspace_id.as_str(), mission_id.as_str()],
         )
         .map_err(map_sql_err)?;
@@ -1818,7 +1826,7 @@ impl CaptainStore {
         let now = self.clock.now().unix_secs();
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE missions SET captain_session_id = NULL, briefing_version = 0, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            "UPDATE missions SET captain_session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, briefing_version = 0, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
             params![now, workspace_id.as_str(), mission_id.as_str()],
         )
         .map_err(map_sql_err)?;
@@ -1849,7 +1857,7 @@ impl CaptainStore {
         let now = self.clock.now().unix_secs();
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE workers SET session_id = NULL, briefing_version = 0, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            "UPDATE workers SET session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, briefing_version = 0, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
             params![now, workspace_id.as_str(), worker_id.as_str()],
         )
         .map_err(map_sql_err)?;
@@ -2289,7 +2297,7 @@ impl CaptainStore {
             Some(raw) if !raw.trim().is_empty() => validate_avatar_value(raw)?,
             _ => "orb".to_string(),
         };
-        let clean_prompt = sanitize_user_text("prompt", prompt, 16_384)?;
+        let clean_prompt = sanitize_user_text("prompt", prompt, MAX_MESSAGE_BODY_BYTES)?;
         let requested_model = match model {
             Some(raw) if !raw.trim().is_empty() => Some(sanitize_user_text("model", raw, 128)?),
             _ => None,
@@ -2519,6 +2527,11 @@ impl CaptainStore {
             worktree_path: full_worktree,
             session_id: None,
             briefing_version: 0,
+            cache_ttl_secs: None,
+            cache_touched_at: None,
+            last_turn_cache_read_tokens: 0,
+            last_turn_cache_write_tokens: 0,
+            last_turn_input_tokens: 0,
             state: WorkerState::Queued,
             files_changed: 0,
             lines_added: 0,
@@ -2715,7 +2728,7 @@ impl CaptainStore {
             prev_provider != provider.id() || prev_account_id.as_deref() != next_account_str;
         if reset_session {
             tx.execute(
-                "UPDATE workers SET provider = ?1, model = ?2, reasoning_effort = ?3, account_id = ?4, session_id = NULL, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = 0, estimated_cost_micros = 0, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
+                "UPDATE workers SET provider = ?1, model = ?2, reasoning_effort = ?3, account_id = ?4, session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = 0, estimated_cost_micros = 0, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
                 params![
                     provider.id(),
                     clean_model,
@@ -2729,7 +2742,7 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
         } else {
             tx.execute(
-                "UPDATE workers SET provider = ?1, model = ?2, reasoning_effort = ?3, account_id = ?4, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
+                "UPDATE workers SET cache_ttl_secs = CASE WHEN model <> ?2 THEN NULL ELSE cache_ttl_secs END, cache_touched_at = CASE WHEN model <> ?2 THEN NULL ELSE cache_touched_at END, last_turn_cache_read_tokens = CASE WHEN model <> ?2 THEN 0 ELSE last_turn_cache_read_tokens END, last_turn_cache_write_tokens = CASE WHEN model <> ?2 THEN 0 ELSE last_turn_cache_write_tokens END, last_turn_input_tokens = CASE WHEN model <> ?2 THEN 0 ELSE last_turn_input_tokens END, provider = ?1, model = ?2, reasoning_effort = ?3, account_id = ?4, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
                 params![
                     provider.id(),
                     clean_model,
@@ -3124,6 +3137,85 @@ impl CaptainStore {
         })
     }
 
+    /// Stores the prompt cache activity of one finished turn for a Captain, or for `worker_id` when given.
+    ///
+    /// `turn.touched_at` is ignored; the store clock is used. Nothing is written when the node has moved to
+    /// another provider or model since the turn started.
+    pub fn record_node_cache_turn(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker_id: Option<&WorkerId>,
+        plan: ProviderPlan,
+        model: &str,
+        turn: PromptCacheTelemetry,
+    ) -> Result<(), CaptainError> {
+        let (table, provider_col, model_col, node_id) = match worker_id {
+            Some(wid) => ("workers", "provider", "model", wid.as_str()),
+            None => (
+                "missions",
+                "captain_provider",
+                "captain_model",
+                mission_id.as_str(),
+            ),
+        };
+        // why: a Claude turn that only read the cache reports no lifetime, but the read refreshed the entry an earlier turn already verified
+        let sql = format!(
+            "UPDATE {table} SET \
+                cache_ttl_secs = CASE \
+                    WHEN {provider_col} <> ?1 THEN NULL \
+                    WHEN ?2 IS NOT NULL THEN ?2 \
+                    WHEN ?4 > 0 THEN cache_ttl_secs \
+                    ELSE NULL END, \
+                cache_touched_at = ?3, \
+                last_turn_cache_read_tokens = ?4, \
+                last_turn_cache_write_tokens = ?5, \
+                last_turn_input_tokens = ?6 \
+             WHERE workspace_id = ?7 AND id = ?8 AND {provider_col} = ?9 AND {model_col} IN (?10, '')"
+        );
+        let conn = self.conn.lock();
+        conn.execute(
+            &sql,
+            params![
+                ProviderPlan::Claude.id(),
+                turn.ttl_secs,
+                self.clock.now().unix_secs(),
+                i64::try_from(turn.read_tokens).unwrap_or(i64::MAX),
+                i64::try_from(turn.write_tokens).unwrap_or(i64::MAX),
+                i64::try_from(turn.input_tokens).unwrap_or(i64::MAX),
+                workspace_id.as_str(),
+                node_id,
+                plan.id(),
+                model,
+            ],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    /// Reads only the prompt cache columns, for status updates that do not need the whole row.
+    pub fn get_node_cache_telemetry(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker_id: Option<&WorkerId>,
+    ) -> Result<PromptCacheTelemetry, CaptainError> {
+        let (table, node_id) = match worker_id {
+            Some(wid) => ("workers", wid.as_str()),
+            None => ("missions", mission_id.as_str()),
+        };
+        let sql = format!(
+            "SELECT cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens FROM {table} WHERE workspace_id = ?1 AND id = ?2"
+        );
+        let conn = self.read_conn();
+        conn.query_row(&sql, params![workspace_id.as_str(), node_id], |r| {
+            read_cache_telemetry(r, 0)
+        })
+        .optional()
+        .map(Option::unwrap_or_default)
+        .map_err(map_sql_err)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn reset_node_context_and_checkpoint(
         &self,
@@ -3145,7 +3237,7 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
         if let Some(wid) = worker_id {
             tx.execute(
-                "UPDATE workers SET session_id = NULL, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = ?1, estimated_cost_micros = 0, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                "UPDATE workers SET session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = ?1, estimated_cost_micros = 0, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
                 params![
                     i64::try_from(estimated_context_tokens).unwrap_or(i64::MAX),
                     now.unix_secs(),
@@ -3156,7 +3248,7 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
         } else {
             tx.execute(
-                "UPDATE missions SET captain_session_id = NULL, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = ?1, estimated_cost_micros = 0, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                "UPDATE missions SET captain_session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = ?1, estimated_cost_micros = 0, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
                 params![
                     i64::try_from(estimated_context_tokens).unwrap_or(i64::MAX),
                     now.unix_secs(),
@@ -4804,7 +4896,7 @@ impl CaptainStore {
         for node in &subtree {
             if !node.state.is_terminal() {
                 tx.execute(
-                    "UPDATE workers SET state = 'aborted', session_id = NULL, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+                    "UPDATE workers SET state = 'aborted', session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
                     params![now.unix_secs(), principal.workspace_id.as_str(), node.id.as_str()],
                 )
                 .map_err(map_sql_err)?;
@@ -5380,7 +5472,7 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
         if let Some(sid) = session_id {
             tx.execute(
-                "UPDATE workers SET session_id = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                "UPDATE workers SET cache_ttl_secs = CASE WHEN session_id <> ?1 THEN NULL ELSE cache_ttl_secs END, cache_touched_at = CASE WHEN session_id <> ?1 THEN NULL ELSE cache_touched_at END, last_turn_cache_read_tokens = CASE WHEN session_id <> ?1 THEN 0 ELSE last_turn_cache_read_tokens END, last_turn_cache_write_tokens = CASE WHEN session_id <> ?1 THEN 0 ELSE last_turn_cache_write_tokens END, last_turn_input_tokens = CASE WHEN session_id <> ?1 THEN 0 ELSE last_turn_input_tokens END, session_id = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
                 params![sid, now, workspace_id.as_str(), worker_id.as_str()],
             )
             .map_err(map_sql_err)?;
@@ -9433,6 +9525,23 @@ fn pool_account_buckets(plan: ProviderPlan, accounts: &[ProviderAccount]) -> Vec
     }
 }
 
+fn read_cache_telemetry(
+    r: &rusqlite::Row<'_>,
+    first_col: usize,
+) -> rusqlite::Result<PromptCacheTelemetry> {
+    let ttl: Option<i64> = r.get(first_col)?;
+    let read_tokens: i64 = r.get(first_col + 2)?;
+    let write_tokens: i64 = r.get(first_col + 3)?;
+    let input_tokens: i64 = r.get(first_col + 4)?;
+    Ok(PromptCacheTelemetry {
+        ttl_secs: ttl.and_then(|t| u32::try_from(t).ok()).filter(|t| *t > 0),
+        touched_at: r.get(first_col + 1)?,
+        read_tokens: u64::try_from(read_tokens.max(0)).unwrap_or(0),
+        write_tokens: u64::try_from(write_tokens.max(0)).unwrap_or(0),
+        input_tokens: u64::try_from(input_tokens.max(0)).unwrap_or(0),
+    })
+}
+
 fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, CaptainError>> {
     let id_s: String = r.get(0)?;
     let ws_s: String = r.get(1)?;
@@ -9460,6 +9569,7 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
     let briefing_version: i64 = r.get(23).unwrap_or(0);
     let context_tokens: i64 = r.get(24).unwrap_or(0);
     let sort_order: i64 = r.get(25).unwrap_or(0);
+    let cache = read_cache_telemetry(r, 26)?;
     Ok((|| {
         let captain_provider = ProviderPlan::parse(&prov_s)?;
         let captain_model = if raw_model.trim().is_empty() {
@@ -9497,6 +9607,11 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
             captain_session_id: session_id,
             briefing_version,
             sort_order,
+            cache_ttl_secs: cache.ttl_secs,
+            cache_touched_at: cache.touched_at,
+            last_turn_cache_read_tokens: cache.read_tokens,
+            last_turn_cache_write_tokens: cache.write_tokens,
+            last_turn_input_tokens: cache.input_tokens,
             status: MissionStatus::parse(&status_s)?,
             created_at: Timestamp::from_unix_secs(created),
             updated_at: Timestamp::from_unix_secs(updated),
@@ -9538,6 +9653,7 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Capt
     let updated: i64 = r.get(30)?;
     let briefing_version: i64 = r.get(31).unwrap_or(0);
     let context_tokens: i64 = r.get(32).unwrap_or(0);
+    let cache = read_cache_telemetry(r, 33)?;
     Ok((|| {
         let touched_files: Vec<String> = serde_json::from_str(&touched_json).unwrap_or_default();
         let overlap_with: Vec<WorkerId> = serde_json::from_str(&overlap_json).unwrap_or_default();
@@ -9583,6 +9699,11 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Capt
             worktree_path,
             session_id,
             briefing_version,
+            cache_ttl_secs: cache.ttl_secs,
+            cache_touched_at: cache.touched_at,
+            last_turn_cache_read_tokens: cache.read_tokens,
+            last_turn_cache_write_tokens: cache.write_tokens,
+            last_turn_input_tokens: cache.input_tokens,
             state: WorkerState::parse(&state_s)?,
             files_changed: u32::try_from(files_changed.max(0)).unwrap_or(0),
             lines_added: u32::try_from(lines_added.max(0)).unwrap_or(0),
