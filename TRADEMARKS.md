@@ -1,10 +1,10 @@
 # Helmroom & AgentOSS Trademark Policy
 
-Copyright 2026 AgentOSS Maintainers. All rights reserved.
+Copyright 2026 Rosswell, Inc. All rights reserved.
 
 ## Reserved Marks
 
-**"Helmroom"** and **"AgentOSS"**, together with all associated logos, icons, banners, slogans, and trade dress (collectively, the **"Marks"**), are trademarks of AgentOSS (`https://agentoss.org`). Trademarked brand assets live exclusively inside the product website (`site/public/brand/`) and are not part of the Apache-2.0 source license grant.
+**"Helmroom"** and **"AgentOSS"**, together with all associated logos, icons, banners, slogans, and trade dress (collectively, the **"Marks"**), are trademarks of Rosswell, Inc., which runs AgentOSS (`https://agentoss.org`). Trademarked brand assets live exclusively inside the product website (`site/public/brand/`) and are not part of the Apache-2.0 source license grant.
 
 ## No Trademark License Under Apache-2.0
 
