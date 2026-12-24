@@ -11,6 +11,7 @@ import type { ChatMessage, PeerConvoTarget, PeerParticipant } from "../api/types
 import { AvatarPortrait, PanelLeftIcon, PanelRightIcon } from "./Avatars";
 import { MessageAttachmentGrid } from "./ChatAttachments";
 import { MarkdownBody } from "./MarkdownBody";
+import { draftAfterSend, messageTooLargeError } from "../lib/composerSend";
 
 const PEER_WINDOW_STEP = 25;
 
@@ -200,12 +201,17 @@ export const PeerConvoView = memo(function PeerConvoView({
     if (!trimmed || sending) {
       return;
     }
+    const tooLarge = messageTooLargeError(trimmed);
+    if (tooLarge) {
+      setErr(tooLarge);
+      return;
+    }
     setErr(null);
     setSending(true);
     try {
       forceScrollBottomRef.current = true;
       await onSendAdminInterject(trimmed);
-      setText("");
+      setText((current) => draftAfterSend(current, text));
     } catch (eObj) {
       setErr(eObj instanceof Error ? eObj.message : "Failed sending Admin message.");
     } finally {
