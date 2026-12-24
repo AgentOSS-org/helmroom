@@ -60,7 +60,7 @@ pub fn config_path() -> PathBuf {
     PathBuf::from(".helmroom-config.toml")
 }
 
-fn legacy_config_path() -> PathBuf {
+pub(crate) fn legacy_config_path() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.trim().is_empty()
     {

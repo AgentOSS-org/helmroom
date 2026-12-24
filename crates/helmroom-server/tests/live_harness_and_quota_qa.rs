@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::net::TcpListener as StdTcpListener;
 use std::os::unix::fs::PermissionsExt;
@@ -2590,7 +2592,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Crewmate standing by.
         "spun-down crewmate token must be revoked immediately"
     );
 
-    let cli_sd = Command::new(&cli_bin)
+    let cli_sd = common::cli_command(&cli_bin)
         .args([
             "crewmate",
             "spindown",
@@ -2659,7 +2661,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Crewmate standing by.
     let spark = spawn(george.id.clone(), Some(rook.id.clone()), "Spark").await;
     let wisp = spawn(george.id.clone(), Some(spark.id.clone()), "Wisp").await;
 
-    let cli_kill = Command::new(&cli_bin)
+    let cli_kill = common::cli_command(&cli_bin)
         .args(["crewmate", "kill", rook.id.as_str(), "--json"])
         .env("CAPTAIN_URL", &url)
         .env("CAPTAIN_TOKEN", &george_tok)
@@ -2706,7 +2708,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Crewmate standing by.
         "unrelated sibling Quill must remain active"
     );
 
-    let cli_destroy = Command::new(&cli_bin)
+    let cli_destroy = common::cli_command(&cli_bin)
         .args(["crewmate", "destroy", rook.id.as_str(), "--json"])
         .env("CAPTAIN_URL", &url)
         .env("CAPTAIN_TOKEN", &george_tok)
@@ -4226,6 +4228,40 @@ async fn live_project_worker_defaults_inherit_global_override_and_reset() {
     );
 }
 
+/// Fields of `/proc/{pid}/stat` after the command name, starting with the state.
+#[cfg(target_os = "linux")]
+fn proc_stat_field(pid: u32, index: usize) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(index).map(str::to_string)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ps_field(pid: u32, column: &str) -> Option<String> {
+    let out = Command::new("ps")
+        .args(["-o", &format!("{column}="), "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    let state = proc_stat_field(pid, 0);
+    #[cfg(not(target_os = "linux"))]
+    let state = ps_field(pid, "stat");
+    state.is_some_and(|s| !s.starts_with(['Z', 'X', 'x']))
+}
+
+fn process_group(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    let group = proc_stat_field(pid, 2);
+    #[cfg(not(target_os = "linux"))]
+    let group = ps_field(pid, "pgid");
+    group?.parse().ok()
+}
+
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
 async fn live_subagents_survive_captaind_kill_reattach_and_drain_queue() {
@@ -4446,17 +4482,6 @@ esac
 
     let queued_mate = spawn_crew("QueuedMate", "QUEUED_JOB wait for slot then drain").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let pid_alive = |pid: u32| -> bool {
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            return false;
-        };
-        if let Some((_, rest)) = stat.rsplit_once(')') {
-            let state = rest.split_whitespace().next().unwrap_or("");
-            return !matches!(state, "Z" | "X" | "x");
-        }
-        true
-    };
 
     // why: SIGKILL captaind #1 directly to simulate an abrupt process kill or crash
     let _ = daemon1.0.kill();
@@ -4789,13 +4814,7 @@ exit 0
         "session_id must persist immediately on SessionStarted before turn exits"
     );
 
-    let pgrp: u32 = fs::read_to_string(format!("/proc/{crash_pid}/stat"))
-        .ok()
-        .and_then(|s| {
-            let (_, rest) = s.rsplit_once(')')?;
-            rest.split_whitespace().nth(2)?.parse::<u32>().ok()
-        })
-        .unwrap_or(crash_pid);
+    let pgrp = process_group(crash_pid).expect("process group of the crashed crewmate");
 
     let _ = daemon1.0.kill();
     let _ = daemon1.0.wait();

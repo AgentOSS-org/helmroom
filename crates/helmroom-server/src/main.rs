@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use std::fs::OpenOptions;
-use std::net::SocketAddr;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use helmroom_core::contract::{DEFAULT_APP_PORT, PROTOCOL_VERSION};
+use helmroom_core::error::ErrorCode;
 use helmroom_core::security::redact_secrets;
 use helmroom_core::types::WorkspaceId;
 use helmroom_server::{AppConfig, AppState, RuntimeMode, Supervisor, build_router};
@@ -327,6 +328,16 @@ async fn run(cli: Cli) -> Result<(), (u8, String)> {
             Ok(())
         }
         Commands::Restore { data_dir, src } => {
+            // why: replacing the database under a running daemon loses its writes and can corrupt the copy
+            let _lock = if data_dir.is_dir() {
+                match try_lock_data_dir(&data_dir) {
+                    Ok(None) => return Err(data_dir_in_use(&data_dir)),
+                    Ok(lock) => lock,
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
             let dest = data_dir.join("helmroom.db");
             CaptainStore::restore_from(&src, &dest)
                 .map_err(|e| (e.code.cli_exit_code(), format!("{e} (hint: {})", e.hint)))?;
@@ -441,6 +452,80 @@ fn respawn_daemon_detached(
     Ok(child.id())
 }
 
+/// Marks a data directory as in use by this process.
+///
+/// The OS drops the lock when the process ends, so a crash never leaves a stale one.
+struct DataDirLock {
+    _lock: Option<File>,
+    pid_path: PathBuf,
+}
+
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.pid_path);
+    }
+}
+
+fn try_lock_data_dir(data_dir: &Path) -> std::io::Result<Option<File>> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data_dir.join("helmroomd.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
+}
+
+fn data_dir_in_use(data_dir: &Path) -> (u8, String) {
+    (
+        ErrorCode::Conflict.cli_exit_code(),
+        format!(
+            "another helmroomd is using {} (hint: stop it first, or pass a different --data-dir)",
+            data_dir.display()
+        ),
+    )
+}
+
+async fn lock_data_dir(data_dir: &Path) -> Result<DataDirLock, (u8, String)> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| (1u8, format!("failed creating {}: {e}", data_dir.display())))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let lock = loop {
+        match try_lock_data_dir(data_dir) {
+            Ok(Some(file)) => break Some(file),
+            Ok(None) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(None) => return Err(data_dir_in_use(data_dir)),
+            Err(err) => {
+                // why: some network filesystems have no locks, and the daemon worked there before
+                eprintln!("could not lock {}: {err}", data_dir.display());
+                break None;
+            }
+        }
+    };
+    let pid_path = data_dir.join("helmroomd.pid");
+    let _ = std::fs::write(&pid_path, format!("{}\n", std::process::id()));
+    Ok(DataDirLock {
+        _lock: lock,
+        pid_path,
+    })
+}
+
+/// The URL agents on this machine use to reach a daemon bound to `bound`.
+fn local_daemon_url(bound: SocketAddr) -> String {
+    // why: the CLI refuses plain http to 0.0.0.0, which would cut agents off from their own daemon
+    let ip = match bound.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    format!("http://{}", SocketAddr::new(ip, bound.port()))
+}
+
 async fn serve_daemon(
     listen: SocketAddr,
     data_dir: PathBuf,
@@ -455,6 +540,13 @@ async fn serve_daemon(
         helmroom_core::platform::remove_stale_old_binaries(dir);
     }
 
+    // why: take the port and the data directory before touching the database, so a second daemon can never migrate it under the first
+    let listener = bind_with_restart_retry(listen)
+        .await
+        .map_err(|e| (1u8, format!("failed binding {listen}: {e}")))?;
+    let bound = listener.local_addr().unwrap_or(listen);
+    let data_dir_lock = lock_data_dir(&data_dir).await?;
+
     if mode == RuntimeMode::Live {
         run_legacy_migration_if_needed(&data_dir)?;
     }
@@ -462,16 +554,11 @@ async fn serve_daemon(
         CaptainStore::open(data_dir.join("helmroom.db"))
             .map_err(|e| (e.code.cli_exit_code(), format!("{e} (hint: {})", e.hint)))?,
     );
-    let daemon_url = format!("http://{listen}");
     let supervisor = Arc::new(Supervisor::new(
         Arc::clone(&store),
         mode,
-        daemon_url.clone(),
+        local_daemon_url(bound),
     ));
-    let listener = bind_with_restart_retry(listen)
-        .await
-        .map_err(|e| (1u8, format!("failed binding {listen}: {e}")))?;
-    let bound = listener.local_addr().unwrap_or(listen);
     if mode == RuntimeMode::SimulatedDemo {
         supervisor
             .seed_demo_workspace()
@@ -495,7 +582,7 @@ async fn serve_daemon(
             store,
             supervisor,
             AppConfig {
-                listen,
+                listen: bound,
                 data_dir: data_dir.clone(),
                 assets_dir: assets_dir.clone(),
                 secure_cookies,
@@ -579,9 +666,10 @@ async fn serve_daemon(
                 )
             })?;
         tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(data_dir_lock);
         let pid = respawn_daemon_detached(
             &exe_path,
-            listen,
+            bound,
             &data_dir,
             assets_dir.as_deref(),
             secure_cookies,
@@ -626,6 +714,19 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn agents_get_a_reachable_loopback_url() -> Result<(), std::net::AddrParseError> {
+        for (bound, url) in [
+            ("0.0.0.0:7710", "http://127.0.0.1:7710"),
+            ("[::]:7710", "http://[::1]:7710"),
+            ("127.0.0.1:41234", "http://127.0.0.1:41234"),
+            ("192.168.1.5:7710", "http://192.168.1.5:7710"),
+        ] {
+            assert_eq!(local_daemon_url(bound.parse()?), url);
+        }
+        Ok(())
+    }
 
     #[test]
     fn default_data_dir_respects_override_and_platform_conventions() {

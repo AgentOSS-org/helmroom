@@ -1,5 +1,6 @@
+mod common;
+
 use std::net::SocketAddr;
-use std::process::Command;
 use std::sync::Arc;
 
 use helmroom_core::auth::{ActorType, Principal, Scope};
@@ -711,7 +712,7 @@ async fn http_mcp_auth_and_cli_four_surface_parity() {
         .expect("debug")
         .join("helmroom");
     if cli_bin.is_file() {
-        let out = Command::new(&cli_bin)
+        let out = common::cli_command(&cli_bin)
             .args([
                 "--url",
                 &h.url,
@@ -743,7 +744,7 @@ async fn http_mcp_auth_and_cli_four_surface_parity() {
             .expect("cli schedule id")
             .to_string();
 
-        let list_out = Command::new(&cli_bin)
+        let list_out = common::cli_command(&cli_bin)
             .args([
                 "--url",
                 &h.url,
@@ -757,7 +758,7 @@ async fn http_mcp_auth_and_cli_four_surface_parity() {
             .expect("cli list");
         assert!(list_out.status.success());
 
-        let pause_out = Command::new(&cli_bin)
+        let pause_out = common::cli_command(&cli_bin)
             .args(["--url", &h.url, "--json", "schedule", "pause", &cli_sid])
             .output()
             .expect("cli pause");
@@ -765,7 +766,7 @@ async fn http_mcp_auth_and_cli_four_surface_parity() {
         let pause_val: Value = serde_json::from_slice(&pause_out.stdout).expect("pause json");
         assert_eq!(pause_val["schedule"]["status"], "paused");
 
-        let resume_out = Command::new(&cli_bin)
+        let resume_out = common::cli_command(&cli_bin)
             .args(["--url", &h.url, "--json", "schedule", "resume", &cli_sid])
             .output()
             .expect("cli resume");
@@ -773,13 +774,13 @@ async fn http_mcp_auth_and_cli_four_surface_parity() {
         let resume_val: Value = serde_json::from_slice(&resume_out.stdout).expect("resume json");
         assert_eq!(resume_val["schedule"]["status"], "active");
 
-        let run_out = Command::new(&cli_bin)
+        let run_out = common::cli_command(&cli_bin)
             .args(["--url", &h.url, "--json", "schedule", "run-now", &cli_sid])
             .output()
             .expect("cli run-now");
         assert!(run_out.status.success());
 
-        let runs_out = Command::new(&cli_bin)
+        let runs_out = common::cli_command(&cli_bin)
             .args([
                 "--url", &h.url, "--json", "schedule", "runs", &cli_sid, "--limit", "5",
             ])
@@ -789,13 +790,13 @@ async fn http_mcp_auth_and_cli_four_surface_parity() {
         let runs_val: Value = serde_json::from_slice(&runs_out.stdout).expect("runs json");
         assert_eq!(runs_val["runs"].as_array().expect("runs arr").len(), 1);
 
-        let del_out = Command::new(&cli_bin)
+        let del_out = common::cli_command(&cli_bin)
             .args(["--url", &h.url, "--json", "schedule", "delete", &cli_sid])
             .output()
             .expect("cli delete");
         assert!(del_out.status.success());
 
-        let in_out = Command::new(&cli_bin)
+        let in_out = common::cli_command(&cli_bin)
             .env("HELMROOM_MISSION_ID", m1.id.as_str())
             .env("HELMROOM_TOKEN", &cap1_tok)
             .args([
@@ -824,7 +825,7 @@ async fn http_mcp_auth_and_cli_four_surface_parity() {
             .as_str()
             .expect("in schedule id")
             .to_string();
-        let in_del = Command::new(&cli_bin)
+        let in_del = common::cli_command(&cli_bin)
             .env("HELMROOM_TOKEN", &cap1_tok)
             .args(["--url", &h.url, "--json", "schedule", "delete", &in_sid])
             .output()

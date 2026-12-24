@@ -14,7 +14,8 @@ use axum::extract::{
     ConnectInfo, DefaultBodyLimit, FromRequestParts, Path as AxumPath, Query, Request, State,
 };
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::uri::Authority;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -42,10 +43,12 @@ use helmroom_core::contract::{
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::provider::{LiveModelInfo, ProviderPlan, ReasoningEffort, catalog_live_models};
 use helmroom_core::security::{
-    MAX_ATTACHMENT_UPLOAD_BYTES, MAX_MESSAGE_BODY_BYTES, sanitize_user_text,
+    MAX_ATTACHMENT_UPLOAD_BYTES, MAX_MESSAGE_BODY_BYTES, is_explicit_loopback_host,
+    sanitize_user_text,
 };
 use helmroom_core::types::{
-    AccountId, InboxId, InboxKind, MissionId, MissionStatus, ProjectId, WorkerId, WorkspaceId,
+    AccountId, InboxId, InboxKind, MissionId, MissionStatus, ProjectId, Worker, WorkerId,
+    WorkspaceId,
 };
 use helmroom_store::{
     AccountProbeUpdate, CaptainStore, SharedFileRangeChunk, read_disk_file_range,
@@ -75,6 +78,7 @@ const MAX_UPLOAD_BODY_BYTES: usize = MAX_ATTACHMENT_UPLOAD_BYTES + 64 * 1024;
 const MAX_INFLIGHT_REQUESTS: usize = 128;
 const MAX_AUTH_INFLIGHT: usize = 8;
 const UPDATE_CHECK_CACHE_TTL_SECS: u64 = 60;
+const MAX_PLAIN_ERROR_BYTES: usize = 16 * 1024;
 const STRICT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; font-src 'self'; connect-src 'self'; frame-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'";
 const HTML_PREVIEW_CSP: &str = "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline' data: http: https:; script-src 'unsafe-inline'; img-src data: https: http:; font-src data: https: http:; media-src data: https: http:; frame-ancestors 'self' http://tauri.localhost https://tauri.localhost tauri://localhost";
 const INERT_FILE_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self' http://tauri.localhost https://tauri.localhost tauri://localhost";
@@ -104,6 +108,9 @@ pub struct AppState {
     pub shutdown_tx: Option<watch::Sender<bool>>,
     pub restart_requested: Arc<AtomicBool>,
     pub lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
+    pub bootstrap_lock: tokio::sync::Mutex<()>,
+    /// The last sign-in announced to open consoles, so repeated polls announce it once.
+    pub announced_auth_flow: parking_lot::Mutex<String>,
     pub updater_config: UpdaterConfig,
     pub update_check_cache: Arc<parking_lot::Mutex<CachedUpdateCheck>>,
     pub requests_total: AtomicU64,
@@ -152,6 +159,8 @@ impl AppState {
             shutdown_tx: None,
             restart_requested: Arc::new(AtomicBool::new(false)),
             lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_lock: tokio::sync::Mutex::new(()),
+            announced_auth_flow: parking_lot::Mutex::new(String::new()),
             updater_config: UpdaterConfig::production(),
             update_check_cache: Arc::new(parking_lot::Mutex::new(None)),
             requests_total: AtomicU64::new(0),
@@ -347,10 +356,92 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(serve_console_index))
         .route("/assets/{*path}", get(serve_console_asset))
         .route("/fonts/{*path}", get(serve_console_font))
-        .fallback(get(serve_console_index))
+        .fallback(serve_console_fallback)
+        .layer(middleware::from_fn(json_error_layer))
         .layer(middleware::from_fn(tauri_cors_layer))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
+}
+
+fn is_api_path(path: &str) -> bool {
+    path == "/v1" || path.starts_with("/v1/") || path == "/mcp" || path.starts_with("/mcp/")
+}
+
+/// Turns the plain-text errors axum writes for API routes into Helmroom's JSON error envelope.
+// why: extractors reject an oversized or malformed body before any handler runs, so handlers cannot format those errors
+async fn json_error_layer(req: Request, next: Next) -> Response {
+    if !is_api_path(req.uri().path()) {
+        return next.run(req).await;
+    }
+    let is_upload = req.uri().path().ends_with("/workspace/upload");
+    let resp = next.run(req).await;
+    let status = resp.status();
+    let is_plain = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_none_or(|ct| ct.as_bytes().starts_with(b"text/plain"));
+    if !(status.is_client_error() || status.is_server_error())
+        || status == StatusCode::RANGE_NOT_SATISFIABLE
+        || !is_plain
+    {
+        return resp;
+    }
+    let (parts, body) = resp.into_parts();
+    let detail = axum::body::to_bytes(body, MAX_PLAIN_ERROR_BYTES)
+        .await
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .unwrap_or_default();
+    let err = plain_error_to_captain_error(status, &detail, is_upload);
+    let mut out = err_response_with_status(status, err);
+    if let Some(allow) = parts.headers.get(header::ALLOW) {
+        out.headers_mut().insert(header::ALLOW, allow.clone());
+    }
+    out
+}
+
+fn plain_error_to_captain_error(status: StatusCode, detail: &str, is_upload: bool) -> CaptainError {
+    let message = |fallback: &str| {
+        if detail.is_empty() {
+            fallback.to_string()
+        } else {
+            detail.to_string()
+        }
+    };
+    match status {
+        StatusCode::PAYLOAD_TOO_LARGE if is_upload => CaptainError::new(
+            ErrorCode::InvalidInput,
+            "Attachment exceeds 25 MiB upload limit.",
+            "Attach a file of 25 MiB or smaller.",
+        ),
+        StatusCode::PAYLOAD_TOO_LARGE => CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "Request body exceeds the {} MiB limit.",
+                MAX_BODY_BYTES / (1024 * 1024)
+            ),
+            "Send a smaller request, or upload large content as a file with `helmroom chat send --attach <path>`.",
+        ),
+        StatusCode::NOT_FOUND => CaptainError::new(
+            ErrorCode::NotFound,
+            message("API route not found."),
+            "Check the path against /v1/openapi.json.",
+        ),
+        StatusCode::METHOD_NOT_ALLOWED => CaptainError::new(
+            ErrorCode::InvalidInput,
+            message("HTTP method not allowed for this route."),
+            "Check the method against /v1/openapi.json.",
+        ),
+        s if s.is_server_error() => CaptainError::new(
+            ErrorCode::Internal,
+            message("The daemon failed to handle the request."),
+            "Retry the request or run `helmroom doctor`.",
+        ),
+        _ => CaptainError::new(
+            ErrorCode::InvalidInput,
+            message("Invalid request."),
+            "Send Content-Type: application/json with a body and query that match /v1/openapi.json.",
+        ),
+    }
 }
 
 fn is_tauri_origin(origin: &str) -> bool {
@@ -477,11 +568,12 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| {
-            s.strip_prefix("Bearer ")
-                .or_else(|| s.strip_prefix("bearer "))
+            // why: an empty token still counts as a token, so a caller with a blank variable gets 401 instead of operator access
+            let (scheme, token) = s.trim().split_once(' ').unwrap_or((s.trim(), ""));
+            scheme
+                .eq_ignore_ascii_case("bearer")
+                .then_some(token.trim())
         })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
 }
 
 fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
@@ -535,6 +627,34 @@ fn check_csrf_for_cookie_mutation(headers: &HeaderMap) -> Result<(), CaptainErro
     Ok(())
 }
 
+/// Stops a web page on another site from driving a daemon that has no operator account yet.
+// why: that daemon trusts every loopback caller, and browsers send body-less POSTs cross-origin without a preflight
+fn check_local_operator_origin(headers: &HeaderMap) -> Result<(), CaptainError> {
+    let text = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
+    let allowed = match text(header::ORIGIN) {
+        Some(origin) if is_tauri_origin(origin) => true,
+        Some(origin) => {
+            let authority = origin
+                .strip_prefix("http://")
+                .or_else(|| origin.strip_prefix("https://"));
+            authority.is_some_and(|a| {
+                Some(a) == text(header::HOST)
+                    || a.parse::<Authority>()
+                        .is_ok_and(|a| is_explicit_loopback_host(a.host()))
+            })
+        }
+        None => text(header::HeaderName::from_static("sec-fetch-site")) != Some("cross-site"),
+    };
+    if allowed {
+        return Ok(());
+    }
+    Err(CaptainError::new(
+        ErrorCode::Forbidden,
+        "Cross-site request rejected.",
+        "Use the Helmroom console, desktop app, or CLI on this machine.",
+    ))
+}
+
 pub fn resolve_request_principal(
     state: &Arc<AppState>,
     headers: &HeaderMap,
@@ -568,6 +688,9 @@ pub fn resolve_request_principal(
         && state.config.listen.ip().is_loopback()
         && !state.store.has_any_operator(&ws)?
     {
+        if is_mutation {
+            check_local_operator_origin(headers)?;
+        }
         return Ok(Principal::operator(ws, "local"));
     }
 
@@ -1243,6 +1366,20 @@ async fn list_accounts(
     }
 }
 
+/// Tells every open console to reload plan usage.
+fn announce_accounts_changed(state: &AppState, principal: &Principal) {
+    let _ = state.store.append_event(
+        &principal.workspace_id,
+        None,
+        None,
+        principal.actor_type,
+        &principal.actor_id,
+        "usage.updated",
+        "Connected plans changed",
+    );
+    state.supervisor.publish_latest_events(principal, 0);
+}
+
 async fn create_account(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1496,7 +1633,7 @@ async fn create_account(
             }
             state.model_cache.invalidate();
             state.supervisor.invalidate_provider_probe_cache();
-            state.supervisor.publish_latest_events(&principal, 0);
+            announce_accounts_changed(&state, &principal);
             ok_json(account)
         }
         Err(err) => err_response(err),
@@ -1515,6 +1652,11 @@ async fn detect_local_accounts(State(state): State<Arc<AppState>>, headers: Head
         Ok(p) => p,
         Err(err) => return err_response(err),
     };
+    if principal.actor_type != ActorType::System
+        && let Err(err) = principal.require_scope(Scope::AdminTokens)
+    {
+        return err_response(err);
+    }
     let mut candidates = Vec::new();
     if state.supervisor.mode() == RuntimeMode::Live
         && let Some(grok_cand) =
@@ -1584,6 +1726,11 @@ async fn cancel_account_auth(
         Ok(p) => p,
         Err(err) => return err_response(err),
     };
+    if principal.actor_type != ActorType::System
+        && let Err(err) = principal.require_scope(Scope::AdminTokens)
+    {
+        return err_response(err);
+    }
     match state.auth_flows.cancel_flow(&principal.workspace_id, &id) {
         Ok(()) => ok_json(json!({ "cancelled": true, "flow_id": id })),
         Err(err) => err_response(err),
@@ -1606,11 +1753,25 @@ async fn poll_account_auth(
         Ok(p) => p,
         Err(err) => return err_response(err),
     };
+    if principal.actor_type != ActorType::System
+        && let Err(err) = principal.require_scope(Scope::AdminTokens)
+    {
+        return err_response(err);
+    }
     match state.auth_flows.get_flow(&principal.workspace_id, &id) {
         Ok(status) => {
             if status.state == "completed" {
                 state.model_cache.invalidate();
                 state.supervisor.invalidate_provider_probe_cache();
+                let first = {
+                    let mut last = state.announced_auth_flow.lock();
+                    let first = *last != id;
+                    last.clone_from(&id);
+                    first
+                };
+                if first {
+                    announce_accounts_changed(&state, &principal);
+                }
             }
             ok_json(status)
         }
@@ -1655,7 +1816,7 @@ async fn complete_account_auth(
             if status.state == "completed" {
                 state.model_cache.invalidate();
                 state.supervisor.invalidate_provider_probe_cache();
-                state.supervisor.publish_latest_events(&principal, 0);
+                announce_accounts_changed(&state, &principal);
             }
             ok_json(status)
         }
@@ -1735,6 +1896,8 @@ async fn gemini_oauth_callback(
         Ok(acc) => {
             state.model_cache.invalidate();
             state.supervisor.invalidate_provider_probe_cache();
+            let owner = Principal::operator(acc.workspace_id.clone(), "system:oauth");
+            announce_accounts_changed(&state, &owner);
             let label_safe = escape_html(&acc.label);
             callback_html_response(
                 StatusCode::OK,
@@ -1788,7 +1951,7 @@ async fn update_account(
             }
             state.model_cache.invalidate();
             state.supervisor.invalidate_provider_probe_cache();
-            state.supervisor.publish_latest_events(&principal, 0);
+            announce_accounts_changed(&state, &principal);
             ok_json(account)
         }
         Err(err) => err_response(err),
@@ -1819,7 +1982,7 @@ async fn delete_account(
         Ok(()) => {
             state.model_cache.invalidate();
             state.supervisor.invalidate_provider_probe_cache();
-            state.supervisor.publish_latest_events(&principal, 0);
+            announce_accounts_changed(&state, &principal);
             ok_json(json!({ "deleted": true, "id": id }))
         }
         Err(err) => err_response(err),
@@ -1944,6 +2107,8 @@ async fn auth_bootstrap(
     if let Err(err) = check_proto(&headers) {
         return err_response(err);
     }
+    // why: without this, two concurrent requests could both see no operator and both become owner
+    let _bootstrap = state.bootstrap_lock.lock().await;
     let ws = WorkspaceId::default_workspace();
     match state.store.has_any_operator(&ws) {
         Ok(true) => {
@@ -2252,6 +2417,19 @@ async fn create_mission(
         Ok(p) => p,
         Err(err) => return err_response(err),
     };
+    if let Some(pid) = &req.project_id {
+        match state.store.list_projects(&principal) {
+            Ok(projects) if projects.iter().any(|p| &p.id == pid) => {}
+            Ok(_) => {
+                return err_response(CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Project '{}' not found.", pid.as_str()),
+                    "Pick an existing project, or leave it blank to create an unassigned Captain.",
+                ));
+            }
+            Err(err) => return err_response(err),
+        }
+    }
     let branch = req.target_branch.as_deref().unwrap_or("");
     match state.store.create_mission_full(
         &principal,
@@ -2377,6 +2555,9 @@ async fn update_mission_profile(
         Ok(m) => m,
         Err(err) => return err_response(err),
     };
+    if let Err(err) = require_captain_control(&principal, &mid) {
+        return err_response(err);
+    }
     match state.store.update_mission_profile(
         &principal,
         &mid,
@@ -2446,6 +2627,56 @@ async fn get_mission(
     .await
 }
 
+fn parse_cancel_turn_request(
+    body: &[u8],
+) -> Result<helmroom_core::contract::CancelTurnRequest, CaptainError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(helmroom_core::contract::CancelTurnRequest::default());
+    }
+    serde_json::from_slice(body).map_err(|err| {
+        CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("Invalid cancel-turn payload: {err}"),
+            "Send an empty body or JSON with a supported `mode`.",
+        )
+    })
+}
+
+/// Reads are workspace-wide, so handlers that change a Captain's own turn, context or profile must
+/// check the caller themselves: only the operator or that Captain, never one of its crewmates.
+fn require_captain_control(
+    principal: &Principal,
+    mission_id: &MissionId,
+) -> Result<(), CaptainError> {
+    principal.require_mission_access(mission_id)?;
+    if principal.actor_type == ActorType::Worker {
+        return Err(CaptainError::new(
+            ErrorCode::Forbidden,
+            "A crewmate cannot control its Captain.",
+            "Message your Captain with `helmroom chat send` instead.",
+        ));
+    }
+    Ok(())
+}
+
+/// A crewmate may control itself and its descendants; a Captain, any crewmate in its own mission.
+fn require_worker_control(
+    state: &AppState,
+    principal: &Principal,
+    worker: &Worker,
+) -> Result<(), CaptainError> {
+    principal.require_mission_access(&worker.mission_id)?;
+    if principal.actor_type != ActorType::Worker
+        || principal.worker_scope.as_ref() == Some(&worker.id)
+    {
+        return Ok(());
+    }
+    state
+        .store
+        .resolve_authorized_worker_subtree(principal, &worker.id)
+        .map(|_| ())
+}
+
 async fn cancel_mission_turn(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -2467,11 +2698,13 @@ async fn cancel_mission_turn(
         Ok(m) => m,
         Err(err) => return err_response(err),
     };
-    let req: helmroom_core::contract::CancelTurnRequest = if body.is_empty() {
-        helmroom_core::contract::CancelTurnRequest::default()
-    } else {
-        serde_json::from_slice(&body).unwrap_or_default()
+    let req = match parse_cancel_turn_request(&body) {
+        Ok(r) => r,
+        Err(err) => return err_response(err),
     };
+    if let Err(err) = require_captain_control(&principal, &mid) {
+        return err_response(err);
+    }
     let mission = match state.store.get_mission(&principal, &mid) {
         Ok(m) => m,
         Err(err) => return err_response(err),
@@ -2507,15 +2740,17 @@ async fn cancel_worker_turn(
         Ok(w) => w,
         Err(err) => return err_response(err),
     };
-    let req: helmroom_core::contract::CancelTurnRequest = if body.is_empty() {
-        helmroom_core::contract::CancelTurnRequest::default()
-    } else {
-        serde_json::from_slice(&body).unwrap_or_default()
+    let req = match parse_cancel_turn_request(&body) {
+        Ok(r) => r,
+        Err(err) => return err_response(err),
     };
     let worker = match state.store.get_worker(&principal, &wid) {
         Ok(w) => w,
         Err(err) => return err_response(err),
     };
+    if let Err(err) = require_worker_control(&state, &principal, &worker) {
+        return err_response(err);
+    }
     let mission = match state.store.get_mission(&principal, &worker.mission_id) {
         Ok(m) => m,
         Err(err) => return err_response(err),
@@ -2589,7 +2824,20 @@ async fn archive_mission(
         Err(err) => return err_response(err),
     };
     match state.store.archive_mission(&principal, &mid) {
-        Ok(m) => ok_json(m),
+        Ok(m) => {
+            let _ = state.store.append_event(
+                &principal.workspace_id,
+                Some(&m.id),
+                None,
+                principal.actor_type,
+                &principal.actor_id,
+                // why: the console refreshes its Captain list on this kind
+                "mission.updated",
+                &format!("Archived Captain {}", m.captain_name),
+            );
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(m)
+        }
         Err(err) => err_response(err),
     }
 }
@@ -2653,6 +2901,9 @@ async fn compact_mission_context(
         Ok(m) => m,
         Err(err) => return err_response(err),
     };
+    if let Err(err) = require_captain_control(&principal, &mid) {
+        return err_response(err);
+    }
     let mission = match state.store.get_mission(&principal, &mid) {
         Ok(m) => m,
         Err(err) => return err_response(err),
@@ -2687,6 +2938,9 @@ async fn clear_mission_context(
         Ok(m) => m,
         Err(err) => return err_response(err),
     };
+    if let Err(err) = require_captain_control(&principal, &mid) {
+        return err_response(err);
+    }
     let mission = match state.store.get_mission(&principal, &mid) {
         Ok(m) => m,
         Err(err) => return err_response(err),
@@ -2721,6 +2975,9 @@ async fn compact_worker_context(
         Ok(w) => w,
         Err(err) => return err_response(err),
     };
+    if let Err(err) = require_worker_control(&state, &principal, &worker) {
+        return err_response(err);
+    }
     let mission = match state.store.get_mission(&principal, &worker.mission_id) {
         Ok(m) => m,
         Err(err) => return err_response(err),
@@ -2759,6 +3016,9 @@ async fn clear_worker_context(
         Ok(w) => w,
         Err(err) => return err_response(err),
     };
+    if let Err(err) = require_worker_control(&state, &principal, &worker) {
+        return err_response(err);
+    }
     let mission = match state.store.get_mission(&principal, &worker.mission_id) {
         Ok(m) => m,
         Err(err) => return err_response(err),
@@ -4908,6 +5168,20 @@ pub(crate) async fn validate_provider_model_effort(
         return Ok(());
     }
 
+    // A cold cache means asking every remote model list, and one slow site would stall the spawn.
+    // The built-in catalog is accepted below either way, so a catalog match needs no lookup.
+    if state.model_cache.get_fresh().is_none()
+        && catalog_live_models().iter().any(|m| {
+            m.provider == provider
+                && m.id.eq_ignore_ascii_case(&normalized)
+                && requested_effort.is_none_or(|eff| {
+                    m.supported_efforts.is_empty() || m.supported_efforts.contains(&eff)
+                })
+        })
+    {
+        return Ok(());
+    }
+
     let mut known: Vec<LiveModelInfo> = if state.supervisor.mode() == RuntimeMode::SimulatedDemo {
         catalog_live_models()
             .into_iter()
@@ -5040,6 +5314,13 @@ async fn update_worker_profile(
         Ok(w) => w,
         Err(err) => return err_response(err),
     };
+    let worker = match state.store.get_worker(&principal, &wid) {
+        Ok(w) => w,
+        Err(err) => return err_response(err),
+    };
+    if let Err(err) = require_worker_control(&state, &principal, &worker) {
+        return err_response(err);
+    }
     match state.store.update_worker_profile(
         &principal,
         &wid,
@@ -5459,7 +5740,12 @@ async fn events_stream(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         Err(err) => return err_response(err),
     };
     let token_id = principal.token_id.clone();
-    let raw_cookie = extract_session_cookie(&headers);
+    // why: a bearer caller may also carry an old cookie, which must not end its stream
+    let raw_cookie = if token_id.is_none() {
+        extract_session_cookie(&headers)
+    } else {
+        None
+    };
     let rx = state.supervisor.subscribe_events();
     let shutdown = state.shutdown_rx.clone();
     let store = Arc::clone(&state.store);
@@ -5568,6 +5854,17 @@ fn lookup_embedded_asset(key: &str) -> Option<&'static [u8]> {
         .map(|(_, bytes)| *bytes)
 }
 
+async fn serve_console_fallback(state: State<Arc<AppState>>, method: Method, uri: Uri) -> Response {
+    // why: a mistyped API path must not answer 200 with the console page
+    if is_api_path(uri.path()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    serve_console_index(state).await
+}
+
 async fn serve_console_index(State(state): State<Arc<AppState>>) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -5615,7 +5912,8 @@ async fn serve_console_font(
 }
 
 async fn serve_console_subpath(state: &AppState, subdir: &str, rel: &str) -> Response {
-    if rel.contains("..") || rel.starts_with('/') || rel.contains('\\') {
+    // why: on Windows a drive prefix such as `C:/` would replace the asset directory when joined
+    if rel.contains("..") || rel.starts_with('/') || rel.contains(['\\', ':']) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let bytes = if let Some(dist) = resolve_web_dist(state)
@@ -5866,5 +6164,39 @@ mod content_disposition_tests {
             sanitize_content_disposition_filename("\"\"\\\r\n"),
             ("download".to_string(), "download".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod model_validation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn catalog_models_are_accepted_without_asking_remote_model_lists() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(CaptainStore::open(tmp.path().join("helmroom.db")).expect("store"));
+        let mode = RuntimeMode::Live;
+        let supervisor = Supervisor::new(Arc::clone(&store), mode, "http://127.0.0.1:1".into());
+        let config = AppConfig {
+            listen: SocketAddr::from(([127, 0, 0, 1], 1)),
+            data_dir: tmp.path().to_path_buf(),
+            assets_dir: None,
+            secure_cookies: false,
+            allow_unbootstrapped_loopback: true,
+        };
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let state =
+            Arc::new(AppState::new(store, Arc::new(supervisor), config, rx).expect("state"));
+        validate_provider_model_effort(
+            &state,
+            &WorkspaceId::default_workspace(),
+            ProviderPlan::Claude,
+            Some("claude-sonnet-4-6"),
+            Some(ReasoningEffort::Low),
+        )
+        .await
+        .expect("catalog model");
+        // A lookup always fills the cache, so a cold cache proves none happened.
+        assert!(state.model_cache.get_fresh().is_none());
     }
 }
