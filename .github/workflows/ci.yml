@@ -6,6 +6,8 @@ on:
     branches: [main, develop]
   # why: allow manual verification runs on freshly initialized repositories
   workflow_dispatch:
+  # GitHub's merge queue tests a pull request together with everything ahead of it.
+  merge_group:
 
 permissions:
   contents: read
@@ -28,15 +30,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.check != 'web'
         with:
           path: |
