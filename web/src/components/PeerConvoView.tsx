@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -51,7 +52,7 @@ function matchesParticipant(
   return fromWid === null && fromMid === p.missionId;
 }
 
-export function PeerConvoView({
+export const PeerConvoView = memo(function PeerConvoView({
   target,
   messages,
   loading,
@@ -520,4 +521,4 @@ export function PeerConvoView({
       </div>
     </main>
   );
-}
+});

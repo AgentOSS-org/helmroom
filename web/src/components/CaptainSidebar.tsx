@@ -1,4 +1,4 @@
-import { useState, type DragEvent, type KeyboardEvent } from "react";
+import { memo, useState, type DragEvent, type KeyboardEvent } from "react";
 import { AvatarPortrait, EditPencilIcon, HelmroomLogo, PanelLeftIcon } from "./Avatars";
 import { BroadcastIcon } from "./BroadcastModal";
 import { Modal } from "./Modal";
@@ -195,7 +195,7 @@ function headroomBarClass(leftPct: number | null): string {
   return "usage-fill usage-fill-ok";
 }
 
-export function CaptainSidebar({
+export const CaptainSidebar = memo(function CaptainSidebar({
   projects,
   missions,
   workersByMission,
@@ -1562,4 +1562,4 @@ export function CaptainSidebar({
       )}
     </aside>
   );
-}
+});

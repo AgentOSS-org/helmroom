@@ -413,7 +413,15 @@ export function useClipboardImagePaste(attach: ((files: readonly File[]) => void
     };
   }, []);
 
-  return { onPaste, onKeyDown };
+  const stableOnPaste = useCallback((e: PasteLike) => {
+    handlersRef.current.onPaste(e);
+  }, []);
+
+  const stableOnKeyDown = useCallback((e: ShortcutLike) => {
+    handlersRef.current.onKeyDown(e);
+  }, []);
+
+  return { onPaste: stableOnPaste, onKeyDown: stableOnKeyDown };
 }
 
 export function isRoomPasteTarget(e: {

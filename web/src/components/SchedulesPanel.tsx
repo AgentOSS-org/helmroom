@@ -1839,7 +1839,6 @@ export function SchedulesPanel({
             <textarea
               className="schedule-textarea"
               rows={4}
-              maxLength={8192}
               placeholder="Check CI status on open PRs, summarize blockers, and update the shared brief."
               value={draft.prompt}
               onChange={(e) => setDraft((p) => ({ ...p, prompt: e.target.value }))}
