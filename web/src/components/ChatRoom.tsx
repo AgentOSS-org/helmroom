@@ -1,18 +1,18 @@
 import {
   Fragment,
   memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ChangeEvent,
-  type Dispatch,
+  type ClipboardEvent,
   type DragEvent,
   type FormEvent,
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
-  type SetStateAction,
 } from "react";
 import { AvatarPortrait, PanelLeftIcon, PanelRightIcon } from "./Avatars";
 import {
@@ -26,9 +26,19 @@ import {
   useClipboardImagePaste,
   hasDraggedFiles,
   isImageAttachment,
-  revokePendingPreview,
   type PendingAttachment,
 } from "./ChatAttachments";
+import {
+  clearRoomAttachments,
+  getRoomAttachments,
+  getRoomDraft,
+  isRoomSending,
+  removeRoomAttachment,
+  setRoomDraft,
+  setRoomSending,
+  updateRoomAttachments,
+  useRoomComposerState,
+} from "../lib/chatComposerStore";
 import { CrewDefaultsPopover } from "./CrewDefaultsPopover";
 import { MarkdownBody } from "./MarkdownBody";
 import { Modal } from "./Modal";
@@ -111,14 +121,6 @@ interface Props {
   readonly onUploadAttachment?:
     | ((missionId: string, file: File) => Promise<ChatAttachment>)
     | undefined;
-  readonly draftsByRoom: Readonly<Record<string, string>>;
-  readonly setDraftsByRoom: Dispatch<SetStateAction<Readonly<Record<string, string>>>>;
-  readonly sendingByRoom: Readonly<Record<string, boolean>>;
-  readonly setSendingByRoom: Dispatch<SetStateAction<Readonly<Record<string, boolean>>>>;
-  readonly pendingAttachmentsByRoom: Readonly<Record<string, readonly PendingAttachment[]>>;
-  readonly setPendingAttachmentsByRoom: Dispatch<
-    SetStateAction<Readonly<Record<string, readonly PendingAttachment[]>>>
-  >;
   readonly leftRailCollapsed?: boolean;
   readonly rightRailCollapsed?: boolean;
   readonly onExpandLeftRail?: (() => void) | undefined;
@@ -479,7 +481,1157 @@ function ProviderMark({ plan }: { readonly plan: ProviderPlan }) {
   }
 }
 
-export function ChatRoom({
+function isOutboundMessageFromAgent(
+  m: ChatMessage,
+  mission: Mission | null,
+  activeWorker: Worker | null,
+): boolean {
+  if (!mission) {
+    return false;
+  }
+  if (
+    m.relation !== "parent_child" &&
+    m.relation !== "sibling" &&
+    m.relation !== "peer_captain"
+  ) {
+    return false;
+  }
+  if (activeWorker) {
+    if (m.from_worker_id !== activeWorker.id) {
+      return false;
+    }
+    const targetWid = m.to_worker_id ?? null;
+    const targetMid = m.to_mission_id ?? m.mission_id;
+    return targetWid !== activeWorker.id || targetMid !== activeWorker.mission_id;
+  }
+  if (m.from_worker_id !== null || m.sender_role !== "captain") {
+    return false;
+  }
+  if (m.from_mission_id && m.from_mission_id !== mission.id) {
+    return false;
+  }
+  const targetWid = m.to_worker_id ?? null;
+  const targetMid = m.to_mission_id ?? m.mission_id;
+  return targetWid !== null || targetMid !== mission.id;
+}
+
+function resolveMessageRecipientLabel(
+  m: ChatMessage,
+  mission: Mission | null,
+  allMissions: readonly Mission[],
+  allWorkers: readonly Worker[],
+): string {
+  if (m.recipient_name && m.recipient_name.trim().length > 0) {
+    return m.recipient_name;
+  }
+  if (m.to_worker_id) {
+    return allWorkers.find((w) => w.id === m.to_worker_id)?.name ?? "Crewmate";
+  }
+  if (m.to_mission_id) {
+    return (
+      allMissions.find((ms) => ms.id === m.to_mission_id)?.captain_name ??
+      mission?.captain_name ??
+      "Captain"
+    );
+  }
+  return mission?.captain_name ?? "Agent";
+}
+
+function resolveMessageParticipant(
+  missionId: string,
+  workerId: string | null,
+  fallbackName: string,
+  activeMission: Mission,
+  allMissions: readonly Mission[],
+  allWorkers: readonly Worker[],
+): PeerParticipant {
+  if (workerId) {
+    const w = allWorkers.find((x) => x.id === workerId);
+    return {
+      missionId: w?.mission_id ?? missionId,
+      workerId,
+      name: w?.name ?? fallbackName,
+      avatar: w?.avatar ?? fallbackName.toLowerCase(),
+      isCaptain: false,
+    };
+  }
+  const mObj = allMissions.find((x) => x.id === missionId) ?? activeMission;
+  return {
+    missionId: mObj.id,
+    workerId: null,
+    name: mObj.captain_name || fallbackName,
+    avatar: mObj.captain_avatar,
+    isCaptain: true,
+  };
+}
+
+function buildPeerTargetForMessage(
+  m: ChatMessage,
+  activeMission: Mission,
+  allMissions: readonly Mission[],
+  allWorkers: readonly Worker[],
+): PeerConvoTarget | null {
+  const srcMid = m.from_mission_id ?? m.mission_id;
+  const srcWid = m.from_worker_id ?? null;
+  const dstMid = m.to_mission_id ?? m.mission_id;
+  const dstWid = m.to_worker_id !== undefined ? m.to_worker_id : m.room_worker_id;
+
+  if (m.relation === "admin_interject") {
+    const a = resolveMessageParticipant(srcMid, srcWid, "Agent", activeMission, allMissions, allWorkers);
+    const b = resolveMessageParticipant(dstMid, dstWid, "Agent", activeMission, allMissions, allWorkers);
+    if (a.missionId === b.missionId && a.workerId === b.workerId) {
+      return null;
+    }
+    return { sender: a, receiver: b };
+  }
+
+  const sender = resolveMessageParticipant(
+    srcMid,
+    srcWid,
+    m.sender_name,
+    activeMission,
+    allMissions,
+    allWorkers,
+  );
+  const receiver = resolveMessageParticipant(
+    dstMid,
+    dstWid,
+    resolveMessageRecipientLabel(m, activeMission, allMissions, allWorkers),
+    activeMission,
+    allMissions,
+    allWorkers,
+  );
+  if (sender.missionId === receiver.missionId && sender.workerId === receiver.workerId) {
+    return null;
+  }
+  return { sender, receiver };
+}
+
+interface LiveModelStatePillProps {
+  readonly lifecycleBusy: "spindown" | "kill" | "destroy" | null;
+  readonly isTerminalWorker: boolean;
+  readonly activeWorkerState: Worker["state"] | null;
+  readonly contextAction: "compact" | "clear" | null;
+  readonly isLiveQueued: boolean;
+  readonly isLiveRunning: boolean;
+  readonly isThinking: boolean;
+  readonly runStatus: AgentRunStatus | null;
+  readonly runPhase: string;
+  readonly activeBusyStartedAt: number | null;
+  readonly activeName: string;
+  readonly activeProvider: ProviderPlan;
+  readonly activeModelLabel: string;
+  readonly isCurrentProviderConnected: boolean;
+  readonly activeSessionId: string | null;
+  readonly isCompactedState: boolean;
+  readonly hasMessagesAfterCheckpoint: boolean;
+  readonly hasPriorHistory: boolean;
+}
+
+const LiveModelStatePill = memo(function LiveModelStatePill({
+  lifecycleBusy,
+  isTerminalWorker,
+  activeWorkerState,
+  contextAction,
+  isLiveQueued,
+  isLiveRunning,
+  isThinking,
+  runStatus,
+  runPhase,
+  activeBusyStartedAt,
+  activeName,
+  activeProvider,
+  activeModelLabel,
+  isCurrentProviderConnected,
+  activeSessionId,
+  isCompactedState,
+  hasMessagesAfterCheckpoint,
+  hasPriorHistory,
+}: LiveModelStatePillProps) {
+  const isLiveBusy = isLiveQueued || isLiveRunning;
+  const effectiveBusy = isLiveBusy || isThinking;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!effectiveBusy) {
+      return;
+    }
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [effectiveBusy]);
+
+  const busyElapsed = effectiveBusy ? formatElapsedSecs(activeBusyStartedAt, nowMs) : "";
+  const runHealth = isLiveBusy ? resolveRunHealth(runStatus, nowMs) : null;
+  const queuedTurns = isLiveBusy ? runStatus?.queued_turns ?? 0 : 0;
+
+  const modelStateInfo = (() => {
+    if (lifecycleBusy === "spindown") {
+      return {
+        tone: "busy" as const,
+        label: "Spinning down...",
+        tooltip: `Collecting handoff notes before stopping ${activeName}`,
+      };
+    }
+    if (lifecycleBusy === "kill" || lifecycleBusy === "destroy") {
+      return {
+        tone: "error" as const,
+        label: lifecycleBusy === "destroy" ? "Removing..." : "Stopping...",
+        tooltip: `Stopping ${activeName} and nested sub-crewmates`,
+      };
+    }
+    if (isTerminalWorker && activeWorkerState) {
+      const label =
+        activeWorkerState === "aborted"
+          ? "Spun down"
+          : activeWorkerState === "failed"
+            ? "Failed"
+            : "Merged";
+      return {
+        tone: "muted" as const,
+        label,
+        tooltip: `${activeName} is no longer active. Review handoff history or remove permanently.`,
+      };
+    }
+    if (contextAction === "compact") {
+      return {
+        tone: "busy" as const,
+        label: "Compacting...",
+        tooltip: `Summarizing ${activeName}'s context into a fresh session handoff`,
+      };
+    }
+    if (isLiveQueued && runStatus) {
+      const cleanDetail = runStatus.detail.replace(/\.+$/, "");
+      return {
+        tone: "queued" as const,
+        label: busyElapsed ? `${cleanDetail} · ${busyElapsed}` : runStatus.detail,
+        tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runStatus.detail}`,
+      };
+    }
+    if (isLiveRunning && runStatus) {
+      const cleanDetail = runStatus.detail.replace(/\.+$/, "");
+      const qSuffix = queuedTurns > 0 ? ` (+${queuedTurns})` : "";
+      if (runHealth?.isStalled) {
+        return {
+          tone: "stalled" as const,
+          label: `${runHealth.shortLabel}${qSuffix}`,
+          tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runHealth.label} · ${runStatus.detail}`,
+        };
+      }
+      return {
+        tone: "busy" as const,
+        label: busyElapsed ? `${cleanDetail} · ${busyElapsed}${qSuffix}` : `${runStatus.detail}${qSuffix}`,
+        tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runHealth?.label ?? runStatus.detail}`,
+      };
+    }
+    if (isThinking) {
+      return {
+        tone: "busy" as const,
+        label: busyElapsed ? `Thinking · ${busyElapsed}` : "Thinking...",
+        tooltip: `Waiting for ${providerLabel(activeProvider)} (${activeModelLabel})`,
+      };
+    }
+    if (runPhase === "error") {
+      return {
+        tone: "error" as const,
+        label: "Last turn failed",
+        tooltip: runStatus?.detail || "Last execution returned an error",
+      };
+    }
+    if (!isCurrentProviderConnected) {
+      return {
+        tone: "muted" as const,
+        label: "No plan",
+        tooltip: `Connect a ${providerLabel(activeProvider)} plan in Settings to message this agent`,
+      };
+    }
+    if (activeSessionId || runStatus?.session_active) {
+      return {
+        tone: "active" as const,
+        label: "Session active",
+        tooltip: `Native ${providerLabel(activeProvider)} session active (${activeModelLabel}). Switching models on the same provider keeps this session; switching providers automatically hands off recent chat history.`,
+      };
+    }
+    if (isCompactedState && !hasMessagesAfterCheckpoint) {
+      return {
+        tone: "handoff" as const,
+        label: "Compacted",
+        tooltip: `Context compacted on ${providerLabel(activeProvider)} (${activeModelLabel}). Next message starts a fresh session seeded with the compacted summary.`,
+      };
+    }
+    if (hasPriorHistory) {
+      return {
+        tone: "handoff" as const,
+        label: "Handoff ready",
+        tooltip: `Fresh ${providerLabel(activeProvider)} session (${activeModelLabel}). Next message automatically includes recent conversation history and the Captain briefing.`,
+      };
+    }
+    return {
+      tone: "ready" as const,
+      label: "Ready",
+      tooltip: `Ready on ${providerLabel(activeProvider)} (${activeModelLabel}). First message initializes a Captain session.`,
+    };
+  })();
+
+  return (
+    <span
+      className={`model-state-pill model-state-${modelStateInfo.tone}`}
+      title={modelStateInfo.tooltip}
+      role="status"
+    >
+      {modelStateInfo.tone === "busy" ? (
+        <span className="live-wave-bars" aria-hidden="true">
+          <span />
+          <span />
+          <span />
+        </span>
+      ) : (
+        <span className="model-state-dot" aria-hidden="true" />
+      )}
+      <span className="model-state-label">{modelStateInfo.label}</span>
+    </span>
+  );
+});
+
+interface LiveCacheBadgeProps {
+  readonly effectiveBusy: boolean;
+  readonly lastCacheTouchSecs: number;
+  readonly cacheTtlSecs: number;
+}
+
+const LiveCacheBadge = memo(function LiveCacheBadge({
+  effectiveBusy,
+  lastCacheTouchSecs,
+  cacheTtlSecs,
+}: LiveCacheBadgeProps) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const cacheRemainingSecs = Math.max(
+    0,
+    cacheTtlSecs - Math.max(0, Math.floor(nowMs / 1000) - lastCacheTouchSecs),
+  );
+  const shouldTick = !effectiveBusy && cacheRemainingSecs > 0;
+
+  useEffect(() => {
+    if (!shouldTick) {
+      return;
+    }
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [shouldTick, lastCacheTouchSecs, cacheTtlSecs]);
+
+  const pctLeft = effectiveBusy
+    ? 100
+    : Math.round((cacheRemainingSecs / Math.max(1, cacheTtlSecs)) * 100);
+  const cacheTone = effectiveBusy
+    ? "warming"
+    : cacheRemainingSecs > 90
+      ? "warm"
+      : cacheRemainingSecs > 30
+        ? "warning"
+        : cacheRemainingSecs > 0
+          ? "urgent"
+          : "cold";
+  const gaugeR = 5;
+  const gaugeC = 2 * Math.PI * gaugeR;
+  const gaugeOffset = gaugeC * (1 - pctLeft / 100);
+
+  return (
+    <span
+      className={`cache-ttl-pill cache-ttl-${cacheTone}`}
+      data-cache-ttl-gauge={cacheTone}
+      title={
+        effectiveBusy
+          ? "Prompt cache will refresh on this turn (~5m sliding window)"
+          : cacheRemainingSecs > 0
+            ? `Estimated prompt cache TTL (~${Math.round(cacheTtlSecs / 60)}m sliding window from last turn). Send before 0:00 to reuse cached prefix tokens.`
+            : "Prompt cache window likely expired (>5m since last turn). Next turn will re-warm the prefix cache."
+      }
+    >
+      <svg className="cache-ttl-ring" width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
+        <circle cx="7" cy="7" r={gaugeR} className="cache-ttl-track" />
+        <circle
+          cx="7"
+          cy="7"
+          r={gaugeR}
+          className="cache-ttl-fill"
+          strokeDasharray={gaugeC}
+          strokeDashoffset={gaugeOffset}
+          transform="rotate(-90 7 7)"
+        />
+      </svg>
+      <span className="mono cache-ttl-text">
+        {effectiveBusy ? (
+          <>
+            <span className="cache-ttl-prefix">Cache </span>
+            <span>live</span>
+          </>
+        ) : cacheRemainingSecs > 0 ? (
+          <>
+            <span className="cache-ttl-prefix">Cache </span>
+            <span>{formatCountdownMmSs(cacheRemainingSecs)}</span>
+          </>
+        ) : (
+          <>
+            <span className="cache-ttl-prefix">Cache </span>
+            <span>cold</span>
+          </>
+        )}
+      </span>
+    </span>
+  );
+});
+
+interface LiveNextTimerChipProps {
+  readonly activeName: string;
+  readonly roomActiveTimerCount: number;
+  readonly roomNextTimerRunAt: number | null;
+  readonly onOpenRoomTimers: () => void;
+}
+
+const LiveNextTimerChip = memo(function LiveNextTimerChip({
+  activeName,
+  roomActiveTimerCount,
+  roomNextTimerRunAt,
+  onOpenRoomTimers,
+}: LiveNextTimerChipProps) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (roomActiveTimerCount <= 0 || !roomNextTimerRunAt || roomNextTimerRunAt <= 0) {
+      return;
+    }
+    setNowMs(Date.now());
+    const diffSecs = roomNextTimerRunAt - Math.floor(Date.now() / 1000);
+    const intervalMs = diffSecs <= 90 ? 1000 : 15_000;
+    const id = window.setInterval(() => setNowMs(Date.now()), intervalMs);
+    return () => window.clearInterval(id);
+  }, [roomActiveTimerCount, roomNextTimerRunAt]);
+
+  const nextTimerHint =
+    roomActiveTimerCount > 0 ? formatCompactNextRun(roomNextTimerRunAt, nowMs) : null;
+
+  return (
+    <button
+      type="button"
+      className={`chat-meta-pill ${
+        roomActiveTimerCount > 0 ? "chat-meta-pill-has-items" : ""
+      }`}
+      data-meta-pill="timers"
+      onClick={onOpenRoomTimers}
+      title={
+        roomActiveTimerCount > 0
+          ? `${roomActiveTimerCount} active timer${roomActiveTimerCount === 1 ? "" : "s"} for ${activeName}${nextTimerHint ? ` (next ${nextTimerHint})` : ""}`
+          : `View or create scheduled timers for ${activeName}`
+      }
+    >
+      <HeaderClockIcon size={11} className="chat-meta-pill-icon" />
+      <span>
+        {roomActiveTimerCount === 1 ? "1 timer" : `${roomActiveTimerCount} timers`}
+      </span>
+      {nextTimerHint && <span className="chat-meta-pill-hint">· {nextTimerHint}</span>}
+    </button>
+  );
+});
+
+interface LiveThinkingCardProps {
+  readonly roomKey: string;
+  readonly activeName: string;
+  readonly activeAvatar: string;
+  readonly activeProvider: ProviderPlan;
+  readonly isCaptain: boolean;
+  readonly isLiveQueued: boolean;
+  readonly isLiveBusy: boolean;
+  readonly runPhase: string;
+  readonly runStatus: AgentRunStatus | null;
+  readonly activeBusyStartedAt: number | null;
+  readonly cancellingTurn: boolean;
+  readonly onCancelTurn?: ((mode?: CancelTurnMode) => Promise<void>) | undefined;
+}
+
+const LiveThinkingCard = memo(function LiveThinkingCard({
+  roomKey,
+  activeName,
+  activeAvatar,
+  activeProvider,
+  isCaptain,
+  isLiveQueued,
+  isLiveBusy,
+  runPhase,
+  runStatus,
+  activeBusyStartedAt,
+  cancellingTurn,
+  onCancelTurn,
+}: LiveThinkingCardProps) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [queuePopoverOpen, setQueuePopoverOpen] = useState(false);
+  const queueAnchorRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setQueuePopoverOpen(false);
+  }, [roomKey]);
+
+  useEffect(() => {
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (!queuePopoverOpen) {
+      return;
+    }
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setQueuePopoverOpen(false);
+      }
+    };
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (queueAnchorRef.current && !queueAnchorRef.current.contains(target)) {
+        setQueuePopoverOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onDocClick);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onDocClick);
+    };
+  }, [queuePopoverOpen]);
+
+  const busyElapsed = formatElapsedSecs(activeBusyStartedAt, nowMs);
+  const runHealth = isLiveBusy ? resolveRunHealth(runStatus, nowMs) : null;
+  const queuedTurns = isLiveBusy ? runStatus?.queued_turns ?? 0 : 0;
+  const queuedHumanTurns = isLiveBusy ? runStatus?.queued_human_turns ?? 0 : 0;
+  const queuedAutoTurns = isLiveBusy ? runStatus?.queued_auto_turns ?? 0 : 0;
+  const queuedItems = isLiveBusy ? runStatus?.queued_items ?? [] : [];
+  const liveOutputPreview = isLiveBusy ? runStatus?.last_output_preview ?? null : null;
+
+  const triggerCancel = (mode: CancelTurnMode) => {
+    if (!onCancelTurn) {
+      return;
+    }
+    setQueuePopoverOpen(false);
+    void onCancelTurn(mode);
+  };
+
+  return (
+    <div
+      className={`msg-row msg-row-agent msg-thinking ${isLiveQueued ? "msg-thinking-queued" : ""}`}
+      role="status"
+      aria-live="polite"
+      data-chat-thinking-indicator
+    >
+      <span className={`thinking-avatar-halo ${isLiveQueued ? "thinking-avatar-queued" : ""}`}>
+        <AvatarPortrait
+          avatarId={activeAvatar}
+          name={activeName}
+          size={26}
+          isCaptain={isCaptain}
+        />
+      </span>
+      <div
+        className={`msg-bubble msg-bubble-agent msg-bubble-thinking ${
+          isLiveQueued
+            ? "msg-bubble-queued"
+            : runHealth?.isStalled
+              ? "msg-bubble-stalled"
+              : ""
+        }`}
+      >
+        <div className="thinking-card-head">
+          <div className="thinking-card-tags">
+            <span
+              className={`thinking-phase-tag ${
+                isLiveQueued
+                  ? "thinking-phase-queued"
+                  : runHealth?.isStalled
+                    ? "thinking-phase-stalled"
+                    : ""
+              }`}
+            >
+              {isLiveQueued ? (
+                <>
+                  <span className="thinking-queued-dot" aria-hidden="true" />
+                  <span>WAITING</span>
+                </>
+              ) : runHealth?.isStalled ? (
+                <>
+                  <span className="thinking-health-dot thinking-health-dot-stalled" aria-hidden="true" />
+                  <span>
+                    {runHealth.kind === "dead"
+                      ? "PROCESS EXITED"
+                      : runHealth.kind === "waiting_bg"
+                        ? "WAITING BG TASK"
+                        : "MAY BE STUCK"}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="live-wave-bars" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                  <span>
+                    {runPhase === "starting"
+                      ? "STARTING"
+                      : runPhase === "tool"
+                        ? "RUNNING TOOL"
+                        : runPhase === "streaming"
+                          ? "WRITING"
+                          : "THINKING"}
+                  </span>
+                </>
+              )}
+            </span>
+            {queuedTurns > 0 && (
+              <div className="queue-popover-anchor" ref={queueAnchorRef}>
+                <button
+                  type="button"
+                  className={`thinking-queued-badge thinking-queued-btn mono ${
+                    queuedHumanTurns > 0 ? "thinking-queued-has-human" : ""
+                  }`}
+                  data-action="toggle-queue-popover"
+                  aria-expanded={queuePopoverOpen}
+                  onClick={() => setQueuePopoverOpen((v) => !v)}
+                  title="Inspect queued messages (merged into 1 next turn with your messages first)"
+                >
+                  {queuedHumanTurns > 0 && queuedAutoTurns > 0
+                    ? `+${queuedHumanTurns} you · +${queuedAutoTurns} crew`
+                    : queuedHumanTurns > 0
+                      ? `+${queuedHumanTurns} queued`
+                      : `+${queuedTurns} queued`}
+                </button>
+                {queuePopoverOpen && (
+                  <div
+                    className="queue-popover"
+                    role="dialog"
+                    aria-label="Queued messages"
+                    data-queue-popover
+                  >
+                    <div className="queue-popover-head">
+                      <span className="queue-popover-title">Coalesced into 1 next turn</span>
+                      <span className="queue-popover-counts mono">
+                        {queuedHumanTurns > 0 ? `${queuedHumanTurns} you` : "0 you"}
+                        {" · "}
+                        {queuedAutoTurns > 0 ? `${queuedAutoTurns} crew/peer` : "0 crew"}
+                      </span>
+                    </div>
+                    <p className="queue-popover-sub">
+                      Your messages run at the top of the next turn above crewmate updates.
+                    </p>
+                    <div className="queue-popover-list">
+                      {queuedItems.length > 0 ? (
+                        queuedItems.map((item) => {
+                          const isHuman =
+                            item.kind === "human" || item.kind === "admin_interject";
+                          return (
+                            <div key={item.id} className="queue-item-row">
+                              <span
+                                className={`queue-item-tag ${
+                                  isHuman ? "queue-item-tag-human" : "queue-item-tag-auto"
+                                }`}
+                              >
+                                {isHuman
+                                  ? "YOU"
+                                  : item.kind === "crew_report"
+                                    ? "CREW"
+                                    : "PEER"}
+                              </span>
+                              <span className="queue-item-sender">{item.sender}</span>
+                              <span className="queue-item-preview">{item.preview}</span>
+                            </div>
+                          );
+                        })
+                      ) : (
+                        <div className="queue-item-empty">
+                          {queuedTurns} queued {queuedTurns === 1 ? "update" : "updates"} waiting
+                        </div>
+                      )}
+                    </div>
+                    {onCancelTurn && (
+                      <div className="queue-popover-actions">
+                        <button
+                          type="button"
+                          className="queue-act-btn queue-act-deliver"
+                          data-action="deliver-queued-now"
+                          disabled={cancellingTurn}
+                          onClick={() => triggerCancel("deliver_queued")}
+                        >
+                          Stop current &amp; deliver now
+                        </button>
+                        {queuedAutoTurns > 0 && (
+                          <button
+                            type="button"
+                            className="queue-act-btn queue-act-clear"
+                            data-action="clear-auto-backlog"
+                            disabled={cancellingTurn}
+                            onClick={() => triggerCancel("clear_auto_backlog")}
+                          >
+                            Clear crew backlog
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+          <div className="thinking-card-meta">
+            {busyElapsed && <span className="thinking-elapsed mono">{busyElapsed}</span>}
+            {onCancelTurn && queuedTurns > 0 && (
+              <button
+                type="button"
+                className="thinking-deliver-btn"
+                data-action="deliver-queued-card"
+                disabled={cancellingTurn}
+                onClick={() => triggerCancel("deliver_queued")}
+                title="Stop the active turn and immediately deliver queued messages in 1 coalesced turn"
+              >
+                {cancellingTurn ? "Delivering..." : "Deliver now"}
+              </button>
+            )}
+            {onCancelTurn && (
+              <button
+                type="button"
+                className="thinking-stop-btn"
+                data-action="cancel-turn"
+                disabled={cancellingTurn}
+                onClick={() => triggerCancel("stop_all")}
+                title="Stop the active turn and clear queued turns without removing this agent or its session"
+              >
+                {cancellingTurn ? "Stopping..." : "Stop turn"}
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="thinking-label">
+          {isLiveBusy && runStatus?.detail
+            ? `${activeName}: ${runStatus.detail}`
+            : `${activeName} is thinking on ${providerLabel(activeProvider)}...`}
+        </div>
+        {runHealth && (
+          <div className={`thinking-diag-row thinking-diag-${runHealth.kind}`}>
+            <span
+              className={`thinking-health-dot thinking-health-dot-${runHealth.kind}`}
+              aria-hidden="true"
+            />
+            <span className="thinking-diag-text mono">{runHealth.label}</span>
+          </div>
+        )}
+        {liveOutputPreview && (
+          <div className="thinking-preview-line mono" title={liveOutputPreview}>
+            {liveOutputPreview}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
+interface ChatMessageFeedProps {
+  readonly items: readonly ChatMessage[];
+  readonly activeMission: Mission;
+  readonly activeWorker: Worker | null;
+  readonly activeAvatar: string;
+  readonly allMissions: readonly Mission[];
+  readonly allWorkers: readonly Worker[];
+  readonly sharedDir?: string | undefined;
+  readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
+  readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
+  readonly pinnedMessageIds?: ReadonlySet<string> | undefined;
+  readonly onPinMessage?: ((msg: ChatMessage) => void) | undefined;
+  readonly onOpenPeerConvo: (target: PeerConvoTarget) => void;
+}
+
+const ChatMessageFeed = memo(function ChatMessageFeed({
+  items,
+  activeMission,
+  activeWorker,
+  activeAvatar,
+  allMissions,
+  allWorkers,
+  sharedDir,
+  resolveWorkspaceRawUrl,
+  onOpenWorkspaceFile,
+  pinnedMessageIds,
+  onPinMessage,
+  onOpenPeerConvo,
+}: ChatMessageFeedProps) {
+  const [expandedCheckpoints, setExpandedCheckpoints] = useState<Readonly<Record<string, boolean>>>(
+    {},
+  );
+
+  return (
+    <>
+      {items.map((m, idx) => {
+        const prev = idx > 0 ? items[idx - 1] ?? null : null;
+        const divider = dividerLabelBefore(prev, m);
+        const timeLabel = formatMessageTime(m.created_at);
+        if (isOutboundMessageFromAgent(m, activeMission, activeWorker)) {
+          const targetName = resolveMessageRecipientLabel(m, activeMission, allMissions, allWorkers);
+          const peerTarget = buildPeerTargetForMessage(m, activeMission, allMissions, allWorkers);
+          return (
+            <Fragment key={m.id}>
+              {divider && (
+                <div className="chat-divider" role="separator" aria-label={divider}>
+                  <span className="chat-divider-label">{divider}</span>
+                </div>
+              )}
+              <div className="msg-route-card" data-route-card={`${m.sender_name}->${targetName}`}>
+                <div className="msg-route-top">
+                  <div className="msg-route-who">
+                    <AvatarPortrait
+                      avatarId={activeAvatar}
+                      name={m.sender_name}
+                      size={18}
+                      isCaptain={m.sender_role === "captain"}
+                    />
+                    <span className="msg-route-names">
+                      <strong>{m.sender_name}</strong>
+                      <span className="msg-route-arrow" aria-hidden="true">→</span>
+                      <strong>{targetName}</strong>
+                    </span>
+                    {timeLabel && (
+                      <time
+                        className="route-time"
+                        dateTime={new Date(m.created_at * 1000).toISOString()}
+                        title={formatFullDateTime(m.created_at)}
+                      >
+                        {timeLabel}
+                      </time>
+                    )}
+                  </div>
+                  {peerTarget && (
+                    <button
+                      type="button"
+                      className="msg-route-goto"
+                      data-action="go-to-convo"
+                      onClick={() => onOpenPeerConvo(peerTarget)}
+                      title={`Peek into ${m.sender_name} <-> ${targetName} conversation`}
+                    >
+                      Go to convo →
+                    </button>
+                  )}
+                </div>
+                <div className="msg-route-preview">
+                  {m.body}
+                  <MessageAttachmentGrid
+                    attachments={m.attachments}
+                    resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
+                    onOpenWorkspaceFile={onOpenWorkspaceFile}
+                    compact
+                  />
+                </div>
+              </div>
+            </Fragment>
+          );
+        }
+        if (m.relation === "context_checkpoint") {
+          const isCompacted = m.sender_name === "Context compacted";
+          const isExpanded = Boolean(expandedCheckpoints[m.id]);
+          const hasSummary = isCompacted && m.body.trim().length > 0;
+          return (
+            <Fragment key={m.id}>
+              {divider && (
+                <div className="chat-divider" role="separator" aria-label={divider}>
+                  <span className="chat-divider-label">{divider}</span>
+                </div>
+              )}
+              <div className="chat-checkpoint-wrap" role="status">
+                <div
+                  className={`chat-divider chat-checkpoint-divider ${
+                    isCompacted ? "chat-checkpoint-compacted" : "chat-checkpoint-cleared"
+                  }`}
+                >
+                  {hasSummary ? (
+                    <button
+                      type="button"
+                      className="chat-checkpoint-btn"
+                      aria-expanded={isExpanded}
+                      onClick={() =>
+                        setExpandedCheckpoints((prevMap) => ({
+                          ...prevMap,
+                          [m.id]: !prevMap[m.id],
+                        }))
+                      }
+                    >
+                      <span>{m.sender_name}</span>
+                      {timeLabel && <span className="chat-checkpoint-time">· {timeLabel}</span>}
+                      <span className="chat-checkpoint-toggle">
+                        {isExpanded ? "Hide summary ▴" : "Summary ▾"}
+                      </span>
+                    </button>
+                  ) : (
+                    <span className="chat-divider-label chat-checkpoint-pill">
+                      <span>{m.sender_name}</span>
+                      {timeLabel && <span className="chat-checkpoint-time">· {timeLabel}</span>}
+                    </span>
+                  )}
+                </div>
+                {hasSummary && isExpanded && (
+                  <div className="chat-checkpoint-summary">{m.body}</div>
+                )}
+              </div>
+            </Fragment>
+          );
+        }
+        return (
+          <Fragment key={m.id}>
+            {divider && (
+              <div className="chat-divider" role="separator" aria-label={divider}>
+                <span className="chat-divider-label">{divider}</span>
+              </div>
+            )}
+            <MessageBubbleRow
+              message={m}
+              missionId={activeMission.id}
+              sharedDir={sharedDir}
+              resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
+              onOpenWorkspaceFile={onOpenWorkspaceFile}
+              captainAvatar={activeMission.captain_avatar}
+              activeWorkerName={activeWorker?.name ?? null}
+              activeWorkerAvatar={activeWorker?.avatar ?? null}
+              isPinned={Boolean(pinnedMessageIds?.has(m.id))}
+              onPinMessage={onPinMessage}
+            />
+          </Fragment>
+        );
+      })}
+    </>
+  );
+});
+
+interface ChatComposerProps {
+  readonly roomKey: string;
+  readonly missionId: string;
+  readonly activeWorkerId: string | null;
+  readonly activeName: string;
+  readonly isTerminalWorker: boolean;
+  readonly hasAnyConnectedPlan: boolean;
+  readonly isCurrentProviderConnected: boolean;
+  readonly effectiveBusy: boolean;
+  readonly cancellingTurn: boolean;
+  readonly hasUploadAttachment: boolean;
+  readonly hasCancelTurn: boolean;
+  readonly onAttachFiles: (files: readonly File[]) => void;
+  readonly onSendChat: (payload: {
+    readonly mission_id: string;
+    readonly target_worker_id?: string | null;
+    readonly body: string;
+    readonly attachments?: readonly string[];
+  }) => Promise<void>;
+  readonly onCancelTurn?: ((mode?: CancelTurnMode) => Promise<void>) | undefined;
+  readonly onAfterSend: (roomKey: string) => void;
+  readonly onComposerError: (msg: string | null, needsPlan: boolean) => void;
+  readonly onClipboardPaste: (e: ClipboardEvent<HTMLTextAreaElement>) => void;
+  readonly onClipboardKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
+}
+
+const ChatComposer = memo(function ChatComposer({
+  roomKey,
+  missionId,
+  activeWorkerId,
+  activeName,
+  isTerminalWorker,
+  hasAnyConnectedPlan,
+  isCurrentProviderConnected,
+  effectiveBusy,
+  cancellingTurn,
+  hasUploadAttachment,
+  hasCancelTurn,
+  onAttachFiles,
+  onSendChat,
+  onCancelTurn,
+  onAfterSend,
+  onComposerError,
+  onClipboardPaste,
+  onClipboardKeyDown,
+}: ChatComposerProps) {
+  const { draft: text, sending, attachments: pendingAttachments } = useRoomComposerState(roomKey);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const readyAttachments = useMemo(
+    () => pendingAttachments.filter((item) => item.status === "ready" && item.uploaded !== null),
+    [pendingAttachments],
+  );
+  const hasUploadingAttachments = useMemo(
+    () => pendingAttachments.some((item) => item.status === "uploading"),
+    [pendingAttachments],
+  );
+
+  useLayoutEffect(() => {
+    const el = composerInputRef.current;
+    if (!el) {
+      return;
+    }
+    el.style.height = "auto";
+    const maxPx = 220;
+    const nextPx = Math.min(maxPx, Math.max(40, el.scrollHeight));
+    el.style.height = `${nextPx}px`;
+    el.style.overflowY = el.scrollHeight > maxPx ? "auto" : "hidden";
+  }, [text, roomKey]);
+
+  const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = "";
+    if (files.length > 0) {
+      onAttachFiles(files);
+    }
+  };
+
+  const submitMessage = async (interruptActive = false) => {
+    const targetRoomKey = roomKey;
+    const trimmed = getRoomDraft(targetRoomKey).trim();
+    const roomPending = getRoomAttachments(targetRoomKey);
+    const uploadingNow = roomPending.some((item) => item.status === "uploading");
+    const readyPaths = roomPending
+      .filter((item) => item.status === "ready" && item.uploaded !== null)
+      .map((item) => item.uploaded!.rel_path);
+    if ((!trimmed && readyPaths.length === 0) || isRoomSending(targetRoomKey) || uploadingNow) {
+      return;
+    }
+    onComposerError(null, false);
+    setRoomSending(targetRoomKey, true);
+    try {
+      await onSendChat({
+        mission_id: missionId,
+        target_worker_id: activeWorkerId,
+        body: trimmed,
+        ...(readyPaths.length > 0 ? { attachments: readyPaths } : {}),
+      });
+      setRoomDraft(targetRoomKey, "");
+      clearRoomAttachments(targetRoomKey);
+      if (interruptActive && onCancelTurn) {
+        await onCancelTurn("deliver_queued");
+      }
+      onAfterSend(targetRoomKey);
+    } catch (eObj) {
+      const msg = eObj instanceof Error ? eObj.message : "Failed to send message.";
+      onComposerError(
+        msg,
+        !isCurrentProviderConnected ||
+          msg.toLowerCase().includes("plan is connected") ||
+          msg.toLowerCase().includes("plans & usage"),
+      );
+    } finally {
+      setRoomSending(targetRoomKey, false);
+    }
+  };
+
+  const handleFormSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void submitMessage();
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    onClipboardKeyDown(e);
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void submitMessage();
+    }
+  };
+
+  return (
+    <form
+      className={`composer-box composer-box-attach ${isTerminalWorker ? "composer-box-disabled" : ""}`}
+      onSubmit={handleFormSubmit}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="attach-hidden-input"
+        aria-label="Attach pictures or files"
+        onChange={handleFileInputChange}
+      />
+      <PendingAttachmentBar
+        items={pendingAttachments}
+        disabled={sending}
+        onRemove={(localId) => removeRoomAttachment(roomKey, localId)}
+      />
+      <div className="composer-input-row">
+        {hasUploadAttachment && (
+          <button
+            type="button"
+            className="composer-attach-btn"
+            data-action="attach-files"
+            aria-label="Attach pictures or files"
+            title="Attach pictures or files (or paste / drag and drop)"
+            disabled={isTerminalWorker || sending}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <PaperclipIcon size={15} />
+          </button>
+        )}
+        <textarea
+          ref={composerInputRef}
+          aria-label={`Message ${activeName}`}
+          className="composer-input"
+          rows={1}
+          value={text}
+          disabled={isTerminalWorker}
+          onChange={(e) => setRoomDraft(roomKey, e.target.value)}
+          onKeyDown={handleKeyDown}
+          onPaste={onClipboardPaste}
+          placeholder={
+            isTerminalWorker
+              ? `${activeName} has been spun down. Review handoff notes above or spawn a new crewmate.`
+              : !hasAnyConnectedPlan
+                ? `Connect a provider plan in Settings to message ${activeName}...`
+                : effectiveBusy
+                  ? `Message ${activeName} (queued next with priority)...`
+                  : `Message ${activeName}...`
+          }
+        />
+        {effectiveBusy &&
+          !isTerminalWorker &&
+          hasCancelTurn &&
+          !hasUploadingAttachments &&
+          (text.trim().length > 0 || readyAttachments.length > 0) && (
+            <button
+              type="button"
+              className="composer-interrupt-btn"
+              data-action="interrupt-and-send"
+              disabled={sending || cancellingTurn}
+              onClick={() => void submitMessage(true)}
+              title="Stop the active turn and send this message immediately"
+            >
+              Interrupt &amp; send
+            </button>
+          )}
+        <button
+          type="submit"
+          className={`composer-send-circle ${sending ? "composer-send-sending" : ""}`}
+          aria-label={sending ? "Sending message" : "Send message"}
+          title={
+            sending
+              ? "Sending..."
+              : hasUploadingAttachments
+                ? "Waiting for attachment uploads..."
+                : effectiveBusy
+                  ? "Queue with priority for next turn (Enter)"
+                  : "Send (Enter)"
+          }
+          disabled={
+            isTerminalWorker ||
+            sending ||
+            hasUploadingAttachments ||
+            (text.trim().length === 0 && readyAttachments.length === 0)
+          }
+        >
+          {sending ? <span className="send-spinner" aria-hidden="true" /> : "↑"}
+        </button>
+      </div>
+    </form>
+  );
+});
+
+export const ChatRoom = memo(function ChatRoom({
   mission,
   project,
   activeWorker,
@@ -513,12 +1665,6 @@ export function ChatRoom({
   onCancelTurn,
   onSendChat,
   onUploadAttachment,
-  draftsByRoom,
-  setDraftsByRoom,
-  sendingByRoom,
-  setSendingByRoom,
-  pendingAttachmentsByRoom,
-  setPendingAttachmentsByRoom,
   leftRailCollapsed = false,
   rightRailCollapsed = false,
   onExpandLeftRail,
@@ -542,11 +1688,8 @@ export function ChatRoom({
   onOpenRoomTimers,
   onOpenRoomSkills,
 }: Props) {
-  const pendingAttachmentsRef = useRef(pendingAttachmentsByRoom);
-  pendingAttachmentsRef.current = pendingAttachmentsByRoom;
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const dragDepthRef = useRef(0);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const attachSeqRef = useRef(0);
   const [cancellingTurn, setCancellingTurn] = useState(false);
   const [updatingProfile, setUpdatingProfile] = useState(false);
@@ -557,12 +1700,8 @@ export function ChatRoom({
   const [spindownModalOpen, setSpindownModalOpen] = useState(false);
   const [spindownReason, setSpindownReason] = useState("");
   const [lifecycleErr, setLifecycleErr] = useState<string | null>(null);
-  const [expandedCheckpoints, setExpandedCheckpoints] = useState<Readonly<Record<string, boolean>>>(
-    {},
-  );
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [telemetryOpen, setTelemetryOpen] = useState(false);
-  const [queuePopoverOpen, setQueuePopoverOpen] = useState(false);
   const [peekChatterOpen, setPeekChatterOpen] = useState(false);
   const [chatterWidth, setChatterWidth] = useState<number>(() => {
     try {
@@ -587,7 +1726,6 @@ export function ChatRoom({
     readonly replyCount: number;
     readonly startedAtUnix: number;
   } | null>(null);
-  const [liveClockMs, setLiveClockMs] = useState(() => Date.now());
   const [visibleCount, setVisibleCount] = useState(CHAT_WINDOW_STEP);
   const [windowStartId, setWindowStartId] = useState<string | null>(null);
   const [chatterVisibleCount, setChatterVisibleCount] = useState(CHATTER_WINDOW_STEP);
@@ -597,7 +1735,6 @@ export function ChatRoom({
 
   const endRef = useRef<HTMLDivElement | null>(null);
   const threadRef = useRef<HTMLDivElement | null>(null);
-  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const chatterListRef = useRef<HTMLDivElement | null>(null);
   const chatterForceScrollRef = useRef(true);
@@ -609,7 +1746,6 @@ export function ChatRoom({
   const chatterPendingAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
   const modelAnchorRef = useRef<HTMLDivElement | null>(null);
   const telemetryAnchorRef = useRef<HTMLDivElement | null>(null);
-  const queueAnchorRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const lastChatterSignalRef = useRef(0);
   const prevRoomRef = useRef("");
@@ -656,35 +1792,6 @@ export function ChatRoom({
       ),
     [roomMessages],
   );
-  const isOutboundFromCurrentAgent = (m: ChatMessage): boolean => {
-    if (!mission) {
-      return false;
-    }
-    if (
-      m.relation !== "parent_child" &&
-      m.relation !== "sibling" &&
-      m.relation !== "peer_captain"
-    ) {
-      return false;
-    }
-    if (activeWorker) {
-      if (m.from_worker_id !== activeWorker.id) {
-        return false;
-      }
-      const targetWid = m.to_worker_id ?? null;
-      const targetMid = m.to_mission_id ?? m.mission_id;
-      return targetWid !== activeWorker.id || targetMid !== activeWorker.mission_id;
-    }
-    if (m.from_worker_id !== null || m.sender_role !== "captain") {
-      return false;
-    }
-    if (m.from_mission_id && m.from_mission_id !== mission.id) {
-      return false;
-    }
-    const targetWid = m.to_worker_id ?? null;
-    const targetMid = m.to_mission_id ?? m.mission_id;
-    return targetWid !== null || targetMid !== mission.id;
-  };
   const threadItems = useMemo(
     () =>
       roomMessages.filter((m) => {
@@ -696,33 +1803,10 @@ export function ChatRoom({
         ) {
           return true;
         }
-        return isOutboundFromCurrentAgent(m);
+        return isOutboundMessageFromAgent(m, mission, activeWorker);
       }),
     [roomMessages, mission, activeWorker],
   );
-  const resolveRecipientLabel = (m: ChatMessage): string => {
-    if (m.recipient_name && m.recipient_name.trim().length > 0) {
-      return m.recipient_name;
-    }
-    if (m.to_worker_id) {
-      return allWorkers.find((w) => w.id === m.to_worker_id)?.name ?? "Crewmate";
-    }
-    if (m.to_mission_id) {
-      return (
-        allMissions.find((ms) => ms.id === m.to_mission_id)?.captain_name ??
-        mission?.captain_name ??
-        "Captain"
-      );
-    }
-    return mission?.captain_name ?? "Agent";
-  };
-  const text = draftsByRoom[currentRoomKey] ?? "";
-  const sending = Boolean(sendingByRoom[currentRoomKey]);
-  const pendingAttachments = pendingAttachmentsByRoom[currentRoomKey] ?? [];
-  const readyAttachments = pendingAttachments.filter(
-    (item) => item.status === "ready" && item.uploaded !== null,
-  );
-  const hasUploadingAttachments = pendingAttachments.some((item) => item.status === "uploading");
   const isTerminalWorker =
     activeWorker !== null &&
     (activeWorker.state === "aborted" ||
@@ -734,107 +1818,66 @@ export function ChatRoom({
     setIsDraggingFiles(false);
   }, [currentRoomKey]);
 
-  function removePendingAttachment(roomKey: string, localId: string) {
-    setPendingAttachmentsByRoom((prev) => {
-      const existing = prev[roomKey];
-      if (!existing) {
-        return prev;
+  const handleAttachFiles = useCallback(
+    (incoming: readonly File[]) => {
+      if (!mission || !onUploadAttachment || isTerminalWorker || incoming.length === 0) {
+        return;
       }
-      const removed = existing.find((item) => item.localId === localId);
-      if (removed) {
-        revokePendingPreview(removed);
+      const targetRoomKey = currentRoomKey;
+      const targetMissionId = mission.id;
+      const existingCount = getRoomAttachments(targetRoomKey).length;
+      const remainingSlots = Math.max(0, MAX_CHAT_ATTACHMENTS - existingCount);
+      if (remainingSlots === 0) {
+        setErr(`A message can include at most ${MAX_CHAT_ATTACHMENTS} attachments.`);
+        return;
       }
-      const nextList = existing.filter((item) => item.localId !== localId);
-      if (nextList.length === 0) {
-        const next = { ...prev };
-        delete next[roomKey];
-        return next;
+      const toProcess = incoming.slice(0, remainingSlots);
+      if (incoming.length > remainingSlots) {
+        setErr(
+          `Only the first ${remainingSlots} file(s) were added (max ${MAX_CHAT_ATTACHMENTS} per message).`,
+        );
+      } else {
+        setErr(null);
       }
-      return { ...prev, [roomKey]: nextList };
-    });
-  }
 
-  function clearRoomAttachments(roomKey: string) {
-    setPendingAttachmentsByRoom((prev) => {
-      const existing = prev[roomKey];
-      if (!existing) {
-        return prev;
+      const queued: { readonly entry: PendingAttachment; readonly file: File }[] = [];
+      for (const file of toProcess) {
+        attachSeqRef.current += 1;
+        const localId = `att-${Date.now()}-${attachSeqRef.current}`;
+        const displayName = file.name.trim() || "attachment.bin";
+        const mimeType = file.type || "application/octet-stream";
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          setErr(`"${displayName}" exceeds the 25 MB upload limit.`);
+          continue;
+        }
+        const previewUrl = isImageAttachment(mimeType, displayName)
+          ? URL.createObjectURL(file)
+          : null;
+        queued.push({
+          file,
+          entry: {
+            localId,
+            name: displayName,
+            mimeType,
+            sizeBytes: file.size,
+            previewUrl,
+            status: "uploading",
+            uploaded: null,
+            error: null,
+          },
+        });
       }
-      for (const item of existing) {
-        revokePendingPreview(item);
+      if (queued.length === 0) {
+        return;
       }
-      const next = { ...prev };
-      delete next[roomKey];
-      return next;
-    });
-  }
 
-  function handleAttachFiles(incoming: readonly File[]) {
-    if (!mission || !onUploadAttachment || isTerminalWorker || incoming.length === 0) {
-      return;
-    }
-    const targetRoomKey = currentRoomKey;
-    const targetMissionId = mission.id;
-    const existingCount = (pendingAttachmentsRef.current[targetRoomKey] ?? []).length;
-    const remainingSlots = Math.max(0, MAX_CHAT_ATTACHMENTS - existingCount);
-    if (remainingSlots === 0) {
-      setErr(`A message can include at most ${MAX_CHAT_ATTACHMENTS} attachments.`);
-      return;
-    }
-    const toProcess = incoming.slice(0, remainingSlots);
-    if (incoming.length > remainingSlots) {
-      setErr(`Only the first ${remainingSlots} file(s) were added (max ${MAX_CHAT_ATTACHMENTS} per message).`);
-    } else {
-      setErr(null);
-    }
+      updateRoomAttachments(targetRoomKey, (prev) => [...prev, ...queued.map((q) => q.entry)]);
 
-    const queued: { readonly entry: PendingAttachment; readonly file: File }[] = [];
-    for (const file of toProcess) {
-      attachSeqRef.current += 1;
-      const localId = `att-${Date.now()}-${attachSeqRef.current}`;
-      const displayName = file.name.trim() || "attachment.bin";
-      const mimeType = file.type || "application/octet-stream";
-      if (file.size > MAX_ATTACHMENT_BYTES) {
-        setErr(`"${displayName}" exceeds the 25 MB upload limit.`);
-        continue;
-      }
-      const previewUrl = isImageAttachment(mimeType, displayName)
-        ? URL.createObjectURL(file)
-        : null;
-      queued.push({
-        file,
-        entry: {
-          localId,
-          name: displayName,
-          mimeType,
-          sizeBytes: file.size,
-          previewUrl,
-          status: "uploading",
-          uploaded: null,
-          error: null,
-        },
-      });
-    }
-    if (queued.length === 0) {
-      return;
-    }
-
-    setPendingAttachmentsByRoom((prev) => ({
-      ...prev,
-      [targetRoomKey]: [...(prev[targetRoomKey] ?? []), ...queued.map((q) => q.entry)],
-    }));
-
-    for (const { entry, file } of queued) {
-      void onUploadAttachment(targetMissionId, file)
-        .then((uploaded) => {
-          setPendingAttachmentsByRoom((prev) => {
-            const list = prev[targetRoomKey];
-            if (!list) {
-              return prev;
-            }
-            return {
-              ...prev,
-              [targetRoomKey]: list.map((item) =>
+      for (const { entry, file } of queued) {
+        void onUploadAttachment(targetMissionId, file)
+          .then((uploaded) => {
+            updateRoomAttachments(targetRoomKey, (list) =>
+              list.map((item) =>
                 item.localId === entry.localId
                   ? {
                       ...item,
@@ -847,36 +1890,22 @@ export function ChatRoom({
                     }
                   : item,
               ),
-            };
-          });
-        })
-        .catch((eObj: unknown) => {
-          const msg = eObj instanceof Error ? eObj.message : "Upload failed.";
-          setPendingAttachmentsByRoom((prev) => {
-            const list = prev[targetRoomKey];
-            if (!list) {
-              return prev;
-            }
-            return {
-              ...prev,
-              [targetRoomKey]: list.map((item) =>
+            );
+          })
+          .catch((eObj: unknown) => {
+            const msg = eObj instanceof Error ? eObj.message : "Upload failed.";
+            updateRoomAttachments(targetRoomKey, (list) =>
+              list.map((item) =>
                 item.localId === entry.localId
                   ? { ...item, status: "error" as const, error: msg }
                   : item,
               ),
-            };
+            );
           });
-        });
-    }
-  }
-
-  function handleFileInputChange(e: ChangeEvent<HTMLInputElement>) {
-    const files = e.target.files ? Array.from(e.target.files) : [];
-    e.target.value = "";
-    if (files.length > 0) {
-      handleAttachFiles(files);
-    }
-  }
+      }
+    },
+    [mission, onUploadAttachment, isTerminalWorker, currentRoomKey],
+  );
 
   function handlePaneDragEnter(e: DragEvent<HTMLElement>) {
     if (isTerminalWorker || !onUploadAttachment || !hasDraggedFiles(e.dataTransfer)) {
@@ -919,33 +1948,6 @@ export function ChatRoom({
     }
   }
 
-  function setRoomDraft(roomKey: string, val: string) {
-    setDraftsByRoom((prev) => {
-      if (val.length === 0) {
-        if (!(roomKey in prev)) {
-          return prev;
-        }
-        const next = { ...prev };
-        delete next[roomKey];
-        return next;
-      }
-      return { ...prev, [roomKey]: val };
-    });
-  }
-
-  function setRoomSending(roomKey: string, active: boolean) {
-    setSendingByRoom((prev) => {
-      if (!active) {
-        if (!(roomKey in prev)) {
-          return prev;
-        }
-        const next = { ...prev };
-        delete next[roomKey];
-        return next;
-      }
-      return { ...prev, [roomKey]: true };
-    });
-  }
   const clipboardPaste = useClipboardImagePaste(
     mission && onUploadAttachment && !isTerminalWorker ? handleAttachFiles : null,
   );
@@ -954,6 +1956,8 @@ export function ChatRoom({
     () => directMessages.filter((m) => m.relation === "agent_reply").length,
     [directMessages],
   );
+  const agentReplyCountRef = useRef(agentReplyCount);
+  agentReplyCountRef.current = agentReplyCount;
   const isThinking =
     awaitingReply !== null &&
     awaitingReply.roomKey === currentRoomKey &&
@@ -1010,7 +2014,6 @@ export function ChatRoom({
       setLifecycleErr(null);
       setModelPopoverOpen(false);
       setTelemetryOpen(false);
-      setQueuePopoverOpen(false);
       setPeekChatterOpen(chatterTriggered);
       setAwaitingReply(null);
       setScrolledUp(false);
@@ -1020,18 +2023,6 @@ export function ChatRoom({
       setPeekChatterOpen(true);
     }
   }, [mission?.id, activeWorker?.id, openChatterSignal]);
-
-  useLayoutEffect(() => {
-    const el = composerInputRef.current;
-    if (!el) {
-      return;
-    }
-    el.style.height = "auto";
-    const maxPx = 220;
-    const nextPx = Math.min(maxPx, Math.max(40, el.scrollHeight));
-    el.style.height = `${nextPx}px`;
-    el.style.overflowY = el.scrollHeight > maxPx ? "auto" : "hidden";
-  }, [text, mission?.id, activeWorker?.id]);
 
   useEffect(() => {
     if (
@@ -1344,7 +2335,6 @@ export function ChatRoom({
       if (e.key === "Escape") {
         setModelPopoverOpen(false);
         setTelemetryOpen(false);
-        setQueuePopoverOpen(false);
         return;
       }
       if (e.altKey && e.key === "ArrowLeft" && activeWorker) {
@@ -1357,7 +2347,7 @@ export function ChatRoom({
   }, [activeWorker, onBack]);
 
   useEffect(() => {
-    if (!modelPopoverOpen && !telemetryOpen && !queuePopoverOpen) {
+    if (!modelPopoverOpen && !telemetryOpen) {
       return;
     }
     function onDocClick(e: MouseEvent) {
@@ -1372,13 +2362,52 @@ export function ChatRoom({
       ) {
         setTelemetryOpen(false);
       }
-      if (queuePopoverOpen && queueAnchorRef.current && !queueAnchorRef.current.contains(target)) {
-        setQueuePopoverOpen(false);
-      }
     }
     document.addEventListener("mousedown", onDocClick);
     return () => document.removeEventListener("mousedown", onDocClick);
-  }, [modelPopoverOpen, telemetryOpen, queuePopoverOpen]);
+  }, [modelPopoverOpen, telemetryOpen]);
+
+  const handleCancelTurn = useCallback(
+    async (mode: CancelTurnMode = "stop_all") => {
+      if (!onCancelTurn || cancellingTurn) {
+        return;
+      }
+      setErr(null);
+      setCancellingTurn(true);
+      try {
+        await onCancelTurn(mode);
+        if (mode === "stop_all") {
+          setAwaitingReply(null);
+        }
+      } catch (eObj) {
+        setErr(eObj instanceof Error ? eObj.message : "Failed updating active turn.");
+      } finally {
+        setCancellingTurn(false);
+      }
+    },
+    [onCancelTurn, cancellingTurn],
+  );
+
+  const handleAfterSend = useCallback(
+    (targetRoomKey: string) => {
+      forceScrollBottomRef.current = true;
+      isAtBottomRef.current = true;
+      setWindowStartId(null);
+      if (providerMode === "live") {
+        setAwaitingReply({
+          roomKey: targetRoomKey,
+          replyCount: agentReplyCountRef.current,
+          startedAtUnix: Math.floor(Date.now() / 1000),
+        });
+      }
+    },
+    [providerMode],
+  );
+
+  const handleComposerError = useCallback((msg: string | null, needsPlan: boolean) => {
+    setErr(msg);
+    setErrNeedsPlan(needsPlan);
+  }, []);
 
   const runPhase = runStatus?.phase ?? "idle";
   const isLiveQueued = runPhase === "queued";
@@ -1431,30 +2460,6 @@ export function ChatRoom({
       activeCacheUsage.cache_write_tokens > 0 ||
       activeCacheUsage.input_tokens > 0);
   const cacheTtlSecs = providerCacheTtlSecs(activeCacheProvider);
-  const cacheRemainingSecs = hasCacheHistory
-    ? Math.max(0, cacheTtlSecs - Math.max(0, Math.floor(liveClockMs / 1000) - lastCacheTouchSecs))
-    : 0;
-  const cacheIsWarm = hasCacheHistory && cacheRemainingSecs > 0;
-
-  useEffect(() => {
-    if (!effectiveBusy && !cacheIsWarm) {
-      return;
-    }
-    setLiveClockMs(Date.now());
-    const id = window.setInterval(() => setLiveClockMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [effectiveBusy, cacheIsWarm]);
-
-  useEffect(() => {
-    if (effectiveBusy || cacheIsWarm || !roomNextTimerRunAt) {
-      return;
-    }
-    setLiveClockMs(Date.now());
-    const diffSecs = roomNextTimerRunAt - Math.floor(Date.now() / 1000);
-    const intervalMs = diffSecs <= 90 ? 1000 : 15_000;
-    const id = window.setInterval(() => setLiveClockMs(Date.now()), intervalMs);
-    return () => window.clearInterval(id);
-  }, [effectiveBusy, cacheIsWarm, roomNextTimerRunAt]);
 
   if (!mission) {
     return (
@@ -1521,13 +2526,6 @@ export function ChatRoom({
     : catalog[0] ?? null;
   const inspectedSpec = hoveredSpec ?? activeSpec;
 
-  const busyElapsed = effectiveBusy ? formatElapsedSecs(activeBusyStartedAt, liveClockMs) : "";
-  const runHealth = isLiveBusy ? resolveRunHealth(runStatus, liveClockMs) : null;
-  const queuedTurns = isLiveBusy ? runStatus?.queued_turns ?? 0 : 0;
-  const queuedHumanTurns = isLiveBusy ? runStatus?.queued_human_turns ?? 0 : 0;
-  const queuedAutoTurns = isLiveBusy ? runStatus?.queued_auto_turns ?? 0 : 0;
-  const queuedItems = isLiveBusy ? runStatus?.queued_items ?? [] : [];
-  const liveOutputPreview = isLiveBusy ? runStatus?.last_output_preview ?? null : null;
   const lastCheckpointIdx = (() => {
     for (let i = directMessages.length - 1; i >= 0; i -= 1) {
       if (directMessages[i]?.relation === "context_checkpoint") {
@@ -1544,113 +2542,6 @@ export function ChatRoom({
   const isClearedState = lastCheckpoint?.sender_name === "Context cleared" && !hasMessagesAfterCheckpoint;
   const hasPriorHistory = isCompactedState || hasMessagesAfterCheckpoint;
   const activeModelLabel = activeSpec?.label ?? activeModelId;
-  const modelStateInfo = (() => {
-    if (lifecycleBusy === "spindown") {
-      return {
-        tone: "busy" as const,
-        label: "Spinning down...",
-        tooltip: `Collecting handoff notes before stopping ${activeName}`,
-      };
-    }
-    if (lifecycleBusy === "kill" || lifecycleBusy === "destroy") {
-      return {
-        tone: "error" as const,
-        label: lifecycleBusy === "destroy" ? "Removing..." : "Stopping...",
-        tooltip: `Stopping ${activeName} and nested sub-crewmates`,
-      };
-    }
-    if (isTerminalWorker && activeWorker) {
-      const label =
-        activeWorker.state === "aborted"
-          ? "Spun down"
-          : activeWorker.state === "failed"
-            ? "Failed"
-            : "Merged";
-      return {
-        tone: "muted" as const,
-        label,
-        tooltip: `${activeName} is no longer active. Review handoff history or remove permanently.`,
-      };
-    }
-    if (contextAction === "compact") {
-      return {
-        tone: "busy" as const,
-        label: "Compacting...",
-        tooltip: `Summarizing ${activeName}'s context into a fresh session handoff`,
-      };
-    }
-    if (isLiveQueued && runStatus) {
-      const cleanDetail = runStatus.detail.replace(/\.+$/, "");
-      return {
-        tone: "queued" as const,
-        label: busyElapsed ? `${cleanDetail} · ${busyElapsed}` : runStatus.detail,
-        tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runStatus.detail}`,
-      };
-    }
-    if (isLiveRunning && runStatus) {
-      const cleanDetail = runStatus.detail.replace(/\.+$/, "");
-      const qSuffix = queuedTurns > 0 ? ` (+${queuedTurns})` : "";
-      if (runHealth?.isStalled) {
-        return {
-          tone: "stalled" as const,
-          label: `${runHealth.shortLabel}${qSuffix}`,
-          tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runHealth.label} · ${runStatus.detail}`,
-        };
-      }
-      return {
-        tone: "busy" as const,
-        label: busyElapsed ? `${cleanDetail} · ${busyElapsed}${qSuffix}` : `${runStatus.detail}${qSuffix}`,
-        tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runHealth?.label ?? runStatus.detail}`,
-      };
-    }
-    if (isThinking) {
-      return {
-        tone: "busy" as const,
-        label: busyElapsed ? `Thinking · ${busyElapsed}` : "Thinking...",
-        tooltip: `Waiting for ${providerLabel(activeProvider)} (${activeModelLabel})`,
-      };
-    }
-    if (runPhase === "error") {
-      return {
-        tone: "error" as const,
-        label: "Last turn failed",
-        tooltip: runStatus?.detail || "Last execution returned an error",
-      };
-    }
-    if (!isCurrentProviderConnected) {
-      return {
-        tone: "muted" as const,
-        label: "No plan",
-        tooltip: `Connect a ${providerLabel(activeProvider)} plan in Settings to message this agent`,
-      };
-    }
-    if (activeSessionId || runStatus?.session_active) {
-      return {
-        tone: "active" as const,
-        label: "Session active",
-        tooltip: `Native ${providerLabel(activeProvider)} session active (${activeModelLabel}). Switching models on the same provider keeps this session; switching providers automatically hands off recent chat history.`,
-      };
-    }
-    if (isCompactedState && !hasMessagesAfterCheckpoint) {
-      return {
-        tone: "handoff" as const,
-        label: "Compacted",
-        tooltip: `Context compacted on ${providerLabel(activeProvider)} (${activeModelLabel}). Next message starts a fresh session seeded with the compacted summary.`,
-      };
-    }
-    if (hasPriorHistory) {
-      return {
-        tone: "handoff" as const,
-        label: "Handoff ready",
-        tooltip: `Fresh ${providerLabel(activeProvider)} session (${activeModelLabel}). Next message automatically includes recent conversation history and the Captain briefing.`,
-      };
-    }
-    return {
-      tone: "ready" as const,
-      label: "Ready",
-      tooltip: `Ready on ${providerLabel(activeProvider)} (${activeModelLabel}). First message initializes a Captain session.`,
-    };
-  })();
 
   const inputTokens = activeUsage.input_tokens;
   const outputTokens = activeUsage.output_tokens;
@@ -1860,88 +2751,6 @@ export function ChatRoom({
     }
   }
 
-  async function handleCancelTurn(mode: CancelTurnMode = "stop_all") {
-    if (!onCancelTurn || cancellingTurn) {
-      return;
-    }
-    setErr(null);
-    setCancellingTurn(true);
-    try {
-      await onCancelTurn(mode);
-      setQueuePopoverOpen(false);
-      if (mode === "stop_all") {
-        setAwaitingReply(null);
-      }
-    } catch (eObj) {
-      setErr(eObj instanceof Error ? eObj.message : "Failed updating active turn.");
-    } finally {
-      setCancellingTurn(false);
-    }
-  }
-
-  async function submitMessage(interruptActive = false) {
-    const targetRoomKey = currentRoomKey;
-    const trimmed = (draftsByRoom[targetRoomKey] ?? "").trim();
-    const roomPending = pendingAttachmentsRef.current[targetRoomKey] ?? [];
-    const uploadingNow = roomPending.some((item) => item.status === "uploading");
-    const readyPaths = roomPending
-      .filter((item) => item.status === "ready" && item.uploaded !== null)
-      .map((item) => item.uploaded!.rel_path);
-    if ((!trimmed && readyPaths.length === 0) || sendingByRoom[targetRoomKey] || uploadingNow) {
-      return;
-    }
-    setErr(null);
-    setErrNeedsPlan(false);
-    setRoomSending(targetRoomKey, true);
-    const prevReplies = agentReplyCount;
-    try {
-      await onSendChat({
-        mission_id: activeMission.id,
-        target_worker_id: activeWorker ? activeWorker.id : null,
-        body: trimmed,
-        ...(readyPaths.length > 0 ? { attachments: readyPaths } : {}),
-      });
-      forceScrollBottomRef.current = true;
-      isAtBottomRef.current = true;
-      setWindowStartId(null);
-      setRoomDraft(targetRoomKey, "");
-      clearRoomAttachments(targetRoomKey);
-      if (interruptActive && onCancelTurn) {
-        await onCancelTurn("deliver_queued");
-      }
-      if (providerMode === "live") {
-        setAwaitingReply({
-          roomKey: targetRoomKey,
-          replyCount: prevReplies,
-          startedAtUnix: Math.floor(Date.now() / 1000),
-        });
-      }
-    } catch (eObj) {
-      const msg = eObj instanceof Error ? eObj.message : "Failed to send message.";
-      setErr(msg);
-      setErrNeedsPlan(
-        !isCurrentProviderConnected ||
-          msg.toLowerCase().includes("plan is connected") ||
-          msg.toLowerCase().includes("plans & usage"),
-      );
-    } finally {
-      setRoomSending(targetRoomKey, false);
-    }
-  }
-
-  function handleFormSubmit(e: FormEvent) {
-    e.preventDefault();
-    void submitMessage();
-  }
-
-  function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    clipboardPaste.onKeyDown(e);
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      void submitMessage();
-    }
-  }
-
   const sliderEfforts = inspectedSpec?.supportedEfforts ?? [];
   const inspectedEffortIndex = inspectedSpec
     ? Math.max(
@@ -1957,54 +2766,6 @@ export function ChatRoom({
     : 0;
   const sliderProgressPct =
     sliderEfforts.length > 1 ? (inspectedEffortIndex / (sliderEfforts.length - 1)) * 100 : 100;
-
-  function resolveParticipant(
-    missionId: string,
-    workerId: string | null,
-    fallbackName: string,
-  ): PeerParticipant {
-    if (workerId) {
-      const w = allWorkers.find((x) => x.id === workerId);
-      return {
-        missionId: w?.mission_id ?? missionId,
-        workerId,
-        name: w?.name ?? fallbackName,
-        avatar: w?.avatar ?? fallbackName.toLowerCase(),
-        isCaptain: false,
-      };
-    }
-    const mObj = allMissions.find((x) => x.id === missionId) ?? activeMission;
-    return {
-      missionId: mObj.id,
-      workerId: null,
-      name: mObj.captain_name || fallbackName,
-      avatar: mObj.captain_avatar,
-      isCaptain: true,
-    };
-  }
-
-  function buildPeerConvoForMessage(m: ChatMessage): PeerConvoTarget | null {
-    const srcMid = m.from_mission_id ?? m.mission_id;
-    const srcWid = m.from_worker_id ?? null;
-    const dstMid = m.to_mission_id ?? m.mission_id;
-    const dstWid = m.to_worker_id !== undefined ? m.to_worker_id : m.room_worker_id;
-
-    if (m.relation === "admin_interject") {
-      const a = resolveParticipant(srcMid, srcWid, "Agent");
-      const b = resolveParticipant(dstMid, dstWid, "Agent");
-      if (a.missionId === b.missionId && a.workerId === b.workerId) {
-        return null;
-      }
-      return { sender: a, receiver: b };
-    }
-
-    const sender = resolveParticipant(srcMid, srcWid, m.sender_name);
-    const receiver = resolveParticipant(dstMid, dstWid, resolveRecipientLabel(m));
-    if (sender.missionId === receiver.missionId && sender.workerId === receiver.workerId) {
-      return null;
-    }
-    return { sender, receiver };
-  }
 
   function handleChatterResizeDown(e: ReactPointerEvent<HTMLDivElement>) {
     if (e.button !== 0) {
@@ -2047,8 +2808,6 @@ export function ChatRoom({
     }
   }
 
-  const nextTimerHint =
-    roomActiveTimerCount > 0 ? formatCompactNextRun(roomNextTimerRunAt, liveClockMs) : null;
   const hasRoomMetaStrip = Boolean(onOpenRoomPins || onOpenRoomTimers || onOpenRoomSkills);
 
   return (
@@ -2118,84 +2877,33 @@ export function ChatRoom({
                   <span className="tiny-tag-text">Captain</span>
                 </span>
               )}
-              <span
-                className={`model-state-pill model-state-${modelStateInfo.tone}`}
-                title={modelStateInfo.tooltip}
-                role="status"
-              >
-                {modelStateInfo.tone === "busy" ? (
-                  <span className="live-wave-bars" aria-hidden="true">
-                    <span />
-                    <span />
-                    <span />
-                  </span>
-                ) : (
-                  <span className="model-state-dot" aria-hidden="true" />
-                )}
-                <span className="model-state-label">{modelStateInfo.label}</span>
-              </span>
-              {hasCacheHistory &&
-                (() => {
-                  const pctLeft = effectiveBusy
-                    ? 100
-                    : Math.round((cacheRemainingSecs / Math.max(1, cacheTtlSecs)) * 100);
-                  const cacheTone = effectiveBusy
-                    ? "warming"
-                    : cacheRemainingSecs > 90
-                      ? "warm"
-                      : cacheRemainingSecs > 30
-                        ? "warning"
-                        : cacheRemainingSecs > 0
-                          ? "urgent"
-                          : "cold";
-                  const gaugeR = 5;
-                  const gaugeC = 2 * Math.PI * gaugeR;
-                  const gaugeOffset = gaugeC * (1 - pctLeft / 100);
-                  return (
-                    <span
-                      className={`cache-ttl-pill cache-ttl-${cacheTone}`}
-                      data-cache-ttl-gauge={cacheTone}
-                      title={
-                        effectiveBusy
-                          ? "Prompt cache will refresh on this turn (~5m sliding window)"
-                          : cacheRemainingSecs > 0
-                            ? `Estimated prompt cache TTL (~${Math.round(cacheTtlSecs / 60)}m sliding window from last turn). Send before 0:00 to reuse cached prefix tokens.`
-                            : "Prompt cache window likely expired (>5m since last turn). Next turn will re-warm the prefix cache."
-                      }
-                    >
-                      <svg className="cache-ttl-ring" width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
-                        <circle cx="7" cy="7" r={gaugeR} className="cache-ttl-track" />
-                        <circle
-                          cx="7"
-                          cy="7"
-                          r={gaugeR}
-                          className="cache-ttl-fill"
-                          strokeDasharray={gaugeC}
-                          strokeDashoffset={gaugeOffset}
-                          transform="rotate(-90 7 7)"
-                        />
-                      </svg>
-                      <span className="mono cache-ttl-text">
-                        {effectiveBusy ? (
-                          <>
-                            <span className="cache-ttl-prefix">Cache </span>
-                            <span>live</span>
-                          </>
-                        ) : cacheRemainingSecs > 0 ? (
-                          <>
-                            <span className="cache-ttl-prefix">Cache </span>
-                            <span>{formatCountdownMmSs(cacheRemainingSecs)}</span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="cache-ttl-prefix">Cache </span>
-                            <span>cold</span>
-                          </>
-                        )}
-                      </span>
-                    </span>
-                  );
-                })()}
+              <LiveModelStatePill
+                lifecycleBusy={lifecycleBusy}
+                isTerminalWorker={isTerminalWorker}
+                activeWorkerState={activeWorker?.state ?? null}
+                contextAction={contextAction}
+                isLiveQueued={isLiveQueued}
+                isLiveRunning={isLiveRunning}
+                isThinking={isThinking}
+                runStatus={runStatus}
+                runPhase={runPhase}
+                activeBusyStartedAt={activeBusyStartedAt}
+                activeName={activeName}
+                activeProvider={activeProvider}
+                activeModelLabel={activeModelLabel}
+                isCurrentProviderConnected={isCurrentProviderConnected}
+                activeSessionId={activeSessionId}
+                isCompactedState={isCompactedState}
+                hasMessagesAfterCheckpoint={hasMessagesAfterCheckpoint}
+                hasPriorHistory={hasPriorHistory}
+              />
+              {hasCacheHistory && (
+                <LiveCacheBadge
+                  effectiveBusy={effectiveBusy}
+                  lastCacheTouchSecs={lastCacheTouchSecs}
+                  cacheTtlSecs={cacheTtlSecs}
+                />
+              )}
             </div>
             {(activeWorker || hasRoomMetaStrip || Boolean(activeMission.goal)) && (
               <div className="chat-header-meta-row">
@@ -2250,29 +2958,12 @@ export function ChatRoom({
                       </button>
                     )}
                     {onOpenRoomTimers && (
-                      <button
-                        type="button"
-                        className={`chat-meta-pill ${
-                          roomActiveTimerCount > 0 ? "chat-meta-pill-has-items" : ""
-                        }`}
-                        data-meta-pill="timers"
-                        onClick={onOpenRoomTimers}
-                        title={
-                          roomActiveTimerCount > 0
-                            ? `${roomActiveTimerCount} active timer${roomActiveTimerCount === 1 ? "" : "s"} for ${activeName}${nextTimerHint ? ` (next ${nextTimerHint})` : ""}`
-                            : `View or create scheduled timers for ${activeName}`
-                        }
-                      >
-                        <HeaderClockIcon size={11} className="chat-meta-pill-icon" />
-                        <span>
-                          {roomActiveTimerCount === 1
-                            ? "1 timer"
-                            : `${roomActiveTimerCount} timers`}
-                        </span>
-                        {nextTimerHint && (
-                          <span className="chat-meta-pill-hint">· {nextTimerHint}</span>
-                        )}
-                      </button>
+                      <LiveNextTimerChip
+                        activeName={activeName}
+                        roomActiveTimerCount={roomActiveTimerCount}
+                        roomNextTimerRunAt={roomNextTimerRunAt}
+                        onOpenRoomTimers={onOpenRoomTimers}
+                      />
                     )}
                     {onOpenRoomSkills && (
                       <button
@@ -2543,363 +3234,36 @@ export function ChatRoom({
                 )}
               </div>
             ) : (
-              visibleThreadItems.map((m, idx) => {
-                const prev = idx > 0 ? visibleThreadItems[idx - 1] ?? null : null;
-                const divider = dividerLabelBefore(prev, m);
-                const timeLabel = formatMessageTime(m.created_at);
-                if (isOutboundFromCurrentAgent(m)) {
-                  const targetName = resolveRecipientLabel(m);
-                  const peerTarget = buildPeerConvoForMessage(m);
-                  return (
-                    <Fragment key={m.id}>
-                      {divider && (
-                        <div className="chat-divider" role="separator" aria-label={divider}>
-                          <span className="chat-divider-label">{divider}</span>
-                        </div>
-                      )}
-                      <div className="msg-route-card" data-route-card={`${m.sender_name}->${targetName}`}>
-                        <div className="msg-route-top">
-                          <div className="msg-route-who">
-                            <AvatarPortrait
-                              avatarId={activeAvatar}
-                              name={m.sender_name}
-                              size={18}
-                              isCaptain={m.sender_role === "captain"}
-                            />
-                            <span className="msg-route-names">
-                              <strong>{m.sender_name}</strong>
-                              <span className="msg-route-arrow" aria-hidden="true">→</span>
-                              <strong>{targetName}</strong>
-                            </span>
-                            {timeLabel && (
-                              <time
-                                className="route-time"
-                                dateTime={new Date(m.created_at * 1000).toISOString()}
-                                title={formatFullDateTime(m.created_at)}
-                              >
-                                {timeLabel}
-                              </time>
-                            )}
-                          </div>
-                          {peerTarget && (
-                            <button
-                              type="button"
-                              className="msg-route-goto"
-                              data-action="go-to-convo"
-                              onClick={() => onOpenPeerConvo(peerTarget)}
-                              title={`Peek into ${m.sender_name} <-> ${targetName} conversation`}
-                            >
-                              Go to convo →
-                            </button>
-                          )}
-                        </div>
-                        <div className="msg-route-preview">
-                          {m.body}
-                          <MessageAttachmentGrid
-                            attachments={m.attachments}
-                            resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
-                            onOpenWorkspaceFile={onOpenWorkspaceFile}
-                            compact
-                          />
-                        </div>
-                      </div>
-                    </Fragment>
-                  );
-                }
-                if (m.relation === "context_checkpoint") {
-                  const isCompacted = m.sender_name === "Context compacted";
-                  const isExpanded = Boolean(expandedCheckpoints[m.id]);
-                  const hasSummary = isCompacted && m.body.trim().length > 0;
-                  return (
-                    <Fragment key={m.id}>
-                      {divider && (
-                        <div className="chat-divider" role="separator" aria-label={divider}>
-                          <span className="chat-divider-label">{divider}</span>
-                        </div>
-                      )}
-                      <div className="chat-checkpoint-wrap" role="status">
-                        <div
-                          className={`chat-divider chat-checkpoint-divider ${
-                            isCompacted ? "chat-checkpoint-compacted" : "chat-checkpoint-cleared"
-                          }`}
-                        >
-                          {hasSummary ? (
-                            <button
-                              type="button"
-                              className="chat-checkpoint-btn"
-                              aria-expanded={isExpanded}
-                              onClick={() =>
-                                setExpandedCheckpoints((prevMap) => ({
-                                  ...prevMap,
-                                  [m.id]: !prevMap[m.id],
-                                }))
-                              }
-                            >
-                              <span>{m.sender_name}</span>
-                              {timeLabel && <span className="chat-checkpoint-time">· {timeLabel}</span>}
-                              <span className="chat-checkpoint-toggle">
-                                {isExpanded ? "Hide summary ▴" : "Summary ▾"}
-                              </span>
-                            </button>
-                          ) : (
-                            <span className="chat-divider-label chat-checkpoint-pill">
-                              <span>{m.sender_name}</span>
-                              {timeLabel && <span className="chat-checkpoint-time">· {timeLabel}</span>}
-                            </span>
-                          )}
-                        </div>
-                        {hasSummary && isExpanded && (
-                          <div className="chat-checkpoint-summary">{m.body}</div>
-                        )}
-                      </div>
-                    </Fragment>
-                  );
-                }
-                return (
-                  <Fragment key={m.id}>
-                    {divider && (
-                      <div className="chat-divider" role="separator" aria-label={divider}>
-                        <span className="chat-divider-label">{divider}</span>
-                      </div>
-                    )}
-                    <MessageBubbleRow
-                      message={m}
-                      missionId={activeMission.id}
-                      sharedDir={sharedDir}
-                      resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
-                      onOpenWorkspaceFile={onOpenWorkspaceFile}
-                      captainAvatar={activeMission.captain_avatar}
-                      activeWorkerName={activeWorker?.name ?? null}
-                      activeWorkerAvatar={activeWorker?.avatar ?? null}
-                      isPinned={Boolean(pinnedMessageIds?.has(m.id))}
-                      onPinMessage={onPinMessage}
-                    />
-                  </Fragment>
-                );
-              })
+              <ChatMessageFeed
+                items={visibleThreadItems}
+                activeMission={activeMission}
+                activeWorker={activeWorker}
+                activeAvatar={activeAvatar}
+                allMissions={allMissions}
+                allWorkers={allWorkers}
+                sharedDir={sharedDir}
+                resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
+                onOpenWorkspaceFile={onOpenWorkspaceFile}
+                pinnedMessageIds={pinnedMessageIds}
+                onPinMessage={onPinMessage}
+                onOpenPeerConvo={onOpenPeerConvo}
+              />
             )}
             {effectiveBusy && (
-              <div
-                className={`msg-row msg-row-agent msg-thinking ${isLiveQueued ? "msg-thinking-queued" : ""}`}
-                role="status"
-                aria-live="polite"
-                data-chat-thinking-indicator
-              >
-                <span className={`thinking-avatar-halo ${isLiveQueued ? "thinking-avatar-queued" : ""}`}>
-                  <AvatarPortrait
-                    avatarId={activeAvatar}
-                    name={activeName}
-                    size={26}
-                    isCaptain={!activeWorker}
-                  />
-                </span>
-                <div
-                  className={`msg-bubble msg-bubble-agent msg-bubble-thinking ${
-                    isLiveQueued
-                      ? "msg-bubble-queued"
-                      : runHealth?.isStalled
-                        ? "msg-bubble-stalled"
-                        : ""
-                  }`}
-                >
-                  <div className="thinking-card-head">
-                    <div className="thinking-card-tags">
-                      <span
-                        className={`thinking-phase-tag ${
-                          isLiveQueued
-                            ? "thinking-phase-queued"
-                            : runHealth?.isStalled
-                              ? "thinking-phase-stalled"
-                              : ""
-                        }`}
-                      >
-                        {isLiveQueued ? (
-                          <>
-                            <span className="thinking-queued-dot" aria-hidden="true" />
-                            <span>WAITING</span>
-                          </>
-                        ) : runHealth?.isStalled ? (
-                          <>
-                            <span className="thinking-health-dot thinking-health-dot-stalled" aria-hidden="true" />
-                            <span>
-                              {runHealth.kind === "dead"
-                                ? "PROCESS EXITED"
-                                : runHealth.kind === "waiting_bg"
-                                  ? "WAITING BG TASK"
-                                  : "MAY BE STUCK"}
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="live-wave-bars" aria-hidden="true">
-                              <span />
-                              <span />
-                              <span />
-                            </span>
-                            <span>
-                              {runPhase === "starting"
-                                ? "STARTING"
-                                : runPhase === "tool"
-                                  ? "RUNNING TOOL"
-                                  : runPhase === "streaming"
-                                    ? "WRITING"
-                                    : "THINKING"}
-                            </span>
-                          </>
-                        )}
-                      </span>
-                      {queuedTurns > 0 && (
-                        <div className="queue-popover-anchor" ref={queueAnchorRef}>
-                          <button
-                            type="button"
-                            className={`thinking-queued-badge thinking-queued-btn mono ${
-                              queuedHumanTurns > 0 ? "thinking-queued-has-human" : ""
-                            }`}
-                            data-action="toggle-queue-popover"
-                            aria-expanded={queuePopoverOpen}
-                            onClick={() => setQueuePopoverOpen((v) => !v)}
-                            title="Inspect queued messages (merged into 1 next turn with your messages first)"
-                          >
-                            {queuedHumanTurns > 0 && queuedAutoTurns > 0
-                              ? `+${queuedHumanTurns} you · +${queuedAutoTurns} crew`
-                              : queuedHumanTurns > 0
-                                ? `+${queuedHumanTurns} queued`
-                                : `+${queuedTurns} queued`}
-                          </button>
-                          {queuePopoverOpen && (
-                            <div
-                              className="queue-popover"
-                              role="dialog"
-                              aria-label="Queued messages"
-                              data-queue-popover
-                            >
-                              <div className="queue-popover-head">
-                                <span className="queue-popover-title">
-                                  Coalesced into 1 next turn
-                                </span>
-                                <span className="queue-popover-counts mono">
-                                  {queuedHumanTurns > 0
-                                    ? `${queuedHumanTurns} you`
-                                    : "0 you"}
-                                  {" · "}
-                                  {queuedAutoTurns > 0
-                                    ? `${queuedAutoTurns} crew/peer`
-                                    : "0 crew"}
-                                </span>
-                              </div>
-                              <p className="queue-popover-sub">
-                                Your messages run at the top of the next turn above crewmate updates.
-                              </p>
-                              <div className="queue-popover-list">
-                                {queuedItems.length > 0 ? (
-                                  queuedItems.map((item) => {
-                                    const isHuman =
-                                      item.kind === "human" || item.kind === "admin_interject";
-                                    return (
-                                      <div key={item.id} className="queue-item-row">
-                                        <span
-                                          className={`queue-item-tag ${
-                                            isHuman
-                                              ? "queue-item-tag-human"
-                                              : "queue-item-tag-auto"
-                                          }`}
-                                        >
-                                          {isHuman
-                                            ? "YOU"
-                                            : item.kind === "crew_report"
-                                              ? "CREW"
-                                              : "PEER"}
-                                        </span>
-                                        <span className="queue-item-sender">{item.sender}</span>
-                                        <span className="queue-item-preview">{item.preview}</span>
-                                      </div>
-                                    );
-                                  })
-                                ) : (
-                                  <div className="queue-item-empty">
-                                    {queuedTurns} queued{" "}
-                                    {queuedTurns === 1 ? "update" : "updates"} waiting
-                                  </div>
-                                )}
-                              </div>
-                              {onCancelTurn && (
-                                <div className="queue-popover-actions">
-                                  <button
-                                    type="button"
-                                    className="queue-act-btn queue-act-deliver"
-                                    data-action="deliver-queued-now"
-                                    disabled={cancellingTurn}
-                                    onClick={() => void handleCancelTurn("deliver_queued")}
-                                  >
-                                    Stop current &amp; deliver now
-                                  </button>
-                                  {queuedAutoTurns > 0 && (
-                                    <button
-                                      type="button"
-                                      className="queue-act-btn queue-act-clear"
-                                      data-action="clear-auto-backlog"
-                                      disabled={cancellingTurn}
-                                      onClick={() => void handleCancelTurn("clear_auto_backlog")}
-                                    >
-                                      Clear crew backlog
-                                    </button>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                    <div className="thinking-card-meta">
-                      {busyElapsed && <span className="thinking-elapsed mono">{busyElapsed}</span>}
-                      {onCancelTurn && queuedTurns > 0 && (
-                        <button
-                          type="button"
-                          className="thinking-deliver-btn"
-                          data-action="deliver-queued-card"
-                          disabled={cancellingTurn}
-                          onClick={() => void handleCancelTurn("deliver_queued")}
-                          title="Stop the active turn and immediately deliver queued messages in 1 coalesced turn"
-                        >
-                          {cancellingTurn ? "Delivering..." : "Deliver now"}
-                        </button>
-                      )}
-                      {onCancelTurn && (
-                        <button
-                          type="button"
-                          className="thinking-stop-btn"
-                          data-action="cancel-turn"
-                          disabled={cancellingTurn}
-                          onClick={() => void handleCancelTurn("stop_all")}
-                          title="Stop the active turn and clear queued turns without removing this agent or its session"
-                        >
-                          {cancellingTurn ? "Stopping..." : "Stop turn"}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div className="thinking-label">
-                    {isLiveBusy && runStatus?.detail
-                      ? `${activeName}: ${runStatus.detail}`
-                      : `${activeName} is thinking on ${providerLabel(activeProvider)}...`}
-                  </div>
-                  {runHealth && (
-                    <div className={`thinking-diag-row thinking-diag-${runHealth.kind}`}>
-                      <span
-                        className={`thinking-health-dot thinking-health-dot-${runHealth.kind}`}
-                        aria-hidden="true"
-                      />
-                      <span className="thinking-diag-text mono">{runHealth.label}</span>
-                    </div>
-                  )}
-                  {liveOutputPreview && (
-                    <div className="thinking-preview-line mono" title={liveOutputPreview}>
-                      {liveOutputPreview}
-                    </div>
-                  )}
-                </div>
-              </div>
+              <LiveThinkingCard
+                roomKey={currentRoomKey}
+                activeName={activeName}
+                activeAvatar={activeAvatar}
+                activeProvider={activeProvider}
+                isCaptain={!activeWorker}
+                isLiveQueued={isLiveQueued}
+                isLiveBusy={isLiveBusy}
+                runPhase={runPhase}
+                runStatus={runStatus}
+                activeBusyStartedAt={activeBusyStartedAt}
+                cancellingTurn={cancellingTurn}
+                onCancelTurn={onCancelTurn ? handleCancelTurn : undefined}
+              />
             )}
             <div ref={endRef} />
           </div>
@@ -2995,7 +3359,12 @@ export function ChatRoom({
               )}
               {visibleChatter.map((m) => {
                 const relTag = relationLabel(m.relation);
-                const peerTarget = buildPeerConvoForMessage(m);
+                const peerTarget = buildPeerTargetForMessage(
+                  m,
+                  activeMission,
+                  allMissions,
+                  allWorkers,
+                );
                 return (
                   <div key={m.id} className="chatter-item">
                     <div className="chatter-item-head">
@@ -3081,97 +3450,26 @@ export function ChatRoom({
               </div>
             </div>
           )}
-          <form
-            className={`composer-box composer-box-attach ${isTerminalWorker ? "composer-box-disabled" : ""}`}
-            onSubmit={handleFormSubmit}
-          >
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="attach-hidden-input"
-              aria-label="Attach pictures or files"
-              onChange={handleFileInputChange}
-            />
-            <PendingAttachmentBar
-              items={pendingAttachments}
-              disabled={sending}
-              onRemove={(localId) => removePendingAttachment(currentRoomKey, localId)}
-            />
-            <div className="composer-input-row">
-              {onUploadAttachment && (
-                <button
-                  type="button"
-                  className="composer-attach-btn"
-                  data-action="attach-files"
-                  aria-label="Attach pictures or files"
-                  title="Attach pictures or files (or paste / drag and drop)"
-                  disabled={isTerminalWorker || sending}
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  <PaperclipIcon size={15} />
-                </button>
-              )}
-              <textarea
-                ref={composerInputRef}
-                aria-label={`Message ${activeName}`}
-                className="composer-input"
-                rows={1}
-                value={text}
-                disabled={isTerminalWorker}
-                onChange={(e) => setRoomDraft(currentRoomKey, e.target.value)}
-                onKeyDown={handleKeyDown}
-                onPaste={clipboardPaste.onPaste}
-                placeholder={
-                  isTerminalWorker
-                    ? `${activeName} has been spun down. Review handoff notes above or spawn a new crewmate.`
-                    : !hasAnyConnectedPlan
-                      ? `Connect a provider plan in Settings to message ${activeName}...`
-                      : effectiveBusy
-                        ? `Message ${activeName} (queued next with priority)...`
-                        : `Message ${activeName}...`
-                }
-              />
-              {effectiveBusy &&
-                !isTerminalWorker &&
-                onCancelTurn &&
-                !hasUploadingAttachments &&
-                (text.trim().length > 0 || readyAttachments.length > 0) && (
-                  <button
-                    type="button"
-                    className="composer-interrupt-btn"
-                    data-action="interrupt-and-send"
-                    disabled={sending || cancellingTurn}
-                    onClick={() => void submitMessage(true)}
-                    title="Stop the active turn and send this message immediately"
-                  >
-                    Interrupt &amp; send
-                  </button>
-                )}
-              <button
-                type="submit"
-                className={`composer-send-circle ${sending ? "composer-send-sending" : ""}`}
-                aria-label={sending ? "Sending message" : "Send message"}
-                title={
-                  sending
-                    ? "Sending..."
-                    : hasUploadingAttachments
-                      ? "Waiting for attachment uploads..."
-                      : effectiveBusy
-                        ? "Queue with priority for next turn (Enter)"
-                        : "Send (Enter)"
-                }
-                disabled={
-                  isTerminalWorker ||
-                  sending ||
-                  hasUploadingAttachments ||
-                  (text.trim().length === 0 && readyAttachments.length === 0)
-                }
-              >
-                {sending ? <span className="send-spinner" aria-hidden="true" /> : "↑"}
-              </button>
-            </div>
-          </form>
+          <ChatComposer
+            roomKey={currentRoomKey}
+            missionId={activeMission.id}
+            activeWorkerId={activeWorker ? activeWorker.id : null}
+            activeName={activeName}
+            isTerminalWorker={isTerminalWorker}
+            hasAnyConnectedPlan={hasAnyConnectedPlan}
+            isCurrentProviderConnected={isCurrentProviderConnected}
+            effectiveBusy={effectiveBusy}
+            cancellingTurn={cancellingTurn}
+            hasUploadAttachment={Boolean(onUploadAttachment)}
+            hasCancelTurn={Boolean(onCancelTurn)}
+            onAttachFiles={handleAttachFiles}
+            onSendChat={onSendChat}
+            onCancelTurn={onCancelTurn}
+            onAfterSend={handleAfterSend}
+            onComposerError={handleComposerError}
+            onClipboardPaste={clipboardPaste.onPaste}
+            onClipboardKeyDown={clipboardPaste.onKeyDown}
+          />
 
           <div className="composer-bar">
             <div className="composer-bar-left">
@@ -3776,4 +4074,4 @@ export function ChatRoom({
       )}
     </main>
   );
-}
+});

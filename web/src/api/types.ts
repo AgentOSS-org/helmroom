@@ -1213,6 +1213,19 @@ export interface AgentRunStatus {
   readonly pid_alive?: boolean | null;
 }
 
+export interface SseEventPayload {
+  readonly seq?: number;
+  readonly workspace_id?: string;
+  readonly mission_id?: string | null;
+  readonly worker_id?: string | null;
+  readonly actor_type?: string;
+  readonly actor_id?: string;
+  readonly kind?: string;
+  readonly summary?: string;
+  readonly created_at?: number;
+  readonly run_status?: AgentRunStatus | null;
+}
+
 export interface RunHealthInfo {
   readonly kind: "active" | "quiet" | "stalled" | "waiting_bg" | "dead" | "queued";
   readonly label: string;

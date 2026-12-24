@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useMemo,
   useState,
@@ -422,14 +423,17 @@ function terminalStateLabel(state: Worker["state"]): string {
   }
 }
 
-export function CrewRail({
+const EMPTY_WORKER_RUN_STATES: Readonly<Record<string, AgentRunStatus>> = {};
+const EMPTY_SHARED_FOLDERS: readonly string[] = [];
+
+export const CrewRail = memo(function CrewRail({
   mission,
   activeWorker,
   allWorkers,
   captainRunState = null,
-  workerRunStates = {},
+  workerRunStates = EMPTY_WORKER_RUN_STATES,
   sharedFiles,
-  sharedFolders = [],
+  sharedFolders = EMPTY_SHARED_FOLDERS,
   sharedFilesTruncated = false,
   workspaceLazy = false,
   liveModels,
@@ -1356,4 +1360,4 @@ export function CrewRail({
       )}
     </aside>
   );
-}
+});
