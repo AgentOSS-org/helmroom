@@ -192,7 +192,7 @@ async fn chat_attachments_upload_validation_roundtrip_mcp_and_cli() {
     assert!(long_upload.name.ends_with(".pdf"));
     assert_eq!(long_upload.mime_type, "application/pdf");
 
-    let medium_bytes = vec![0x42u8; 512 * 1024];
+    let medium_bytes = vec![0x42u8; 3 * 1024 * 1024];
     let medium_resp = client
         .post(format!(
             "{url}/v1/missions/{mid}/workspace/upload?name=medium.bin"
@@ -202,11 +202,11 @@ async fn chat_attachments_upload_validation_roundtrip_mcp_and_cli() {
         .body(medium_bytes)
         .send()
         .await
-        .expect("upload 512 KiB");
+        .expect("upload 3 MiB");
     assert_eq!(
         medium_resp.status(),
         200,
-        "upload route must allow payloads above default 256 KiB JSON cap"
+        "upload route must allow payloads above the 2 MiB JSON cap"
     );
 
     let oversized_upload = vec![0u8; MAX_ATTACHMENT_UPLOAD_BYTES + 1];
@@ -228,7 +228,7 @@ async fn chat_attachments_upload_validation_roundtrip_mcp_and_cli() {
         .header("Content-Type", "application/json")
         .body(format!(
             "{{\"mission_id\":\"{mid}\",\"body\":\"{}\"}}",
-            "x".repeat(300 * 1024)
+            "x".repeat(3 * 1024 * 1024)
         ))
         .send()
         .await

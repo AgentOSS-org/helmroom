@@ -9,8 +9,8 @@ use helmroom_core::provider::{
     build_start_command_with_profile, parse_stream_frame, parse_stream_line,
 };
 use helmroom_core::security::{
-    redact_secrets, sanitize_user_text, solve_pow, validate_cli_url, validate_shared_rel_path,
-    validate_worktree_rel_path, verify_pow,
+    MAX_MESSAGE_BODY_BYTES, redact_secrets, sanitize_user_text, solve_pow, validate_cli_url,
+    validate_shared_rel_path, validate_worktree_rel_path, verify_pow,
 };
 use helmroom_core::state::{
     ChatNodeRef, MAX_MESSAGE_HOPS, WorkerState, WorkerTransition, apply_worker_transition,
@@ -1349,4 +1349,29 @@ fn six_provider_usage_parsing_and_cost_invariants() {
         c_without_reas, c_with_reas,
         "reasoning tokens are already included in output_tokens and must not be double-billed"
     );
+}
+
+#[test]
+fn full_size_streamed_replies_are_not_truncated_or_dropped() {
+    // Newlines double in size when JSON-escaped, so this also covers the line cap.
+    let reply = "ab\n".repeat(MAX_MESSAGE_BODY_BYTES / 3);
+    let line = serde_json::json!({ "type": "result", "result": reply }).to_string();
+    let Some(StreamEvent::Completed { summary }) = parse_stream_line(ProviderPlan::Claude, &line)
+    else {
+        panic!("expected a completed reply");
+    };
+    assert_eq!(summary, reply.trim());
+}
+
+#[test]
+fn events_without_run_status_keep_their_old_shape() {
+    let raw = serde_json::json!({
+        "seq": 1, "workspace_id": "default", "mission_id": null, "worker_id": null,
+        "actor_type": "system", "actor_id": "s", "kind": "k", "summary": "s", "created_at": 5
+    });
+    let event: helmroom_core::types::Event =
+        serde_json::from_value(raw).expect("old payload parses");
+    assert!(event.run_status.is_none());
+    let encoded = serde_json::to_value(&event).expect("encode");
+    assert!(encoded.get("run_status").is_none());
 }

@@ -2821,6 +2821,7 @@ impl LiveUsageRefresher {
             kind: "usage.updated".to_string(),
             summary: provider.display_name().to_string(),
             created_at: SystemClock.now(),
+            run_status: None,
         });
         true
     }

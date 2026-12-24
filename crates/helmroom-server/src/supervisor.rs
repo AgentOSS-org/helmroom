@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use helmroom_core::auth::{ActorType, Principal, Scope};
 use helmroom_core::clock::{Clock, SystemClock, Timestamp};
@@ -18,7 +19,7 @@ use helmroom_core::provider::{
     build_resume_command_with_system, build_start_command_with_system, lookup_model,
     parse_stream_frame,
 };
-use helmroom_core::security::redact_secrets;
+use helmroom_core::security::{MAX_MESSAGE_BODY_BYTES, redact_secrets};
 use helmroom_core::skills::{
     AttachedSkillRef, detect_pulled_skill_slugs_from_tool_frame, render_skills_prompt_section,
     skills_fingerprint,
@@ -169,6 +170,7 @@ impl Drop for InboxDrainerGuard {
 }
 
 const MAX_CONSECUTIVE_PEER_CAPTAIN_WAKES: u32 = 6;
+const PROVIDER_PROBE_TTL: Duration = Duration::from_secs(30);
 
 pub struct Supervisor {
     store: Arc<CaptainStore>,
@@ -176,6 +178,7 @@ pub struct Supervisor {
     daemon_url: String,
     events_tx: broadcast::Sender<Event>,
     usage_refresher: Arc<LiveUsageRefresher>,
+    provider_probe_cache: Mutex<Option<(Instant, Vec<ProviderStatus>)>>,
     running_pids: Mutex<HashMap<WorkerId, u32>>,
     captain_pids: Mutex<HashMap<MissionId, u32>>,
     active_worker_tasks: Arc<Mutex<HashMap<WorkerId, ActiveWorkerTask>>>,
@@ -237,6 +240,7 @@ impl Supervisor {
             daemon_url,
             events_tx,
             usage_refresher,
+            provider_probe_cache: Mutex::new(None),
             running_pids: Mutex::new(HashMap::new()),
             captain_pids: Mutex::new(HashMap::new()),
             active_worker_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -1216,16 +1220,20 @@ impl Supervisor {
             status.waiting_on_background = false;
         }
         let summary = format!("{} ({}): {}", status.phase, status.model, status.detail);
-        self.run_states.lock().insert(key, status);
+        // why: clients apply `run_status` directly, so events must leave in the same order the states were written
+        let mut states = self.run_states.lock();
+        states.insert(key, status.clone());
         self.emit_run_state_event(
             workspace_id,
             mission_id,
             worker_id,
             summary,
             SystemClock.now(),
+            status,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_run_state_event(
         &self,
         workspace_id: &WorkspaceId,
@@ -1233,6 +1241,7 @@ impl Supervisor {
         worker_id: Option<&WorkerId>,
         summary: String,
         created_at: Timestamp,
+        status: AgentRunStatus,
     ) {
         let _ = self.events_tx.send(Event {
             seq: self.last_published_seq.load(Ordering::Acquire),
@@ -1250,6 +1259,7 @@ impl Supervisor {
             kind: "agent.state".to_string(),
             summary,
             created_at,
+            run_status: Some(status),
         });
     }
 
@@ -1262,35 +1272,22 @@ impl Supervisor {
         preview: Option<String>,
     ) {
         let key = run_state_key(mission_id, worker_id);
-        let emit_summary = {
-            let mut states = self.run_states.lock();
-            if let Some(st) = states.get_mut(&key)
-                && st.is_busy()
-            {
-                st.last_activity_at = Some(now);
-                let preview_changed = match preview {
-                    Some(p)
-                        if !p.is_empty()
-                            && st.last_output_preview.as_deref() != Some(p.as_str()) =>
-                    {
-                        st.last_output_preview = Some(p);
-                        true
-                    }
-                    _ => false,
-                };
-                if preview_changed || now.unix_secs().saturating_sub(st.updated_at.unix_secs()) >= 2
-                {
-                    st.updated_at = now;
-                    Some(format!("{} ({}): {}", st.phase, st.model, st.detail))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+        let mut states = self.run_states.lock();
+        let Some(st) = states.get_mut(&key).filter(|st| st.is_busy()) else {
+            return;
         };
-        if let Some(summary) = emit_summary {
-            self.emit_run_state_event(workspace_id, mission_id, worker_id, summary, now);
+        st.last_activity_at = Some(now);
+        let new_preview =
+            preview.filter(|p| !p.is_empty() && st.last_output_preview.as_ref() != Some(p));
+        let preview_changed = new_preview.is_some();
+        if preview_changed {
+            st.last_output_preview = new_preview;
+        }
+        if preview_changed || now.unix_secs().saturating_sub(st.updated_at.unix_secs()) >= 2 {
+            st.updated_at = now;
+            let summary = format!("{} ({}): {}", st.phase, st.model, st.detail);
+            let status = st.clone();
+            self.emit_run_state_event(workspace_id, mission_id, worker_id, summary, now, status);
         }
     }
 
@@ -1357,28 +1354,24 @@ impl Supervisor {
     ) {
         let key = run_state_key(mission_id, worker_id);
         let (total, human, auto, items) = self.queue_snapshot(&key);
-        let summary = {
-            let mut states = self.run_states.lock();
-            if let Some(st) = states.get_mut(&key) {
-                st.queued_turns = total;
-                st.queued_human_turns = human;
-                st.queued_auto_turns = auto;
-                st.queued_items = items;
-                Some(format!(
-                    "{} ({}): {} ({total} queued)",
-                    st.phase, st.model, st.detail
-                ))
-            } else {
-                None
-            }
-        };
-        if let Some(summary) = summary {
+        let mut states = self.run_states.lock();
+        if let Some(st) = states.get_mut(&key) {
+            st.queued_turns = total;
+            st.queued_human_turns = human;
+            st.queued_auto_turns = auto;
+            st.queued_items = items;
+            let summary = format!(
+                "{} ({}): {} ({total} queued)",
+                st.phase, st.model, st.detail
+            );
+            let status = st.clone();
             self.emit_run_state_event(
                 workspace_id,
                 mission_id,
                 worker_id,
                 summary,
                 SystemClock.now(),
+                status,
             );
         }
     }
@@ -1898,8 +1891,26 @@ impl Supervisor {
         resolve_cli_binary_for_plan(plan)
     }
 
+    /// Reports which provider CLIs are installed, reusing the last answer for up to 30 seconds.
     #[must_use]
     pub fn probe_providers(&self) -> Vec<ProviderStatus> {
+        // why: holding the lock while probing makes concurrent callers share one probe and stops an invalidation from being overwritten by an older result
+        let mut cache = self.provider_probe_cache.lock();
+        if let Some((probed_at, statuses)) = cache.as_ref()
+            && probed_at.elapsed() < PROVIDER_PROBE_TTL
+        {
+            return statuses.clone();
+        }
+        let statuses = self.probe_providers_uncached();
+        *cache = Some((Instant::now(), statuses.clone()));
+        statuses
+    }
+
+    pub fn invalidate_provider_probe_cache(&self) {
+        *self.provider_probe_cache.lock() = None;
+    }
+
+    fn probe_providers_uncached(&self) -> Vec<ProviderStatus> {
         let default_ws = WorkspaceId::default_workspace();
         ProviderPlan::ALL
             .iter()
@@ -8211,6 +8222,58 @@ pub fn with_workdir_args(plan: ProviderPlan, args: &[String], workdir: &Path) ->
     }
 }
 
+#[cfg(not(windows))]
+const ARGV_LIMITS: ArgvLimits = ArgvLimits {
+    per_arg: 120 * 1024,
+    total: 512 * 1024,
+    excerpt: 48 * 1024,
+};
+#[cfg(windows)]
+const ARGV_LIMITS: ArgvLimits = ArgvLimits {
+    per_arg: 28 * 1024,
+    total: 28 * 1024,
+    excerpt: 10 * 1024,
+};
+
+#[derive(Debug, Clone, Copy)]
+struct ArgvLimits {
+    per_arg: usize,
+    total: usize,
+    excerpt: usize,
+}
+
+/// Moves arguments the OS would refuse into files under the workdir, leaving an excerpt and a pointer in their place.
+// why: Linux rejects any single argument over 128 KiB and Windows any command line over 32 KiB, but provider CLIs take the prompt as one argument
+fn spill_oversized_args(
+    mut args: Vec<String>,
+    workdir: &Path,
+    limits: ArgvLimits,
+) -> std::io::Result<Vec<String>> {
+    loop {
+        let total: usize = args.iter().map(String::len).sum();
+        let Some(largest) = args.iter_mut().max_by_key(|a| a.len()) else {
+            return Ok(args);
+        };
+        let fits = largest.len() <= limits.per_arg && total <= limits.total;
+        // why: an argument already near excerpt size cannot shrink further, so stop instead of looping
+        if fits || largest.len() <= limits.excerpt + 4_096 {
+            return Ok(args);
+        }
+        // why: dot-directories stay out of workspace listings, and the file must outlive this turn so the agent can reread it later
+        let dir = workdir.join(".helmroom").join("messages");
+        std::fs::create_dir_all(&dir)?;
+        let digest = blake3::hash(largest.as_bytes()).to_hex();
+        let path = dir.join(format!("{}.md", &digest[..24]));
+        create_private_run_file(&path)?.write_all(largest.as_bytes())?;
+        let full_bytes = largest.len();
+        largest.truncate(largest.floor_char_boundary(limits.excerpt));
+        largest.push_str(&format!(
+            "\n\n[Helmroom: only the first part of this {full_bytes}-byte message is shown above. The complete message is saved at {}. Read that whole file before you act or reply.]",
+            path.display()
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_detached_harness(
     runs_dir: &Path,
@@ -8223,7 +8286,11 @@ fn spawn_detached_harness(
     base_envs: &[(String, String)],
     account_envs: &[(String, String)],
 ) -> Result<DetachedRunnerHandle, std::io::Error> {
-    let effective_args = with_workdir_args(provider, args, workdir);
+    let effective_args = spill_oversized_args(
+        with_workdir_args(provider, args, workdir),
+        workdir,
+        ARGV_LIMITS,
+    )?;
     std::fs::create_dir_all(runs_dir)?;
     #[cfg(unix)]
     {
@@ -8832,7 +8899,11 @@ async fn run_harness_once(
     let mut observed_read_paths: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
 
-    let effective_args = with_workdir_args(provider, args, workdir);
+    let effective_args = spill_oversized_args(
+        with_workdir_args(provider, args, workdir),
+        workdir,
+        ARGV_LIMITS,
+    )?;
     let mut cmd = Command::new(resolved);
     strip_host_provider_envs(&mut cmd);
     if let Some(helmroom_bin) = resolve_helmroom_cli_binary() {
@@ -9213,7 +9284,17 @@ fn resolve_harness_reply(
             provider.display_name()
         )
     };
-    redact_secrets(&candidate)
+    clamp_reply_to_message_limit(redact_secrets(&candidate))
+}
+
+/// Shortens a reply that would exceed the message limit, because the store rejects it outright otherwise.
+fn clamp_reply_to_message_limit(mut reply: String) -> String {
+    const NOTICE: &str = "\n\n[Reply shortened to fit the message size limit.]";
+    if reply.len() > MAX_MESSAGE_BODY_BYTES {
+        reply.truncate(reply.floor_char_boundary(MAX_MESSAGE_BODY_BYTES - NOTICE.len()));
+        reply.push_str(NOTICE);
+    }
+    reply
 }
 
 fn truncate_preview(raw: &str, max_chars: usize) -> String {
@@ -9579,6 +9660,134 @@ mod tests {
             "http://127.0.0.1:0".to_string(),
         ));
         (tmp, store, sup)
+    }
+
+    const TEST_LIMITS: ArgvLimits = ArgvLimits {
+        per_arg: 8_000,
+        total: 12_000,
+        excerpt: 1_000,
+    };
+
+    #[test]
+    fn oversized_prompt_moves_to_a_private_file_with_an_inline_pointer() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let small = vec!["-p".to_string(), "hello".to_string()];
+        assert_eq!(
+            spill_oversized_args(small.clone(), tmp.path(), TEST_LIMITS).expect("small"),
+            small
+        );
+        assert!(!tmp.path().join(".helmroom").exists());
+
+        let big = "é".repeat(20_000);
+        let args = vec!["-p".to_string(), big.clone()];
+        let out = spill_oversized_args(args.clone(), tmp.path(), TEST_LIMITS).expect("spill");
+        assert_eq!(out[0], "-p");
+        assert!(out[1].starts_with("éé") && out[1].len() < 2_000);
+        let dir = tmp.path().join(".helmroom/messages");
+        let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert!(out[1].contains(&files[0].display().to_string()));
+        assert_eq!(std::fs::read_to_string(&files[0]).expect("read"), big);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&files[0])
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(
+            spill_oversized_args(args, tmp.path(), TEST_LIMITS).expect("retry"),
+            out,
+            "a retry of the same turn reuses the same file"
+        );
+        assert!(
+            helmroom_store::scan_shared_workspace_disk(tmp.path())
+                .0
+                .is_empty(),
+            "spilled prompts stay out of workspace listings"
+        );
+    }
+
+    #[test]
+    fn several_large_args_are_spilled_until_the_command_line_fits() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let args = vec!["a".repeat(7_000), "b".repeat(7_500)];
+        let out = spill_oversized_args(args, tmp.path(), TEST_LIMITS).expect("spill");
+        assert_eq!(out[0], "a".repeat(7_000));
+        assert!(out[1].contains("7500-byte message"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_mebibyte_prompt_starts_a_real_process() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let prompt = "x".repeat(MAX_MESSAGE_BODY_BYTES);
+        let mut handle = spawn_detached_harness(
+            &tmp.path().join("runs"),
+            "run-big",
+            0,
+            ProviderPlan::Codex,
+            Path::new("/bin/echo"),
+            &[prompt],
+            tmp.path(),
+            &[],
+            &[],
+        )
+        .expect("the OS must accept the command line");
+        let status = handle.child.as_mut().expect("child").wait().expect("wait");
+        assert!(status.success());
+        let echoed = std::fs::read_to_string(&handle.stdout_path).expect("stdout");
+        assert!(echoed.contains("1048576-byte message"), "{}", echoed.len());
+    }
+
+    #[test]
+    fn replies_over_the_message_limit_are_shortened_instead_of_lost() {
+        assert_eq!(clamp_reply_to_message_limit("ok".to_string()), "ok");
+        let long = clamp_reply_to_message_limit("é".repeat(MAX_MESSAGE_BODY_BYTES));
+        assert!(long.len() <= MAX_MESSAGE_BODY_BYTES && long.len() > MAX_MESSAGE_BODY_BYTES - 8);
+        assert!(long.ends_with("message size limit.]"));
+    }
+
+    #[test]
+    fn agent_state_events_carry_the_run_status_in_write_order() {
+        let (_tmp, _store, sup) = setup_live_supervisor();
+        let ws = WorkspaceId::default_workspace();
+        let mid = MissionId::parse("m-status").expect("mid");
+        let mut rx = sup.subscribe_events();
+        let mut status =
+            AgentRunStatus::idle(ProviderPlan::Claude, "model-x", true, SystemClock.now());
+        for phase in ["thinking", "idle"] {
+            status.phase = phase.to_string();
+            sup.set_run_state(&ws, &mid, None, status.clone());
+        }
+        for phase in ["thinking", "idle"] {
+            let ev = rx.try_recv().expect("event");
+            assert_eq!(ev.kind, "agent.state");
+            assert_eq!(ev.run_status.expect("run_status").phase, phase);
+        }
+    }
+
+    #[test]
+    fn provider_probe_is_cached_until_invalidated() {
+        let (_tmp, _store, sup) = setup_live_supervisor();
+        let real = sup.probe_providers();
+        let marker = vec![ProviderStatus {
+            detail: "cached".to_string(),
+            ..real[0].clone()
+        }];
+        *sup.provider_probe_cache.lock() = Some((Instant::now(), marker.clone()));
+        assert_eq!(sup.probe_providers(), marker);
+        sup.invalidate_provider_probe_cache();
+        assert_eq!(sup.probe_providers(), real);
+        if let Some(expired) = Instant::now().checked_sub(PROVIDER_PROBE_TTL) {
+            *sup.provider_probe_cache.lock() = Some((expired, marker));
+            assert_eq!(sup.probe_providers(), real);
+        }
     }
 
     #[test]
