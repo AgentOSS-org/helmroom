@@ -2298,6 +2298,47 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
         assert_eq!(added_json["body"], "echo hello-from-cli-file");
         assert_eq!(added_json["include_in_agent_context"], true);
 
+        assert_eq!(added_json["visible_to_crewmates"], true);
+
+        for (flags, expected, label) in [
+            (vec!["--captain-only"], false, "Captain only"),
+            (
+                vec!["--crewmates-visible", "true"],
+                true,
+                "Captain & crewmates",
+            ),
+            (vec!["--crewmates-visible", "false"], false, "Captain only"),
+        ] {
+            let mut args = vec!["--url", &url, "--json", "pin", "edit", &cli_pin_id];
+            args.extend(flags);
+            let out = tokio::process::Command::new(&cli_bin)
+                .args(&args)
+                .env("CAPTAIN_TOKEN", &cap_a_tok)
+                .output()
+                .await
+                .expect("cli pin visibility edit");
+            assert!(out.status.success());
+            let edited: Value = serde_json::from_slice(&out.stdout).expect("cli visibility json");
+            assert_eq!(edited["visible_to_crewmates"], expected);
+
+            let shown = tokio::process::Command::new(&cli_bin)
+                .args(["--url", &url, "pin", "show", &cli_pin_id])
+                .env("CAPTAIN_TOKEN", &cap_a_tok)
+                .output()
+                .await
+                .expect("cli pin show text");
+            assert!(String::from_utf8_lossy(&shown.stdout).contains(label));
+        }
+        let cli_captain_only = tokio::process::Command::new(&cli_bin)
+            .args(["--url", &url, "pin", "list", "--crewmates-visible", "false"])
+            .env("CAPTAIN_TOKEN", &cap_a_tok)
+            .output()
+            .await
+            .expect("cli captain-only list");
+        let cli_captain_only = String::from_utf8_lossy(&cli_captain_only.stdout).to_string();
+        assert!(cli_captain_only.contains(&cli_pin_id));
+        assert!(cli_captain_only.contains("[captain-only]"));
+
         let cli_show = tokio::process::Command::new(&cli_bin)
             .args(["--url", &url, "--json", "pin", "show", &cli_pin_id])
             .env("CAPTAIN_TOKEN", &cap_a_tok)
@@ -2351,6 +2392,427 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
         assert!(cli_del.status.success());
         let del_json: Value = serde_json::from_slice(&cli_del.stdout).expect("cli del json");
         assert_eq!(del_json["deleted"], true);
+    }
+
+    let _ = tx.send(true);
+}
+
+async fn mcp_pin_call(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    let init = client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(token)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+        .send()
+        .await?;
+    let sid = init
+        .headers()
+        .get("Mcp-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing Mcp-Session-Id")?
+        .to_string();
+    let resp = client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(token)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .header("Mcp-Session-Id", sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }))
+        .send()
+        .await?;
+    Ok(resp.json().await?)
+}
+
+#[tokio::test]
+async fn captain_only_pins_are_hidden_from_crewmates_in_api_mcp_events_and_prompts() {
+    use helmroom_core::auth::{ActorType, Principal, Scope};
+    use helmroom_core::pins::{ListPinsResponse, PinItem, PinScope};
+    use helmroom_core::types::{WorkerId, WorkspaceId};
+
+    let (url, state, tx, _tmp) = spawn_test_server(RuntimeMode::SimulatedDemo)
+        .await
+        .expect("spawn server");
+    let client = reqwest::Client::new();
+    let ws = WorkspaceId::default_workspace();
+    let op = Principal::operator(ws.clone(), "dub");
+
+    let project = state
+        .store
+        .create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "Visibility".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+                parent_project_id: None,
+            },
+        )
+        .expect("project");
+    let mission = state
+        .store
+        .create_mission_full(
+            &op,
+            Some(&project.id),
+            None,
+            Some("Nova"),
+            None,
+            "Visibility",
+            "",
+            "",
+            "",
+            ProviderPlan::Claude,
+            None,
+            None,
+        )
+        .expect("mission");
+    let worker = state
+        .store
+        .spawn_worker(&op, &mission.id, "Scout work", "Scout", ProviderPlan::Codex)
+        .expect("worker");
+    let (_, op_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "op-pins",
+            ActorType::Operator,
+            "dub",
+            None,
+            None,
+            Scope::operator_scopes(),
+            None,
+        )
+        .expect("operator token");
+    let (_, cap_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "cap-pins",
+            ActorType::Captain,
+            "captain:nova",
+            Some(&mission.id),
+            None,
+            Scope::captain_scopes(),
+            None,
+        )
+        .expect("captain token");
+    let (_, wrk_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "wrk-pins",
+            ActorType::Worker,
+            "worker:scout",
+            Some(&mission.id),
+            Some(&worker.id),
+            Scope::worker_scopes(),
+            None,
+        )
+        .expect("worker token");
+    let (_, loose_wrk_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "wrk-loose",
+            ActorType::Worker,
+            "worker:loose",
+            None,
+            None,
+            Scope::worker_scopes(),
+            None,
+        )
+        .expect("unscoped worker token");
+
+    let create = async |payload: Value| -> PinItem {
+        let resp = client
+            .post(format!("{url}/v1/pins"))
+            .bearer_auth(&op_tok)
+            .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+            .json(&payload)
+            .send()
+            .await
+            .expect("create pin");
+        assert_eq!(resp.status(), 200);
+        resp.json().await.expect("pin json")
+    };
+    let get_status = async |token: &str, pin: &PinItem| -> u16 {
+        client
+            .get(format!("{url}/v1/pins/{}", pin.id.as_str()))
+            .bearer_auth(token)
+            .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+            .send()
+            .await
+            .expect("get pin")
+            .status()
+            .as_u16()
+    };
+    let list_ids = async |token: &str, query: &str| -> Vec<String> {
+        let resp: ListPinsResponse = client
+            .get(format!("{url}/v1/pins{query}"))
+            .bearer_auth(token)
+            .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+            .send()
+            .await
+            .expect("list pins")
+            .json()
+            .await
+            .expect("list pins json");
+        resp.pins
+            .iter()
+            .map(|p| p.id.as_str().to_string())
+            .collect()
+    };
+    let context_ids = |worker_id: Option<&WorkerId>| -> Vec<String> {
+        state
+            .store
+            .list_context_pins_for_node(&ws, Some(&project.id), &mission.id, worker_id)
+            .expect("context pins")
+            .iter()
+            .map(|p| p.id.as_str().to_string())
+            .collect()
+    };
+
+    let hidden_mission = create(json!({
+        "scope": "mission",
+        "mission_id": mission.id.as_str(),
+        "title": "Hidden mission title",
+        "body": "Hidden mission body",
+        "include_in_agent_context": true,
+        "visible_to_crewmates": false
+    }))
+    .await;
+    let hidden_project = create(json!({
+        "scope": "project",
+        "project_id": project.id.as_str(),
+        "title": "Hidden project title",
+        "body": "Hidden project body",
+        "include_in_agent_context": true,
+        "visible_to_crewmates": false
+    }))
+    .await;
+    let hidden_global = create(json!({
+        "scope": "global",
+        "title": "Hidden global title",
+        "body": "Hidden global body",
+        "include_in_agent_context": true,
+        "visible_to_crewmates": false
+    }))
+    .await;
+    let legacy = create(json!({
+        "scope": "mission",
+        "mission_id": mission.id.as_str(),
+        "title": "Legacy payload",
+        "body": "No visibility field",
+        "include_in_agent_context": true
+    }))
+    .await;
+    assert!(legacy.visible_to_crewmates);
+    let own_worker_pin = create(json!({
+        "scope": "worker",
+        "worker_id": worker.id.as_str(),
+        "title": "Crewmate room pin",
+        "body": "Own room body",
+        "include_in_agent_context": true,
+        "visible_to_crewmates": false
+    }))
+    .await;
+    assert_eq!(own_worker_pin.scope, PinScope::Worker);
+
+    let captain_list = list_ids(&cap_tok, "").await;
+    let worker_list = list_ids(&wrk_tok, "").await;
+    let loose_list = list_ids(&loose_wrk_tok, "").await;
+    let captain_ctx = context_ids(None);
+    let worker_ctx = context_ids(Some(&worker.id));
+    for hidden in [&hidden_mission, &hidden_project, &hidden_global] {
+        let id = hidden.id.as_str().to_string();
+        assert!(!hidden.visible_to_crewmates);
+        assert_eq!(get_status(&op_tok, hidden).await, 200);
+        assert_eq!(get_status(&cap_tok, hidden).await, 200);
+        assert_eq!(get_status(&wrk_tok, hidden).await, 403);
+        assert_eq!(get_status(&loose_wrk_tok, hidden).await, 403);
+        assert!(captain_list.contains(&id));
+        assert!(!worker_list.contains(&id));
+        assert!(!loose_list.contains(&id));
+        assert!(captain_ctx.contains(&id));
+        assert!(!worker_ctx.contains(&id));
+    }
+    for visible in [&legacy, &own_worker_pin] {
+        let id = visible.id.as_str().to_string();
+        assert_eq!(get_status(&wrk_tok, visible).await, 200);
+        assert!(worker_list.contains(&id));
+        assert!(worker_ctx.contains(&id));
+    }
+
+    let captain_only = list_ids(&cap_tok, "?scope=mission&visible_to_crewmates=false").await;
+    assert_eq!(captain_only, vec![hidden_mission.id.as_str().to_string()]);
+    let crew_visible = list_ids(&cap_tok, "?scope=mission&visible_to_crewmates=true").await;
+    assert_eq!(crew_visible, vec![legacy.id.as_str().to_string()]);
+    let bad_filter = client
+        .get(format!("{url}/v1/pins?visible_to_crewmates=maybe"))
+        .bearer_auth(&cap_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("bad filter");
+    assert_eq!(bad_filter.status(), 400);
+
+    let captain_prompt =
+        state
+            .supervisor
+            .build_node_system_prompt(&mission, None, None, Some("Visibility"));
+    assert!(captain_prompt.contains("Hidden mission body"));
+    assert!(captain_prompt.contains("Hidden project body"));
+    let worker_prompt = state.supervisor.build_node_system_prompt(
+        &mission,
+        Some(&worker),
+        Some("Nova"),
+        Some("Visibility"),
+    );
+    assert!(!worker_prompt.contains("Hidden mission body"));
+    assert!(!worker_prompt.contains("Hidden project body"));
+    assert!(worker_prompt.contains("No visibility field"));
+
+    let mcp_ids = |resp: &Value| -> Vec<String> {
+        resp["result"]["structuredContent"]["pins"]
+            .as_array()
+            .expect("mcp pins")
+            .iter()
+            .filter_map(|p| p["id"].as_str().map(ToString::to_string))
+            .collect()
+    };
+    let hidden_id = hidden_mission.id.as_str().to_string();
+    let cap_mcp = mcp_pin_call(
+        &client,
+        &url,
+        &cap_tok,
+        "pin_list",
+        json!({ "visible_to_crewmates": false }),
+    )
+    .await
+    .expect("mcp pin call");
+    assert!(mcp_ids(&cap_mcp).contains(&hidden_id));
+    let wrk_mcp = mcp_pin_call(&client, &url, &wrk_tok, "pin_list", json!({}))
+        .await
+        .expect("mcp pin call");
+    assert!(!mcp_ids(&wrk_mcp).contains(&hidden_id));
+    let mistyped = mcp_pin_call(
+        &client,
+        &url,
+        &cap_tok,
+        "pin_create",
+        json!({
+            "scope": "mission",
+            "mission_id": mission.id.as_str(),
+            "title": "Mistyped",
+            "body": "x",
+            "visible_to_crewmates": "false"
+        }),
+    )
+    .await
+    .expect("mcp pin call");
+    assert_ne!(mistyped["result"]["isError"], false);
+    let mcp_created = mcp_pin_call(
+        &client,
+        &url,
+        &cap_tok,
+        "pin_create",
+        json!({
+            "scope": "mission",
+            "mission_id": mission.id.as_str(),
+            "title": "MCP private",
+            "body": "x",
+            "visible_to_crewmates": false
+        }),
+    )
+    .await
+    .expect("mcp pin call");
+    let mcp_pin = &mcp_created["result"]["structuredContent"];
+    assert_eq!(mcp_pin["visible_to_crewmates"], false);
+    let mcp_updated = mcp_pin_call(
+        &client,
+        &url,
+        &cap_tok,
+        "pin_update",
+        json!({ "pin_id": mcp_pin["id"], "visible_to_crewmates": true }),
+    )
+    .await
+    .expect("mcp pin call");
+    assert_eq!(
+        mcp_updated["result"]["structuredContent"]["visible_to_crewmates"],
+        true
+    );
+
+    let hidden_url = format!("{url}/v1/pins/{}", hidden_mission.id.as_str());
+    let worker_patch = client
+        .patch(&hidden_url)
+        .bearer_auth(&wrk_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "visible_to_crewmates": true }))
+        .send()
+        .await
+        .expect("worker patch");
+    assert_eq!(worker_patch.status(), 403);
+    let worker_delete = client
+        .delete(&hidden_url)
+        .bearer_auth(&wrk_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("worker delete");
+    assert_eq!(worker_delete.status(), 403);
+
+    let events = client
+        .get(format!("{url}/v1/events/recent"))
+        .bearer_auth(&wrk_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("worker events");
+    assert_eq!(events.status(), 200);
+    let events_text = events.text().await.expect("events text");
+    assert!(events_text.contains("Legacy payload"));
+    assert!(!events_text.contains("Hidden mission title"));
+    assert!(!events_text.contains("Hidden project title"));
+
+    for pin in [&hidden_mission, &hidden_project] {
+        let renamed: PinItem = client
+            .patch(format!("{url}/v1/pins/{}", pin.id.as_str()))
+            .bearer_auth(&op_tok)
+            .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+            .json(&json!({ "tags": ["kept"] }))
+            .send()
+            .await
+            .expect("unrelated patch")
+            .json()
+            .await
+            .expect("unrelated patch json");
+        assert!(!renamed.visible_to_crewmates);
+
+        let shown: PinItem = client
+            .patch(format!("{url}/v1/pins/{}", pin.id.as_str()))
+            .bearer_auth(&op_tok)
+            .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+            .json(&json!({ "visible_to_crewmates": true }))
+            .send()
+            .await
+            .expect("show pin")
+            .json()
+            .await
+            .expect("show pin json");
+        assert!(shown.visible_to_crewmates);
+        let id = pin.id.as_str().to_string();
+        assert_eq!(get_status(&wrk_tok, pin).await, 200);
+        assert!(list_ids(&wrk_tok, "").await.contains(&id));
+        assert!(context_ids(Some(&worker.id)).contains(&id));
     }
 
     let _ = tx.send(true);

@@ -11,10 +11,10 @@ use helmroom_core::skills::{
     ImportSkillRequest, MAX_SKILL_PROPOSAL_REVIEW_NOTE_BYTES, MAX_SKILL_REL_PATH_DEPTH,
     SKILL_FILE_MAX_BYTES, SKILL_TOTAL_MAX_BYTES, SkillAttachment, SkillAttachmentScope,
     SkillFileContent, SkillFileMeta, SkillId, SkillProposalFileChange, SkillProposalId,
-    SkillProposalKind, SkillProposalStatus, SkillProposalSummary, SkillSummary, UpdateSkillRequest,
-    default_skill_md_template, disambiguate_skill_slug, parse_skill_md_frontmatter,
-    resolve_create_skill_slug, slugify_skill_name, validate_skill_proposal_request,
-    validate_skill_rel_path, validate_skill_slug,
+    SkillProposalKind, SkillProposalStatus, SkillProposalSummary, SkillPullRecord, SkillSummary,
+    UpdateSkillRequest, default_skill_md_template, disambiguate_skill_slug,
+    parse_skill_md_frontmatter, resolve_create_skill_slug, slugify_skill_name,
+    validate_skill_proposal_request, validate_skill_rel_path, validate_skill_slug,
 };
 use helmroom_core::types::{InboxId, InboxKind, MissionId, ProjectId, WorkerId, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -142,6 +142,7 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
 
         let all_attachments = load_workspace_attachments_conn(&conn, &principal.workspace_id)?;
+        let all_pulls = load_workspace_pulls_conn(&conn, &principal.workspace_id)?;
         let needle = query
             .map(str::trim)
             .filter(|q| !q.is_empty())
@@ -170,9 +171,149 @@ impl CaptainStore {
             if let Some(atts) = all_attachments.get(skill.id.as_str()) {
                 skill.attachments = atts.clone();
             }
+            if let Some(pulls) = all_pulls.get(skill.id.as_str()) {
+                apply_skill_pulls(&mut skill, pulls.clone());
+            }
             out.push(skill);
         }
         Ok(out)
+    }
+
+    pub fn record_skill_pull(
+        &self,
+        workspace_id: &WorkspaceId,
+        id_or_slug: &str,
+        mission_id: &MissionId,
+        worker_id: Option<&WorkerId>,
+        run_id: Option<&str>,
+        source: &str,
+    ) -> Result<bool, CaptainError> {
+        let trimmed_key = id_or_slug.trim();
+        if trimmed_key.is_empty() {
+            return Ok(false);
+        }
+        let now = self.clock.now();
+        let now_secs = now.unix_secs();
+        let worker_key = worker_id.map_or("", WorkerId::as_str);
+        let clean_run_id = run_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_source = if source.trim().is_empty() {
+            "unknown"
+        } else {
+            source.trim()
+        };
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let found: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id, slug FROM skills WHERE workspace_id = ?1 AND (id = ?2 OR slug = ?2)",
+                params![workspace_id.as_str(), trimmed_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some((skill_id, slug)) = found else {
+            tx.commit().map_err(map_sql_err)?;
+            return Ok(false);
+        };
+
+        if let Some(rid) = clean_run_id {
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO skill_pull_runs (workspace_id, skill_id, mission_id, worker_id, run_id, source, pulled_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        workspace_id.as_str(),
+                        skill_id,
+                        mission_id.as_str(),
+                        worker_key,
+                        rid,
+                        clean_source,
+                        now_secs,
+                    ],
+                )
+                .map_err(map_sql_err)?;
+            if inserted == 0 {
+                tx.commit().map_err(map_sql_err)?;
+                return Ok(false);
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO skill_pulls (workspace_id, skill_id, mission_id, worker_id, pull_count, last_pulled_at) \
+             VALUES (?1, ?2, ?3, ?4, 1, ?5) \
+             ON CONFLICT(workspace_id, skill_id, mission_id, worker_id) \
+             DO UPDATE SET \
+               pull_count = pull_count + 1, \
+               last_pulled_at = MAX(last_pulled_at, excluded.last_pulled_at)",
+            params![
+                workspace_id.as_str(),
+                skill_id,
+                mission_id.as_str(),
+                worker_key,
+                now_secs,
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        let (actor_type, actor_id) = match worker_id {
+            Some(wid) => (ActorType::Worker, format!("worker:{}", wid.as_str())),
+            None => (
+                ActorType::Captain,
+                format!("captain:{}", mission_id.as_str()),
+            ),
+        };
+        let payload = serde_json::json!({
+            "skill_id": skill_id,
+            "slug": slug,
+            "mission_id": mission_id.as_str(),
+            "worker_id": worker_id.map(WorkerId::as_str),
+            "source": clean_source,
+        })
+        .to_string();
+        insert_event_tx(
+            &tx,
+            workspace_id,
+            Some(mission_id),
+            worker_id,
+            actor_type,
+            &actor_id,
+            "skill.pulled",
+            &payload,
+            now,
+        )?;
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(true)
+    }
+
+    #[must_use]
+    pub fn active_run_id_for_node(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker_id: Option<&WorkerId>,
+    ) -> Option<String> {
+        let conn = self.conn.lock();
+        let res = match worker_id {
+            Some(wid) => conn
+                .query_row(
+                    "SELECT id FROM agent_runs WHERE workspace_id = ?1 AND mission_id = ?2 AND worker_id = ?3 AND status = 'running' ORDER BY COALESCE(started_at, created_at) DESC, created_at DESC LIMIT 1",
+                    params![workspace_id.as_str(), mission_id.as_str(), wid.as_str()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional(),
+            None => conn
+                .query_row(
+                    "SELECT id FROM agent_runs WHERE workspace_id = ?1 AND mission_id = ?2 AND worker_id IS NULL AND status = 'running' ORDER BY COALESCE(started_at, created_at) DESC, created_at DESC LIMIT 1",
+                    params![workspace_id.as_str(), mission_id.as_str()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional(),
+        };
+        res.ok().flatten()
     }
 
     pub fn get_skill(
@@ -2653,7 +2794,109 @@ fn load_skill_summary_conn(
         })?;
     skill.disk_path = skills_root.join(&skill.slug).display().to_string();
     skill.attachments = load_skill_attachments_conn(conn, workspace_id, &skill.id)?;
+    let pulls = load_skill_pulls_conn(conn, workspace_id, &skill.id)?;
+    apply_skill_pulls(&mut skill, pulls);
     Ok(skill)
+}
+
+fn apply_skill_pulls(skill: &mut SkillSummary, pulls: Vec<SkillPullRecord>) {
+    let mut total = 0u64;
+    let mut latest: Option<Timestamp> = None;
+    for rec in &pulls {
+        total = total.saturating_add(rec.pull_count);
+        latest = Some(match latest {
+            Some(cur) if cur.unix_secs() >= rec.last_pulled_at.unix_secs() => cur,
+            _ => rec.last_pulled_at,
+        });
+    }
+    skill.pull_count = total;
+    skill.last_pulled_at = latest;
+    skill.pulls = pulls;
+}
+
+fn load_workspace_pulls_conn(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+) -> Result<BTreeMap<String, Vec<SkillPullRecord>>, CaptainError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT skill_id, mission_id, worker_id, pull_count, last_pulled_at \
+             FROM skill_pulls \
+             WHERE workspace_id = ?1 \
+             ORDER BY last_pulled_at DESC, pull_count DESC",
+        )
+        .map_err(map_sql_err)?;
+    let rows = stmt
+        .query_map(params![workspace_id.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(map_sql_err)?;
+    let mut by_skill: BTreeMap<String, Vec<SkillPullRecord>> = BTreeMap::new();
+    for row in rows {
+        let (skill_id, mission_raw, worker_raw, count_raw, pulled_at_raw) =
+            row.map_err(map_sql_err)?;
+        let mission_id = MissionId::parse(&mission_raw)?;
+        let worker_id = if worker_raw.trim().is_empty() {
+            None
+        } else {
+            Some(WorkerId::parse(&worker_raw)?)
+        };
+        by_skill.entry(skill_id).or_default().push(SkillPullRecord {
+            mission_id,
+            worker_id,
+            pull_count: u64::try_from(count_raw.max(0)).unwrap_or(0),
+            last_pulled_at: Timestamp::from_unix_secs(pulled_at_raw),
+        });
+    }
+    Ok(by_skill)
+}
+
+fn load_skill_pulls_conn(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    skill_id: &SkillId,
+) -> Result<Vec<SkillPullRecord>, CaptainError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT mission_id, worker_id, pull_count, last_pulled_at \
+             FROM skill_pulls \
+             WHERE workspace_id = ?1 AND skill_id = ?2 \
+             ORDER BY last_pulled_at DESC, pull_count DESC",
+        )
+        .map_err(map_sql_err)?;
+    let rows = stmt
+        .query_map(params![workspace_id.as_str(), skill_id.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(map_sql_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (mission_raw, worker_raw, count_raw, pulled_at_raw) = row.map_err(map_sql_err)?;
+        let mission_id = MissionId::parse(&mission_raw)?;
+        let worker_id = if worker_raw.trim().is_empty() {
+            None
+        } else {
+            Some(WorkerId::parse(&worker_raw)?)
+        };
+        out.push(SkillPullRecord {
+            mission_id,
+            worker_id,
+            pull_count: u64::try_from(count_raw.max(0)).unwrap_or(0),
+            last_pulled_at: Timestamp::from_unix_secs(pulled_at_raw),
+        });
+    }
+    Ok(out)
 }
 
 fn load_workspace_attachments_conn(
@@ -2732,6 +2975,9 @@ fn map_skill_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SkillSummary,
             created_at: Timestamp::from_unix_secs(created_at),
             updated_at: Timestamp::from_unix_secs(updated_at),
             attachments: Vec::new(),
+            pull_count: 0,
+            last_pulled_at: None,
+            pulls: Vec::new(),
         })
     })())
 }

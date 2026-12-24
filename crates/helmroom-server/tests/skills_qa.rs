@@ -19,7 +19,7 @@ use helmroom_core::skills::{
 };
 use helmroom_core::types::{Mission, Project, Worker, WorkspaceId};
 use helmroom_server::{AppConfig, AppState, RuntimeMode, Supervisor, build_router};
-use helmroom_store::CaptainStore;
+use helmroom_store::{CaptainStore, NewAgentRun};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -1364,6 +1364,486 @@ async fn skills_auto_slug_and_agent_proposals_http_qa() {
             "expected cli-proposed-skill in pending proposals"
         );
     }
+
+    let _ = tx.send(true);
+}
+
+#[tokio::test]
+async fn skill_pull_tracking_is_deterministic_and_deduplicated_per_run() {
+    let (url, state, tx, _tmp) = spawn_test_server().await.expect("spawn test server");
+    let client = reqwest::Client::new();
+
+    let boot = client
+        .post(format!("{url}/v1/auth/bootstrap"))
+        .json(&json!({ "handle": "dub", "password": "correct-horse-battery-staple" }))
+        .send()
+        .await
+        .expect("bootstrap");
+    assert_eq!(boot.status(), 200);
+
+    let ws = WorkspaceId::default_workspace();
+    let op = Principal::operator(ws.clone(), "dub");
+    let (_, op_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "op-cli",
+            ActorType::Operator,
+            "dub",
+            None,
+            None,
+            Scope::operator_scopes(),
+            Some(3600),
+        )
+        .expect("mint op token");
+
+    let m1: Mission = client
+        .post(format!("{url}/v1/missions"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&CreateMissionRequest {
+            title: "Alpha".to_string(),
+            goal: "Track skill pulls".to_string(),
+            repo_path: String::new(),
+            target_branch: None,
+            captain_provider: ProviderPlan::Claude,
+            captain_model: None,
+            captain_reasoning: None,
+            captain_name: Some("Alpha".to_string()),
+            captain_avatar: None,
+            project_id: None,
+            account_id: None,
+        })
+        .send()
+        .await
+        .expect("create m1")
+        .json()
+        .await
+        .expect("decode m1");
+
+    let w1: Worker = client
+        .post(format!("{url}/v1/workers"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&SpawnWorkerRequest {
+            mission_id: m1.id.clone(),
+            parent_worker_id: None,
+            name: Some("Scout".to_string()),
+            avatar: None,
+            title: "Read skills".to_string(),
+            prompt: "Inspect skills".to_string(),
+            provider: Some(ProviderPlan::Claude),
+            model: None,
+            reasoning_effort: None,
+            account_id: None,
+        })
+        .send()
+        .await
+        .expect("spawn w1")
+        .json()
+        .await
+        .expect("decode w1");
+
+    let (_, cap_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "cap-m1",
+            ActorType::Captain,
+            &format!("captain:{}", m1.id.as_str()),
+            Some(&m1.id),
+            None,
+            Scope::captain_scopes(),
+            Some(3600),
+        )
+        .expect("mint cap token");
+
+    let (_, wrk_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "wrk-w1",
+            ActorType::Worker,
+            &format!("worker:{}", w1.id.as_str()),
+            Some(&m1.id),
+            Some(&w1.id),
+            Scope::worker_scopes(),
+            Some(3600),
+        )
+        .expect("mint worker token");
+
+    let created: SkillSummary = client
+        .post(format!("{url}/v1/skills"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&CreateSkillRequest {
+            slug: Some("deploy-audit".to_string()),
+            name: Some("Deploy Audit".to_string()),
+            description: Some("Deterministic deploy checks".to_string()),
+            skill_md: None,
+            default_global: true,
+            files: vec![],
+        })
+        .send()
+        .await
+        .expect("create skill")
+        .json()
+        .await
+        .expect("decode skill");
+    assert_eq!(created.pull_count, 0);
+    assert_eq!(created.last_pulled_at, None);
+    assert!(created.pulls.is_empty());
+
+    let _: SkillFileContent = client
+        .put(format!("{url}/v1/skills/deploy-audit/files/scripts/run.sh"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&WriteSkillFileRequest {
+            content: "#!/usr/bin/env bash\necho ok\n".to_string(),
+            executable: Some(true),
+        })
+        .send()
+        .await
+        .expect("write script")
+        .json()
+        .await
+        .expect("decode script");
+
+    let op_detail: SkillDetailResponse = client
+        .get(format!("{url}/v1/skills/{}", created.id.as_str()))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("op get skill")
+        .json()
+        .await
+        .expect("decode op detail");
+    assert_eq!(op_detail.skill.pull_count, 0);
+
+    let _: ListSkillFilesResponse = client
+        .get(format!("{url}/v1/skills/deploy-audit/files"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("op list files")
+        .json()
+        .await
+        .expect("decode op files");
+
+    let _: SkillFileContent = client
+        .get(format!("{url}/v1/skills/deploy-audit/files/SKILL.md"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("op read SKILL.md")
+        .json()
+        .await
+        .expect("decode op SKILL.md");
+
+    let op_mcp_init = client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .expect("op mcp init");
+    let op_mcp_sid = op_mcp_init
+        .headers()
+        .get("Mcp-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        .expect("op mcp sid")
+        .to_string();
+    let _: Value = client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .header("Mcp-Session-Id", &op_mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "skill_read_file",
+                "arguments": { "skill": "deploy-audit", "path": "SKILL.md" }
+            }
+        }))
+        .send()
+        .await
+        .expect("op mcp read")
+        .json()
+        .await
+        .expect("decode op mcp read");
+
+    let after_op = state
+        .store
+        .get_skill(&op, "deploy-audit")
+        .expect("get after op");
+    assert_eq!(
+        after_op.pull_count, 0,
+        "operator UI/CLI/MCP reads must never increment pull_count"
+    );
+    assert!(after_op.pulls.is_empty());
+
+    let run1 = state
+        .store
+        .create_agent_run(&NewAgentRun {
+            workspace_id: ws.clone(),
+            mission_id: m1.id.clone(),
+            worker_id: None,
+            actor_name: "Alpha".to_string(),
+            provider: ProviderPlan::Claude,
+            model: "claude-sonnet-4-6".to_string(),
+            program: "claude".to_string(),
+            workdir: "/tmp".to_string(),
+            reply_dest_json: "{}".to_string(),
+            had_session: false,
+            steer_message: None,
+        })
+        .expect("create run1");
+    state
+        .store
+        .mark_agent_run_running(&run1.id, 12345, "", "", "")
+        .expect("mark run1 running");
+
+    let cap_detail: SkillDetailResponse = client
+        .get(format!("{url}/v1/skills/deploy-audit"))
+        .bearer_auth(&cap_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("cap get")
+        .json()
+        .await
+        .expect("decode cap detail");
+    assert_eq!(cap_detail.skill.pull_count, 1);
+
+    let _: SkillFileContent = client
+        .get(format!("{url}/v1/skills/deploy-audit/files/SKILL.md"))
+        .bearer_auth(&cap_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("cap read SKILL.md")
+        .json()
+        .await
+        .expect("decode cap SKILL.md");
+
+    let _: SkillFileContent = client
+        .get(format!("{url}/v1/skills/deploy-audit/files/scripts/run.sh"))
+        .bearer_auth(&cap_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("cap read script")
+        .json()
+        .await
+        .expect("decode cap script");
+
+    let dup_harness = state
+        .store
+        .record_skill_pull(
+            &ws,
+            "deploy-audit",
+            &m1.id,
+            None,
+            Some(&run1.id),
+            "harness_tool",
+        )
+        .expect("dup harness pull");
+    assert!(
+        !dup_harness,
+        "harness tool detection inside the same run_id must deduplicate"
+    );
+
+    let cap_mcp_init = client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(&cap_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .expect("cap mcp init");
+    let cap_mcp_sid = cap_mcp_init
+        .headers()
+        .get("Mcp-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        .expect("cap mcp sid")
+        .to_string();
+
+    let _: Value = client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(&cap_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .header("Mcp-Session-Id", &cap_mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "skill_read_file",
+                "arguments": { "skill": "deploy-audit", "path": "SKILL.md" }
+            }
+        }))
+        .send()
+        .await
+        .expect("cap mcp read in run1")
+        .json()
+        .await
+        .expect("decode cap mcp read");
+
+    let after_run1 = state
+        .store
+        .get_skill(&op, "deploy-audit")
+        .expect("get after run1");
+    assert_eq!(
+        after_run1.pull_count, 1,
+        "multiple reads across HTTP/MCP/harness inside one run_id must count as 1 pull"
+    );
+    assert!(after_run1.last_pulled_at.is_some());
+    assert_eq!(after_run1.pulls.len(), 1);
+    assert_eq!(after_run1.pulls[0].mission_id, m1.id);
+    assert_eq!(after_run1.pulls[0].worker_id, None);
+    assert_eq!(after_run1.pulls[0].pull_count, 1);
+
+    state
+        .store
+        .finish_agent_run(&run1.id, "completed")
+        .expect("finish run1");
+    let run2 = state
+        .store
+        .create_agent_run(&NewAgentRun {
+            workspace_id: ws.clone(),
+            mission_id: m1.id.clone(),
+            worker_id: None,
+            actor_name: "Alpha".to_string(),
+            provider: ProviderPlan::Claude,
+            model: "claude-sonnet-4-6".to_string(),
+            program: "claude".to_string(),
+            workdir: "/tmp".to_string(),
+            reply_dest_json: "{}".to_string(),
+            had_session: true,
+            steer_message: None,
+        })
+        .expect("create run2");
+    state
+        .store
+        .mark_agent_run_running(&run2.id, 12346, "", "", "")
+        .expect("mark run2 running");
+
+    let _: Value = client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(&cap_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .header("Mcp-Session-Id", &cap_mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "skill_get",
+                "arguments": { "skill": "deploy-audit" }
+            }
+        }))
+        .send()
+        .await
+        .expect("cap mcp skill_get in run2")
+        .json()
+        .await
+        .expect("decode cap mcp skill_get");
+
+    let after_run2 = state
+        .store
+        .get_skill(&op, "deploy-audit")
+        .expect("get after run2");
+    assert_eq!(after_run2.pull_count, 2);
+    assert_eq!(after_run2.pulls.len(), 1);
+    assert_eq!(after_run2.pulls[0].pull_count, 2);
+
+    let wrk_run = state
+        .store
+        .create_agent_run(&NewAgentRun {
+            workspace_id: ws.clone(),
+            mission_id: m1.id.clone(),
+            worker_id: Some(w1.id.clone()),
+            actor_name: "Scout".to_string(),
+            provider: ProviderPlan::Claude,
+            model: "claude-sonnet-4-6".to_string(),
+            program: "claude".to_string(),
+            workdir: "/tmp".to_string(),
+            reply_dest_json: "{}".to_string(),
+            had_session: false,
+            steer_message: None,
+        })
+        .expect("create wrk_run");
+    state
+        .store
+        .mark_agent_run_running(&wrk_run.id, 12347, "", "", "")
+        .expect("mark wrk_run running");
+
+    let _: SkillFileContent = client
+        .get(format!("{url}/v1/skills/deploy-audit/files/SKILL.md"))
+        .bearer_auth(&wrk_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("wrk read SKILL.md")
+        .json()
+        .await
+        .expect("decode wrk SKILL.md");
+
+    let _: ListSkillFilesResponse = client
+        .get(format!("{url}/v1/skills/deploy-audit/files"))
+        .bearer_auth(&wrk_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("wrk list files")
+        .json()
+        .await
+        .expect("decode wrk files");
+
+    let listed: ListSkillsResponse = client
+        .get(format!("{url}/v1/skills"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("list skills")
+        .json()
+        .await
+        .expect("decode list skills");
+    let listed_skill = listed
+        .skills
+        .iter()
+        .find(|s| s.slug == "deploy-audit")
+        .expect("deploy-audit in list");
+    assert_eq!(listed_skill.pull_count, 3);
+    assert_eq!(listed_skill.pulls.len(), 2);
+    assert!(
+        listed_skill
+            .pulls
+            .iter()
+            .any(|p| p.mission_id == m1.id && p.worker_id.is_none() && p.pull_count == 2)
+    );
+    assert!(listed_skill.pulls.iter().any(|p| p.mission_id == m1.id
+        && p.worker_id.as_ref() == Some(&w1.id)
+        && p.pull_count == 1));
+
+    let events = state
+        .store
+        .list_events_since(&op, 0, 200)
+        .expect("list events");
+    let pull_events: Vec<&helmroom_core::types::Event> =
+        events.iter().filter(|e| e.kind == "skill.pulled").collect();
+    assert_eq!(pull_events.len(), 3);
+    let parsed_ev: Value =
+        serde_json::from_str(&pull_events[0].summary).expect("event payload json");
+    assert_eq!(parsed_ev["slug"], "deploy-audit");
+    assert_eq!(parsed_ev["mission_id"], m1.id.as_str());
 
     let _ = tx.send(true);
 }

@@ -104,6 +104,14 @@ pub struct SkillAttachment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillPullRecord {
+    pub mission_id: MissionId,
+    pub worker_id: Option<WorkerId>,
+    pub pull_count: u64,
+    pub last_pulled_at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillSummary {
     pub id: SkillId,
     pub workspace_id: WorkspaceId,
@@ -120,6 +128,12 @@ pub struct SkillSummary {
     pub updated_at: Timestamp,
     #[serde(default)]
     pub attachments: Vec<SkillAttachment>,
+    #[serde(default)]
+    pub pull_count: u64,
+    #[serde(default)]
+    pub last_pulled_at: Option<Timestamp>,
+    #[serde(default)]
+    pub pulls: Vec<SkillPullRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1200,6 +1214,354 @@ pub fn skills_fingerprint(skills: &[AttachedSkillRef]) -> String {
     parts.join("\n")
 }
 
+#[must_use]
+pub fn detect_pulled_skill_slugs_from_tool_frame(
+    line: &str,
+    skills_dir: &str,
+    attached_skills: &[AttachedSkillRef],
+) -> Vec<String> {
+    if attached_skills.is_empty() {
+        return Vec::new();
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Vec::new();
+    };
+
+    let mut tool_strings = Vec::new();
+    extract_tool_invocation_strings(&val, &mut tool_strings);
+    if tool_strings.is_empty() {
+        return Vec::new();
+    }
+
+    let norm_skills_dir = normalize_skill_path(skills_dir);
+    let mut matched = BTreeSet::new();
+
+    for raw in &tool_strings {
+        let norm_hay = raw.replace('\\', "/");
+        for skill in attached_skills {
+            if matched.contains(&skill.slug) {
+                continue;
+            }
+            if matches_skill_in_tool_string(&norm_hay, &norm_skills_dir, skill) {
+                matched.insert(skill.slug.clone());
+            }
+        }
+    }
+
+    matched.into_iter().collect()
+}
+
+fn extract_tool_invocation_strings(v: &serde_json::Value, out: &mut Vec<String>) {
+    let event_type = v
+        .get("type")
+        .or_else(|| v.get("event"))
+        .and_then(serde_json::Value::as_str);
+
+    if event_type == Some("assistant")
+        && let Some(items) = v
+            .pointer("/message/content")
+            .and_then(serde_json::Value::as_array)
+    {
+        for item in items {
+            if item.get("type").and_then(serde_json::Value::as_str) == Some("tool_use")
+                && let Some(input) = item.get("input")
+            {
+                collect_json_strings(input, out, 0);
+            }
+        }
+    }
+
+    if event_type == Some("tool_use") {
+        for key in ["parameters", "input", "arguments", "args"] {
+            if let Some(sub) = v.get(key) {
+                collect_json_strings(sub, out, 0);
+            }
+        }
+        if let Some(sub) = v.pointer("/part/state/input") {
+            collect_json_strings(sub, out, 0);
+        }
+        if let Some(sub) = v.pointer("/part/input") {
+            collect_json_strings(sub, out, 0);
+        }
+    }
+
+    if let Some(step) = v.get("step")
+        && step
+            .get("type")
+            .or_else(|| step.get("step_type"))
+            .and_then(serde_json::Value::as_str)
+            == Some("tool")
+    {
+        for key in ["input", "parameters", "arguments", "args"] {
+            if let Some(sub) = step.get(key) {
+                collect_json_strings(sub, out, 0);
+            }
+        }
+    }
+
+    if event_type == Some("step_update")
+        && let Some(step) = v.get("step_update")
+        && step
+            .get("step_type")
+            .or_else(|| step.get("type"))
+            .and_then(serde_json::Value::as_str)
+            == Some("tool")
+    {
+        for key in ["input", "parameters", "arguments", "args"] {
+            if let Some(sub) = step.get(key) {
+                collect_json_strings(sub, out, 0);
+            }
+        }
+    }
+
+    if matches!(event_type, Some("item.started" | "item.completed"))
+        && let Some(item) = v.get("item")
+        && matches!(
+            item.get("type").and_then(serde_json::Value::as_str),
+            Some("command_execution" | "mcp_tool_call" | "tool_call" | "file_change")
+        )
+    {
+        for key in ["command", "input", "arguments", "path"] {
+            if let Some(sub) = item.get(key) {
+                collect_json_strings(sub, out, 0);
+            }
+        }
+        if let Some(changes) = item.get("changes").and_then(serde_json::Value::as_array) {
+            for change in changes {
+                if let Some(path) = change.get("path") {
+                    collect_json_strings(path, out, 0);
+                }
+            }
+        }
+    }
+}
+
+fn collect_json_strings(val: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    match val {
+        serde_json::Value::String(s) => {
+            if !s.is_empty() {
+                out.push(s.clone());
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_json_strings(item, out, depth + 1);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values() {
+                collect_json_strings(item, out, depth + 1);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+fn normalize_skill_path(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn matches_skill_in_tool_string(
+    norm_hay: &str,
+    norm_skills_dir: &str,
+    skill: &AttachedSkillRef,
+) -> bool {
+    let disk_path = normalize_skill_path(&skill.disk_path);
+    if !disk_path.is_empty() && contains_exact_path_prefix(norm_hay, &disk_path) {
+        return true;
+    }
+    if !norm_skills_dir.is_empty() {
+        let joined = format!("{norm_skills_dir}/{}", skill.slug);
+        if joined != disk_path && contains_exact_path_prefix(norm_hay, &joined) {
+            return true;
+        }
+    }
+    let env_plain = format!("$HELMROOM_SKILLS_DIR/{}", skill.slug);
+    if contains_exact_path_prefix(norm_hay, &env_plain) {
+        return true;
+    }
+    let env_braced = format!("${{HELMROOM_SKILLS_DIR}}/{}", skill.slug);
+    if contains_exact_path_prefix(norm_hay, &env_braced) {
+        return true;
+    }
+    matches_helmroom_skill_cli(norm_hay, skill)
+}
+
+fn contains_exact_path_prefix(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel_idx) = haystack[start..].find(needle) {
+        let match_start = start + rel_idx;
+        let match_end = match_start + needle.len();
+        let left_ok = match haystack[..match_start].chars().next_back() {
+            None => true,
+            Some(ch) => is_left_path_boundary(ch),
+        };
+        let right_ok = match haystack[match_end..].chars().next() {
+            None => true,
+            Some(ch) => is_right_path_boundary(ch),
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        start = match_start + 1;
+        while start < haystack.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
+fn is_left_path_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '\'' | '"' | '`' | '(' | '[' | '{' | '=' | ':' | ';' | '&' | '|' | ',' | '<' | '>'
+        )
+}
+
+fn is_right_path_boundary(ch: char) -> bool {
+    ch == '/'
+        || ch.is_whitespace()
+        || matches!(
+            ch,
+            '\'' | '"' | '`' | ')' | ']' | '}' | ';' | '&' | '|' | ','
+        )
+}
+
+fn matches_helmroom_skill_cli(command: &str, skill: &AttachedSkillRef) -> bool {
+    if !command.contains("skill") {
+        return false;
+    }
+    for segment in split_shell_segments(command) {
+        let tokens = tokenize_shell_segment(segment);
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            if !is_helmroom_cli_token(&tokens[idx]) {
+                idx += 1;
+                continue;
+            }
+            let mut cursor = idx + 1;
+            while cursor < tokens.len() && tokens[cursor].starts_with('-') {
+                let flag = tokens[cursor].as_str();
+                cursor += 1;
+                if matches!(flag, "--url" | "--token" | "--format") && cursor < tokens.len() {
+                    cursor += 1;
+                }
+            }
+            if cursor + 2 <= tokens.len()
+                && tokens[cursor] == "skill"
+                && matches!(tokens[cursor + 1].as_str(), "show" | "read" | "files")
+            {
+                let mut arg_idx = cursor + 2;
+                while arg_idx < tokens.len() && tokens[arg_idx].starts_with('-') {
+                    let flag = tokens[arg_idx].as_str();
+                    arg_idx += 1;
+                    if matches!(flag, "--url" | "--token" | "--format") && arg_idx < tokens.len() {
+                        arg_idx += 1;
+                    }
+                }
+                if let Some(target) = tokens.get(arg_idx)
+                    && (target == &skill.slug || target == skill.id.as_str())
+                {
+                    return true;
+                }
+            }
+            idx += 1;
+        }
+    }
+    false
+}
+
+fn is_helmroom_cli_token(token: &str) -> bool {
+    let leaf = token.rsplit('/').next().unwrap_or(token);
+    matches!(
+        leaf,
+        "helmroom"
+            | "helmroom.exe"
+            | "captain"
+            | "captain.exe"
+            | "$HELMROOM_BIN"
+            | "${HELMROOM_BIN}"
+            | "$CAPTAIN_BIN"
+            | "${CAPTAIN_BIN}"
+    )
+}
+
+fn split_shell_segments(raw: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut seg_start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && matches!(b, b';' | b'|' | b'&' | b'\n') {
+            if i > seg_start {
+                segments.push(&raw[seg_start..i]);
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    if seg_start < raw.len() {
+        segments.push(&raw[seg_start..]);
+    }
+    segments
+}
+
+fn tokenize_shell_segment(segment: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+
+    for ch in segment.chars() {
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && (ch.is_whitespace() || matches!(ch, '(' | ')')) {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1461,5 +1823,127 @@ mod tests {
                 .code,
             ErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn detect_pulled_skills_matches_all_provider_tool_frames_with_zero_false_positives() {
+        let skills_dir = "/data/skills";
+        let attached = vec![
+            AttachedSkillRef {
+                id: SkillId::parse("skl-11111111").expect("id"),
+                slug: "ops".to_string(),
+                name: "Ops".to_string(),
+                description: "Core ops".to_string(),
+                disk_path: "/data/skills/ops".to_string(),
+                skill_md_path: "/data/skills/ops/SKILL.md".to_string(),
+            },
+            AttachedSkillRef {
+                id: SkillId::parse("skl-22222222").expect("id"),
+                slug: "ops-deploy".to_string(),
+                name: "Ops Deploy".to_string(),
+                description: "Deploy workflow".to_string(),
+                disk_path: "/data/skills/ops-deploy".to_string(),
+                skill_md_path: "/data/skills/ops-deploy/SKILL.md".to_string(),
+            },
+            AttachedSkillRef {
+                id: SkillId::parse("skl-33333333").expect("id"),
+                slug: "rust-qa".to_string(),
+                name: "Rust QA".to_string(),
+                description: "QA scripts".to_string(),
+                disk_path: "/data/skills/rust-qa".to_string(),
+                skill_md_path: "/data/skills/rust-qa/SKILL.md".to_string(),
+            },
+        ];
+
+        let claude_read = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/data/skills/rust-qa/SKILL.md"}}]}}"#;
+        assert_eq!(
+            detect_pulled_skill_slugs_from_tool_frame(claude_read, skills_dir, &attached),
+            vec!["rust-qa"]
+        );
+
+        let claude_bash_env = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"cat \"$HELMROOM_SKILLS_DIR/ops/SKILL.md\" && helmroom skill read rust-qa SKILL.md"}}]}}"#;
+        assert_eq!(
+            detect_pulled_skill_slugs_from_tool_frame(claude_bash_env, skills_dir, &attached),
+            vec!["ops", "rust-qa"]
+        );
+
+        let claude_bash_braced = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"bash ${HELMROOM_SKILLS_DIR}/rust-qa/scripts/run.sh"}}]}}"#;
+        assert_eq!(
+            detect_pulled_skill_slugs_from_tool_frame(claude_bash_braced, skills_dir, &attached),
+            vec!["rust-qa"]
+        );
+
+        let gemini_read = r#"{"type":"tool_use","name":"read_file","parameters":{"path":"/data/skills/ops/SKILL.md"}}"#;
+        assert_eq!(
+            detect_pulled_skill_slugs_from_tool_frame(gemini_read, skills_dir, &attached),
+            vec!["ops"]
+        );
+
+        let codex_cmd = r#"{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"helmroom --json skill files rust-qa"}}"#;
+        assert_eq!(
+            detect_pulled_skill_slugs_from_tool_frame(codex_cmd, skills_dir, &attached),
+            vec!["rust-qa"]
+        );
+
+        let opencode_read = r#"{"type":"tool_use","part":{"tool":"read","state":{"input":{"filePath":"/data/skills/rust-qa/references/checklist.md"}}}}"#;
+        assert_eq!(
+            detect_pulled_skill_slugs_from_tool_frame(opencode_read, skills_dir, &attached),
+            vec!["rust-qa"]
+        );
+
+        let grok_read = r#"{"type":"tool_use","name":"read_file","arguments":{"file_path":"/data/skills/ops-deploy/SKILL.md"}}"#;
+        assert_eq!(
+            detect_pulled_skill_slugs_from_tool_frame(grok_read, skills_dir, &attached),
+            vec!["ops-deploy"]
+        );
+
+        let step_tool = r#"{"type":"step_update","step_update":{"step_type":"tool","tool_name":"read_file","input":{"path":"/data/skills/ops/SKILL.md"}}}"#;
+        assert_eq!(
+            detect_pulled_skill_slugs_from_tool_frame(step_tool, skills_dir, &attached),
+            vec!["ops"]
+        );
+
+        let top_step_tool =
+            r#"{"step":{"type":"tool","args":{"command":"helmroom skill show ops"}}}"#;
+        assert_eq!(
+            detect_pulled_skill_slugs_from_tool_frame(top_step_tool, skills_dir, &attached),
+            vec!["ops"]
+        );
+
+        let windows_path = r#"{"type":"tool_use","name":"read_file","input":{"path":"\\data\\skills\\ops\\SKILL.md"}}"#;
+        assert_eq!(
+            detect_pulled_skill_slugs_from_tool_frame(windows_path, skills_dir, &attached),
+            vec!["ops"]
+        );
+
+        let prefix_collision = r#"{"type":"tool_use","name":"read_file","input":{"path":"/data/skills/ops-deploy/SKILL.md"}}"#;
+        let matched =
+            detect_pulled_skill_slugs_from_tool_frame(prefix_collision, skills_dir, &attached);
+        assert_eq!(matched, vec!["ops-deploy"]);
+        assert!(!matched.contains(&"ops".to_string()));
+
+        let cli_prefix_collision = r#"{"type":"item.started","item":{"type":"command_execution","command":"helmroom skill read ops-deploy SKILL.md"}}"#;
+        assert_eq!(
+            detect_pulled_skill_slugs_from_tool_frame(cli_prefix_collision, skills_dir, &attached),
+            vec!["ops-deploy"]
+        );
+
+        for non_tool_frame in [
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"I can read /data/skills/ops/SKILL.md or run helmroom skill read rust-qa later."}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Maybe check $HELMROOM_SKILLS_DIR/ops/SKILL.md"}]}}"#,
+            r#"{"type":"tool_result","content":"/data/skills/ops/SKILL.md"}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"/data/skills/rust-qa/SKILL.md"}]}}"#,
+            r#"{"type":"system","message":"Attached /data/skills/ops/SKILL.md"}"#,
+            r#"{"type":"reasoning","text":"/data/skills/rust-qa/SKILL.md"}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"/data/skills/ops/SKILL.md"}}"#,
+            r#"{"type":"step_update","step_update":{"step_type":"agent_response","text_delta":"/data/skills/ops/SKILL.md"}}"#,
+            "plain non-json output mentioning /data/skills/ops/SKILL.md",
+        ] {
+            assert!(
+                detect_pulled_skill_slugs_from_tool_frame(non_tool_frame, skills_dir, &attached)
+                    .is_empty(),
+                "false positive on frame: {non_tool_frame}"
+            );
+        }
     }
 }

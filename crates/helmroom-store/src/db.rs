@@ -105,6 +105,11 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (22, include_str!("../migrations/022_chat_attachments.sql")),
     (23, include_str!("../migrations/023_skill_proposals.sql")),
     (24, include_str!("../migrations/024_sidebar_sort_order.sql")),
+    (
+        25,
+        include_str!("../migrations/025_pin_crewmate_visibility.sql"),
+    ),
+    (26, include_str!("../migrations/026_skill_pulls.sql")),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
@@ -349,8 +354,11 @@ impl CaptainStore {
                     .map_err(map_sql_err)?;
                 }
             } else {
-                let skip_sql = target_version == 22
-                    && table_has_column(&tx, "chat_messages", "attachments_json")?;
+                let skip_sql = match target_version {
+                    22 => table_has_column(&tx, "chat_messages", "attachments_json")?,
+                    25 => table_has_column(&tx, "pins", "visible_to_crewmates")?,
+                    _ => false,
+                };
                 if !skip_sql {
                     tx.execute_batch(sql).map_err(map_sql_err)?;
                 }

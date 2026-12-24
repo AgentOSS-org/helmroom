@@ -239,6 +239,7 @@ export function CaptainSidebar({
   broadcastOpen = false,
   onOpenBroadcast,
 }: Props) {
+  const toolPageOpen = pinsOpen || schedulesOpen || skillsOpen;
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [draggingMissionId, setDraggingMissionId] = useState<string | null>(null);
   const [draggingProjectId, setDraggingProjectId] = useState<string | null>(null);
@@ -1045,9 +1046,9 @@ export function CaptainSidebar({
         <button
           type="button"
           role="tab"
-          aria-selected={viewMode === "chat" && !skillsOpen}
+          aria-selected={viewMode === "chat" && !toolPageOpen}
           data-view-tab="chat"
-          className={`sidebar-mode-btn ${viewMode === "chat" && !skillsOpen ? "sidebar-mode-btn-active" : ""}`}
+          className={`sidebar-mode-btn ${viewMode === "chat" && !toolPageOpen ? "sidebar-mode-btn-active" : ""}`}
           onClick={() => onChangeViewMode("chat")}
         >
           Chat
@@ -1055,9 +1056,9 @@ export function CaptainSidebar({
         <button
           type="button"
           role="tab"
-          aria-selected={viewMode === "map" && !skillsOpen}
+          aria-selected={viewMode === "map" && !toolPageOpen}
           data-view-tab="map"
-          className={`sidebar-mode-btn ${viewMode === "map" && !skillsOpen ? "sidebar-mode-btn-active" : ""}`}
+          className={`sidebar-mode-btn ${viewMode === "map" && !toolPageOpen ? "sidebar-mode-btn-active" : ""}`}
           onClick={() => onChangeViewMode("map")}
           title="2D visual plane of all Captains, crewmates, message signals, and shared workspaces (Alt+M)"
         >
@@ -1075,7 +1076,7 @@ export function CaptainSidebar({
               aria-pressed={pinsOpen}
               className={`sidebar-tool-btn ${pinsOpen ? "sidebar-tool-btn-active" : ""}`}
               onClick={onTogglePins}
-              title="Open Helmroom Pins"
+              title="Pins from every Captain and project (Alt+P)"
             >
               <PinIcon size={12} className="sidebar-tool-icon" />
               <span>Pins</span>

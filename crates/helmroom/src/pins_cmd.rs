@@ -34,6 +34,12 @@ pub enum PinCmd {
             help = "Substring search across title, body, and tags"
         )]
         query: Option<String>,
+        #[arg(
+            long = "crewmates-visible",
+            value_name = "true|false",
+            help = "Filter by crewmate visibility (true|false)"
+        )]
+        crewmates_visible: Option<bool>,
     },
     #[command(about = "Create a persistent pin from inline text, a file, or a chat message")]
     Add {
@@ -68,6 +74,18 @@ pub enum PinCmd {
             help = "Include this pin in matching agent system prompts"
         )]
         agent_context: bool,
+        #[arg(
+            long = "crewmates-visible",
+            value_name = "true|false",
+            help = "Let crewmates read this pin (true|false, default true)"
+        )]
+        crewmates_visible: Option<bool>,
+        #[arg(
+            long = "captain-only",
+            conflicts_with = "crewmates_visible",
+            help = "Hide this pin from crewmates (same as --crewmates-visible false)"
+        )]
+        captain_only: bool,
     },
     #[command(about = "Show the full content of a pin")]
     Show {
@@ -101,6 +119,18 @@ pub enum PinCmd {
             help = "Share pin in matching agent context (true|false)"
         )]
         agent_context: Option<bool>,
+        #[arg(
+            long = "crewmates-visible",
+            value_name = "true|false",
+            help = "Let crewmates read this pin (true|false)"
+        )]
+        crewmates_visible: Option<bool>,
+        #[arg(
+            long = "captain-only",
+            conflicts_with = "crewmates_visible",
+            help = "Hide this pin from crewmates (same as --crewmates-visible false)"
+        )]
+        captain_only: bool,
     },
     #[command(visible_alias = "rm", about = "Delete a pin permanently")]
     Delete {
@@ -147,6 +177,22 @@ fn print_line(line: &str) {
     let _ = writeln!(out, "{line}");
 }
 
+const fn visibility_badge(pin: &PinItem) -> &'static str {
+    match pin.scope {
+        PinScope::Worker => "[crewmate]",
+        _ if pin.visible_to_crewmates => "[captain+crewmates]",
+        _ => "[captain-only]",
+    }
+}
+
+const fn visibility_label(pin: &PinItem) -> &'static str {
+    match pin.scope {
+        PinScope::Worker => "Captain and this crewmate",
+        _ if pin.visible_to_crewmates => "Captain & crewmates",
+        _ => "Captain only",
+    }
+}
+
 fn format_scope_label(pin: &PinItem) -> String {
     match pin.scope {
         PinScope::Global => "global".to_string(),
@@ -178,6 +224,7 @@ pub async fn handle_pin_cmd(
             worker,
             tag,
             query,
+            crewmates_visible,
         } => {
             let mut ser = form_urlencoded::Serializer::new(String::new());
             if let Some(s) = scope {
@@ -201,6 +248,9 @@ pub async fn handle_pin_cmd(
             }
             if let Some(q) = query {
                 ser.append_pair("q", q.trim());
+            }
+            if let Some(v) = crewmates_visible {
+                ser.append_pair("visible_to_crewmates", if v { "true" } else { "false" });
             }
             let qs = ser.finish();
             let path = if qs.is_empty() {
@@ -227,9 +277,10 @@ pub async fn handle_pin_cmd(
                         format!("  #{}", pin.tags.join(" #"))
                     };
                     print_line(&format!(
-                        "{:<13} {:<20} {}{}{}",
+                        "{:<13} {:<20} {:<20} {}{}{}",
                         pin.id.as_str(),
                         format_scope_label(&pin),
+                        visibility_badge(&pin),
                         pin.title,
                         ctx_badge,
                         tags_str
@@ -249,6 +300,8 @@ pub async fn handle_pin_cmd(
             worker,
             tags,
             agent_context,
+            crewmates_visible,
+            captain_only,
         } => {
             if body.is_some() && body_file.is_some() {
                 return Err(CaptainError::new(
@@ -299,6 +352,7 @@ pub async fn handle_pin_cmd(
                 body: resolved_body,
                 tags,
                 include_in_agent_context: agent_context,
+                visible_to_crewmates: !captain_only && crewmates_visible.unwrap_or(true),
             };
             let pin: PinItem = api
                 .request_json(Method::POST, "/v1/pins", Some(&payload))
@@ -307,9 +361,10 @@ pub async fn handle_pin_cmd(
                 emit_json(&pin)?;
             } else {
                 print_line(&format!(
-                    "Pinned {} ({}) - {}",
+                    "Pinned {} ({}) {} - {}",
                     pin.id.as_str(),
                     format_scope_label(&pin),
+                    visibility_badge(&pin),
                     pin.title
                 ));
             }
@@ -326,15 +381,16 @@ pub async fn handle_pin_cmd(
                 print_line(&format!("ID      : {}", pin.id.as_str()));
                 print_line(&format!("Title   : {}", pin.title));
                 print_line(&format!("Scope   : {}", format_scope_label(&pin)));
+                print_line(&format!("Visible : {}", visibility_label(&pin)));
                 if !pin.tags.is_empty() {
                     print_line(&format!("Tags    : {}", pin.tags.join(", ")));
                 }
                 print_line(&format!(
                     "Context : {}",
-                    if pin.include_in_agent_context {
-                        "shared with agents"
-                    } else {
-                        "private"
+                    match (pin.include_in_agent_context, pin.is_captain_only()) {
+                        (false, _) => "not in prompts",
+                        (true, true) => "in the Captain prompt",
+                        (true, false) => "in matching agent prompts",
                     }
                 ));
                 if let Some(ref src) = pin.source_message_id {
@@ -358,6 +414,8 @@ pub async fn handle_pin_cmd(
             tags,
             clear_tags,
             agent_context,
+            crewmates_visible,
+            captain_only,
         } => {
             let pid = PinId::parse(&pin_id)?;
             if body.is_some() && body_file.is_some() {
@@ -380,6 +438,11 @@ pub async fn handle_pin_cmd(
             } else {
                 None
             };
+            let visible_to_crewmates = if captain_only {
+                Some(false)
+            } else {
+                crewmates_visible
+            };
             let parsed_scope = scope.as_deref().map(PinScope::parse).transpose()?;
             let project_id = project.as_deref().map(ProjectId::parse).transpose()?;
             let mission_id = mission.as_deref().map(MissionId::parse).transpose()?;
@@ -393,11 +456,12 @@ pub async fn handle_pin_cmd(
                 && worker_id.is_none()
                 && resolved_tags.is_none()
                 && agent_context.is_none()
+                && visible_to_crewmates.is_none()
             {
                 return Err(CaptainError::new(
                     ErrorCode::InvalidInput,
                     "No fields specified to update.",
-                    "Pass at least one of --title, --body, --body-file, --scope, --tag, --clear-tags, or --agent-context.",
+                    "Pass at least one of --title, --body, --body-file, --scope, --tag, --clear-tags, --agent-context, --crewmates-visible, or --captain-only.",
                 ));
             }
 
@@ -410,6 +474,7 @@ pub async fn handle_pin_cmd(
                 worker_id,
                 tags: resolved_tags,
                 include_in_agent_context: agent_context,
+                visible_to_crewmates,
             };
             let pin: PinItem = api
                 .request_json(
@@ -422,9 +487,10 @@ pub async fn handle_pin_cmd(
                 emit_json(&pin)?;
             } else {
                 print_line(&format!(
-                    "Updated {} ({}) - {}",
+                    "Updated {} ({}) {} - {}",
                     pin.id.as_str(),
                     format_scope_label(&pin),
+                    visibility_badge(&pin),
                     pin.title
                 ));
             }
