@@ -1290,6 +1290,7 @@ impl AuthFlowManager {
         tokio::spawn(async move {
             let deadline = tokio::time::sleep(Duration::from_secs(FLOW_TTL_SECS));
             tokio::pin!(deadline);
+            let mut output_open = true;
 
             let exit_status = loop {
                 tokio::select! {
@@ -1301,7 +1302,9 @@ impl AuthFlowManager {
                             return;
                         }
                     }
-                    maybe_line = line_rx.recv() => {
+                    // why: a closed channel is always ready, and in a biased select it would keep the exit status from ever being read
+                    maybe_line = line_rx.recv(), if output_open => {
+                        output_open = maybe_line.is_some();
                         if let Some(line) = maybe_line {
                             let url_opt = extract_https_url(&line);
                             let code_opt = extract_device_code_hint(&line);
@@ -1696,6 +1699,25 @@ pub fn encode_form_urlencoded(pairs: &[(&str, &str)]) -> String {
     ser.finish()
 }
 
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // why: the mode above only applies to new files, and the secret must not be written while others can read it
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
+}
+
 pub fn write_secure_json_file(path: &Path, value: &Value) -> Result<(), CaptainError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| {
@@ -1713,18 +1735,13 @@ pub fn write_secure_json_file(path: &Path, value: &Value) -> Result<(), CaptainE
             "Retry sign-in.",
         )
     })?;
-    fs::write(path, bytes).map_err(|err| {
+    write_private_file(path, &bytes).map_err(|err| {
         CaptainError::new(
             ErrorCode::Internal,
             format!("Failed writing credentials file: {err}"),
             "Check filesystem permissions on Captain data directory.",
         )
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
     Ok(())
 }
 
@@ -1927,4 +1944,86 @@ fn extract_query_param(raw: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_grok_login_is_reported_as_soon_as_the_cli_exits() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(CaptainStore::open(tmp.path().join("t.db")).expect("store"));
+        let manager = AuthFlowManager::new();
+        let ws = WorkspaceId::default_workspace();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        manager.flows.lock().insert(
+            "flow".to_string(),
+            ActiveAuthFlow {
+                flow_id: "flow".to_string(),
+                workspace_id: ws.clone(),
+                principal: Principal::operator(ws.clone(), "qa"),
+                provider: ProviderPlan::Grok,
+                method: "device_oauth".to_string(),
+                label: "Grok".to_string(),
+                label_is_auto: false,
+                workspace_ref: String::new(),
+                cli_command: String::new(),
+                config_dir: String::new(),
+                redirect_uri: None,
+                state: "waiting".to_string(),
+                device_code: None,
+                verification_url: None,
+                captured_token: None,
+                code_verifier: None,
+                status_detail: String::new(),
+                account: None,
+                cancel_tx: Some(cancel_tx),
+                created_at: Instant::now(),
+            },
+        );
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exit 3"])
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn");
+        let (line_tx, line_rx) = tokio::sync::mpsc::channel(1);
+        drop(line_tx);
+        manager.spawn_grok_login_waiter(
+            store,
+            "flow".to_string(),
+            PathBuf::from("/bin/false"),
+            String::new(),
+            "device_oauth".to_string(),
+            child,
+            line_rx,
+            cancel_rx,
+            vec!["access denied".to_string()],
+        );
+        for _ in 0..200 {
+            let flow = manager.get_flow(&ws, "flow").expect("flow");
+            if flow.state == "failed" {
+                assert_eq!(flow.status_detail, "access denied");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the flow still waits for a login that already failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_files_are_private_even_when_replacing_an_open_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("profile/auth.json");
+        for value in ["one", "two"] {
+            write_secure_json_file(&path, &json!({ "token": value })).expect("write");
+            let mode = fs::metadata(&path).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert!(fs::read_to_string(&path).expect("read").contains(value));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
+        }
+    }
 }

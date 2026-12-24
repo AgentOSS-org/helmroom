@@ -747,8 +747,31 @@ pub struct HarnessCommand {
     pub args: Vec<String>,
 }
 
+/// Keeps a CLI from reading the start of a chat message as an option, a file attachment or a subcommand.
+// why: codex, grok and pi reject `- item` as an unknown flag, pi turns `@name` into a file argument, and `codex exec review` runs a review
+fn guard_prompt_arg(plan: ProviderPlan, prompt: &str) -> std::borrow::Cow<'_, str> {
+    let misread = match plan {
+        ProviderPlan::Codex => {
+            prompt.starts_with('-') || matches!(prompt.trim(), "resume" | "review" | "help")
+        }
+        ProviderPlan::Grok => prompt.starts_with('-'),
+        ProviderPlan::OpenRouter => prompt.starts_with(['-', '@']),
+        ProviderPlan::Claude
+        | ProviderPlan::Gemini
+        | ProviderPlan::OpenCode
+        | ProviderPlan::OpenCodeGo => false,
+    };
+    if misread {
+        format!("\n{prompt}").into()
+    } else {
+        prompt.into()
+    }
+}
+
 #[must_use]
 pub fn build_start_command(plan: ProviderPlan, prompt: &str) -> HarnessCommand {
+    let prompt = guard_prompt_arg(plan, prompt);
+    let prompt = prompt.as_ref();
     match plan {
         ProviderPlan::Claude => HarnessCommand {
             program: "claude",
@@ -1090,6 +1113,8 @@ pub fn build_resume_command_with_system(
 
 #[must_use]
 pub fn build_resume_command(plan: ProviderPlan, session_id: &str, message: &str) -> HarnessCommand {
+    let message = guard_prompt_arg(plan, message);
+    let message = message.as_ref();
     match plan {
         ProviderPlan::Claude => HarnessCommand {
             program: "claude",
@@ -1236,6 +1261,8 @@ pub struct ParsedStreamFrame {
     pub is_delta: bool,
     pub is_turn_summary: bool,
     pub turn_ended: bool,
+    /// The frame starts a tool call, including frames whose event is the text next to it.
+    pub starts_tool: bool,
     pub usage: Option<StreamUsageDelta>,
     pub usage_is_step_final: bool,
     pub usage_updates_context: bool,
@@ -1523,6 +1550,7 @@ pub fn parse_stream_frame(plan: ProviderPlan, raw_line: &str) -> ParsedStreamFra
 
     let make_full =
         |event: Option<StreamEvent>, is_delta: bool, turn_ended: bool| ParsedStreamFrame {
+            starts_tool: matches!(event, Some(StreamEvent::ToolUse { .. })),
             event,
             session_id: sid.clone(),
             is_delta,
@@ -1668,13 +1696,20 @@ pub fn parse_stream_frame(plan: ProviderPlan, raw_line: &str) -> ParsedStreamFra
             .pointer("/message/stop_reason")
             .and_then(serde_json::Value::as_str);
         let tool_name = extract_tool_use_name(content);
+        // why: a subagent finishing its own turn, or its text, says nothing about the main turn that is still running
+        let is_subagent = v.get("parent_tool_use_id").is_some_and(|id| !id.is_null());
+        if is_subagent && tool_name.is_none() {
+            return make(None, false);
+        }
         let ended = tool_name.is_none()
             && matches!(
                 stop_reason,
                 Some("end_turn" | "stop_sequence" | "max_tokens")
             );
-        if let Some(text) = extract_content_blocks_text(content) {
-            return make_full(Some(StreamEvent::Progress { text }), false, ended);
+        if !is_subagent && let Some(text) = extract_content_blocks_text(content) {
+            let mut frame = make_full(Some(StreamEvent::Progress { text }), false, ended);
+            frame.starts_tool = tool_name.is_some();
+            return frame;
         }
         if let Some(tool_name) = tool_name {
             return make(Some(StreamEvent::ToolUse { tool_name }), false);
@@ -1706,9 +1741,10 @@ pub fn parse_stream_frame(plan: ProviderPlan, raw_line: &str) -> ParsedStreamFra
         }
     }
 
-    if event_type == Some("tool_use")
+    if matches!(event_type, Some("tool_use" | "tool_execution_start"))
         && let Some(raw_tool) = v
             .get("name")
+            .or_else(|| v.get("toolName"))
             .or_else(|| v.pointer("/part/tool"))
             .or_else(|| v.pointer("/part/name"))
             .and_then(serde_json::Value::as_str)
@@ -1759,6 +1795,18 @@ pub fn parse_stream_frame(plan: ProviderPlan, raw_line: &str) -> ParsedStreamFra
         if !cleaned.is_empty() {
             return make(Some(StreamEvent::Progress { text: cleaned }), true);
         }
+    }
+
+    if event_type == Some("message_end")
+        && v.pointer("/message/stopReason")
+            .and_then(serde_json::Value::as_str)
+            == Some("error")
+    {
+        let reason = v
+            .pointer("/message/errorMessage")
+            .and_then(extract_error_string)
+            .unwrap_or_default();
+        return make(Some(StreamEvent::Failed { reason }), false);
     }
 
     if event_type == Some("message_end")

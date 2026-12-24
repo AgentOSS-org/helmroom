@@ -666,7 +666,18 @@ impl CaptainStore {
             min_interval_secs,
         )?;
 
+        let timing_unchanged = existing.next_run_at.is_some()
+            && spec.kind == existing.kind
+            && spec.interval_secs == existing.interval_secs
+            && spec.cron_expr == existing.cron_expr
+            && spec.tz_offset_mins == existing.tz_offset_mins
+            && spec.run_at == existing.run_at;
+
         let (new_status, new_next_run_at) = match existing.status {
+            // why: saving a new name or prompt must not push the next run back
+            ScheduleStatus::Active if timing_unchanged => {
+                (ScheduleStatus::Active, existing.next_run_at)
+            }
             ScheduleStatus::Active => (ScheduleStatus::Active, spec.next_run_at),
             ScheduleStatus::Paused => (ScheduleStatus::Paused, None),
             ScheduleStatus::Completed => {
@@ -936,7 +947,7 @@ impl CaptainStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
-        // why: permanently prune completed and past-due one-shot schedules after 24h while preserving active/paused recurring and future one-shot timers
+        // why: permanently prune completed and past-due one-shot schedules after 24h and timers whose target was deleted, while preserving active/paused recurring and future one-shot timers
         let deleted = tx
             .execute(
                 "DELETE FROM scheduled_prompts
@@ -946,6 +957,13 @@ impl CaptainStore {
                         AND run_at IS NOT NULL
                         AND run_at <= ?1
                         AND (status = 'completed' OR status = 'paused' OR next_run_at IS NULL)
+                    )
+                    OR (
+                        updated_at <= ?1
+                        AND (
+                            NOT EXISTS (SELECT 1 FROM missions m WHERE m.workspace_id = scheduled_prompts.workspace_id AND m.id = scheduled_prompts.mission_id)
+                            OR (worker_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM workers w WHERE w.workspace_id = scheduled_prompts.workspace_id AND w.id = scheduled_prompts.worker_id))
+                        )
                     )",
                 params![cutoff],
             )
