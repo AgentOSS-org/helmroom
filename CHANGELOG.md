@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `helmroom update` and `helmroom update --check` print a link to what the new version changes.
+
 ## [1.0.7] - 2026-12-24
 
 ### Added
