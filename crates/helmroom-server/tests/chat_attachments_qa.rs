@@ -1,7 +1,8 @@
 // why: the tests that need shell scripts are Unix-only, which leaves their helpers unused on Windows
 #![cfg_attr(windows, allow(dead_code, unused_imports))]
+mod common;
+
 use std::net::SocketAddr;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -463,7 +464,7 @@ async fn chat_attachments_upload_validation_roundtrip_mcp_and_cli() {
         let local_log = tmp.path().join("cli-run.log");
         std::fs::write(&local_log, b"cli attachment payload\n").expect("write local log");
 
-        let cli_out = Command::new(&cli_bin)
+        let cli_out = common::cli_command(&cli_bin)
             .args([
                 "--url",
                 &url,

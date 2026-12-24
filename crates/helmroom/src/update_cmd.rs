@@ -32,12 +32,12 @@ const RESTART_HEALTH_POLL_SECS: u64 = 15;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct TempUpdateDir {
+pub(crate) struct TempUpdateDir {
     path: PathBuf,
 }
 
 impl TempUpdateDir {
-    fn new(prefix: &str) -> Result<Self, CaptainError> {
+    pub(crate) fn new(prefix: &str) -> Result<Self, CaptainError> {
         let root = std::env::temp_dir();
         let pid = std::process::id();
         let nanos = SystemTime::now()
@@ -73,7 +73,7 @@ impl TempUpdateDir {
         ))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }

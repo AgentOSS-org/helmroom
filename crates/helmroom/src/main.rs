@@ -7,13 +7,14 @@ mod open_cmd;
 mod pins_cmd;
 mod schedules_cmd;
 mod skills_cmd;
+mod uninstall_cmd;
 mod update_cmd;
 
 use std::io::{self, IsTerminal, Read, Write};
-use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::process::{Command, ExitCode, Stdio};
-use std::time::Duration;
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -52,7 +53,10 @@ use crate::open_cmd::{
 use crate::pins_cmd::{PinCmd, handle_pin_cmd};
 use crate::schedules_cmd::{ScheduleCmd, handle_schedule};
 use crate::skills_cmd::{SkillCmd, handle_skill_cmd};
-use crate::update_cmd::{handle_restart_cmd, handle_update_cmd};
+use crate::uninstall_cmd::handle_uninstall;
+use crate::update_cmd::{TempUpdateDir, handle_restart_cmd, handle_update_cmd};
+
+const DEMO_START_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ColorMode {
@@ -234,8 +238,11 @@ enum Commands {
     },
     #[command(about = "Launch an instant zero-config 3-worker simulated demo (<5s TTFV)")]
     Demo {
-        #[arg(long, default_value_t = DEFAULT_APP_PORT, help = "Loopback port for ephemeral demo daemon")]
-        port: u16,
+        #[arg(
+            long,
+            help = "Loopback port for the demo daemon (default 7710, or any free port if that is in use)"
+        )]
+        port: Option<u16>,
         #[arg(
             long,
             default_value_t = false,
@@ -296,12 +303,12 @@ enum Commands {
     },
     #[command(about = "Gracefully restart the running Helmroom daemon and wait for health")]
     Restart,
-    #[command(about = "Remove installed Helmroom binaries and completions cleanly")]
+    #[command(about = "Stop the daemon and remove installed Helmroom binaries and completions")]
     Uninstall {
         #[arg(
             long,
             default_value_t = false,
-            help = "Also delete local config and state directories"
+            help = "Also delete all Helmroom data, config, and state (Captains, chats, shared files, saved accounts)"
         )]
         purge_data: bool,
         #[arg(
@@ -901,6 +908,21 @@ fn resolve_active_url(cli_url: Option<&str>, env_url: Option<&str>, cfg_url: &st
         .to_string()
 }
 
+/// Backs up a config file that does not parse and returns the defaults.
+fn replace_broken_config(err: &CaptainError) -> Result<ClientConfig, CaptainError> {
+    let path = config_path();
+    if path.is_file() {
+        let backup = path.with_extension("toml.bak");
+        std::fs::copy(&path, &backup).map_err(|_| err.clone())?;
+        eprintln!(
+            "{} Saved the old file to {}.",
+            err.message,
+            backup.display()
+        );
+    }
+    Ok(ClientConfig::default())
+}
+
 async fn run(mut cli: Cli) -> Result<(), CaptainError> {
     let Some(command) = cli.command.take() else {
         return Ok(());
@@ -923,7 +945,32 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
         .await;
     }
 
-    let cfg = load_config()?;
+    // why: these must work while config.toml is broken, or a user could never repair or remove Helmroom
+    match &command {
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            generate(*shell, &mut cmd, "helmroom", &mut io::stdout());
+            return Ok(());
+        }
+        Commands::Uninstall {
+            purge_data,
+            dry_run,
+        } => return handle_uninstall(cli.json, *purge_data, *dry_run),
+        _ => {}
+    }
+
+    let is_set_url = matches!(
+        &command,
+        Commands::Config {
+            action: ConfigCmd::SetUrl { .. }
+        }
+    );
+    let cfg = match load_config() {
+        Err(err) if is_set_url && err.code == ErrorCode::InvalidInput => {
+            replace_broken_config(&err)?
+        }
+        other => other?,
+    };
     let env_url = std::env::var("HELMROOM_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -932,11 +979,6 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
     let colored = use_color(cli.color);
 
     match &command {
-        Commands::Completions { shell } => {
-            let mut cmd = Cli::command();
-            generate(*shell, &mut cmd, "helmroom", &mut io::stdout());
-            return Ok(());
-        }
         Commands::Config { action } => match action {
             ConfigCmd::Show => {
                 let effective = json!({
@@ -979,12 +1021,6 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
         },
         Commands::Feedback { action } => {
             return handle_feedback(&cli, cfg, action).await;
-        }
-        Commands::Uninstall {
-            purge_data,
-            dry_run,
-        } => {
-            return handle_uninstall(cli.json, *purge_data, *dry_run);
         }
         Commands::Update {
             check,
@@ -1033,18 +1069,11 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
+                let mut merged = read_json_object(&path)?;
                 if path.is_file() {
                     let backup = path.with_extension("json.helmroom-bak");
                     let _ = std::fs::copy(&path, &backup);
                 }
-                let mut merged = if path.is_file() {
-                    std::fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                        .unwrap_or_else(|| json!({}))
-                } else {
-                    json!({})
-                };
                 if let (Some(dst), Some(src)) = (merged.as_object_mut(), snippet.as_object()) {
                     for (k, v) in src {
                         if let Some(sub_src) = v.as_object() {
@@ -2384,6 +2413,31 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
     }
 }
 
+/// Reads a JSON config object. A missing or blank file is an empty object.
+// why: treating an unreadable file as empty would replace the user's own settings, and harness configs may contain comments
+fn read_json_object(path: &Path) -> Result<serde_json::Value, CaptainError> {
+    let refuse = |detail: String| {
+        CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("{} was left unchanged: {detail}", path.display()),
+            "Omit --write and copy the printed JSON snippet into the file by hand.",
+        )
+    };
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(err) => return Err(refuse(err.to_string())),
+    };
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(val) if val.is_object() => Ok(val),
+        Ok(_) => Err(refuse("it is not a JSON object".to_string())),
+        Err(err) => Err(refuse(format!("it is not plain JSON ({err})"))),
+    }
+}
+
 async fn handle_feedback(
     cli: &Cli,
     mut cfg: ClientConfig,
@@ -2463,78 +2517,59 @@ async fn handle_feedback(
     }
 }
 
-fn handle_uninstall(json_mode: bool, purge_data: bool, dry_run: bool) -> Result<(), CaptainError> {
-    let mut targets = Vec::new();
-    if let Some(h) = helmroom_core::platform::user_home_dir() {
-        for rel in [
-            ".local/bin/helmroom",
-            ".local/bin/helmroomd",
-            ".local/bin/helmroom-desktop",
-            ".local/bin/helmroom.exe",
-            ".local/bin/helmroomd.exe",
-            ".local/bin/helmroom-desktop.exe",
-            ".local/share/bash-completion/completions/helmroom",
-            ".zfunc/_helmroom",
-            ".config/fish/completions/helmroom.fish",
-        ] {
-            let p = h.join(rel);
-            if p.exists() {
-                targets.push(p);
-            }
-        }
-        if purge_data {
-            for rel in [".config/helmroom", ".local/state/helmroom"] {
-                let p = h.join(rel);
-                if p.exists() {
-                    targets.push(p);
-                }
-            }
-        }
-    }
-
-    let mut removed = Vec::new();
-    for p in &targets {
-        if !dry_run {
-            let result = if p.is_dir() {
-                std::fs::remove_dir_all(p)
-            } else {
-                std::fs::remove_file(p)
-            };
-            // why: Windows refuses to delete a running program, including this one
-            if let Err(err) = result {
-                eprintln!(
-                    "Could not remove {}: {err}. Delete it by hand.",
-                    p.display()
-                );
-                continue;
-            }
-        }
-        removed.push(p.display().to_string());
-    }
-
-    if json_mode {
-        emit_json(&json!({
-            "dry_run": dry_run,
-            "purge_data": purge_data,
-            "paths": removed
-        }))?;
-    } else if dry_run {
-        print_out(&format!("Dry run: would remove {} path(s).", removed.len()));
-    } else {
-        print_out(&format!(
-            "Uninstalled {} path(s).{}",
-            removed.len(),
-            if purge_data {
-                " User data purged."
-            } else {
-                " User config and data preserved (pass --purge-data to remove)."
-            }
-        ));
-    }
-    Ok(())
+/// A demo daemon that stops, and takes its temporary files with it, when dropped.
+struct DemoDaemon {
+    child: Child,
+    // why: a killed daemon cannot delete its own temporary directory, so the CLI owns the parent of it
+    _temp: TempUpdateDir,
 }
 
-async fn handle_demo(port: u16, once: bool, json_mode: bool) -> Result<(), CaptainError> {
+impl Drop for DemoDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Picks the demo port. Without `--port`, a busy default port falls back to a free one.
+fn resolve_demo_port(requested: Option<u16>, default: u16) -> Result<u16, CaptainError> {
+    let wanted = requested.unwrap_or(default);
+    let free_port = |port: u16| {
+        TcpListener::bind(("127.0.0.1", port))
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+    };
+    free_port(wanted)
+        .or_else(|err| {
+            if requested.is_some() {
+                Err(err)
+            } else {
+                free_port(0)
+            }
+        })
+        .map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Conflict,
+                format!("Port {wanted} is not available for the demo: {err}"),
+                "Omit --port to use any free port.",
+            )
+        })
+}
+
+async fn wait_for_stop_signal() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn handle_demo(port: Option<u16>, once: bool, json_mode: bool) -> Result<(), CaptainError> {
     let daemon_bin = resolve_helmroomd_binary().ok_or_else(|| {
         CaptainError::new(
             ErrorCode::NotFound,
@@ -2543,10 +2578,15 @@ async fn handle_demo(port: u16, once: bool, json_mode: bool) -> Result<(), Capta
         )
     })?;
 
-    let listen = format!("127.0.0.1:{port}");
+    let listen = format!("127.0.0.1:{}", resolve_demo_port(port, DEFAULT_APP_PORT)?);
     let base_url = format!("http://{listen}");
-    let mut child = Command::new(&daemon_bin)
+    let temp = TempUpdateDir::new("helmroom-demo")?;
+    let child = Command::new(&daemon_bin)
         .args(["demo", "--listen", &listen])
+        .env("TMPDIR", temp.path())
+        .env("TMP", temp.path())
+        .env("TEMP", temp.path())
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -2557,29 +2597,30 @@ async fn handle_demo(port: u16, once: bool, json_mode: bool) -> Result<(), Capta
                 "Check binary permissions on `helmroomd`.",
             )
         })?;
+    let mut daemon = DemoDaemon { child, _temp: temp };
 
     let api = ApiClient::new(&base_url, None)?;
-    let mut ready = false;
-    for _ in 0..50 {
+    let deadline = Instant::now() + DEMO_START_TIMEOUT;
+    loop {
         if api
             .request_json::<(), HealthResponse>(Method::GET, "/healthz", None)
             .await
-            .is_ok()
+            .is_ok_and(|h| h.mode == "simulated-demo")
         {
-            ready = true;
             break;
         }
+        let exited = daemon.child.try_wait().ok().flatten();
+        if exited.is_some() || Instant::now() >= deadline {
+            return Err(CaptainError::new(
+                ErrorCode::Internal,
+                match exited {
+                    Some(status) => format!("Demo daemon exited early with {status}."),
+                    None => format!("Demo daemon did not become healthy on {base_url}."),
+                },
+                "Try a different loopback port with `helmroom demo --port 7711`.",
+            ));
+        }
         tokio::time::sleep(Duration::from_millis(60)).await;
-    }
-
-    if !ready {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(CaptainError::new(
-            ErrorCode::Internal,
-            format!("Demo daemon did not become healthy on {base_url}."),
-            "Try a different loopback port with `helmroom demo --port 7711`.",
-        ));
     }
 
     let missions: ListMissionsResponse = api
@@ -2628,14 +2669,9 @@ async fn handle_demo(port: u16, once: bool, json_mode: bool) -> Result<(), Capta
         }
     }
 
-    if once {
-        let _ = child.kill();
-        let _ = child.wait();
-    } else {
+    if !once {
         eprintln!("Demo running on {base_url}. Press Ctrl-C to stop.");
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = child.kill();
-        let _ = child.wait();
+        wait_for_stop_signal().await;
     }
     Ok(())
 }
@@ -2644,7 +2680,7 @@ async fn handle_demo(port: u16, once: bool, json_mode: bool) -> Result<(), Capta
 mod tests {
     use clap::Parser;
 
-    use super::{ChatCmd, Cli, Commands, PinCmd, resolve_active_url};
+    use super::{ChatCmd, Cli, Commands, PinCmd, resolve_active_url, resolve_demo_port};
 
     #[test]
     fn pin_cli_subcommands_parse_cleanly() {
@@ -2866,6 +2902,18 @@ mod tests {
         let restart = Cli::try_parse_from(["helmroom", "restart", "--json"])?;
         assert!(restart.json);
         assert!(matches!(restart.command, Some(Commands::Restart)));
+        Ok(())
+    }
+
+    #[test]
+    fn demo_port_falls_back_only_when_the_user_did_not_choose_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let busy = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = busy.local_addr()?.port();
+        assert!(resolve_demo_port(Some(port), port).is_err());
+        assert_ne!(resolve_demo_port(None, port)?, port);
+        drop(busy);
+        assert_eq!(resolve_demo_port(None, port)?, port);
         Ok(())
     }
 

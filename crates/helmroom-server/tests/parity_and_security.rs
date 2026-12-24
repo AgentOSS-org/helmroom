@@ -1,5 +1,6 @@
+mod common;
+
 use std::net::SocketAddr;
-use std::process::Command;
 use std::sync::Arc;
 
 use helmroom_core::contract::{
@@ -703,7 +704,7 @@ async fn three_surface_parity_and_blue_team_controls() {
         .expect("debug")
         .join("helmroom");
     if cli_bin.is_file() {
-        let cli_out = Command::new(&cli_bin)
+        let cli_out = common::cli_command(&cli_bin)
             .args([
                 "--url",
                 &url,
@@ -723,7 +724,7 @@ async fn three_surface_parity_and_blue_team_controls() {
         let parsed: Value = serde_json::from_slice(&cli_out.stdout).expect("cli json");
         assert_eq!(parsed["workers"][0]["state"], "merged");
 
-        let fb_cli = Command::new(&cli_bin)
+        let fb_cli = common::cli_command(&cli_bin)
             .args(["--json", "feedback", "send", "sample issue"])
             .env("XDG_CONFIG_HOME", _tmp.path())
             .output()
@@ -2265,7 +2266,7 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
         let snippet_path = _tmp.path().join("snippet.txt");
         std::fs::write(&snippet_path, "echo hello-from-cli-file").expect("write snippet");
 
-        let cli_add = tokio::process::Command::new(&cli_bin)
+        let cli_add = tokio::process::Command::from(common::cli_command(&cli_bin))
             .args([
                 "--url",
                 &url,
@@ -2311,7 +2312,7 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
         ] {
             let mut args = vec!["--url", &url, "--json", "pin", "edit", &cli_pin_id];
             args.extend(flags);
-            let out = tokio::process::Command::new(&cli_bin)
+            let out = tokio::process::Command::from(common::cli_command(&cli_bin))
                 .args(&args)
                 .env("CAPTAIN_TOKEN", &cap_a_tok)
                 .output()
@@ -2321,7 +2322,7 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
             let edited: Value = serde_json::from_slice(&out.stdout).expect("cli visibility json");
             assert_eq!(edited["visible_to_crewmates"], expected);
 
-            let shown = tokio::process::Command::new(&cli_bin)
+            let shown = tokio::process::Command::from(common::cli_command(&cli_bin))
                 .args(["--url", &url, "pin", "show", &cli_pin_id])
                 .env("CAPTAIN_TOKEN", &cap_a_tok)
                 .output()
@@ -2329,7 +2330,7 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
                 .expect("cli pin show text");
             assert!(String::from_utf8_lossy(&shown.stdout).contains(label));
         }
-        let cli_captain_only = tokio::process::Command::new(&cli_bin)
+        let cli_captain_only = tokio::process::Command::from(common::cli_command(&cli_bin))
             .args(["--url", &url, "pin", "list", "--crewmates-visible", "false"])
             .env("CAPTAIN_TOKEN", &cap_a_tok)
             .output()
@@ -2339,7 +2340,7 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
         assert!(cli_captain_only.contains(&cli_pin_id));
         assert!(cli_captain_only.contains("[captain-only]"));
 
-        let cli_show = tokio::process::Command::new(&cli_bin)
+        let cli_show = tokio::process::Command::from(common::cli_command(&cli_bin))
             .args(["--url", &url, "--json", "pin", "show", &cli_pin_id])
             .env("CAPTAIN_TOKEN", &cap_a_tok)
             .output()
@@ -2349,7 +2350,7 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
         let shown_json: Value = serde_json::from_slice(&cli_show.stdout).expect("cli show json");
         assert_eq!(shown_json["title"], "CLI Mission Pin");
 
-        let cli_edit = tokio::process::Command::new(&cli_bin)
+        let cli_edit = tokio::process::Command::from(common::cli_command(&cli_bin))
             .args([
                 "--url",
                 &url,
@@ -2371,7 +2372,7 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
         assert_eq!(edited_json["title"], "CLI Mission Pin v2");
         assert_eq!(edited_json["include_in_agent_context"], false);
 
-        let cli_list = tokio::process::Command::new(&cli_bin)
+        let cli_list = tokio::process::Command::from(common::cli_command(&cli_bin))
             .args([
                 "--url", &url, "--json", "pin", "list", "--tag", "cli", "--query", "v2",
             ])
@@ -2383,7 +2384,7 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
         let listed_json: Value = serde_json::from_slice(&cli_list.stdout).expect("cli list json");
         assert_eq!(listed_json["pins"].as_array().expect("pins").len(), 1);
 
-        let cli_del = tokio::process::Command::new(&cli_bin)
+        let cli_del = tokio::process::Command::from(common::cli_command(&cli_bin))
             .args(["--url", &url, "--json", "pin", "delete", &cli_pin_id])
             .env("CAPTAIN_TOKEN", &cap_a_tok)
             .output()

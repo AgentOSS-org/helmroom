@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::net::TcpListener as StdTcpListener;
 use std::os::unix::fs::PermissionsExt;
@@ -2590,7 +2592,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Crewmate standing by.
         "spun-down crewmate token must be revoked immediately"
     );
 
-    let cli_sd = Command::new(&cli_bin)
+    let cli_sd = common::cli_command(&cli_bin)
         .args([
             "crewmate",
             "spindown",
@@ -2659,7 +2661,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Crewmate standing by.
     let spark = spawn(george.id.clone(), Some(rook.id.clone()), "Spark").await;
     let wisp = spawn(george.id.clone(), Some(spark.id.clone()), "Wisp").await;
 
-    let cli_kill = Command::new(&cli_bin)
+    let cli_kill = common::cli_command(&cli_bin)
         .args(["crewmate", "kill", rook.id.as_str(), "--json"])
         .env("CAPTAIN_URL", &url)
         .env("CAPTAIN_TOKEN", &george_tok)
@@ -2706,7 +2708,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Crewmate standing by.
         "unrelated sibling Quill must remain active"
     );
 
-    let cli_destroy = Command::new(&cli_bin)
+    let cli_destroy = common::cli_command(&cli_bin)
         .args(["crewmate", "destroy", rook.id.as_str(), "--json"])
         .env("CAPTAIN_URL", &url)
         .env("CAPTAIN_TOKEN", &george_tok)

@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
-const APP_IDENTIFIER: &str = "org.agentoss.helmroom";
+pub(crate) const APP_IDENTIFIER: &str = "org.agentoss.helmroom";
 const HEALTHZ_PROBE_TIMEOUT_MS: u64 = 500;
 const DAEMON_START_POLL_INTERVAL_MS: u64 = 100;
 const DAEMON_START_TIMEOUT_SECS: u64 = 12;
@@ -206,12 +206,17 @@ fn resolve_desktop_binary() -> Option<PathBuf> {
 }
 
 #[must_use]
-fn default_daemon_data_dir() -> PathBuf {
-    if let Some(override_dir) = std::env::var_os("HELMROOM_DATA_DIR")
+pub(crate) fn data_dir_override() -> Option<PathBuf> {
+    std::env::var_os("HELMROOM_DATA_DIR")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("CAPTAIN_DATA_DIR").filter(|v| !v.is_empty()))
-    {
-        return PathBuf::from(override_dir);
+        .map(PathBuf::from)
+}
+
+#[must_use]
+pub(crate) fn default_daemon_data_dir() -> PathBuf {
+    if let Some(override_dir) = data_dir_override() {
+        return override_dir;
     }
     #[cfg(target_os = "macos")]
     {
