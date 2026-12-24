@@ -1,7 +1,7 @@
 use helmroom_core::auth::Principal;
 use helmroom_core::contract::CreateAccountRequest;
 use helmroom_core::provider::{ProviderPlan, ReasoningEffort};
-use helmroom_core::types::WorkspaceId;
+use helmroom_core::types::{PromptCacheTelemetry, WorkspaceId};
 use helmroom_store::CaptainStore;
 use rusqlite::{Connection, params};
 
@@ -1438,4 +1438,333 @@ fn pre_v24_db_upgrades_cleanly_backfills_sort_order_and_is_idempotent() {
             .map(helmroom_core::types::ProjectId::as_str),
         Some("p-third")
     );
+}
+
+#[test]
+fn pre_v25_pins_default_to_crewmate_visible_and_migration_is_idempotent() {
+    use helmroom_core::pins::{PinFilter, PinId, UpdatePinRequest};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("captain.db");
+    drop(CaptainStore::open(&db_path).expect("open store"));
+    {
+        let raw = Connection::open(&db_path).expect("raw sqlite");
+        raw.execute_batch(
+            "ALTER TABLE pins DROP COLUMN visible_to_crewmates;
+             DELETE FROM schema_migrations WHERE version >= 25;
+             INSERT INTO pins (id, scope, title, body, include_in_agent_context, pinned_by, created_at, updated_at)
+             VALUES ('pin-legacy01', 'global', 'Legacy', 'Before visibility', 1, 'dub', 1700000000, 1700000000);",
+        )
+        .expect("rewind to v24 with a legacy pin");
+    }
+
+    let op = Principal::operator(WorkspaceId::default_workspace(), "dub");
+    let pin_id = PinId::parse("pin-legacy01").expect("pin id");
+    let store = CaptainStore::open(&db_path).expect("upgrade through migration 025");
+    assert!(
+        store
+            .get_pin(&op, &pin_id)
+            .expect("legacy pin")
+            .visible_to_crewmates
+    );
+    store
+        .update_pin(
+            &op,
+            &pin_id,
+            &UpdatePinRequest {
+                visible_to_crewmates: Some(false),
+                ..UpdatePinRequest::default()
+            },
+        )
+        .expect("hide legacy pin");
+    drop(store);
+
+    {
+        let raw = Connection::open(&db_path).expect("raw sqlite rewind");
+        raw.execute("DELETE FROM schema_migrations WHERE version >= 25", [])
+            .expect("rewind migration 25");
+    }
+    let reopened = CaptainStore::open(&db_path).expect("reopen idempotent migration 025");
+    let captain_only = reopened
+        .list_pins(
+            &op,
+            &PinFilter {
+                visible_to_crewmates: Some(false),
+                ..PinFilter::default()
+            },
+        )
+        .expect("list captain-only pins");
+    assert_eq!(captain_only.len(), 1);
+    assert_eq!(captain_only[0].id, pin_id);
+}
+
+fn claude_turn(ttl_secs: Option<u32>, read_tokens: u64) -> PromptCacheTelemetry {
+    PromptCacheTelemetry {
+        ttl_secs,
+        touched_at: None,
+        read_tokens,
+        write_tokens: 936,
+        input_tokens: 2,
+    }
+}
+
+#[test]
+fn migration_027_upgrades_a_v26_database_and_keeps_existing_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("captain.db");
+    let ws = WorkspaceId::default_workspace();
+    let op = Principal::operator(ws.clone(), "dub");
+    let store = CaptainStore::open(&db_path).expect("open store");
+    let mission = store
+        .create_mission(&op, "Nova", "Ship", "", "main", ProviderPlan::Claude)
+        .expect("create mission");
+    let worker = store
+        .spawn_worker(&op, &mission.id, "Scout", "Look", ProviderPlan::Codex)
+        .expect("spawn worker");
+    store
+        .set_captain_session(&ws, &mission.id, "sess-old")
+        .expect("set session");
+    store
+        .record_node_usage(&ws, &mission.id, None, 10, 20, 0, 300, 40, Some(350))
+        .expect("record usage");
+    drop(store);
+
+    {
+        let raw = Connection::open(&db_path).expect("raw sqlite");
+        for table in ["missions", "workers"] {
+            for col in [
+                "cache_ttl_secs",
+                "cache_touched_at",
+                "last_turn_cache_read_tokens",
+                "last_turn_cache_write_tokens",
+                "last_turn_input_tokens",
+            ] {
+                raw.execute(&format!("ALTER TABLE {table} DROP COLUMN {col}"), [])
+                    .expect("drop v27 column");
+            }
+        }
+        raw.execute("DELETE FROM schema_migrations WHERE version >= 27", [])
+            .expect("rewind to v26");
+    }
+
+    let store = CaptainStore::open(&db_path).expect("upgrade v26 database");
+    let upgraded = store.get_mission(&op, &mission.id).expect("mission");
+    assert_eq!(upgraded.captain_session_id.as_deref(), Some("sess-old"));
+    assert_eq!(upgraded.usage.cache_read_tokens, 300);
+    assert_eq!(upgraded.cache_telemetry(), PromptCacheTelemetry::default());
+    let upgraded_worker = store.get_worker(&op, &worker.id).expect("worker");
+    assert_eq!(
+        upgraded_worker.cache_telemetry(),
+        PromptCacheTelemetry::default()
+    );
+
+    store
+        .record_node_cache_turn(
+            &ws,
+            &mission.id,
+            None,
+            ProviderPlan::Claude,
+            &upgraded.captain_model,
+            claude_turn(Some(3_600), 142_670),
+        )
+        .expect("record after upgrade");
+    drop(store);
+    let reopened = CaptainStore::open(&db_path).expect("reopen");
+    assert_eq!(
+        reopened
+            .get_mission(&op, &mission.id)
+            .expect("mission")
+            .cache_ttl_secs,
+        Some(3_600)
+    );
+}
+
+#[test]
+fn cache_ttl_is_kept_only_for_claude_cache_reads() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = CaptainStore::open(tmp.path().join("captain.db")).expect("open store");
+    let ws = WorkspaceId::default_workspace();
+    let op = Principal::operator(ws.clone(), "dub");
+    let mission = store
+        .create_mission(&op, "Nova", "", "", "main", ProviderPlan::Claude)
+        .expect("create mission");
+    let model = mission.captain_model.clone();
+    let record = |turn: PromptCacheTelemetry| {
+        store
+            .record_node_cache_turn(&ws, &mission.id, None, ProviderPlan::Claude, &model, turn)
+            .expect("record turn");
+        store.get_mission(&op, &mission.id).expect("mission")
+    };
+
+    let first = record(claude_turn(Some(3_600), 0));
+    assert_eq!(first.cache_ttl_secs, Some(3_600));
+    assert!(first.cache_touched_at.is_some());
+    assert_eq!(first.last_turn_cache_write_tokens, 936);
+    assert_eq!(first.last_turn_input_tokens, 2);
+
+    let read_only = record(claude_turn(None, 500));
+    assert_eq!(read_only.cache_ttl_secs, Some(3_600), "a read refreshes it");
+    assert_eq!(read_only.last_turn_cache_read_tokens, 500);
+    assert_eq!(record(claude_turn(Some(300), 1)).cache_ttl_secs, Some(300));
+    assert_eq!(record(claude_turn(None, 0)).cache_ttl_secs, None);
+
+    let codex = store
+        .spawn_worker(&op, &mission.id, "Scout", "Look", ProviderPlan::Codex)
+        .expect("spawn codex worker");
+    store
+        .record_node_cache_turn(
+            &ws,
+            &mission.id,
+            Some(&codex.id),
+            ProviderPlan::Codex,
+            &codex.model,
+            claude_turn(Some(3_600), 500),
+        )
+        .expect("record codex turn");
+    let codex = store.get_worker(&op, &codex.id).expect("worker");
+    assert_eq!(codex.cache_ttl_secs, None, "only Claude reports a lifetime");
+    assert_eq!(codex.last_turn_cache_read_tokens, 500);
+    let lite = store.list_workers_lite(&op, None).expect("lite workers");
+    assert_eq!(lite[0].cache_telemetry(), codex.cache_telemetry());
+}
+
+#[test]
+fn losing_the_session_or_model_clears_cache_telemetry() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = CaptainStore::open(tmp.path().join("captain.db")).expect("open store");
+    let ws = WorkspaceId::default_workspace();
+    let op = Principal::operator(ws.clone(), "dub");
+    let empty = PromptCacheTelemetry::default();
+    let claude = ProviderPlan::Claude;
+    let effort = ReasoningEffort::High;
+    let steps = [
+        "clear",
+        "compact",
+        "provider",
+        "model",
+        "new session",
+        "spindown",
+    ];
+
+    for step in steps {
+        let mission = store
+            .create_mission(&op, "Nova", "", "", "main", claude)
+            .expect("create mission");
+        let worker = store
+            .spawn_worker(&op, &mission.id, "Scout", "Look", claude)
+            .expect("spawn worker");
+        let (mid, wid) = (&mission.id, &worker.id);
+        store.set_captain_session(&ws, mid, "s1").expect("session");
+        store
+            .update_worker_session_and_log(&ws, wid, Some("s1"), None, None)
+            .expect("session");
+        for (target, model) in [(None, &mission.captain_model), (Some(wid), &worker.model)] {
+            store
+                .record_node_cache_turn(
+                    &ws,
+                    mid,
+                    target,
+                    claude,
+                    model,
+                    claude_turn(Some(3_600), 9),
+                )
+                .expect("record turn");
+        }
+        store.set_captain_session(&ws, mid, "s1").expect("session");
+        store
+            .update_worker_session_and_log(&ws, wid, Some("s1"), None, None)
+            .expect("session");
+        store
+            .update_mission_profile(&op, mid, claude, &mission.captain_model, effort, None)
+            .expect("same model");
+        store
+            .update_worker_profile(&op, wid, claude, &worker.model, effort, None)
+            .expect("same model");
+        let captain = || store.get_mission(&op, mid).expect("mission");
+        let crew = || store.get_worker(&op, wid).expect("worker");
+        assert_eq!(captain().cache_ttl_secs, Some(3_600), "{step}");
+        assert_eq!(crew().cache_ttl_secs, Some(3_600), "{step}");
+
+        match step {
+            "clear" => {
+                store.clear_captain_session(&ws, mid).expect("clear");
+                store.clear_worker_session(&ws, wid).expect("clear");
+            }
+            "compact" => {
+                for target in [None, Some(wid)] {
+                    store
+                        .reset_node_context_and_checkpoint(
+                            &ws,
+                            mid,
+                            target,
+                            "Context compacted",
+                            "- summary",
+                            300,
+                            "context.compacted",
+                        )
+                        .expect("compact");
+                }
+            }
+            "provider" | "model" => {
+                let (plan, model) = if step == "provider" {
+                    (ProviderPlan::Codex, "gpt-5.4")
+                } else {
+                    (claude, "claude-other-model")
+                };
+                store
+                    .update_mission_profile(&op, mid, plan, model, effort, None)
+                    .expect("switch");
+                store
+                    .update_worker_profile(&op, wid, plan, model, effort, None)
+                    .expect("switch");
+                // A turn that started before the switch must not write onto the new profile.
+                store
+                    .record_node_cache_turn(
+                        &ws,
+                        mid,
+                        None,
+                        claude,
+                        &mission.captain_model,
+                        claude_turn(Some(3_600), 9),
+                    )
+                    .expect("late turn");
+            }
+            "new session" => {
+                store.set_captain_session(&ws, mid, "s2").expect("session");
+                store
+                    .update_worker_session_and_log(&ws, wid, Some("s2"), None, None)
+                    .expect("session");
+            }
+            _ => {
+                store.clear_captain_session(&ws, mid).expect("clear");
+                store
+                    .abort_worker_subtree(&op, wid, "done")
+                    .expect("spindown");
+            }
+        }
+        assert_eq!(captain().cache_telemetry(), empty, "captain after {step}");
+        assert_eq!(crew().cache_telemetry(), empty, "crewmate after {step}");
+    }
+}
+
+#[test]
+fn crewmate_spawn_prompt_accepts_up_to_the_message_limit() {
+    use helmroom_core::security::MAX_MESSAGE_BODY_BYTES;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = CaptainStore::open(tmp.path().join("captain.db")).expect("open store");
+    let op = Principal::operator(WorkspaceId::default_workspace(), "dub");
+    let mission = store
+        .create_mission(&op, "Nova", "", "", "main", ProviderPlan::Claude)
+        .expect("create mission");
+    let spawn = |len: usize| {
+        let prompt = "x".repeat(len);
+        store.spawn_worker(&op, &mission.id, "Scout", &prompt, ProviderPlan::Claude)
+    };
+    for len in [16_385, MAX_MESSAGE_BODY_BYTES] {
+        let worker = spawn(len).expect("large prompt");
+        let stored = store.get_worker(&op, &worker.id).expect("worker");
+        assert_eq!(stored.prompt.len(), len);
+    }
+    assert!(spawn(MAX_MESSAGE_BODY_BYTES + 1).is_err());
 }

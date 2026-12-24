@@ -13,7 +13,7 @@ use crate::db::{
     CHAT_SELECT_COLS, CaptainStore, map_chat_row, map_sql_err, verify_principal_alive_tx,
 };
 
-const PIN_SELECT_COLS: &str = "id, workspace_id, scope, project_id, mission_id, worker_id, source_message_id, title, body, tags_json, include_in_agent_context, pinned_by, created_at, updated_at";
+const PIN_SELECT_COLS: &str = "id, workspace_id, scope, project_id, mission_id, worker_id, source_message_id, title, body, tags_json, include_in_agent_context, visible_to_crewmates, pinned_by, created_at, updated_at";
 
 fn require_pin_read_scope(principal: &Principal) -> Result<(), CaptainError> {
     if matches!(
@@ -116,8 +116,11 @@ fn authorize_pin_write_target(
 
 #[derive(Debug, Clone)]
 enum PinReadVisibility {
-    AllWorkspace,
+    AllWorkspace {
+        is_crewmate: bool,
+    },
     ScopedMission {
+        is_crewmate: bool,
         mission_id: MissionId,
         project_id: Option<ProjectId>,
         worker_id: Option<WorkerId>,
@@ -125,13 +128,25 @@ enum PinReadVisibility {
 }
 
 impl PinReadVisibility {
-    fn can_see(&self, pin: &PinItem) -> bool {
+    const fn is_crewmate(&self) -> bool {
         match self {
-            Self::AllWorkspace => true,
+            Self::AllWorkspace { is_crewmate } | Self::ScopedMission { is_crewmate, .. } => {
+                *is_crewmate
+            }
+        }
+    }
+
+    fn can_see(&self, pin: &PinItem) -> bool {
+        if self.is_crewmate() && pin.is_captain_only() {
+            return false;
+        }
+        match self {
+            Self::AllWorkspace { .. } => true,
             Self::ScopedMission {
                 mission_id,
                 project_id,
                 worker_id,
+                ..
             } => match pin.scope {
                 PinScope::Global => true,
                 PinScope::Project => {
@@ -160,10 +175,11 @@ fn resolve_pin_read_visibility(
         principal.actor_type,
         ActorType::Operator | ActorType::System
     ) {
-        return Ok(PinReadVisibility::AllWorkspace);
+        return Ok(PinReadVisibility::AllWorkspace { is_crewmate: false });
     }
+    let is_crewmate = principal.worker_scope.is_some() || principal.actor_type == ActorType::Worker;
     let Some(scoped_mid) = &principal.mission_scope else {
-        return Ok(PinReadVisibility::AllWorkspace);
+        return Ok(PinReadVisibility::AllWorkspace { is_crewmate });
     };
     let proj_raw: Option<String> = conn
         .query_row(
@@ -176,10 +192,29 @@ fn resolve_pin_read_visibility(
         .flatten();
     let project_id = proj_raw.as_deref().map(ProjectId::parse).transpose()?;
     Ok(PinReadVisibility::ScopedMission {
+        is_crewmate,
         mission_id: scoped_mid.clone(),
         project_id,
         worker_id: principal.worker_scope.clone(),
     })
+}
+
+fn require_pin_visible(
+    conn: &rusqlite::Connection,
+    principal: &Principal,
+    pin: &PinItem,
+) -> Result<(), CaptainError> {
+    if resolve_pin_read_visibility(conn, principal)?.can_see(pin) {
+        return Ok(());
+    }
+    Err(CaptainError::new(
+        ErrorCode::Forbidden,
+        format!(
+            "Pin '{}' is outside your token's visible scope.",
+            pin.id.as_str()
+        ),
+        "Use only pins visible to your token: global, your project, or your own mission/room, excluding Captain-only pins for crewmates.",
+    ))
 }
 
 fn authorize_source_message_visibility(
@@ -225,9 +260,10 @@ fn map_pin_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<PinItem, Captai
     let body: String = r.get(8)?;
     let tags_json: String = r.get(9)?;
     let include_ctx: i64 = r.get(10)?;
-    let pinned_by: String = r.get(11)?;
-    let created_at: i64 = r.get(12)?;
-    let updated_at: i64 = r.get(13)?;
+    let visible_to_crewmates: i64 = r.get(11)?;
+    let pinned_by: String = r.get(12)?;
+    let created_at: i64 = r.get(13)?;
+    let updated_at: i64 = r.get(14)?;
 
     Ok((|| {
         let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
@@ -243,6 +279,7 @@ fn map_pin_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<PinItem, Captai
             body,
             tags,
             include_in_agent_context: include_ctx != 0,
+            visible_to_crewmates: visible_to_crewmates != 0,
             pinned_by,
             created_at,
             updated_at,
@@ -533,7 +570,7 @@ impl CaptainStore {
         let pinned_by = principal.actor_id.clone();
 
         tx.execute(
-            "INSERT INTO pins (id, workspace_id, scope, project_id, mission_id, worker_id, source_message_id, title, body, tags_json, include_in_agent_context, pinned_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO pins (id, workspace_id, scope, project_id, mission_id, worker_id, source_message_id, title, body, tags_json, include_in_agent_context, visible_to_crewmates, pinned_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 pin_id.as_str(),
                 principal.workspace_id.as_str(),
@@ -546,6 +583,7 @@ impl CaptainStore {
                 &clean_body,
                 &tags_json,
                 i64::from(req.include_in_agent_context),
+                i64::from(req.visible_to_crewmates),
                 &pinned_by,
                 ts,
                 ts,
@@ -567,6 +605,7 @@ impl CaptainStore {
             body: clean_body,
             tags: clean_tags,
             include_in_agent_context: req.include_in_agent_context,
+            visible_to_crewmates: req.visible_to_crewmates,
             pinned_by,
             created_at: ts,
             updated_at: ts,
@@ -576,23 +615,13 @@ impl CaptainStore {
     pub fn get_pin(&self, principal: &Principal, pin_id: &PinId) -> Result<PinItem, CaptainError> {
         require_pin_read_scope(principal)?;
         let now = self.clock.now();
-        let mut conn = self.conn.lock();
+        let mut conn = self.read_conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(map_sql_err)?;
         verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
         let pin = load_pin_by_id_tx(&tx, &principal.workspace_id, pin_id)?;
-        let visibility = resolve_pin_read_visibility(&tx, principal)?;
-        if !visibility.can_see(&pin) {
-            return Err(CaptainError::new(
-                ErrorCode::Forbidden,
-                format!(
-                    "Pin '{}' is outside your token's visible scope.",
-                    pin_id.as_str()
-                ),
-                "Read only pins scoped to global, your project, or your own mission/room.",
-            ));
-        }
+        require_pin_visible(&tx, principal, &pin)?;
         Ok(pin)
     }
 
@@ -614,7 +643,7 @@ impl CaptainStore {
             .map(str::to_ascii_lowercase);
 
         let now = self.clock.now();
-        let mut conn = self.conn.lock();
+        let mut conn = self.read_conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(map_sql_err)?;
@@ -628,6 +657,7 @@ impl CaptainStore {
                AND (?3 IS NULL OR project_id = ?3)
                AND (?4 IS NULL OR mission_id = ?4)
                AND (?5 IS NULL OR worker_id = ?5)
+               AND (?6 IS NULL OR visible_to_crewmates = ?6)
              ORDER BY updated_at DESC, created_at DESC, id ASC"
         );
         let mut stmt = tx.prepare(&sql).map_err(map_sql_err)?;
@@ -639,6 +669,7 @@ impl CaptainStore {
                     filter.project_id.as_ref().map(ProjectId::as_str),
                     filter.mission_id.as_ref().map(MissionId::as_str),
                     filter.worker_id.as_ref().map(WorkerId::as_str),
+                    filter.visible_to_crewmates.map(i64::from),
                 ],
                 map_pin_row,
             )
@@ -685,6 +716,8 @@ impl CaptainStore {
             existing.mission_id.as_ref(),
             existing.worker_id.as_ref(),
         )?;
+        // why: crewmates may write mission pins, so a blind write must not reveal or unhide a Captain-only pin
+        require_pin_visible(&tx, principal, &existing)?;
 
         let next_scope = req.scope.unwrap_or(existing.scope);
         let scope_changed = next_scope != existing.scope;
@@ -812,6 +845,9 @@ impl CaptainStore {
         let next_include_ctx = req
             .include_in_agent_context
             .unwrap_or(existing.include_in_agent_context);
+        let next_visible_to_crewmates = req
+            .visible_to_crewmates
+            .unwrap_or(existing.visible_to_crewmates);
         let tags_json = serde_json::to_string(&next_tags).map_err(|err| {
             CaptainError::new(
                 ErrorCode::Internal,
@@ -822,7 +858,7 @@ impl CaptainStore {
         let ts = now.unix_secs();
 
         tx.execute(
-            "UPDATE pins SET scope = ?1, project_id = ?2, mission_id = ?3, worker_id = ?4, title = ?5, body = ?6, tags_json = ?7, include_in_agent_context = ?8, updated_at = ?9 WHERE workspace_id = ?10 AND id = ?11",
+            "UPDATE pins SET scope = ?1, project_id = ?2, mission_id = ?3, worker_id = ?4, title = ?5, body = ?6, tags_json = ?7, include_in_agent_context = ?8, visible_to_crewmates = ?9, updated_at = ?10 WHERE workspace_id = ?11 AND id = ?12",
             params![
                 next_scope.as_str(),
                 next_project_id.as_ref().map(ProjectId::as_str),
@@ -832,6 +868,7 @@ impl CaptainStore {
                 &next_body,
                 &tags_json,
                 i64::from(next_include_ctx),
+                i64::from(next_visible_to_crewmates),
                 ts,
                 principal.workspace_id.as_str(),
                 pin_id.as_str(),
@@ -853,6 +890,7 @@ impl CaptainStore {
             body: next_body,
             tags: next_tags,
             include_in_agent_context: next_include_ctx,
+            visible_to_crewmates: next_visible_to_crewmates,
             pinned_by: existing.pinned_by,
             created_at: existing.created_at,
             updated_at: ts,
@@ -878,6 +916,8 @@ impl CaptainStore {
             existing.mission_id.as_ref(),
             existing.worker_id.as_ref(),
         )?;
+        // why: crewmates may write mission pins, so a blind write must not reveal or unhide a Captain-only pin
+        require_pin_visible(&tx, principal, &existing)?;
 
         tx.execute(
             "DELETE FROM pins WHERE workspace_id = ?1 AND id = ?2",
@@ -895,11 +935,12 @@ impl CaptainStore {
         mission_id: &MissionId,
         worker_id: Option<&WorkerId>,
     ) -> Result<Vec<PinItem>, CaptainError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT {PIN_SELECT_COLS} FROM pins
              WHERE workspace_id = ?1
                AND include_in_agent_context = 1
+               AND (?4 IS NULL OR scope = 'worker' OR visible_to_crewmates = 1)
                AND (
                  scope = 'global'
                  OR (scope = 'project' AND ?2 IS NOT NULL AND project_id = ?2)

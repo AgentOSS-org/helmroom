@@ -3,7 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::clock::Timestamp;
 use crate::error::{CaptainError, ErrorCode};
-use crate::security::sanitize_user_text;
+use crate::security::{MAX_MESSAGE_BODY_BYTES, sanitize_user_text};
 use crate::types::{MissionId, WorkerId, WorkspaceId};
 
 pub const MIN_INTERVAL_SECS: i64 = 60;
@@ -873,7 +873,7 @@ pub fn validate_schedule_spec(
     min_interval_secs: i64,
 ) -> Result<ValidatedScheduleSpec, CaptainError> {
     let clean_name = sanitize_user_text("name", name, 120)?;
-    let clean_prompt = sanitize_user_text("prompt", prompt, 8192)?;
+    let clean_prompt = sanitize_user_text("prompt", prompt, MAX_MESSAGE_BODY_BYTES)?;
     let tz_mins = tz_offset_mins.unwrap_or(0);
     validate_tz_offset(tz_mins)?;
     let clean_tz_label = match tz_label.map(str::trim).filter(|s| !s.is_empty()) {

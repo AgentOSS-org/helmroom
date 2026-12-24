@@ -7,7 +7,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::{get, post};
-use helmroom_core::auth::Principal;
+use helmroom_core::auth::{ActorType, Principal};
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::skills::{
     ApproveSkillProposalResponse, CreateSkillProposalRequest, CreateSkillRequest,
@@ -274,6 +274,40 @@ async fn import_skill(
     }
 }
 
+fn maybe_record_agent_skill_pull(
+    state: &Arc<AppState>,
+    principal: &Principal,
+    skill_key: &str,
+    source: &str,
+) -> bool {
+    // why: only Captain and Worker principals count as agent pulls so human operator UI clicks never inflate pull metrics
+    if !matches!(principal.actor_type, ActorType::Captain | ActorType::Worker) {
+        return false;
+    }
+    let Some(mid) = principal.mission_scope.as_ref() else {
+        return false;
+    };
+    let run_id = state.store.active_run_id_for_node(
+        &principal.workspace_id,
+        mid,
+        principal.worker_scope.as_ref(),
+    );
+    match state.store.record_skill_pull(
+        &principal.workspace_id,
+        skill_key,
+        mid,
+        principal.worker_scope.as_ref(),
+        run_id.as_deref(),
+        source,
+    ) {
+        Ok(true) => {
+            state.supervisor.publish_latest_events(principal, 0);
+            true
+        }
+        _ => false,
+    }
+}
+
 async fn get_skill(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -291,7 +325,14 @@ async fn get_skill(
         Err(err) => return err_response(err),
     };
     match state.store.list_skill_files(&principal, &id_or_slug) {
-        Ok((skill, files)) => ok_json(SkillDetailResponse { skill, files }),
+        Ok((mut skill, files)) => {
+            if maybe_record_agent_skill_pull(&state, &principal, skill.id.as_str(), "api")
+                && let Ok(refreshed) = state.store.get_skill(&principal, skill.id.as_str())
+            {
+                skill = refreshed;
+            }
+            ok_json(SkillDetailResponse { skill, files })
+        }
         Err(err) => err_response(err),
     }
 }
@@ -368,12 +409,15 @@ async fn list_skill_files(
         Err(err) => return err_response(err),
     };
     match state.store.list_skill_files(&principal, &id_or_slug) {
-        Ok((skill, files)) => ok_json(ListSkillFilesResponse {
-            skill_id: skill.id,
-            slug: skill.slug,
-            disk_path: skill.disk_path,
-            files,
-        }),
+        Ok((skill, files)) => {
+            maybe_record_agent_skill_pull(&state, &principal, skill.id.as_str(), "api");
+            ok_json(ListSkillFilesResponse {
+                skill_id: skill.id,
+                slug: skill.slug,
+                disk_path: skill.disk_path,
+                files,
+            })
+        }
         Err(err) => err_response(err),
     }
 }
@@ -398,7 +442,10 @@ async fn read_skill_file(
         .store
         .read_skill_file(&principal, &id_or_slug, &rel_path)
     {
-        Ok(file) => ok_json(file),
+        Ok(file) => {
+            maybe_record_agent_skill_pull(&state, &principal, file.skill_id.as_str(), "api");
+            ok_json(file)
+        }
         Err(err) => err_response(err),
     }
 }
@@ -783,12 +830,18 @@ pub fn dispatch_skills_mcp_tool(
         })()),
         "skill_get" => Some((|| {
             let key = mcp_req_skill_key(args)?;
-            let (skill, files) = state.store.list_skill_files(principal, key)?;
+            let (mut skill, files) = state.store.list_skill_files(principal, key)?;
+            if maybe_record_agent_skill_pull(state, principal, skill.id.as_str(), "mcp")
+                && let Ok(refreshed) = state.store.get_skill(principal, skill.id.as_str())
+            {
+                skill = refreshed;
+            }
             serde_json::to_value(SkillDetailResponse { skill, files }).map_err(map_ser_err)
         })()),
         "skill_files" => Some((|| {
             let key = mcp_req_skill_key(args)?;
             let (skill, files) = state.store.list_skill_files(principal, key)?;
+            maybe_record_agent_skill_pull(state, principal, skill.id.as_str(), "mcp");
             serde_json::to_value(ListSkillFilesResponse {
                 skill_id: skill.id,
                 slug: skill.slug,
@@ -801,6 +854,7 @@ pub fn dispatch_skills_mcp_tool(
             let key = mcp_req_skill_key(args)?;
             let path = mcp_req_str(args, "path")?;
             let file = state.store.read_skill_file(principal, key, path)?;
+            maybe_record_agent_skill_pull(state, principal, file.skill_id.as_str(), "mcp");
             serde_json::to_value(file).map_err(map_ser_err)
         })()),
         "skill_create" => Some((|| {

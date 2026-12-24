@@ -1,4 +1,14 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type RefObject,
+} from "react";
+import { PanelLeftIcon } from "./Avatars";
 import { MarkdownBody } from "./MarkdownBody";
 import type {
   CreatePinPayload,
@@ -10,7 +20,29 @@ import type {
   Worker,
 } from "../api/types";
 
-export type PinScopeTab = "room" | "project" | "global" | "all";
+export type PinsPanelMode = "page" | "modal";
+
+type PageScopeTab = "all" | PinScope;
+type RoomTab = "room" | "project";
+type VisibilityFilter = "all" | "captain_only" | "crewmates" | "in_prompt";
+
+const PAGE_SCOPE_LABELS: Readonly<Record<PageScopeTab, string>> = {
+  all: "All",
+  mission: "Captain",
+  project: "Project",
+  global: "Global",
+  worker: "Crewmate",
+};
+
+const VISIBILITY_FILTERS: readonly { readonly id: VisibilityFilter; readonly label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "captain_only", label: "Captain only" },
+  { id: "crewmates", label: "Crewmates visible" },
+  { id: "in_prompt", label: "In prompt" },
+];
+
+const FOCUSABLE_SELECTOR =
+  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])';
 
 export interface PinDraft {
   readonly title: string;
@@ -21,14 +53,13 @@ export interface PinDraft {
   readonly worker_id: string | null;
   readonly source_message_id: string | null;
   readonly source_sender?: string | undefined;
-  readonly tags?: readonly string[];
-  readonly include_in_agent_context?: boolean;
 }
 
 interface Props {
-  readonly open: boolean;
-  readonly openSeq?: number | undefined;
-  readonly initialScopeTab?: PinScopeTab | undefined;
+  readonly mode?: PinsPanelMode;
+  readonly leftRailCollapsed?: boolean;
+  readonly onExpandLeftRail?: () => void;
+  readonly onExpandToFullPage?: () => void;
   readonly pins: readonly PinItem[];
   readonly projects: readonly Project[];
   readonly missions: readonly Mission[];
@@ -42,6 +73,25 @@ interface Props {
   readonly onCreatePin: (payload: CreatePinPayload) => Promise<void>;
   readonly onUpdatePin: (pinId: string, payload: UpdatePinPayload) => Promise<void>;
   readonly onDeletePin: (pinId: string) => Promise<void>;
+}
+
+interface PinFormState {
+  readonly title: string;
+  readonly body: string;
+  readonly scope: PinScope;
+  readonly projectId: string;
+  readonly missionId: string;
+  readonly workerId: string;
+  readonly tags: string;
+  readonly shareCtx: boolean;
+  readonly visibleToCrewmates: boolean;
+  readonly visibilityTouched: boolean;
+  readonly sourceMessageId: string | null;
+  readonly sourceSender: string | undefined;
+}
+
+function defaultVisibilityForScope(scope: PinScope): boolean {
+  return scope !== "mission";
 }
 
 export function isPinInRoom(
@@ -64,18 +114,43 @@ export function isPinInRoom(
   );
 }
 
-export function isInheritedRoomPin(
-  pin: PinItem,
-  projectId: string | null,
-  missionId: string | null,
-): boolean {
-  if (!missionId) {
-    return false;
+function matchesVisibility(pin: PinItem, filter: VisibilityFilter): boolean {
+  switch (filter) {
+    case "all":
+      return true;
+    case "captain_only":
+      return pin.scope !== "worker" && !pin.visible_to_crewmates;
+    case "crewmates":
+      return pin.scope === "worker" || pin.visible_to_crewmates;
+    case "in_prompt":
+      return pin.include_in_agent_context;
   }
-  if (pin.scope === "global") {
-    return true;
+}
+
+function resolveVisibilityBadge(pin: PinItem): {
+  readonly label: string;
+  readonly title: string;
+  readonly tone: "captain" | "crew";
+} {
+  if (pin.scope === "worker") {
+    return {
+      label: "1 crewmate",
+      title: "Visible to the Captain and this crewmate",
+      tone: "crew",
+    };
   }
-  return pin.scope === "project" && projectId !== null && pin.project_id === projectId;
+  return pin.visible_to_crewmates
+    ? { label: "Crewmates", title: "Visible to the Captain and crewmates", tone: "crew" }
+    : { label: "Captain only", title: "Hidden from crewmates", tone: "captain" };
+}
+
+function describePromptTarget(scope: PinScope, visibleToCrewmates: boolean): string {
+  if (scope === "worker") {
+    return "Inject into this crewmate's prompt";
+  }
+  return visibleToCrewmates
+    ? "Inject into Captain and crewmate prompts"
+    : "Inject into Captain's prompt";
 }
 
 export function derivePinTitleFromMessage(body: string, senderName?: string): string {
@@ -276,10 +351,294 @@ function TrashIcon() {
   );
 }
 
+interface PinFormProps {
+  readonly idPrefix: string;
+  readonly heading: string;
+  readonly submitLabel: string;
+  readonly form: PinFormState;
+  readonly scopeOptions: readonly PinScope[];
+  readonly lockCaptain: boolean;
+  readonly lockProject: boolean;
+  readonly projects: readonly Project[];
+  readonly missions: readonly Mission[];
+  readonly workers: readonly Worker[];
+  readonly saving: boolean;
+  readonly error: string | null;
+  readonly titleRef?: RefObject<HTMLInputElement | null>;
+  readonly onChange: (patch: Partial<PinFormState>) => void;
+  readonly onSubmit: (e: FormEvent) => void;
+  readonly onCancel: () => void;
+}
+
+function PinForm({
+  idPrefix,
+  heading,
+  submitLabel,
+  form,
+  scopeOptions,
+  lockCaptain,
+  lockProject,
+  projects,
+  missions,
+  workers,
+  saving,
+  error,
+  titleRef,
+  onChange,
+  onSubmit,
+  onCancel,
+}: PinFormProps) {
+  function changeScope(scope: PinScope) {
+    onChange({
+      scope,
+      ...(form.visibilityTouched ? {} : { visibleToCrewmates: defaultVisibilityForScope(scope) }),
+    });
+  }
+
+  const captainName = missions.find((m) => m.id === form.missionId)?.captain_name;
+  const projectName = projects.find((p) => p.id === form.projectId)?.name;
+
+  return (
+    <form className="pin-form-card" data-pin-form={idPrefix} onSubmit={onSubmit}>
+      <div className="pin-form-head">
+        <span className="pin-form-heading">{heading}</span>
+        <button type="button" className="pin-source-unlink" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+
+      {form.sourceMessageId && (
+        <div className="pin-source-banner">
+          <span>Linked to chat message{form.sourceSender ? ` from ${form.sourceSender}` : ""}</span>
+          <button
+            type="button"
+            className="pin-source-unlink"
+            onClick={() => onChange({ sourceMessageId: null, sourceSender: undefined })}
+          >
+            Detach
+          </button>
+        </div>
+      )}
+
+      <div className="m-field">
+        <label htmlFor={`${idPrefix}-title`} className="m-label">
+          Title
+        </label>
+        <input
+          id={`${idPrefix}-title`}
+          ref={titleRef}
+          className="m-input"
+          value={form.title}
+          onChange={(e) => onChange({ title: e.target.value })}
+          maxLength={200}
+          placeholder="e.g. Production deploy command"
+          required
+        />
+      </div>
+
+      <div className="m-field">
+        <label htmlFor={`${idPrefix}-body`} className="m-label">
+          Content (Markdown or code)
+        </label>
+        <textarea
+          id={`${idPrefix}-body`}
+          className="m-input pin-form-textarea"
+          value={form.body}
+          onChange={(e) => onChange({ body: e.target.value })}
+          placeholder="Paste a command, snippet, checklist, or reference note..."
+          required={!form.sourceMessageId}
+        />
+      </div>
+
+      <div className="pin-form-grid">
+        <fieldset className="pin-segment-field">
+          <legend className="m-label">Scope</legend>
+          <div className="pin-segment">
+            {scopeOptions.map((scope) => (
+              <label key={scope} className="pin-segment-option">
+                <input
+                  type="radio"
+                  name={`${idPrefix}-scope`}
+                  value={scope}
+                  checked={form.scope === scope}
+                  onChange={() => changeScope(scope)}
+                />
+                <span>
+                  {scope === "worker" && lockCaptain ? "This Crewmate" : PAGE_SCOPE_LABELS[scope]}
+                </span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+
+        {form.scope === "project" &&
+          (lockProject ? (
+            <div className="m-field">
+              <span className="m-label">Project</span>
+              <span className="pin-form-target">{projectName ?? "This project"}</span>
+            </div>
+          ) : (
+            <div className="m-field">
+              <label htmlFor={`${idPrefix}-project`} className="m-label">
+                Project
+              </label>
+              <select
+                id={`${idPrefix}-project`}
+                className="m-input"
+                value={form.projectId}
+                onChange={(e) => onChange({ projectId: e.target.value })}
+              >
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ))}
+
+        {form.scope === "mission" &&
+          (lockCaptain ? (
+            <div className="m-field">
+              <span className="m-label">Captain</span>
+              <span className="pin-form-target">{captainName ?? "This Captain"}</span>
+            </div>
+          ) : (
+            <div className="m-field">
+              <label htmlFor={`${idPrefix}-mission`} className="m-label">
+                Captain
+              </label>
+              <select
+                id={`${idPrefix}-mission`}
+                className="m-input"
+                value={form.missionId}
+                onChange={(e) => onChange({ missionId: e.target.value })}
+              >
+                {missions.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.captain_name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ))}
+
+        {form.scope === "worker" && (
+          <div className="m-field">
+            <label htmlFor={`${idPrefix}-worker`} className="m-label">
+              Crewmate
+            </label>
+            <select
+              id={`${idPrefix}-worker`}
+              className="m-input"
+              value={form.workerId}
+              onChange={(e) => {
+                const worker = workers.find((w) => w.id === e.target.value);
+                onChange({
+                  workerId: e.target.value,
+                  ...(worker ? { missionId: worker.mission_id } : {}),
+                });
+              }}
+            >
+              {!form.workerId && <option value="">Select a crewmate</option>}
+              {workers.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+      </div>
+
+      {form.scope !== "worker" && (
+        <fieldset className="pin-segment-field" data-pin-visibility>
+          <legend className="m-label">Crewmate visibility</legend>
+          <div className="pin-segment">
+            <label className="pin-segment-option">
+              <input
+                type="radio"
+                name={`${idPrefix}-visibility`}
+                value="captain"
+                checked={!form.visibleToCrewmates}
+                onChange={() => onChange({ visibleToCrewmates: false, visibilityTouched: true })}
+              />
+              <span>Captain only</span>
+            </label>
+            <label className="pin-segment-option">
+              <input
+                type="radio"
+                name={`${idPrefix}-visibility`}
+                value="crewmates"
+                checked={form.visibleToCrewmates}
+                onChange={() => onChange({ visibleToCrewmates: true, visibilityTouched: true })}
+              />
+              <span>Captain &amp; Crewmates</span>
+            </label>
+          </div>
+          <span className="m-hint">
+            {form.visibleToCrewmates
+              ? "Crewmates can read this pin too."
+              : "Crewmates cannot read this pin or receive it in their prompts."}
+          </span>
+        </fieldset>
+      )}
+
+      <div className="m-field">
+        <label htmlFor={`${idPrefix}-tags`} className="m-label">
+          Tags
+        </label>
+        <input
+          id={`${idPrefix}-tags`}
+          className="m-input"
+          value={form.tags}
+          onChange={(e) => onChange({ tags: e.target.value })}
+          placeholder="ops, deploy, ci"
+        />
+      </div>
+
+      <label className="pin-context-toggle">
+        <input
+          type="checkbox"
+          checked={form.shareCtx}
+          onChange={(e) => onChange({ shareCtx: e.target.checked })}
+        />
+        <span>
+          <span className="pin-context-toggle-title">Share in prompt context</span>
+          <span className="pin-context-toggle-sub">
+            {describePromptTarget(form.scope, form.visibleToCrewmates)}
+          </span>
+        </span>
+      </label>
+
+      {error && (
+        <div className="m-banner m-banner-err" role="alert">
+          {error}
+        </div>
+      )}
+
+      <div className="pin-form-actions">
+        <button
+          type="button"
+          className="btn-pill btn-pill-ghost"
+          disabled={saving}
+          onClick={onCancel}
+        >
+          Cancel
+        </button>
+        <button type="submit" className="btn-pill btn-pill-accent" disabled={saving}>
+          {saving ? "Saving..." : submitLabel}
+        </button>
+      </div>
+    </form>
+  );
+}
+
 export function PinsPanel({
-  open,
-  openSeq = 0,
-  initialScopeTab,
+  mode = "page",
+  leftRailCollapsed = false,
+  onExpandLeftRail,
+  onExpandToFullPage,
   pins,
   projects,
   missions,
@@ -294,49 +653,37 @@ export function PinsPanel({
   onUpdatePin,
   onDeletePin,
 }: Props) {
-  const [searchQuery, setSearchQuery] = useState("");
-  const [scopeTab, setScopeTab] = useState<PinScopeTab>("all");
-  const [selectedTag, setSelectedTag] = useState<string | null>(null);
-  const [inheritedOverride, setInheritedOverride] = useState<boolean | null>(null);
+  const isModal = mode === "modal";
 
-  const [creating, setCreating] = useState(false);
-  const [formTitle, setFormTitle] = useState("");
-  const [formBody, setFormBody] = useState("");
-  const [formScope, setFormScope] = useState<PinScope>("global");
-  const [formProjectId, setFormProjectId] = useState<string>("");
-  const [formMissionId, setFormMissionId] = useState<string>("");
-  const [formWorkerId, setFormWorkerId] = useState<string>("");
-  const [formTags, setFormTags] = useState("");
-  const [formShareCtx, setFormShareCtx] = useState(false);
-  const [formSourceMsgId, setFormSourceMsgId] = useState<string | null>(null);
-  const [formSourceSender, setFormSourceSender] = useState<string | undefined>(undefined);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
+  const [requestedRoomTab, setRequestedRoomTab] = useState<RoomTab>("room");
+  const [requestedPageTab, setRequestedPageTab] = useState<PageScopeTab>("all");
+  const [requestedProjectFilter, setRequestedProjectFilter] = useState("");
+  const [requestedCaptainFilter, setRequestedCaptainFilter] = useState("");
+  const [visibilityFilter, setVisibilityFilter] = useState<VisibilityFilter>("all");
+
+  const [createForm, setCreateForm] = useState<PinFormState | null>(null);
   const [savingNew, setSavingNew] = useState(false);
   const [createErr, setCreateErr] = useState<string | null>(null);
 
   const [editingPinId, setEditingPinId] = useState<string | null>(null);
-  const [editTitle, setEditTitle] = useState("");
-  const [editBody, setEditBody] = useState("");
-  const [editScope, setEditScope] = useState<PinScope>("global");
-  const [editProjectId, setEditProjectId] = useState("");
-  const [editMissionId, setEditMissionId] = useState("");
-  const [editWorkerId, setEditWorkerId] = useState("");
-  const [editTags, setEditTags] = useState("");
-  const [editShareCtx, setEditShareCtx] = useState(false);
+  const [editForm, setEditForm] = useState<PinFormState | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [editErr, setEditErr] = useState<string | null>(null);
 
+  const [notice, setNotice] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Readonly<Record<string, boolean>>>({});
 
   const titleInputRef = useRef<HTMLInputElement | null>(null);
-  const lastAppliedOpenKeyRef = useRef("");
+  const modalShellRef = useRef<HTMLElement | null>(null);
 
   const activeProjectId = activeProject?.id ?? null;
   const activeMissionId = activeMission?.id ?? null;
   const activeWorkerId = activeWorker?.id ?? null;
-  const hasInitialDraft = initialDraft !== null;
 
   const projectById = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
   const missionById = useMemo(() => new Map(missions.map((m) => [m.id, m])), [missions]);
@@ -350,122 +697,185 @@ export function PinsPanel({
     return map;
   }, [workersByMission]);
 
-  useEffect(() => {
-    if (!open) {
-      lastAppliedOpenKeyRef.current = "";
-      return;
-    }
-    const openKey = `${openSeq}:${activeMissionId ?? ""}:${activeWorkerId ?? ""}`;
-    // why: apply initial scope only when the modal opens or room switches so background polling never resets user edits or tab selection
-    if (lastAppliedOpenKeyRef.current === openKey) {
-      return;
-    }
-    lastAppliedOpenKeyRef.current = openKey;
-    const requested = initialScopeTab ?? (activeMissionId ? "room" : "global");
-    const resolved: PinScopeTab =
-      requested === "room" && !activeMissionId
-        ? "global"
-        : requested === "project" && !activeProjectId
-          ? activeMissionId
-            ? "room"
-            : "global"
-          : requested;
-    setScopeTab(resolved);
-    setSelectedTag(null);
-    setConfirmDeleteId(null);
-    setInheritedOverride(null);
-    setExpandedIds({});
-    if (!hasInitialDraft) {
-      setCreating(false);
-      setEditingPinId(null);
-      setCreateErr(null);
-      setEditErr(null);
-    }
-  }, [open, openSeq, initialScopeTab, activeMissionId, activeProjectId, activeWorkerId, hasInitialDraft]);
+  const hasWorkerPins = useMemo(() => pins.some((p) => p.scope === "worker"), [pins]);
+  const roomTab: RoomTab = requestedRoomTab === "project" && !activeProjectId ? "room" : requestedRoomTab;
+  const pageTab: PageScopeTab =
+    requestedPageTab === "worker" && !hasWorkerPins ? "all" : requestedPageTab;
+  const projectFilter = projectById.has(requestedProjectFilter) ? requestedProjectFilter : "";
+  const captainOptions = useMemo(
+    () => (projectFilter ? missions.filter((m) => m.project_id === projectFilter) : missions),
+    [missions, projectFilter],
+  );
+  const captainFilter = captainOptions.some((m) => m.id === requestedCaptainFilter)
+    ? requestedCaptainFilter
+    : "";
+
+  const cancelCreate = useCallback(() => {
+    setCreateForm(null);
+    setCreateErr(null);
+  }, []);
+
+  const cancelEdit = useCallback(() => {
+    setEditingPinId(null);
+    setEditForm(null);
+    setEditErr(null);
+  }, []);
 
   useEffect(() => {
-    if (!open || !initialDraft) {
+    if (!isModal) {
       return;
     }
-    setCreating(true);
+    // why: leaving focus on the chat behind the dialog would send Enter and Ctrl+V into the room
+    const previous = document.activeElement;
+    modalShellRef.current?.focus();
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected) {
+        previous.focus();
+      }
+    };
+  }, [isModal]);
+
+  useEffect(() => {
+    if (!initialDraft) {
+      return;
+    }
     setEditingPinId(null);
+    setEditForm(null);
     setCreateErr(null);
-    setFormTitle(initialDraft.title);
-    setFormBody(initialDraft.body);
-    setFormScope(initialDraft.scope);
-    setFormProjectId(initialDraft.project_id ?? activeProject?.id ?? projects[0]?.id ?? "");
-    setFormMissionId(initialDraft.mission_id ?? activeMission?.id ?? missions[0]?.id ?? "");
-    setFormWorkerId(initialDraft.worker_id ?? activeWorker?.id ?? "");
-    setFormTags((initialDraft.tags ?? []).join(", "));
-    setFormShareCtx(Boolean(initialDraft.include_in_agent_context));
-    setFormSourceMsgId(initialDraft.source_message_id);
-    setFormSourceSender(initialDraft.source_sender);
+    setNotice(null);
+    setCreateForm({
+      title: initialDraft.title,
+      body: initialDraft.body,
+      scope: initialDraft.scope,
+      projectId: initialDraft.project_id ?? projects[0]?.id ?? "",
+      missionId: initialDraft.mission_id ?? missions[0]?.id ?? "",
+      workerId: initialDraft.worker_id ?? "",
+      tags: "",
+      shareCtx: false,
+      visibleToCrewmates: defaultVisibilityForScope(initialDraft.scope),
+      visibilityTouched: false,
+      sourceMessageId: initialDraft.source_message_id,
+      sourceSender: initialDraft.source_sender,
+    });
     onClearDraft();
     window.requestAnimationFrame(() => titleInputRef.current?.focus());
-  }, [open, initialDraft, activeProject, activeMission, activeWorker, projects, missions, onClearDraft]);
+  }, [initialDraft, projects, missions, onClearDraft]);
+
+  const cancelInnermost = useCallback((): boolean => {
+    if (confirmDeleteId) {
+      setConfirmDeleteId(null);
+      return true;
+    }
+    if (editingPinId) {
+      cancelEdit();
+      return true;
+    }
+    if (createForm) {
+      cancelCreate();
+      return true;
+    }
+    return false;
+  }, [confirmDeleteId, editingPinId, createForm, cancelEdit, cancelCreate]);
 
   useEffect(() => {
-    if (!open) {
+    if (!isModal) {
       return;
     }
     function onKeyDown(e: KeyboardEvent) {
+      const shell = modalShellRef.current;
+      const target = e.target;
+      // why: a dialog stacked above this one owns its own keys
+      if (
+        !shell ||
+        (target instanceof Node && target !== document.body && !shell.contains(target))
+      ) {
+        return;
+      }
       if (e.key === "Escape") {
-        if (creating) {
-          setCreating(false);
-          setCreateErr(null);
-        } else if (editingPinId) {
-          setEditingPinId(null);
-          setEditErr(null);
-        } else if (confirmDeleteId) {
-          setConfirmDeleteId(null);
-        } else {
+        if (!cancelInnermost()) {
           onClose();
         }
+        return;
+      }
+      if (e.key !== "Tab") {
+        return;
+      }
+      const items = Array.from(shell.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (!first || !last) {
+        return;
+      }
+      const active = document.activeElement;
+      if (e.shiftKey && (active === first || active === shell || active === document.body)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (active === last || active === document.body)) {
+        e.preventDefault();
+        first.focus();
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, creating, editingPinId, confirmDeleteId, onClose]);
+  }, [isModal, cancelInnermost, onClose]);
 
-  const tabCounts = useMemo(() => {
-    let room = 0;
-    let project = 0;
-    let global = 0;
-    for (const pin of pins) {
-      if (isPinInRoom(pin, activeMissionId, activeWorkerId)) {
-        room += 1;
+  const matchesPageScope = useCallback(
+    (pin: PinItem, tab: PageScopeTab): boolean => {
+      if (tab !== "all" && pin.scope !== tab) {
+        return false;
       }
-      if (activeProjectId && pin.scope === "project" && pin.project_id === activeProjectId) {
-        project += 1;
+      if (projectFilter) {
+        const pinProjectId =
+          pin.scope === "project"
+            ? pin.project_id
+            : pin.mission_id
+              ? (missionById.get(pin.mission_id)?.project_id ?? null)
+              : null;
+        if (pinProjectId !== projectFilter) {
+          return false;
+        }
       }
-      if (pin.scope === "global") {
-        global += 1;
+      return !captainFilter || pin.mission_id === captainFilter;
+    },
+    [projectFilter, captainFilter, missionById],
+  );
+
+  const matchesRoomTab = useCallback(
+    (pin: PinItem, tab: RoomTab): boolean =>
+      tab === "room"
+        ? isPinInRoom(pin, activeMissionId, activeWorkerId)
+        : activeProjectId !== null &&
+          pin.scope === "project" &&
+          pin.project_id === activeProjectId,
+    [activeMissionId, activeWorkerId, activeProjectId],
+  );
+
+  const matchesSearchAndTag = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return (pin: PinItem): boolean => {
+      if (selectedTag && !pin.tags.includes(selectedTag)) {
+        return false;
       }
-    }
-    return {
-      room,
-      project,
-      global,
-      all: pins.length,
+      return (
+        q.length === 0 ||
+        `${pin.title}\n${pin.body}\n${pin.tags.join(" ")}`.toLowerCase().includes(q)
+      );
     };
-  }, [pins, activeMissionId, activeWorkerId, activeProjectId]);
+  }, [searchQuery, selectedTag]);
+
+  const scopedPins = useMemo(
+    () =>
+      pins.filter((pin) =>
+        isModal
+          ? matchesRoomTab(pin, roomTab)
+          : matchesPageScope(pin, pageTab) && matchesVisibility(pin, visibilityFilter),
+      ),
+    [pins, isModal, matchesRoomTab, roomTab, matchesPageScope, pageTab, visibilityFilter],
+  );
 
   const allTags = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const pin of pins) {
-      const inCurrentScope =
-        scopeTab === "all" ||
-        (scopeTab === "global" && pin.scope === "global") ||
-        (scopeTab === "project" &&
-          activeProjectId !== null &&
-          pin.scope === "project" &&
-          pin.project_id === activeProjectId) ||
-        (scopeTab === "room" &&
-          (isPinInRoom(pin, activeMissionId, activeWorkerId) ||
-            isInheritedRoomPin(pin, activeProjectId, activeMissionId)));
-      if (!inCurrentScope) {
-        continue;
-      }
+    for (const pin of scopedPins) {
       for (const t of pin.tags) {
         counts.set(t, (counts.get(t) ?? 0) + 1);
       }
@@ -476,284 +886,220 @@ export function PinsPanel({
     return Array.from(counts.entries())
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .map(([tag]) => tag);
-  }, [pins, scopeTab, activeProjectId, activeMissionId, activeWorkerId, selectedTag]);
-
-  const matchesSearchAndTag = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return (pin: PinItem): boolean => {
-      if (selectedTag && !pin.tags.includes(selectedTag)) {
-        return false;
-      }
-      if (q.length > 0) {
-        const hay = `${pin.title}\n${pin.body}\n${pin.tags.join(" ")}`.toLowerCase();
-        if (!hay.includes(q)) {
-          return false;
-        }
-      }
-      return true;
-    };
-  }, [searchQuery, selectedTag]);
+  }, [scopedPins, selectedTag]);
 
   const filteredPins = useMemo(() => {
-    const list = pins.filter((pin) => {
-      if (scopeTab === "room") {
-        if (!isPinInRoom(pin, activeMissionId, activeWorkerId)) {
-          return false;
-        }
-      } else if (scopeTab === "global") {
-        if (pin.scope !== "global") {
-          return false;
-        }
-      } else if (scopeTab === "project") {
-        if (!activeProjectId || pin.scope !== "project" || pin.project_id !== activeProjectId) {
-          return false;
-        }
-      }
-      return matchesSearchAndTag(pin);
-    });
-    if (scopeTab === "room") {
-      return [...list].sort((a, b) => {
-        const aDirect = activeWorkerId
-          ? a.scope === "worker" && a.worker_id === activeWorkerId
-          : a.scope === "mission";
-        const bDirect = activeWorkerId
-          ? b.scope === "worker" && b.worker_id === activeWorkerId
-          : b.scope === "mission";
-        if (aDirect !== bDirect) {
-          return aDirect ? -1 : 1;
-        }
-        return b.updated_at - a.updated_at;
-      });
+    const list = scopedPins.filter(matchesSearchAndTag);
+    if (!isModal || roomTab !== "room") {
+      return list;
     }
-    return list;
-  }, [pins, scopeTab, activeMissionId, activeWorkerId, activeProjectId, matchesSearchAndTag]);
+    const directScope: PinScope = activeWorkerId ? "worker" : "mission";
+    return list.sort(
+      (a, b) =>
+        Number(b.scope === directScope) - Number(a.scope === directScope) ||
+        b.updated_at - a.updated_at,
+    );
+  }, [scopedPins, matchesSearchAndTag, isModal, roomTab, activeWorkerId]);
 
-  const inheritedRoomPins = useMemo(() => {
-    if (scopeTab !== "room" || !activeMissionId) {
-      return [] as readonly PinItem[];
+  function resolvePageDefaultScope(): PinScope {
+    if (pageTab !== "all") {
+      return pageTab;
     }
-    return pins
-      .filter(
-        (pin) =>
-          isInheritedRoomPin(pin, activeProjectId, activeMissionId) && matchesSearchAndTag(pin),
-      )
-      .sort((a, b) => {
-        if (a.scope !== b.scope) {
-          return a.scope === "project" ? -1 : 1;
-        }
-        return b.updated_at - a.updated_at;
-      });
-  }, [pins, scopeTab, activeMissionId, activeProjectId, matchesSearchAndTag]);
-
-  if (!open) {
-    return null;
-  }
-
-  function resolveDefaultNewScope(): PinScope {
-    if (scopeTab === "global") {
-      return "global";
+    if (captainFilter) {
+      return "mission";
     }
-    if (scopeTab === "project" && activeProject) {
+    if (projectFilter) {
       return "project";
-    }
-    if (activeWorker) {
-      return "worker";
     }
     if (activeMission) {
       return "mission";
     }
-    if (activeProject) {
-      return "project";
-    }
-    return "global";
+    return projects.length > 0 ? "project" : "global";
   }
 
-  function openNewPinForm(forcedScope?: PinScope) {
-    const nextScope = forcedScope ?? resolveDefaultNewScope();
-    const nextMissionId = activeMission?.id ?? missions[0]?.id ?? "";
-    const missionWorkers = nextMissionId ? (workersByMission.get(nextMissionId) ?? []) : [];
-    setEditingPinId(null);
+  function openNewPinForm() {
+    const preferredScope: PinScope = isModal
+      ? roomTab === "project"
+        ? "project"
+        : "mission"
+      : resolvePageDefaultScope();
+    const scopeOptions = resolveScopeOptions(null);
+    const scope = scopeOptions.includes(preferredScope)
+      ? preferredScope
+      : (scopeOptions[0] ?? "global");
+    const pageProjectId = isModal ? "" : projectFilter;
+    const pageMissionId = isModal ? "" : captainFilter;
+    const filteredCaptainId = pageProjectId
+      ? (captainOptions.find((m) => m.id === activeMissionId) ?? captainOptions[0])?.id
+      : undefined;
+    const missionId =
+      pageMissionId || filteredCaptainId || activeMissionId || (missions[0]?.id ?? "");
+    cancelEdit();
     setConfirmDeleteId(null);
     setCreateErr(null);
-    setFormTitle("");
-    setFormBody("");
-    setFormScope(nextScope);
-    setFormProjectId(activeProject?.id ?? projects[0]?.id ?? "");
-    setFormMissionId(nextMissionId);
-    setFormWorkerId(activeWorker?.id ?? missionWorkers[0]?.id ?? "");
-    setFormTags("");
-    setFormShareCtx(false);
-    setFormSourceMsgId(null);
-    setFormSourceSender(undefined);
-    setCreating(true);
+    setNotice(null);
+    setCreateForm({
+      title: "",
+      body: "",
+      scope,
+      projectId: pageProjectId || activeProjectId || (projects[0]?.id ?? ""),
+      missionId,
+      workerId:
+        activeWorker && activeWorker.mission_id === missionId
+          ? activeWorker.id
+          : (workersByMission.get(missionId)?.[0]?.id ?? ""),
+      tags: "",
+      shareCtx: false,
+      visibleToCrewmates: defaultVisibilityForScope(scope),
+      visibilityTouched: false,
+      sourceMessageId: null,
+      sourceSender: undefined,
+    });
     window.requestAnimationFrame(() => titleInputRef.current?.focus());
   }
 
   function startEditPin(pin: PinItem) {
-    setCreating(false);
+    cancelCreate();
     setConfirmDeleteId(null);
     setEditErr(null);
+    setNotice(null);
     setEditingPinId(pin.id);
-    setEditTitle(pin.title);
-    setEditBody(pin.body);
-    setEditScope(pin.scope);
-    setEditProjectId(pin.project_id ?? activeProject?.id ?? projects[0]?.id ?? "");
-    setEditMissionId(pin.mission_id ?? activeMission?.id ?? missions[0]?.id ?? "");
-    setEditWorkerId(pin.worker_id ?? activeWorker?.id ?? "");
-    setEditTags(pin.tags.join(", "));
-    setEditShareCtx(pin.include_in_agent_context);
+    setEditForm({
+      title: pin.title,
+      body: pin.body,
+      scope: pin.scope,
+      projectId: pin.project_id ?? activeProjectId ?? projects[0]?.id ?? "",
+      missionId: pin.mission_id ?? activeMissionId ?? missions[0]?.id ?? "",
+      workerId: pin.worker_id ?? activeWorkerId ?? "",
+      tags: pin.tags.join(", "),
+      shareCtx: pin.include_in_agent_context,
+      visibleToCrewmates: pin.visible_to_crewmates,
+      visibilityTouched: pin.scope !== "worker",
+      sourceMessageId: null,
+      sourceSender: undefined,
+    });
   }
 
-  function resolveCompactScopeBadge(pin: PinItem): {
+  function resolveScopeOptions(current: PinScope | null): readonly PinScope[] {
+    const options: PinScope[] = [];
+    if (missions.length > 0) {
+      options.push("mission");
+    }
+    if (projects.length > 0) {
+      options.push("project");
+    }
+    if (!isModal || current === "global") {
+      options.push("global");
+    }
+    if (current === "worker" || (isModal ? activeWorker !== null : workerById.size > 0)) {
+      options.push("worker");
+    }
+    return options;
+  }
+
+  function resolveScopeBadge(pin: PinItem): {
     readonly label: string;
     readonly title: string;
-    readonly tone: "room" | "captain" | "project" | "global";
+    readonly tone: "captain" | "project" | "global";
   } {
     switch (pin.scope) {
       case "global":
         return { label: "Global", title: "Global (everywhere)", tone: "global" };
       case "project": {
-        const proj = pin.project_id ? projectById.get(pin.project_id) : undefined;
-        return {
-          label: "Project",
-          title: proj ? `Project: ${proj.name}` : "Project",
-          tone: "project",
-        };
+        const name = pin.project_id ? projectById.get(pin.project_id)?.name : undefined;
+        const title = name ? `Project: ${name}` : "Project";
+        return { label: isModal ? "Project" : title, title, tone: "project" };
       }
       case "mission": {
-        const m = pin.mission_id ? missionById.get(pin.mission_id) : undefined;
-        const isCurrentCaptainRoom =
-          activeMissionId !== null && activeWorkerId === null && pin.mission_id === activeMissionId;
-        return {
-          label: isCurrentCaptainRoom ? "Room" : "Captain",
-          title: m ? `Captain: ${m.captain_name}` : "Captain",
-          tone: isCurrentCaptainRoom ? "room" : "captain",
-        };
+        const name = pin.mission_id ? missionById.get(pin.mission_id)?.captain_name : undefined;
+        const title = name ? `Captain: ${name}` : "Captain";
+        return { label: isModal ? "Captain" : title, title, tone: "captain" };
       }
       case "worker": {
-        const w = pin.worker_id ? workerById.get(pin.worker_id) : undefined;
-        const isCurrentWorkerRoom = activeWorkerId !== null && pin.worker_id === activeWorkerId;
-        return {
-          label: isCurrentWorkerRoom ? "Room" : "Crewmate",
-          title: w ? `Crewmate: ${w.name}` : "Crewmate",
-          tone: isCurrentWorkerRoom ? "room" : "captain",
-        };
+        const name = pin.worker_id ? workerById.get(pin.worker_id)?.name : undefined;
+        const title = name ? `Crewmate: ${name}` : "Crewmate";
+        return { label: isModal ? "Crewmate" : title, title, tone: "captain" };
       }
     }
   }
 
-  function resolveFullScopeBadge(pin: PinItem): string {
-    switch (pin.scope) {
-      case "global":
-        return "Global";
-      case "project": {
-        const proj = pin.project_id ? projectById.get(pin.project_id) : undefined;
-        return proj ? `Project: ${proj.name}` : "Project";
-      }
-      case "mission": {
-        const m = pin.mission_id ? missionById.get(pin.mission_id) : undefined;
-        return m ? `Captain: ${m.captain_name}` : "Captain";
-      }
-      case "worker": {
-        const w = pin.worker_id ? workerById.get(pin.worker_id) : undefined;
-        return w ? `Crewmate: ${w.name}` : "Crewmate";
-      }
-    }
-  }
-
-  function buildScopeTargets(
-    scope: PinScope,
-    projectId: string,
-    missionId: string,
-    workerId: string,
-  ): {
+  function buildScopeTargets(form: PinFormState): {
     readonly project_id: string | null;
     readonly mission_id: string | null;
     readonly worker_id: string | null;
   } | null {
-    switch (scope) {
+    switch (form.scope) {
       case "global":
         return { project_id: null, mission_id: null, worker_id: null };
       case "project":
-        if (!projectId) {
-          return null;
-        }
-        return { project_id: projectId, mission_id: null, worker_id: null };
+        return form.projectId
+          ? { project_id: form.projectId, mission_id: null, worker_id: null }
+          : null;
       case "mission":
-        if (!missionId) {
-          return null;
-        }
-        return { project_id: null, mission_id: missionId, worker_id: null };
+        return form.missionId
+          ? { project_id: null, mission_id: form.missionId, worker_id: null }
+          : null;
       case "worker": {
-        if (!workerId) {
-          return null;
-        }
-        const worker = workerById.get(workerId);
-        const resolvedMid = worker?.mission_id ?? missionId;
-        if (!resolvedMid) {
-          return null;
-        }
-        return { project_id: null, mission_id: resolvedMid, worker_id: workerId };
+        const missionId = workerById.get(form.workerId)?.mission_id ?? form.missionId;
+        return form.workerId && missionId
+          ? { project_id: null, mission_id: missionId, worker_id: form.workerId }
+          : null;
       }
+    }
+  }
+
+  function revealSavedPin(form: PinFormState) {
+    if (!isModal) {
+      return;
+    }
+    if (form.scope === "project") {
+      if (form.projectId === activeProjectId) {
+        setRequestedRoomTab("project");
+      } else {
+        setNotice(
+          `Saved to project ${projectById.get(form.projectId)?.name ?? ""}. Open Full view to see it.`,
+        );
+      }
+    } else if (form.scope !== "global") {
+      setRequestedRoomTab("room");
     }
   }
 
   async function handleSubmitCreate(e: FormEvent) {
     e.preventDefault();
-    if (savingNew) {
+    if (savingNew || !createForm) {
       return;
     }
     setCreateErr(null);
-    const trimmedTitle = formTitle.trim();
-    const trimmedBody = formBody.trim();
-    if (!trimmedTitle) {
+    const title = createForm.title.trim();
+    const hasBody = createForm.body.trim().length > 0;
+    if (!title) {
       setCreateErr("Enter a title for this pin.");
       return;
     }
-    if (!trimmedBody && !formSourceMsgId) {
+    if (!hasBody && !createForm.sourceMessageId) {
       setCreateErr("Enter content or code for this pin.");
       return;
     }
-    const targets = buildScopeTargets(formScope, formProjectId, formMissionId, formWorkerId);
+    const targets = buildScopeTargets(createForm);
     if (!targets) {
-      setCreateErr(`Select a target for ${formScope} scope.`);
+      setCreateErr(`Select a ${PAGE_SCOPE_LABELS[createForm.scope]} for this pin.`);
       return;
     }
     setSavingNew(true);
     try {
       await onCreatePin({
-        scope: formScope,
-        project_id: targets.project_id,
-        mission_id: targets.mission_id,
-        worker_id: targets.worker_id,
-        source_message_id: formSourceMsgId,
-        title: trimmedTitle,
-        body: trimmedBody.length > 0 ? formBody : null,
-        tags: parseTagsInput(formTags),
-        include_in_agent_context: formShareCtx,
+        scope: createForm.scope,
+        ...targets,
+        source_message_id: createForm.sourceMessageId,
+        title,
+        body: hasBody ? createForm.body : null,
+        tags: parseTagsInput(createForm.tags),
+        include_in_agent_context: createForm.shareCtx,
+        visible_to_crewmates: createForm.scope === "worker" || createForm.visibleToCrewmates,
       });
-      setCreating(false);
-      setFormSourceMsgId(null);
-      setFormSourceSender(undefined);
-      if (scopeTab !== "all") {
-        if (formScope === "global" && scopeTab !== "global") {
-          setScopeTab("global");
-        } else if (
-          formScope === "project" &&
-          targets.project_id === activeProjectId &&
-          scopeTab !== "project"
-        ) {
-          setScopeTab("project");
-        } else if (
-          (formScope === "mission" || formScope === "worker") &&
-          activeMissionId !== null &&
-          targets.mission_id === activeMissionId &&
-          (!activeWorkerId || formScope === "mission" || targets.worker_id === activeWorkerId) &&
-          scopeTab !== "room"
-        ) {
-          setScopeTab("room");
-        }
-      }
+      setCreateForm(null);
+      revealSavedPin(createForm);
     } catch (eObj) {
       setCreateErr(eObj instanceof Error ? eObj.message : "Could not save pin.");
     } finally {
@@ -763,34 +1109,33 @@ export function PinsPanel({
 
   async function handleSubmitEdit(e: FormEvent, pinId: string) {
     e.preventDefault();
-    if (savingEdit) {
+    if (savingEdit || !editForm) {
       return;
     }
     setEditErr(null);
-    const trimmedTitle = editTitle.trim();
-    const trimmedBody = editBody.trim();
-    if (!trimmedTitle || !trimmedBody) {
+    const title = editForm.title.trim();
+    if (!title || !editForm.body.trim()) {
       setEditErr("Title and body cannot be empty.");
       return;
     }
-    const targets = buildScopeTargets(editScope, editProjectId, editMissionId, editWorkerId);
+    const targets = buildScopeTargets(editForm);
     if (!targets) {
-      setEditErr(`Select a target for ${editScope} scope.`);
+      setEditErr(`Select a ${PAGE_SCOPE_LABELS[editForm.scope]} for this pin.`);
       return;
     }
     setSavingEdit(true);
     try {
       await onUpdatePin(pinId, {
-        title: trimmedTitle,
-        body: editBody,
-        scope: editScope,
-        project_id: targets.project_id,
-        mission_id: targets.mission_id,
-        worker_id: targets.worker_id,
-        tags: parseTagsInput(editTags),
-        include_in_agent_context: editShareCtx,
+        title,
+        body: editForm.body,
+        scope: editForm.scope,
+        ...targets,
+        tags: parseTagsInput(editForm.tags),
+        include_in_agent_context: editForm.shareCtx,
+        visible_to_crewmates: editForm.scope === "worker" || editForm.visibleToCrewmates,
       });
-      setEditingPinId(null);
+      cancelEdit();
+      revealSavedPin(editForm);
     } catch (eObj) {
       setEditErr(eObj instanceof Error ? eObj.message : "Could not update pin.");
     } finally {
@@ -806,6 +1151,8 @@ export function PinsPanel({
     try {
       await onDeletePin(pinId);
       setConfirmDeleteId(null);
+    } catch (eObj) {
+      setNotice(eObj instanceof Error ? eObj.message : "Could not delete pin.");
     } finally {
       setDeletingId(null);
     }
@@ -825,212 +1172,41 @@ export function PinsPanel({
     setExpandedIds((prev) => ({ ...prev, [pinId]: !prev[pinId] }));
   }
 
+  function workersForForm(form: PinFormState): readonly Worker[] {
+    const crew = workersByMission.get(form.missionId) ?? [];
+    return crew.length > 0 ? crew : Array.from(workerById.values());
+  }
+
   function renderPinItem(pin: PinItem) {
-    const isEditing = editingPinId === pin.id;
     const isExpanded = Boolean(expandedIds[pin.id]);
     const isConfirmingDelete = confirmDeleteId === pin.id;
     const isCopied = copiedId === pin.id;
-    const compactScope = resolveCompactScopeBadge(pin);
+    const scopeBadge = resolveScopeBadge(pin);
+    const visibility = resolveVisibilityBadge(pin);
+    const promptTitle = describePromptTarget(pin.scope, pin.visible_to_crewmates);
     const snippet = buildPinSnippet(pin.body);
     const timeLabel = formatPinTime(pin.updated_at);
 
-    if (isEditing) {
+    if (editForm && editingPinId === pin.id) {
       return (
-        <form
+        <PinForm
           key={pin.id}
-          className="pin-form-card"
+          idPrefix={`pin-edit-${pin.id}`}
+          heading="Edit Pin"
+          submitLabel="Save changes"
+          form={editForm}
+          scopeOptions={resolveScopeOptions(pin.scope)}
+          lockCaptain={isModal}
+          lockProject={isModal && activeProjectId !== null}
+          projects={projects}
+          missions={missions}
+          workers={workersForForm(editForm)}
+          saving={savingEdit}
+          error={editErr}
+          onChange={(patch) => setEditForm((prev) => (prev ? { ...prev, ...patch } : prev))}
           onSubmit={(e) => void handleSubmitEdit(e, pin.id)}
-        >
-          <div className="pin-form-head">
-            <span className="pin-form-heading">Edit Pin</span>
-            <button
-              type="button"
-              className="pin-source-unlink"
-              onClick={() => {
-                setEditingPinId(null);
-                setEditErr(null);
-              }}
-            >
-              Cancel
-            </button>
-          </div>
-          <div className="m-field">
-            <label htmlFor={`pin-edit-title-${pin.id}`} className="m-label">
-              Title
-            </label>
-            <input
-              id={`pin-edit-title-${pin.id}`}
-              className="m-input"
-              value={editTitle}
-              onChange={(e) => setEditTitle(e.target.value)}
-              maxLength={200}
-              required
-            />
-          </div>
-          <div className="m-field">
-            <label htmlFor={`pin-edit-body-${pin.id}`} className="m-label">
-              Content
-            </label>
-            <textarea
-              id={`pin-edit-body-${pin.id}`}
-              className="m-input pin-form-textarea"
-              value={editBody}
-              onChange={(e) => setEditBody(e.target.value)}
-              required
-            />
-          </div>
-          <div className="pin-form-grid">
-            <div className="m-field">
-              <label htmlFor={`pin-edit-scope-${pin.id}`} className="m-label">
-                Scope
-              </label>
-              <select
-                id={`pin-edit-scope-${pin.id}`}
-                className="m-input"
-                value={editScope}
-                onChange={(e) => setEditScope(e.target.value as PinScope)}
-              >
-                <option value="global">Global</option>
-                <option value="project" disabled={projects.length === 0}>
-                  Project
-                </option>
-                <option value="mission" disabled={missions.length === 0}>
-                  Captain
-                </option>
-                <option value="worker" disabled={workerById.size === 0}>
-                  Crewmate
-                </option>
-              </select>
-            </div>
-            {editScope === "project" && (
-              <div className="m-field">
-                <label htmlFor={`pin-edit-proj-${pin.id}`} className="m-label">
-                  Project
-                </label>
-                <select
-                  id={`pin-edit-proj-${pin.id}`}
-                  className="m-input"
-                  value={editProjectId}
-                  onChange={(e) => setEditProjectId(e.target.value)}
-                >
-                  {projects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-            {editScope === "mission" && (
-              <div className="m-field">
-                <label htmlFor={`pin-edit-mission-${pin.id}`} className="m-label">
-                  Captain
-                </label>
-                <select
-                  id={`pin-edit-mission-${pin.id}`}
-                  className="m-input"
-                  value={editMissionId}
-                  onChange={(e) => setEditMissionId(e.target.value)}
-                >
-                  {missions.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.captain_name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-            {editScope === "worker" && (
-              <div className="m-field">
-                <label htmlFor={`pin-edit-worker-${pin.id}`} className="m-label">
-                  Crewmate
-                </label>
-                <select
-                  id={`pin-edit-worker-${pin.id}`}
-                  className="m-input"
-                  value={editWorkerId}
-                  onChange={(e) => {
-                    const wid = e.target.value;
-                    setEditWorkerId(wid);
-                    const w = workerById.get(wid);
-                    if (w) {
-                      setEditMissionId(w.mission_id);
-                    }
-                  }}
-                >
-                  {(editMissionWorkers.length > 0
-                    ? editMissionWorkers
-                    : Array.from(workerById.values())
-                  ).map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {w.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-            {editScope === "global" && (
-              <div className="m-field">
-                <label htmlFor={`pin-edit-tags-${pin.id}`} className="m-label">
-                  Tags
-                </label>
-                <input
-                  id={`pin-edit-tags-${pin.id}`}
-                  className="m-input"
-                  value={editTags}
-                  onChange={(e) => setEditTags(e.target.value)}
-                />
-              </div>
-            )}
-          </div>
-          {editScope !== "global" && (
-            <div className="m-field">
-              <label htmlFor={`pin-edit-tags-sub-${pin.id}`} className="m-label">
-                Tags
-              </label>
-              <input
-                id={`pin-edit-tags-sub-${pin.id}`}
-                className="m-input"
-                value={editTags}
-                onChange={(e) => setEditTags(e.target.value)}
-              />
-            </div>
-          )}
-          <label className="pin-context-toggle">
-            <input
-              type="checkbox"
-              checked={editShareCtx}
-              onChange={(e) => setEditShareCtx(e.target.checked)}
-            />
-            <span>
-              <span className="pin-context-toggle-title">Share with agents</span>
-              <span className="pin-context-toggle-sub">
-                Inject into matching Captain and crewmate prompts.
-              </span>
-            </span>
-          </label>
-          {editErr && <div className="m-banner m-banner-err">{editErr}</div>}
-          <div className="pin-form-actions">
-            <button
-              type="button"
-              className="btn-pill btn-pill-ghost"
-              disabled={savingEdit}
-              onClick={() => {
-                setEditingPinId(null);
-                setEditErr(null);
-              }}
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="btn-pill btn-pill-accent"
-              disabled={savingEdit}
-            >
-              {savingEdit ? "Saving..." : "Save changes"}
-            </button>
-          </div>
-        </form>
+          onCancel={cancelEdit}
+        />
       );
     }
 
@@ -1050,29 +1226,36 @@ export function PinsPanel({
           >
             <ChevronIcon expanded={isExpanded} />
             <span className="pin-row-main">
-              <span className="pin-row-line1">
-                <span className="pin-row-title">{pin.title}</span>
-                {pin.include_in_agent_context && (
-                  <span
-                    className="pin-row-ctx-dot"
-                    title="Shared with agents"
-                    aria-label="Shared with agents"
-                  />
-                )}
+              <span className="pin-row-title" title={pin.title}>
+                {pin.title}
               </span>
               {!isExpanded && snippet.length > 0 && (
                 <span className="pin-row-snippet">{snippet}</span>
               )}
             </span>
-            <span className="pin-row-meta">
-              <span
-                className={`pin-scope-pill pin-scope-pill-${compactScope.tone}`}
-                title={compactScope.title}
-              >
-                {compactScope.label}
+            {!isExpanded && (
+              <span className="pin-row-meta">
+                <span
+                  className={`pin-scope-pill pin-scope-pill-${scopeBadge.tone}`}
+                  title={scopeBadge.title}
+                >
+                  <span className="pin-scope-pill-text">{scopeBadge.label}</span>
+                </span>
+                <span
+                  className={`pin-scope-pill pin-visibility-${visibility.tone}`}
+                  title={visibility.title}
+                  data-pin-visibility-badge={visibility.tone}
+                >
+                  {visibility.label}
+                </span>
+                {pin.include_in_agent_context && (
+                  <span className="pin-scope-pill pin-prompt-pill" title={promptTitle}>
+                    In prompt
+                  </span>
+                )}
+                {timeLabel && <span className="pin-row-time">{timeLabel}</span>}
               </span>
-              {timeLabel && <span className="pin-row-time">{timeLabel}</span>}
-            </span>
+            )}
           </button>
 
           {!isExpanded && (
@@ -1143,14 +1326,18 @@ export function PinsPanel({
                   pin.scope === "global" ? "pin-badge-global" : "pin-badge-accent"
                 }`}
               >
-                {resolveFullScopeBadge(pin)}
+                {scopeBadge.title}
+              </span>
+              <span
+                className={`pin-badge pin-visibility-${visibility.tone}`}
+                title={visibility.title}
+                data-pin-visibility-badge={visibility.tone}
+              >
+                {visibility.label}
               </span>
               {pin.include_in_agent_context && (
-                <span
-                  className="pin-badge pin-badge-ctx"
-                  title="Injected into matching agent prompts"
-                >
-                  Shared with agents
+                <span className="pin-badge pin-badge-ctx" title={promptTitle}>
+                  In prompt
                 </span>
               )}
               {pin.source_message_id && (
@@ -1229,488 +1416,392 @@ export function PinsPanel({
     );
   }
 
-  const formMissionWorkers = formMissionId ? (workersByMission.get(formMissionId) ?? []) : [];
-  const editMissionWorkers = editMissionId ? (workersByMission.get(editMissionId) ?? []) : [];
-  const activeRoomName = activeWorker?.name ?? activeMission?.captain_name ?? null;
-  const hasActiveFilter = searchQuery.trim().length > 0 || selectedTag !== null;
-  const inheritedVisible =
-    scopeTab === "room" &&
-    inheritedRoomPins.length > 0 &&
-    (inheritedOverride !== null
-      ? inheritedOverride
-      : hasActiveFilter || filteredPins.length === 0);
+  const roomName = activeWorker?.name ?? activeMission?.captain_name ?? "this room";
+  const hasTextFilter = searchQuery.trim().length > 0 || selectedTag !== null;
+  const hasPageFilter =
+    pageTab !== "all" || projectFilter !== "" || captainFilter !== "" || visibilityFilter !== "all";
+  const isFiltered = hasTextFilter || (!isModal && hasPageFilter);
+  const pageScopeTabs: readonly PageScopeTab[] = hasWorkerPins
+    ? ["all", "mission", "project", "global", "worker"]
+    : ["all", "mission", "project", "global"];
 
-  return (
-    <div
-      className="pins-backdrop"
-      role="presentation"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) {
-          onClose();
-        }
-      }}
-    >
-      <section
-        className="pins-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Helmroom Pins"
-        data-pins-panel
+  function clearFilters() {
+    setSearchQuery("");
+    setSelectedTag(null);
+    setRequestedPageTab("all");
+    setRequestedProjectFilter("");
+    setRequestedCaptainFilter("");
+    setVisibilityFilter("all");
+  }
+
+  const emptyTitle = isFiltered
+    ? "No matching pins"
+    : isModal
+      ? roomTab === "project"
+        ? `No pins in ${activeProject?.name ?? "this project"} yet`
+        : `No pins for ${roomName} yet`
+      : "No pins yet";
+
+  const searchBox = (
+    <div className="pins-search-wrap">
+      <svg
+        className="pins-search-icon"
+        viewBox="0 0 16 16"
+        width="13"
+        height="13"
+        fill="none"
+        aria-hidden="true"
       >
-        <header className="pins-header">
-          <div className="pins-header-title">
-            <PinIcon size={15} className="pins-header-icon" />
-            <h2>Pins</h2>
-            {activeRoomName && scopeTab === "room" ? (
-              <span className="pins-header-room-tag" title={`Scoped to ${activeRoomName}`}>
-                {activeRoomName}
-              </span>
-            ) : (
-              <span className="pins-header-count">{pins.length}</span>
-            )}
-          </div>
-          <div className="pins-header-actions">
+        <circle cx="7" cy="7" r="4.8" stroke="currentColor" strokeWidth="1.4" />
+        <path d="M10.7 10.7L14 14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      </svg>
+      <input
+        type="search"
+        className="m-input pins-search-input"
+        placeholder="Search pins..."
+        value={searchQuery}
+        onChange={(e) => setSearchQuery(e.target.value)}
+        aria-label="Search pins"
+      />
+      {searchQuery.length > 0 && (
+        <button
+          type="button"
+          className="pins-search-clear"
+          onClick={() => setSearchQuery("")}
+          aria-label="Clear search"
+        >
+          ×
+        </button>
+      )}
+    </div>
+  );
+
+  const roomTabs = (
+    <div className="pins-scope-tabs" role="tablist" aria-label="Pins for this room">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={roomTab === "room"}
+        data-pins-tab="room"
+        className={`pins-scope-tab ${roomTab === "room" ? "pins-scope-tab-active" : ""}`}
+        onClick={() => setRequestedRoomTab("room")}
+        title={`Pins for ${roomName}`}
+      >
+        <span>{activeWorker ? "This Room" : "This Captain"}</span>
+        <span className="pins-tab-count mono">
+          {pins.filter((p) => matchesRoomTab(p, "room")).length}
+        </span>
+      </button>
+      {activeProject && (
+        <button
+          type="button"
+          role="tab"
+          aria-selected={roomTab === "project"}
+          data-pins-tab="project"
+          className={`pins-scope-tab ${roomTab === "project" ? "pins-scope-tab-active" : ""}`}
+          onClick={() => setRequestedRoomTab("project")}
+          title={`Pins shared across project ${activeProject.name}`}
+        >
+          <span>Project</span>
+          <span className="pins-tab-target">{activeProject.name}</span>
+          <span className="pins-tab-count mono">
+            {pins.filter((p) => matchesRoomTab(p, "project")).length}
+          </span>
+        </button>
+      )}
+    </div>
+  );
+
+  const pageFilters = (
+    <>
+      <div className="pins-toolbar-row">
+        <div className="pins-scope-tabs" role="tablist" aria-label="Filter pins by scope">
+          {pageScopeTabs.map((tab) => (
             <button
+              key={tab}
               type="button"
-              className="btn-pill btn-pill-accent"
-              data-action="new-pin"
-              onClick={() => openNewPinForm()}
+              role="tab"
+              aria-selected={pageTab === tab}
+              data-pins-tab={tab}
+              className={`pins-scope-tab ${pageTab === tab ? "pins-scope-tab-active" : ""}`}
+              onClick={() => setRequestedPageTab(tab)}
             >
-              + New Pin
+              <span>{PAGE_SCOPE_LABELS[tab]}</span>
+              <span className="pins-tab-count mono">
+                {
+                  pins.filter(
+                    (p) =>
+                      matchesPageScope(p, tab) &&
+                      matchesVisibility(p, visibilityFilter) &&
+                      matchesSearchAndTag(p),
+                  ).length
+                }
+              </span>
             </button>
+          ))}
+        </div>
+        {searchBox}
+      </div>
+      <div className="pins-toolbar-row pins-toolbar-row-filters">
+        <select
+          className="m-input pins-target-select"
+          aria-label="Filter by project"
+          data-pins-filter="project"
+          value={projectFilter}
+          disabled={projects.length === 0}
+          onChange={(e) => setRequestedProjectFilter(e.target.value)}
+        >
+          <option value="">All projects</option>
+          {projects.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+        <select
+          className="m-input pins-target-select"
+          aria-label="Filter by Captain"
+          data-pins-filter="captain"
+          value={captainFilter}
+          disabled={captainOptions.length === 0}
+          onChange={(e) => setRequestedCaptainFilter(e.target.value)}
+        >
+          <option value="">All captains</option>
+          {captainOptions.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.captain_name}
+            </option>
+          ))}
+        </select>
+        <div className="pins-visibility-filter" role="group" aria-label="Filter by visibility">
+          {VISIBILITY_FILTERS.map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              aria-pressed={visibilityFilter === f.id}
+              data-pins-visibility={f.id}
+              className={`pins-tag-chip pins-visibility-chip ${
+                visibilityFilter === f.id ? "pins-tag-chip-active" : ""
+              }`}
+              onClick={() => setVisibilityFilter(f.id)}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+      </div>
+    </>
+  );
+
+  const content = (
+    <>
+      <div className="pins-filters">
+        {isModal ? (
+          <div className="pins-toolbar-row">
+            {roomTabs}
+            {searchBox}
+          </div>
+        ) : (
+          pageFilters
+        )}
+        {allTags.length > 0 && (
+          <div className="pins-tag-bar" role="group" aria-label="Filter by tag">
+            {allTags.map((tag) => {
+              const active = selectedTag === tag;
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  aria-pressed={active}
+                  className={`pins-tag-chip ${active ? "pins-tag-chip-active" : ""}`}
+                  onClick={() => setSelectedTag(active ? null : tag)}
+                >
+                  #{tag}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <div className="pins-body">
+        {notice && (
+          <div className="m-banner m-banner-info pins-notice" role="status">
+            <span>{notice}</span>
             <button
               type="button"
-              className="pins-close-btn"
-              onClick={onClose}
-              aria-label="Close Pins"
-              title="Close (Esc)"
+              className="pin-source-unlink"
+              onClick={() => setNotice(null)}
+              aria-label="Dismiss notice"
             >
               ×
             </button>
           </div>
-        </header>
+        )}
+        {createForm && (
+          <PinForm
+            idPrefix="pin-new"
+            heading={createForm.sourceMessageId ? "Pin chat message" : "New Pin"}
+            submitLabel="Save Pin"
+            form={createForm}
+            scopeOptions={resolveScopeOptions(createForm.scope)}
+            lockCaptain={isModal}
+            lockProject={isModal && activeProjectId !== null}
+            projects={projects}
+            missions={missions}
+            workers={isModal && activeWorker ? [activeWorker] : workersForForm(createForm)}
+            saving={savingNew}
+            error={createErr}
+            titleRef={titleInputRef}
+            onChange={(patch) => setCreateForm((prev) => (prev ? { ...prev, ...patch } : prev))}
+            onSubmit={(e) => void handleSubmitCreate(e)}
+            onCancel={cancelCreate}
+          />
+        )}
 
-        <div className="pins-filters">
-          <div className="pins-toolbar-row">
-            <div className="pins-scope-tabs" role="tablist" aria-label="Filter pins by scope">
-              {activeMission && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={scopeTab === "room"}
-                  data-pins-tab="room"
-                  className={`pins-scope-tab ${scopeTab === "room" ? "pins-scope-tab-active" : ""}`}
-                  onClick={() => setScopeTab("room")}
-                  title={`Pins scoped to ${activeRoomName ?? "this room"}`}
-                >
-                  <span>This Room</span>
-                  <span className="pins-tab-count mono">{tabCounts.room}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                role="tab"
-                aria-selected={scopeTab === "project"}
-                data-pins-tab="project"
-                disabled={!activeProject}
-                className={`pins-scope-tab ${scopeTab === "project" ? "pins-scope-tab-active" : ""}`}
-                onClick={() => setScopeTab("project")}
-                title={
-                  activeProject
-                    ? `Pins scoped to project ${activeProject.name}`
-                    : "Select a Captain in a project to filter by project"
-                }
-              >
-                <span>Project</span>
-                <span className="pins-tab-count mono">{tabCounts.project}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={scopeTab === "global"}
-                data-pins-tab="global"
-                className={`pins-scope-tab ${scopeTab === "global" ? "pins-scope-tab-active" : ""}`}
-                onClick={() => setScopeTab("global")}
-              >
-                <span>Global</span>
-                <span className="pins-tab-count mono">{tabCounts.global}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={scopeTab === "all"}
-                data-pins-tab="all"
-                className={`pins-scope-tab ${scopeTab === "all" ? "pins-scope-tab-active" : ""}`}
-                onClick={() => setScopeTab("all")}
-              >
-                <span>All</span>
-                <span className="pins-tab-count mono">{tabCounts.all}</span>
-              </button>
-            </div>
-
-            <div className="pins-search-wrap">
-              <svg
-                className="pins-search-icon"
-                viewBox="0 0 16 16"
-                width="13"
-                height="13"
-                fill="none"
-                aria-hidden="true"
-              >
-                <circle cx="7" cy="7" r="4.8" stroke="currentColor" strokeWidth="1.4" />
-                <path
-                  d="M10.7 10.7L14 14"
-                  stroke="currentColor"
-                  strokeWidth="1.4"
-                  strokeLinecap="round"
-                />
-              </svg>
-              <input
-                type="search"
-                className="m-input pins-search-input"
-                placeholder="Search pins..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                aria-label="Search pins"
-              />
-              {searchQuery.length > 0 && (
-                <button
-                  type="button"
-                  className="pins-search-clear"
-                  onClick={() => setSearchQuery("")}
-                  aria-label="Clear search"
-                >
-                  ×
-                </button>
-              )}
-            </div>
-          </div>
-
-          {allTags.length > 0 && (
-            <div className="pins-tag-bar" aria-label="Filter by tag">
-              {allTags.map((tag) => {
-                const active = selectedTag === tag;
-                return (
-                  <button
-                    key={tag}
-                    type="button"
-                    className={`pins-tag-chip ${active ? "pins-tag-chip-active" : ""}`}
-                    onClick={() => setSelectedTag(active ? null : tag)}
-                  >
-                    #{tag}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        <div className="pins-body">
-          {creating && (
-            <form
-              className="pin-form-card"
-              data-pin-create-form
-              onSubmit={(e) => void handleSubmitCreate(e)}
-            >
-              <div className="pin-form-head">
-                <span className="pin-form-heading">
-                  {formSourceMsgId ? "Pin chat message" : "New Pin"}
-                </span>
-                <button
-                  type="button"
-                  className="pin-source-unlink"
-                  onClick={() => {
-                    setCreating(false);
-                    setCreateErr(null);
-                  }}
-                >
-                  Cancel
-                </button>
-              </div>
-
-              {formSourceMsgId && (
-                <div className="pin-source-banner">
-                  <span>
-                    Linked to chat message{formSourceSender ? ` from ${formSourceSender}` : ""}
-                  </span>
-                  <button
-                    type="button"
-                    className="pin-source-unlink"
-                    onClick={() => {
-                      setFormSourceMsgId(null);
-                      setFormSourceSender(undefined);
-                    }}
-                  >
-                    Detach
-                  </button>
-                </div>
-              )}
-
-              <div className="m-field">
-                <label htmlFor="pin-new-title" className="m-label">
-                  Title
-                </label>
-                <input
-                  id="pin-new-title"
-                  ref={titleInputRef}
-                  className="m-input"
-                  value={formTitle}
-                  onChange={(e) => setFormTitle(e.target.value)}
-                  maxLength={200}
-                  placeholder="e.g. Production deploy command"
-                  required
-                />
-              </div>
-
-              <div className="m-field">
-                <label htmlFor="pin-new-body" className="m-label">
-                  Content (Markdown or code)
-                </label>
-                <textarea
-                  id="pin-new-body"
-                  className="m-input pin-form-textarea"
-                  value={formBody}
-                  onChange={(e) => setFormBody(e.target.value)}
-                  placeholder="Paste a command, snippet, checklist, or reference note..."
-                  required={!formSourceMsgId}
-                />
-              </div>
-
-              <div className="pin-form-grid">
-                <div className="m-field">
-                  <label htmlFor="pin-new-scope" className="m-label">
-                    Scope
-                  </label>
-                  <select
-                    id="pin-new-scope"
-                    className="m-input"
-                    value={formScope}
-                    onChange={(e) => {
-                      const next = e.target.value as PinScope;
-                      setFormScope(next);
-                      if (next === "project" && !formProjectId) {
-                        setFormProjectId(activeProject?.id ?? projects[0]?.id ?? "");
-                      }
-                      if (next === "mission" && !formMissionId) {
-                        setFormMissionId(activeMission?.id ?? missions[0]?.id ?? "");
-                      }
-                      if (next === "worker") {
-                        const mid = formMissionId || activeMission?.id || missions[0]?.id || "";
-                        setFormMissionId(mid);
-                        if (!formWorkerId) {
-                          const list = mid ? (workersByMission.get(mid) ?? []) : [];
-                          setFormWorkerId(activeWorker?.id ?? list[0]?.id ?? "");
-                        }
-                      }
-                    }}
-                  >
-                    <option value="global">Global (everywhere)</option>
-                    <option value="project" disabled={projects.length === 0}>
-                      Project
-                    </option>
-                    <option value="mission" disabled={missions.length === 0}>
-                      Captain
-                    </option>
-                    <option value="worker" disabled={workerById.size === 0}>
-                      Crewmate
-                    </option>
-                  </select>
-                </div>
-
-                {formScope === "project" && (
-                  <div className="m-field">
-                    <label htmlFor="pin-new-project" className="m-label">
-                      Project
-                    </label>
-                    <select
-                      id="pin-new-project"
-                      className="m-input"
-                      value={formProjectId}
-                      onChange={(e) => setFormProjectId(e.target.value)}
-                    >
-                      {projects.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                {formScope === "mission" && (
-                  <div className="m-field">
-                    <label htmlFor="pin-new-mission" className="m-label">
-                      Captain
-                    </label>
-                    <select
-                      id="pin-new-mission"
-                      className="m-input"
-                      value={formMissionId}
-                      onChange={(e) => setFormMissionId(e.target.value)}
-                    >
-                      {missions.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.captain_name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                {formScope === "worker" && (
-                  <div className="m-field">
-                    <label htmlFor="pin-new-worker" className="m-label">
-                      Crewmate
-                    </label>
-                    <select
-                      id="pin-new-worker"
-                      className="m-input"
-                      value={formWorkerId}
-                      onChange={(e) => {
-                        const wid = e.target.value;
-                        setFormWorkerId(wid);
-                        const w = workerById.get(wid);
-                        if (w) {
-                          setFormMissionId(w.mission_id);
-                        }
-                      }}
-                    >
-                      {(formMissionWorkers.length > 0
-                        ? formMissionWorkers
-                        : Array.from(workerById.values())
-                      ).map((w) => (
-                        <option key={w.id} value={w.id}>
-                          {w.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                {formScope === "global" && (
-                  <div className="m-field">
-                    <label htmlFor="pin-new-tags" className="m-label">
-                      Tags
-                    </label>
-                    <input
-                      id="pin-new-tags"
-                      className="m-input"
-                      value={formTags}
-                      onChange={(e) => setFormTags(e.target.value)}
-                      placeholder="ops, deploy, ci"
-                    />
-                  </div>
-                )}
-              </div>
-
-              {formScope !== "global" && (
-                <div className="m-field">
-                  <label htmlFor="pin-new-tags-sub" className="m-label">
-                    Tags
-                  </label>
-                  <input
-                    id="pin-new-tags-sub"
-                    className="m-input"
-                    value={formTags}
-                    onChange={(e) => setFormTags(e.target.value)}
-                    placeholder="ops, deploy, ci"
-                  />
-                </div>
-              )}
-
-              <label className="pin-context-toggle">
-                <input
-                  type="checkbox"
-                  checked={formShareCtx}
-                  onChange={(e) => setFormShareCtx(e.target.checked)}
-                />
-                <span>
-                  <span className="pin-context-toggle-title">Share with agents</span>
-                  <span className="pin-context-toggle-sub">
-                    Automatically include this note in matching Captain and crewmate prompts.
-                  </span>
-                </span>
-              </label>
-
-              {createErr && <div className="m-banner m-banner-err">{createErr}</div>}
-
-              <div className="pin-form-actions">
-                <button
-                  type="button"
-                  className="btn-pill btn-pill-ghost"
-                  disabled={savingNew}
-                  onClick={() => {
-                    setCreating(false);
-                    setCreateErr(null);
-                  }}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="btn-pill btn-pill-accent"
-                  disabled={savingNew}
-                >
-                  {savingNew ? "Saving..." : "Save Pin"}
-                </button>
-              </div>
-            </form>
-          )}
-
-          {filteredPins.length === 0 ? (
-            <div className={`pins-empty ${inheritedRoomPins.length > 0 ? "pins-empty-compact" : ""}`}>
+        {filteredPins.length > 0 ? (
+          <div className="pins-list">{filteredPins.map((pin) => renderPinItem(pin))}</div>
+        ) : (
+          !createForm && (
+            <div className="pins-empty">
               <PinIcon size={20} className="pins-header-icon" />
-              <p className="pins-empty-title">
-                {scopeTab === "room" && !hasActiveFilter
-                  ? `No pins in ${activeRoomName ?? "this room"} yet`
-                  : pins.length === 0
-                    ? "No pins yet"
-                    : "No matching pins"}
-              </p>
+              <p className="pins-empty-title">{emptyTitle}</p>
               <p className="pins-empty-sub">
-                {scopeTab === "room" && !hasActiveFilter
-                  ? "Save commands, checklists, or pin chat messages directly to this room."
-                  : pins.length === 0
-                    ? "Save commands, snippets, checklists, or pin any chat message so you never dig through history again."
-                    : "Try clearing your search query, scope tab, or tag filter."}
+                {isFiltered
+                  ? "Try a different search, scope, or filter."
+                  : "Save commands, checklists, and notes here, or pin any chat message."}
               </p>
-              {!creating && (!hasActiveFilter || pins.length === 0) && (
+              {isFiltered ? (
+                <button type="button" className="btn-pill btn-pill-ghost" onClick={clearFilters}>
+                  Clear filters
+                </button>
+              ) : (
                 <button
                   type="button"
                   className="btn-pill btn-pill-accent"
-                  onClick={() => openNewPinForm()}
+                  onClick={openNewPinForm}
                 >
-                  {scopeTab === "room" ? "+ Pin to this room" : "+ Create your first pin"}
+                  + New Pin
                 </button>
               )}
             </div>
-          ) : (
-            <div className="pins-list">
-              {filteredPins.map((pin) => renderPinItem(pin))}
-            </div>
-          )}
+          )
+        )}
+      </div>
+    </>
+  );
 
-          {scopeTab === "room" && inheritedRoomPins.length > 0 && (
-            <div className="pins-inherited-section">
+  if (isModal) {
+    return (
+      <div
+        className="pins-backdrop"
+        role="presentation"
+        onMouseDown={(e) => {
+          // why: a stray backdrop click must not throw away text typed into an open form
+          if (e.target === e.currentTarget && !createForm && !editForm) {
+            onClose();
+          }
+        }}
+      >
+        <section
+          ref={modalShellRef}
+          className="pins-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Pins"
+          tabIndex={-1}
+          data-pins-panel="modal"
+        >
+          <header className="pins-header">
+            <div className="pins-header-title">
+              <PinIcon size={15} className="pins-header-icon" />
+              <h2>Pins</h2>
+              <span className="pins-header-room-tag" title={`Scoped to ${roomName}`}>
+                {roomName}
+              </span>
+            </div>
+            <div className="pins-header-actions">
               <button
                 type="button"
-                className="pins-inherited-toggle"
-                aria-expanded={inheritedVisible}
-                onClick={() => setInheritedOverride(!inheritedVisible)}
+                className="btn-pill btn-pill-accent"
+                data-action="new-pin"
+                onClick={openNewPinForm}
               >
-                <ChevronIcon expanded={inheritedVisible} />
-                <span>Inherited from Project &amp; Global</span>
-                <span className="pins-tab-count mono">{inheritedRoomPins.length}</span>
+                + New Pin
               </button>
-              {inheritedVisible && (
-                <div className="pins-list pins-list-inherited">
-                  {inheritedRoomPins.map((pin) => renderPinItem(pin))}
-                </div>
+              {onExpandToFullPage && (
+                <button
+                  type="button"
+                  className="btn-pill btn-pill-subtle"
+                  data-action="pins-full-view"
+                  onClick={onExpandToFullPage}
+                  title="Browse pins from every Captain and project"
+                >
+                  Full view
+                </button>
               )}
+              <button
+                type="button"
+                className="pins-close-btn"
+                onClick={onClose}
+                aria-label="Close Pins"
+                title="Close (Esc)"
+              >
+                ×
+              </button>
             </div>
+          </header>
+          {content}
+        </section>
+      </div>
+    );
+  }
+
+  return (
+    <section
+      className="pins-pane"
+      aria-label="Pins"
+      data-pins-panel="page"
+      onKeyDown={(e: ReactKeyboardEvent<HTMLElement>) => {
+        if (e.key === "Escape") {
+          cancelInnermost();
+        }
+      }}
+    >
+      <header className="pins-topbar">
+        <div className="pins-header-title">
+          {leftRailCollapsed && onExpandLeftRail && (
+            <button
+              type="button"
+              className="rail-toggle-btn"
+              onClick={onExpandLeftRail}
+              aria-label="Expand sidebar"
+              title="Expand sidebar (Ctrl+B)"
+            >
+              <PanelLeftIcon size={15} />
+            </button>
           )}
+          <PinIcon size={15} className="pins-header-icon" />
+          <h1>Pins</h1>
+          <span className="pins-header-count">
+            {isFiltered ? `${filteredPins.length} of ${pins.length}` : pins.length}
+          </span>
         </div>
-      </section>
-    </div>
+        <div className="pins-header-actions">
+          <button
+            type="button"
+            className="btn-pill btn-pill-accent"
+            data-action="new-pin"
+            onClick={openNewPinForm}
+          >
+            + New Pin
+          </button>
+          <button type="button" className="btn-pill btn-pill-ghost" onClick={onClose}>
+            Back
+          </button>
+        </div>
+      </header>
+      {content}
+    </section>
   );
 }

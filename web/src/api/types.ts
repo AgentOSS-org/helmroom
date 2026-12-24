@@ -983,7 +983,17 @@ export interface ProviderStatus {
   readonly detail: string;
 }
 
-export interface Mission {
+/** Prompt cache activity of the last finished turn. */
+export interface PromptCacheTelemetry {
+  /** Lifetime the provider reported; null or absent when it publishes no fixed lifetime. */
+  readonly cache_ttl_secs?: number | null;
+  readonly cache_touched_at?: number | null;
+  readonly last_turn_cache_read_tokens?: number;
+  readonly last_turn_cache_write_tokens?: number;
+  readonly last_turn_input_tokens?: number;
+}
+
+export interface Mission extends PromptCacheTelemetry {
   readonly id: string;
   readonly workspace_id: string;
   readonly project_id: string | null;
@@ -1015,7 +1025,7 @@ export interface ReorderMissionsResponse {
   readonly missions: readonly Mission[];
 }
 
-export interface Worker {
+export interface Worker extends PromptCacheTelemetry {
   readonly id: string;
   readonly workspace_id: string;
   readonly mission_id: string;
@@ -1184,7 +1194,7 @@ export type CancelTurnMode =
   | "deliver_human_only"
   | "clear_auto_backlog";
 
-export interface AgentRunStatus {
+export interface AgentRunStatus extends PromptCacheTelemetry {
   readonly phase:
     | "idle"
     | "queued"
@@ -1211,6 +1221,19 @@ export interface AgentRunStatus {
   readonly waiting_on_background?: boolean;
   readonly last_output_preview?: string | null;
   readonly pid_alive?: boolean | null;
+}
+
+export interface SseEventPayload {
+  readonly seq?: number;
+  readonly workspace_id?: string;
+  readonly mission_id?: string | null;
+  readonly worker_id?: string | null;
+  readonly actor_type?: string;
+  readonly actor_id?: string;
+  readonly kind?: string;
+  readonly summary?: string;
+  readonly created_at?: number;
+  readonly run_status?: AgentRunStatus | null;
 }
 
 export interface RunHealthInfo {
@@ -1343,24 +1366,11 @@ export function formatElapsedSecs(
   return `${mins}m ${String(rem).padStart(2, "0")}s`;
 }
 
-export function providerCacheTtlSecs(provider: ProviderPlan): number {
-  switch (provider) {
-    case "claude":
-    case "codex":
-    case "gemini":
-    case "grok":
-    case "opencode":
-    case "opencode-go":
-    case "openrouter":
-      return 300;
-  }
-}
-
-export function formatCountdownMmSs(totalSecs: number): string {
+/** Whole minutes from 10 minutes up, `m:ss` below that. */
+export function formatCacheCountdown(totalSecs: number): string {
   const clamped = Math.max(0, Math.floor(totalSecs));
   const mins = Math.floor(clamped / 60);
-  const secs = clamped % 60;
-  return `${mins}:${String(secs).padStart(2, "0")}`;
+  return mins >= 10 ? `${mins}m` : `${mins}:${String(clamped % 60).padStart(2, "0")}`;
 }
 
 export interface MissionDetail {
@@ -1421,6 +1431,7 @@ export interface PinItem {
   readonly body: string;
   readonly tags: readonly string[];
   readonly include_in_agent_context: boolean;
+  readonly visible_to_crewmates: boolean;
   readonly pinned_by: string;
   readonly created_at: number;
   readonly updated_at: number;
@@ -1436,6 +1447,7 @@ export interface CreatePinPayload {
   readonly body?: string | null;
   readonly tags?: readonly string[];
   readonly include_in_agent_context?: boolean;
+  readonly visible_to_crewmates?: boolean;
 }
 
 export interface UpdatePinPayload {
@@ -1447,6 +1459,7 @@ export interface UpdatePinPayload {
   readonly worker_id?: string | null;
   readonly tags?: readonly string[];
   readonly include_in_agent_context?: boolean;
+  readonly visible_to_crewmates?: boolean;
 }
 
 export interface ListPinsResponse {
@@ -1527,6 +1540,13 @@ export interface SkillAttachment {
   readonly created_at: number;
 }
 
+export interface SkillPullRecord {
+  readonly mission_id: string;
+  readonly worker_id: string | null;
+  readonly pull_count: number;
+  readonly last_pulled_at: number;
+}
+
 export interface SkillSummary {
   readonly id: string;
   readonly workspace_id: string;
@@ -1542,6 +1562,9 @@ export interface SkillSummary {
   readonly created_at: number;
   readonly updated_at: number;
   readonly attachments: readonly SkillAttachment[];
+  readonly pull_count: number;
+  readonly last_pulled_at: number | null;
+  readonly pulls: readonly SkillPullRecord[];
 }
 
 export interface SkillFileMeta {

@@ -8,6 +8,12 @@ import type {
   Project,
   Worker,
 } from "../api/types";
+import {
+  classifyWorkerActivity,
+  isRunStateBusy,
+  useActivityClockSecs,
+  useInactiveThresholdMins,
+} from "../utils/workerActivity";
 
 const DRAFT_STORAGE_KEY = "helmroom.broadcastDraft.v1";
 
@@ -19,6 +25,7 @@ interface Props {
   readonly projects: readonly Project[];
   readonly workersByMission: ReadonlyMap<string, readonly Worker[]>;
   readonly captainRunStates: Readonly<Record<string, AgentRunStatus>>;
+  readonly workerRunStates?: Readonly<Record<string, AgentRunStatus>>;
   readonly selectedProjectId: string | null;
   readonly onClose: () => void;
   readonly onBroadcast: (payload: BroadcastChatRequest) => Promise<BroadcastChatResponse>;
@@ -72,36 +79,20 @@ function writeStoredDraft(value: string): void {
   }
 }
 
-function isRunBusy(runState: AgentRunStatus | undefined): boolean {
-  if (!runState) {
-    return false;
-  }
-  return (
-    runState.phase === "queued" ||
-    runState.phase === "starting" ||
-    runState.phase === "thinking" ||
-    runState.phase === "tool" ||
-    runState.phase === "waiting_bg" ||
-    runState.phase === "streaming" ||
-    runState.phase === "retrying"
-  );
-}
-
-function isWorkerActive(worker: Worker): boolean {
-  return worker.state !== "aborted" && worker.state !== "failed" && worker.state !== "merged";
-}
-
 export function BroadcastModal({
   open,
   missions,
   projects,
   workersByMission,
   captainRunStates,
+  workerRunStates = {},
   selectedProjectId,
   onClose,
   onBroadcast,
   onSelectRecipient,
 }: Props) {
+  const inactiveThresholdMins = useInactiveThresholdMins();
+  const activityNowSecs = useActivityClockSecs();
   const activeCaptains = useMemo(
     () => missions.filter((m) => m.status === "active"),
     [missions],
@@ -205,21 +196,30 @@ export function BroadcastModal({
     return activeCaptains.filter((m) => pickedIds.has(m.id));
   }, [mode, activeCaptains, projectFilterId, pickedIds]);
 
-  const activeCrewmateCount = useMemo(() => {
-    let total = 0;
+  const { liveCrewmateCount, inactiveCrewmateCount } = useMemo(() => {
+    let live = 0;
+    let inactive = 0;
     for (const captain of targetCaptains) {
       const crew = workersByMission.get(captain.id);
       if (!crew) {
         continue;
       }
       for (const worker of crew) {
-        if (isWorkerActive(worker)) {
-          total += 1;
+        const activity = classifyWorkerActivity(
+          worker,
+          workerRunStates[worker.id] ?? null,
+          activityNowSecs,
+          inactiveThresholdMins,
+        );
+        if (activity === "live") {
+          live += 1;
+        } else if (activity === "inactive") {
+          inactive += 1;
         }
       }
     }
-    return total;
-  }, [targetCaptains, workersByMission]);
+    return { liveCrewmateCount: live, inactiveCrewmateCount: inactive };
+  }, [targetCaptains, workersByMission, workerRunStates, activityNowSecs, inactiveThresholdMins]);
 
   const handleDraftChange = useCallback((next: string) => {
     setDraft(next);
@@ -285,7 +285,8 @@ export function BroadcastModal({
   }
 
   const targetCount = targetCaptains.length;
-  const effectiveCrewmateCount = includeCrewmates ? activeCrewmateCount : 0;
+  const totalNonTerminalCrewmates = liveCrewmateCount + inactiveCrewmateCount;
+  const effectiveCrewmateCount = includeCrewmates ? totalNonTerminalCrewmates : 0;
   const previewCaptains = targetCaptains.slice(0, 6);
   const overflowCount = Math.max(0, targetCount - previewCaptains.length);
   const captainLabel = `${targetCount} ${targetCount === 1 ? "Captain" : "Captains"}`;
@@ -541,7 +542,7 @@ export function BroadcastModal({
                       <div className="broadcast-picker-list" role="group" aria-label="Select Captains">
                         {activeCaptains.map((m) => {
                           const checked = pickedIds.has(m.id);
-                          const busy = isRunBusy(captainRunStates[m.id]);
+                          const busy = isRunStateBusy(captainRunStates[m.id]);
                           const proj = m.project_id ? projectMap.get(m.project_id) : undefined;
                           return (
                             <label
@@ -590,7 +591,11 @@ export function BroadcastModal({
                     }}
                   />
                   <span className="broadcast-crewmates-label">
-                    Also include active crewmates (+{activeCrewmateCount})
+                    Also include active crewmates (
+                    {inactiveCrewmateCount > 0
+                      ? `+${liveCrewmateCount} live · ${inactiveCrewmateCount} inactive`
+                      : `+${liveCrewmateCount}`}
+                    )
                   </span>
                 </label>
 
@@ -620,7 +625,9 @@ export function BroadcastModal({
                         Sending to {targetCount} active{" "}
                         {targetCount === 1 ? "Captain" : "Captains"}
                         {effectiveCrewmateCount > 0
-                          ? ` + ${effectiveCrewmateCount} active ${effectiveCrewmateCount === 1 ? "Crewmate" : "Crewmates"}`
+                          ? inactiveCrewmateCount > 0
+                            ? ` + ${effectiveCrewmateCount} ${effectiveCrewmateCount === 1 ? "Crewmate" : "Crewmates"} (${liveCrewmateCount} live · ${inactiveCrewmateCount} inactive)`
+                            : ` + ${liveCrewmateCount} active ${liveCrewmateCount === 1 ? "Crewmate" : "Crewmates"}`
                           : ""}
                       </span>
                     </>

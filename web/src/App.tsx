@@ -25,11 +25,13 @@ import type {
   PlanUsageResponse,
   PlanUsageSummary,
   Project,
+  PromptCacheTelemetry,
   ProviderStatus,
   ScheduledPrompt,
   SharedFile,
   SharedFileMeta,
   SkillSummary,
+  SseEventPayload,
   SystemUpdateCheckResponse,
   TopologyResponse,
   Worker,
@@ -38,8 +40,8 @@ import type {
 import { HelmroomLogo } from "./components/Avatars";
 import { BroadcastModal } from "./components/BroadcastModal";
 import { CaptainSidebar } from "./components/CaptainSidebar";
-import { revokePendingPreview, type PendingAttachment } from "./components/ChatAttachments";
 import { ChatRoom } from "./components/ChatRoom";
+import { revokeAllPendingAttachments } from "./lib/chatComposerStore";
 import { CrewRail } from "./components/CrewRail";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FleetPlane } from "./components/FleetPlane";
@@ -49,7 +51,6 @@ import {
   derivePinTitleFromMessage,
   isPinInRoom,
   type PinDraft,
-  type PinScopeTab,
 } from "./components/PinsPanel";
 import {
   EditCaptainModal,
@@ -127,20 +128,200 @@ function mergeChatPages(
   return [...existing.filter((m) => !incomingIds.has(m.id)), ...incoming];
 }
 
-const CHAT_DRAFTS_STORAGE_KEY = "helmroom.chatDrafts.v1";
+const EMPTY_WORKERS: readonly Worker[] = [];
 
-function loadChatDrafts(): Readonly<Record<string, string>> {
-  try {
-    const parsed: unknown = JSON.parse(sessionStorage.getItem(CHAT_DRAFTS_STORAGE_KEY) ?? "{}");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    return Object.fromEntries(
-      Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
-    );
-  } catch {
-    return {};
+function parseSsePayload(e: Event): SseEventPayload | null {
+  const data = (e as MessageEvent<unknown>).data;
+  if (typeof data !== "string" || data.length === 0) {
+    return null;
   }
+  try {
+    const parsed: unknown = JSON.parse(data);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as SseEventPayload;
+  } catch {
+    return null;
+  }
+}
+
+function sameCacheTelemetry(a: PromptCacheTelemetry, b: PromptCacheTelemetry): boolean {
+  return (
+    a.cache_ttl_secs === b.cache_ttl_secs &&
+    a.cache_touched_at === b.cache_touched_at &&
+    a.last_turn_cache_read_tokens === b.last_turn_cache_read_tokens &&
+    a.last_turn_cache_write_tokens === b.last_turn_cache_write_tokens &&
+    a.last_turn_input_tokens === b.last_turn_input_tokens
+  );
+}
+
+function sameRunStatus(
+  a: AgentRunStatus | null | undefined,
+  b: AgentRunStatus | null | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b) {
+    return false;
+  }
+  if (
+    a.phase !== b.phase ||
+    a.detail !== b.detail ||
+    a.provider !== b.provider ||
+    a.model !== b.model ||
+    a.session_active !== b.session_active ||
+    a.updated_at !== b.updated_at ||
+    a.started_at !== b.started_at ||
+    a.pid !== b.pid ||
+    a.last_activity_at !== b.last_activity_at ||
+    a.queued_turns !== b.queued_turns ||
+    a.queued_human_turns !== b.queued_human_turns ||
+    a.queued_auto_turns !== b.queued_auto_turns ||
+    a.waiting_on_background !== b.waiting_on_background ||
+    a.last_output_preview !== b.last_output_preview ||
+    a.pid_alive !== b.pid_alive ||
+    !sameCacheTelemetry(a, b)
+  ) {
+    return false;
+  }
+  const qa = a.queued_items ?? [];
+  const qb = b.queued_items ?? [];
+  if (qa.length !== qb.length) {
+    return false;
+  }
+  for (let i = 0; i < qa.length; i += 1) {
+    if (qa[i]?.id !== qb[i]?.id || qa[i]?.preview !== qb[i]?.preview) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameChatMessage(a: ChatMessage, b: ChatMessage): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (
+    a.id !== b.id ||
+    a.body !== b.body ||
+    a.created_at !== b.created_at ||
+    a.relation !== b.relation ||
+    a.sender_name !== b.sender_name ||
+    a.recipient_name !== b.recipient_name
+  ) {
+    return false;
+  }
+  const attA = a.attachments ?? [];
+  const attB = b.attachments ?? [];
+  if (attA.length !== attB.length) {
+    return false;
+  }
+  for (let i = 0; i < attA.length; i += 1) {
+    if (attA[i]?.rel_path !== attB[i]?.rel_path) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function reconcileChatMessages(
+  prev: readonly ChatMessage[],
+  next: readonly ChatMessage[],
+): readonly ChatMessage[] {
+  if (prev === next) {
+    return prev;
+  }
+  if (prev.length === 0) {
+    return next;
+  }
+  if (next.length === 0) {
+    return next;
+  }
+  const prevById = new Map<string, ChatMessage>();
+  for (const m of prev) {
+    prevById.set(m.id, m);
+  }
+  let changed = prev.length !== next.length;
+  const reconciled: ChatMessage[] = [];
+  for (let i = 0; i < next.length; i += 1) {
+    const incoming = next[i]!;
+    const existing = prevById.get(incoming.id);
+    if (existing && sameChatMessage(existing, incoming)) {
+      reconciled.push(existing);
+      if (!changed && prev[i] !== existing) {
+        changed = true;
+      }
+    } else {
+      reconciled.push(incoming);
+      changed = true;
+    }
+  }
+  return changed ? reconciled : prev;
+}
+
+function sameWorkerSummary(a: Worker, b: Worker): boolean {
+  if (a === b) {
+    return true;
+  }
+  return (
+    a.id === b.id &&
+    a.parent_worker_id === b.parent_worker_id &&
+    a.account_id === b.account_id &&
+    a.depth === b.depth &&
+    a.name === b.name &&
+    a.avatar === b.avatar &&
+    a.title === b.title &&
+    a.prompt === b.prompt &&
+    a.provider === b.provider &&
+    a.model === b.model &&
+    a.reasoning_effort === b.reasoning_effort &&
+    a.session_id === b.session_id &&
+    a.state === b.state &&
+    a.last_summary === b.last_summary &&
+    a.updated_at === b.updated_at &&
+    a.usage.input_tokens === b.usage.input_tokens &&
+    a.usage.output_tokens === b.usage.output_tokens &&
+    a.usage.reasoning_tokens === b.usage.reasoning_tokens &&
+    a.usage.cache_read_tokens === b.usage.cache_read_tokens &&
+    a.usage.cache_write_tokens === b.usage.cache_write_tokens &&
+    a.usage.context_tokens === b.usage.context_tokens &&
+    sameCacheTelemetry(a, b)
+  );
+}
+
+function mergeWorkersPreservingPrompt(
+  prevList: readonly Worker[] | undefined,
+  nextList: readonly Worker[],
+): readonly Worker[] {
+  if (!prevList || prevList.length === 0) {
+    return nextList;
+  }
+  const prevById = new Map<string, Worker>();
+  for (const w of prevList) {
+    prevById.set(w.id, w);
+  }
+  let changed = prevList.length !== nextList.length;
+  const merged: Worker[] = [];
+  for (let i = 0; i < nextList.length; i += 1) {
+    const incoming = nextList[i]!;
+    const existing = prevById.get(incoming.id);
+    const hydrated =
+      incoming.prompt.length === 0 && existing && existing.prompt.length > 0
+        ? { ...incoming, prompt: existing.prompt }
+        : incoming;
+    if (existing && sameWorkerSummary(existing, hydrated)) {
+      merged.push(existing);
+      if (!changed && prevList[i] !== existing) {
+        changed = true;
+      }
+    } else {
+      merged.push(hydrated);
+      changed = true;
+    }
+  }
+  return changed ? merged : prevList;
 }
 
 function releaseFocus(): void {
@@ -180,41 +361,25 @@ export function App() {
   const [planeFocusMissionId, setPlaneFocusMissionId] = useState<string | null>(null);
   const [fileModalMissionId, setFileModalMissionId] = useState<string | null>(null);
 
-  // why: composer state lives here because ChatRoom unmounts whenever Timers, Skills, Map, or Settings is shown
-  const [draftsByRoom, setDraftsByRoom] =
-    useState<Readonly<Record<string, string>>>(loadChatDrafts);
-  const [sendingByRoom, setSendingByRoom] = useState<Readonly<Record<string, boolean>>>({});
-  const [pendingAttachmentsByRoom, setPendingAttachmentsByRoom] = useState<
-    Readonly<Record<string, readonly PendingAttachment[]>>
-  >({});
-  const pendingAttachmentsRef = useRef(pendingAttachmentsByRoom);
-  pendingAttachmentsRef.current = pendingAttachmentsByRoom;
-
-  useEffect(() => {
-    try {
-      sessionStorage.setItem(CHAT_DRAFTS_STORAGE_KEY, JSON.stringify(draftsByRoom));
-    } catch {
-      return;
-    }
-  }, [draftsByRoom]);
-
   useEffect(() => {
     return () => {
-      for (const list of Object.values(pendingAttachmentsRef.current)) {
-        for (const item of list) {
-          revokePendingPreview(item);
-        }
-      }
+      revokeAllPendingAttachments();
     };
   }, []);
 
+  const [sseConnected, setSseConnected] = useState(false);
   const [chatMessages, setChatMessages] = useState<readonly ChatMessage[]>([]);
   const [loadedRoomKey, setLoadedRoomKey] = useState("");
   const [chatHasMore, setChatHasMore] = useState(false);
   const [loadingOlderChat, setLoadingOlderChat] = useState(false);
   const activeRoomKeyRef = useRef("");
+  const loadedRoomKeyRef = useRef("");
+  loadedRoomKeyRef.current = loadedRoomKey;
+  const chatHasMoreRef = useRef(false);
+  chatHasMoreRef.current = chatHasMore;
   const prevMissionIdRef = useRef<string | null>(null);
   const chatMessagesRef = useRef<readonly ChatMessage[]>([]);
+  const hydratedWorkerPromptIdsRef = useRef<Set<string>>(new Set());
   const roomCacheRef = useRef<Map<string, { messages: readonly ChatMessage[]; hasMore: boolean }>>(
     new Map(),
   );
@@ -298,8 +463,8 @@ export function App() {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("usage");
   const [pins, setPins] = useState<readonly PinItem[]>([]);
   const [pinsOpen, setPinsOpen] = useState(false);
-  const [pinsOpenScope, setPinsOpenScope] = useState<PinScopeTab>("all");
-  const [pinsOpenSeq, setPinsOpenSeq] = useState(0);
+  const [pinsDisplayMode, setPinsDisplayMode] = useState<"page" | "modal">("page");
+  const pinsPageOpen = pinsOpen && pinsDisplayMode === "page";
   const [pinDraft, setPinDraft] = useState<PinDraft | null>(null);
   const [broadcastOpen, setBroadcastOpen] = useState(false);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
@@ -310,6 +475,7 @@ export function App() {
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [skillsDisplayMode, setSkillsDisplayMode] = useState<"page" | "modal">("page");
   const skillsPageOpen = skillsOpen && skillsDisplayMode === "page";
+  const toolPageOpen = pinsPageOpen || schedulesPageOpen || skillsPageOpen;
   const [skills, setSkills] = useState<readonly SkillSummary[]>([]);
   const [skillsDir, setSkillsDir] = useState("");
   const [skillsRevision, setSkillsRevision] = useState(0);
@@ -446,6 +612,9 @@ export function App() {
 
   const workspaceInFlightRef = useRef(false);
   const workspacePendingRef = useRef<{ promise: Promise<void>; resolve: () => void } | null>(null);
+  const fleetCoreInFlightRef = useRef(false);
+  const fleetCorePendingRef = useRef<{ promise: Promise<void>; resolve: () => void } | null>(null);
+  const fleetCorePendingProjectsRef = useRef(false);
   const topologyInFlightRef = useRef(false);
   const topologyPendingRef = useRef<{ promise: Promise<void>; resolve: () => void } | null>(null);
 
@@ -599,7 +768,7 @@ export function App() {
               client.listProjects(),
               client.listMissions(),
               client.providers(),
-              client.listWorkers(),
+              client.listWorkers(undefined, { lite: true }),
               client.planUsage(),
               client.listPins().catch(() => ({ pins: [] as readonly PinItem[] })),
               client
@@ -637,7 +806,10 @@ export function App() {
           }
           const activeMissionIds = new Set(mRes.missions.map((m) => m.id));
           setWorkersByMission((prev) => {
-            const next = new Map<string, readonly Worker[]>(grouped);
+            const next = new Map<string, readonly Worker[]>();
+            for (const [mid, list] of grouped.entries()) {
+              next.set(mid, mergeWorkersPreservingPrompt(prev.get(mid), list));
+            }
             for (const [mid, prevList] of prev.entries()) {
               if (!activeMissionIds.has(mid)) {
                 continue;
@@ -678,6 +850,92 @@ export function App() {
     }
   }, [client, applyPlanUsage]);
 
+  // why: lightweight fleet sync for SSE mission/worker events avoids refetching auth, providers, pins, schedules, skills, and plan usage
+  const refreshFleetCore = useCallback(
+    async (opts?: { readonly includeProjects?: boolean }) => {
+      const wantProjects = Boolean(opts?.includeProjects);
+      if (fleetCoreInFlightRef.current) {
+        if (wantProjects) {
+          fleetCorePendingProjectsRef.current = true;
+        }
+        if (!fleetCorePendingRef.current) {
+          let resolve = () => {};
+          const promise = new Promise<void>((r) => {
+            resolve = r;
+          });
+          fleetCorePendingRef.current = { promise, resolve };
+        }
+        return fleetCorePendingRef.current.promise;
+      }
+      fleetCoreInFlightRef.current = true;
+      try {
+        const missionReorderSeqAtStart = reorderSeqRef.current;
+        const projectReorderSeqAtStart = projectReorderSeqRef.current;
+        const missionDetailSeqAtStart = missionDetailSeqCounterRef.current;
+        const [mRes, allWorkersRes, projRes] = await Promise.all([
+          client.listMissions(),
+          client.listWorkers(undefined, { lite: true }),
+          wantProjects ? client.listProjects() : Promise.resolve(null),
+        ]);
+        if (projRes && projectReorderSeqAtStart === projectReorderSeqRef.current) {
+          setProjects(projRes.projects);
+        }
+        if (missionReorderSeqAtStart === reorderSeqRef.current) {
+          setMissions(mRes.missions);
+        }
+        if (mRes.run_states) {
+          setCaptainRunStatesByMission(mRes.run_states);
+        }
+        if (mRes.open_inbox_counts) {
+          setOpenInboxCounts(mRes.open_inbox_counts);
+        }
+        const grouped = new Map<string, Worker[]>();
+        for (const w of allWorkersRes.workers) {
+          const list = grouped.get(w.mission_id) ?? [];
+          list.push(w);
+          grouped.set(w.mission_id, list);
+        }
+        const activeMissionIds = new Set(mRes.missions.map((m) => m.id));
+        setWorkersByMission((prev) => {
+          const next = new Map<string, readonly Worker[]>();
+          for (const [mid, list] of grouped.entries()) {
+            next.set(mid, mergeWorkersPreservingPrompt(prev.get(mid), list));
+          }
+          for (const [mid, prevList] of prev.entries()) {
+            if (!activeMissionIds.has(mid)) {
+              continue;
+            }
+            const detailSeq = missionDetailSeqMapRef.current.get(mid) ?? 0;
+            if (detailSeq > missionDetailSeqAtStart) {
+              next.set(mid, prevList);
+            }
+          }
+          return next;
+        });
+        setSelectedMissionId((prev) => {
+          if (prev && mRes.missions.some((m) => m.id === prev)) {
+            return prev;
+          }
+          return mRes.missions[0]?.id ?? null;
+        });
+      } catch {
+        return;
+      } finally {
+        fleetCoreInFlightRef.current = false;
+        const pending = fleetCorePendingRef.current;
+        if (pending) {
+          const nextProjects = fleetCorePendingProjectsRef.current;
+          fleetCorePendingProjectsRef.current = false;
+          fleetCorePendingRef.current = null;
+          void refreshFleetCore({ includeProjects: nextProjects }).finally(() =>
+            pending.resolve(),
+          );
+        }
+      }
+    },
+    [client],
+  );
+
   const refreshSchedules = useCallback(async () => {
     try {
       const res = await client.listSchedules();
@@ -716,13 +974,20 @@ export function App() {
           prev.map((m) => (m.id === detail.mission.id ? detail.mission : m)),
         );
         setWorkersByMission((prev) => {
+          const prevList = prev.get(missionId);
+          const merged = mergeWorkersPreservingPrompt(prevList, detail.workers);
+          if (merged === prevList) {
+            return prev;
+          }
           const next = new Map(prev);
-          next.set(missionId, detail.workers);
+          next.set(missionId, merged);
           return next;
         });
         if (detail.captain_run_state) {
           const capSt = detail.captain_run_state;
-          setCaptainRunStatesByMission((prev) => ({ ...prev, [missionId]: capSt }));
+          setCaptainRunStatesByMission((prev) =>
+            sameRunStatus(prev[missionId], capSt) ? prev : { ...prev, [missionId]: capSt },
+          );
         }
         if (desiredMissionIdRef.current !== missionId) {
           return;
@@ -777,43 +1042,59 @@ export function App() {
     [client],
   );
 
-  const refreshActiveRoom = useCallback(
+  const refreshActiveChatOnly = useCallback(
     async (missionId: string, workerId: string | null) => {
       const roomKey = `${missionId}:${workerId ?? "captain"}`;
       const chatSeq = ++roomChatSeqCounterRef.current;
       roomChatSeqMapRef.current.set(roomKey, chatSeq);
+      try {
+        const chatRes = await client.listChat(missionId, workerId, { limit: 60 });
+        if (chatSeq < (roomChatSeqMapRef.current.get(roomKey) ?? 0)) {
+          return;
+        }
+        const prevEntry = roomCacheRef.current.get(roomKey);
+        const mergedMessages =
+          prevEntry && prevEntry.messages.length > chatRes.messages.length
+            ? mergeChatPages(prevEntry.messages, chatRes.messages, "latest")
+            : chatRes.messages;
+        const nextHasMore =
+          prevEntry && mergedMessages.length > chatRes.messages.length
+            ? prevEntry.hasMore
+            : Boolean(chatRes.has_more);
+        const baseline =
+          desiredRoomKeyRef.current === roomKey
+            ? chatMessagesRef.current
+            : (prevEntry?.messages ?? []);
+        const stableMessages = reconcileChatMessages(baseline, mergedMessages);
+        cacheRoomPage(roomKey, stableMessages, nextHasMore);
 
-      // why: decouple fast listChat from slower workspace-scanning getMission and drop stale cross-room responses
-      const chatTask = client
-        .listChat(missionId, workerId, { limit: 60 })
-        .then((chatRes) => {
-          if (chatSeq < (roomChatSeqMapRef.current.get(roomKey) ?? 0)) {
-            return;
-          }
-          const prevEntry = roomCacheRef.current.get(roomKey);
-          const mergedMessages =
-            prevEntry && prevEntry.messages.length > chatRes.messages.length
-              ? mergeChatPages(prevEntry.messages, chatRes.messages, "latest")
-              : chatRes.messages;
-          const nextHasMore =
-            prevEntry && mergedMessages.length > chatRes.messages.length
-              ? prevEntry.hasMore
-              : Boolean(chatRes.has_more);
-          cacheRoomPage(roomKey, mergedMessages, nextHasMore);
+        if (desiredRoomKeyRef.current !== roomKey) {
+          return;
+        }
+        if (
+          activeRoomKeyRef.current === roomKey &&
+          loadedRoomKeyRef.current === roomKey &&
+          stableMessages === chatMessagesRef.current &&
+          chatHasMoreRef.current === nextHasMore
+        ) {
+          return;
+        }
+        activeRoomKeyRef.current = roomKey;
+        chatMessagesRef.current = stableMessages;
+        setChatMessages(stableMessages);
+        setChatHasMore(nextHasMore);
+        setLoadedRoomKey(roomKey);
+      } catch {
+        return;
+      }
+    },
+    [client, cacheRoomPage],
+  );
 
-          if (desiredRoomKeyRef.current !== roomKey) {
-            return;
-          }
-          activeRoomKeyRef.current = roomKey;
-          chatMessagesRef.current = mergedMessages;
-          setChatMessages(mergedMessages);
-          setChatHasMore(nextHasMore);
-          setLoadedRoomKey(roomKey);
-        })
-        .catch(() => undefined);
-
+  const refreshActiveRoom = useCallback(
+    async (missionId: string, workerId: string | null) => {
+      const chatTask = refreshActiveChatOnly(missionId, workerId);
       const detailTask = refreshMissionDetail(missionId);
-
       const usageTask =
         Date.now() - lastPlanUsageFetchAtRef.current >= 2000
           ? refreshPlanUsage()
@@ -821,7 +1102,7 @@ export function App() {
 
       await Promise.allSettled([chatTask, detailTask, usageTask]);
     },
-    [client, cacheRoomPage, refreshMissionDetail, refreshPlanUsage],
+    [refreshActiveChatOnly, refreshMissionDetail, refreshPlanUsage],
   );
 
   const handleLoadOlderChat = useCallback(async () => {
@@ -974,6 +1255,7 @@ export function App() {
       if (e.altKey && (e.key === "m" || e.key === "M")) {
         e.preventDefault();
         setSettingsOpen(false);
+        setPinsOpen(false);
         setViewMode((prev) => (prev === "map" ? "chat" : "map"));
         return;
       }
@@ -1074,125 +1356,229 @@ export function App() {
 
   useEffect(() => {
     if (!auth?.authenticated || daemonConfig.kind === "remote") {
+      setSseConnected(false);
       return;
     }
     const es = new EventSource(client.eventsUrl(), { withCredentials: true });
-    let anyTimer: number | null = null;
-    let stateTimer: number | null = null;
+    let fleetSyncTimer: number | null = null;
+    let fleetNeedsProjects = false;
+    let chatTimer: number | null = null;
+    let detailTimer: number | null = null;
     let wsTimer: number | null = null;
-    let workspaceSyncTimer: number | null = null;
-    let lastWorkspaceSyncAt = 0;
+    let peerTimer: number | null = null;
+    let topoTimer: number | null = null;
+    let pinsTimer: number | null = null;
+    let schedulesTimer: number | null = null;
+    let skillsTimer: number | null = null;
+    let usageTimer: number | null = null;
+    let lastFleetSyncAt = 0;
     let lastTopologySyncAt = 0;
 
-    // why: throttle heavy fleet-wide fetches under 200-agent SSE bursts while keeping active room chat updates responsive
-    const scheduleWorkspaceSync = () => {
+    es.onopen = () => {
+      setSseConnected(true);
+    };
+    es.onerror = () => {
+      setSseConnected(false);
+    };
+
+    // why: throttle fleet-core fetches under 200-agent SSE bursts without touching auth/providers/pins/schedules/skills/usage
+    const scheduleFleetSync = (includeProjects = false) => {
+      if (includeProjects) {
+        fleetNeedsProjects = true;
+      }
+      if (fleetSyncTimer !== null) {
+        return;
+      }
       const now = Date.now();
-      const elapsed = now - lastWorkspaceSyncAt;
-      if (elapsed >= 2000) {
-        lastWorkspaceSyncAt = now;
-        void refreshWorkspace();
-      } else if (workspaceSyncTimer === null) {
-        workspaceSyncTimer = window.setTimeout(() => {
-          workspaceSyncTimer = null;
-          lastWorkspaceSyncAt = Date.now();
-          void refreshWorkspace();
-        }, 2000 - elapsed);
-      }
+      const elapsed = now - lastFleetSyncAt;
+      const delay = elapsed >= 2000 ? 300 : Math.max(300, 2000 - elapsed);
+      fleetSyncTimer = window.setTimeout(() => {
+        fleetSyncTimer = null;
+        lastFleetSyncAt = Date.now();
+        const withProjects = fleetNeedsProjects;
+        fleetNeedsProjects = false;
+        void refreshFleetCore({ includeProjects: withProjects });
+      }, delay);
     };
 
-    const maybeRefreshTopology = () => {
+    const scheduleTopologyRefresh = () => {
+      if (viewModeRef.current !== "map") {
+        return;
+      }
+      if (topoTimer !== null) {
+        return;
+      }
       const now = Date.now();
-      if (now - lastTopologySyncAt >= 2000) {
-        lastTopologySyncAt = now;
-        void refreshTopology();
-      }
+      const elapsed = now - lastTopologySyncAt;
+      const delay = elapsed >= 4000 ? 400 : 4000 - elapsed;
+      topoTimer = window.setTimeout(() => {
+        topoTimer = null;
+        lastTopologySyncAt = Date.now();
+        if (viewModeRef.current === "map") {
+          setChatRevision((n) => n + 1);
+          void refreshTopology();
+        }
+      }, delay);
     };
 
-    const flushAny = () => {
-      anyTimer = null;
-      setChatRevision((n) => n + 1);
-      scheduleWorkspaceSync();
-      const curMissionId = desiredMissionIdRef.current;
-      const curWorkerId = activeWorkerIdRef.current;
-      if (curMissionId) {
-        void refreshActiveRoom(curMissionId, curWorkerId);
+    const scheduleActiveChatRefresh = () => {
+      if (chatTimer !== null) {
+        return;
       }
-      if (viewModeRef.current === "map") {
-        maybeRefreshTopology();
-      }
-      const curPeer = activePeerConvoRef.current;
-      if (curPeer) {
-        void refreshPeerConvo(curPeer);
-      }
-    };
-
-    const flushRoomState = () => {
-      stateTimer = null;
-      setChatRevision((n) => n + 1);
-      if (viewModeRef.current === "map") {
-        maybeRefreshTopology();
-      } else {
+      chatTimer = window.setTimeout(() => {
+        chatTimer = null;
         const curMissionId = desiredMissionIdRef.current;
         if (curMissionId) {
-          void refreshActiveRoom(curMissionId, activeWorkerIdRef.current);
+          void refreshActiveChatOnly(curMissionId, activeWorkerIdRef.current);
         }
-      }
-      const curPeer = activePeerConvoRef.current;
-      if (curPeer) {
-        void refreshPeerConvo(curPeer);
-      }
+      }, 180);
     };
 
-    const flushWorkspaceFiles = () => {
-      wsTimer = null;
-      const curMissionId = desiredMissionIdRef.current;
-      if (curMissionId) {
-        void refreshMissionWorkspace(curMissionId, false);
+    const scheduleActiveDetailRefresh = (delayMs = 400) => {
+      if (detailTimer !== null) {
+        return;
+      }
+      detailTimer = window.setTimeout(() => {
+        detailTimer = null;
+        const curMissionId = desiredMissionIdRef.current;
+        if (curMissionId) {
+          void refreshMissionDetail(curMissionId);
+        }
+      }, delayMs);
+    };
+
+    const schedulePeerRefresh = () => {
+      if (peerTimer !== null) {
+        return;
+      }
+      peerTimer = window.setTimeout(() => {
+        peerTimer = null;
+        const curPeer = activePeerConvoRef.current;
+        if (curPeer) {
+          void refreshPeerConvo(curPeer);
+        }
+      }, 220);
+    };
+
+    const onProjectEvent = () => {
+      scheduleFleetSync(true);
+      scheduleTopologyRefresh();
+    };
+
+    const onMissionOrWorkerEvent = (e: Event) => {
+      const ev = parseSsePayload(e);
+      scheduleFleetSync(false);
+      if (!ev?.mission_id || ev.mission_id === desiredMissionIdRef.current) {
+        scheduleActiveDetailRefresh(350);
+      }
+      scheduleTopologyRefresh();
+    };
+
+    const onInboxEvent = () => {
+      scheduleFleetSync(false);
+    };
+
+    const onChatEvent = (e: Event) => {
+      const ev = parseSsePayload(e);
+      const evMissionId = ev?.mission_id ?? null;
+      const curPeer = activePeerConvoRef.current;
+      if (
+        curPeer &&
+        (!evMissionId ||
+          evMissionId === curPeer.sender.missionId ||
+          evMissionId === curPeer.receiver.missionId)
+      ) {
+        schedulePeerRefresh();
       }
       if (viewModeRef.current === "map") {
-        maybeRefreshTopology();
+        scheduleTopologyRefresh();
+      }
+      // why: ignore chat events for unselected Captains so active room chat and fleet lists stay untouched
+      if (evMissionId && evMissionId !== desiredMissionIdRef.current) {
+        return;
+      }
+      scheduleActiveChatRefresh();
+    };
+
+    const onContextEvent = (e: Event) => {
+      const ev = parseSsePayload(e);
+      const evMissionId = ev?.mission_id ?? null;
+      if (evMissionId && evMissionId !== desiredMissionIdRef.current) {
+        return;
+      }
+      scheduleActiveChatRefresh();
+      scheduleActiveDetailRefresh(300);
+    };
+
+    const onAgentState = (e: Event) => {
+      const ev = parseSsePayload(e);
+      if (ev?.run_status && ev.mission_id) {
+        const nextStatus = ev.run_status;
+        const mid = ev.mission_id;
+        const wid = ev.worker_id ?? null;
+        if (!wid) {
+          setCaptainRunStatesByMission((prev) =>
+            sameRunStatus(prev[mid], nextStatus) ? prev : { ...prev, [mid]: nextStatus },
+          );
+        } else if (mid === desiredMissionIdRef.current) {
+          setWorkerRunStates((prev) =>
+            sameRunStatus(prev[wid], nextStatus) ? prev : { ...prev, [wid]: nextStatus },
+          );
+        }
+        if (viewModeRef.current === "map") {
+          setTopology((prev) => {
+            if (!prev) {
+              return prev;
+            }
+            if (!wid) {
+              if (sameRunStatus(prev.captain_run_states[mid], nextStatus)) {
+                return prev;
+              }
+              return {
+                ...prev,
+                captain_run_states: { ...prev.captain_run_states, [mid]: nextStatus },
+              };
+            }
+            if (sameRunStatus(prev.worker_run_states[wid], nextStatus)) {
+              return prev;
+            }
+            return {
+              ...prev,
+              worker_run_states: { ...prev.worker_run_states, [wid]: nextStatus },
+            };
+          });
+        }
+        return;
+      }
+      // fallback for older daemons that omit run_status in agent.state SSE payloads
+      if (viewModeRef.current === "map") {
+        scheduleTopologyRefresh();
+        return;
+      }
+      if (!ev?.mission_id || ev.mission_id === desiredMissionIdRef.current) {
+        scheduleActiveDetailRefresh(800);
       }
     };
 
-    const onAny = () => {
-      if (anyTimer === null) {
-        anyTimer = window.setTimeout(flushAny, 350);
+    const onWorkspaceUpdated = (e: Event) => {
+      const ev = parseSsePayload(e);
+      if (ev?.mission_id && ev.mission_id !== desiredMissionIdRef.current) {
+        return;
       }
-    };
-    const onRoomState = () => {
-      if (stateTimer === null && anyTimer === null) {
-        stateTimer = window.setTimeout(flushRoomState, 800);
-      }
-    };
-    const onWorkspaceUpdated = () => {
       if (wsTimer === null) {
-        wsTimer = window.setTimeout(flushWorkspaceFiles, 1200);
+        wsTimer = window.setTimeout(() => {
+          wsTimer = null;
+          const curMissionId = desiredMissionIdRef.current;
+          if (curMissionId) {
+            void refreshMissionWorkspace(curMissionId, false);
+          }
+          if (viewModeRef.current === "map") {
+            scheduleTopologyRefresh();
+          }
+        }, 1200);
       }
     };
-    es.addEventListener("mission.created", onAny);
-    es.addEventListener("mission.updated", onAny);
-    es.addEventListener("missions.reordered", onAny);
-    es.addEventListener("mission.deleted", onAny);
-    es.addEventListener("project.created", onAny);
-    es.addEventListener("project.updated", onAny);
-    es.addEventListener("projects.reordered", onAny);
-    es.addEventListener("project.deleted", onAny);
-    es.addEventListener("mission.profile_updated", onAny);
-    es.addEventListener("worker.spawned", onAny);
-    es.addEventListener("worker.reassigned", onAny);
-    es.addEventListener("worker.profile_updated", onAny);
-    es.addEventListener("worker.running", onAny);
-    es.addEventListener("worker.ready_for_review", onAny);
-    es.addEventListener("worker.aborted", onAny);
-    es.addEventListener("worker.failed", onAny);
-    es.addEventListener("worker.destroyed", onAny);
-    es.addEventListener("chat.message", onAny);
-    es.addEventListener("chat.reply", onAny);
-    es.addEventListener("context.compacted", onAny);
-    es.addEventListener("context.cleared", onAny);
-    es.addEventListener("inbox.asked", onAny);
-    es.addEventListener("inbox.replied", onAny);
-    let pinsTimer: number | null = null;
+
     const onPinsChanged = () => {
       if (pinsTimer === null) {
         pinsTimer = window.setTimeout(() => {
@@ -1201,11 +1587,16 @@ export function App() {
         }, 200);
       }
     };
-    es.addEventListener("schedule.created", onAny);
-    es.addEventListener("schedule.updated", onAny);
-    es.addEventListener("schedule.fired", onAny);
-    es.addEventListener("schedule.deleted", onAny);
-    let skillsTimer: number | null = null;
+
+    const onSchedulesChanged = () => {
+      if (schedulesTimer === null) {
+        schedulesTimer = window.setTimeout(() => {
+          schedulesTimer = null;
+          void refreshSchedules();
+        }, 250);
+      }
+    };
+
     const onSkillsUpdated = () => {
       if (skillsTimer === null) {
         skillsTimer = window.setTimeout(() => {
@@ -1214,17 +1605,7 @@ export function App() {
         }, 300);
       }
     };
-    es.addEventListener("skill.created", onSkillsUpdated);
-    es.addEventListener("skill.updated", onSkillsUpdated);
-    es.addEventListener("skill.deleted", onSkillsUpdated);
-    es.addEventListener("skill.attached", onSkillsUpdated);
-    es.addEventListener("skill.detached", onSkillsUpdated);
-    es.addEventListener("workspace.updated", onWorkspaceUpdated);
-    es.addEventListener("agent.state", onRoomState);
-    es.addEventListener("pin.created", onPinsChanged);
-    es.addEventListener("pin.updated", onPinsChanged);
-    es.addEventListener("pin.deleted", onPinsChanged);
-    let usageTimer: number | null = null;
+
     const onUsageUpdated = () => {
       if (usageTimer === null) {
         usageTimer = window.setTimeout(() => {
@@ -1233,19 +1614,71 @@ export function App() {
         }, 250);
       }
     };
+
+    es.addEventListener("mission.created", onMissionOrWorkerEvent);
+    es.addEventListener("mission.updated", onMissionOrWorkerEvent);
+    es.addEventListener("missions.reordered", onMissionOrWorkerEvent);
+    es.addEventListener("mission.deleted", onMissionOrWorkerEvent);
+    es.addEventListener("mission.profile_updated", onMissionOrWorkerEvent);
+    es.addEventListener("project.created", onProjectEvent);
+    es.addEventListener("project.updated", onProjectEvent);
+    es.addEventListener("projects.reordered", onProjectEvent);
+    es.addEventListener("project.deleted", onProjectEvent);
+    es.addEventListener("worker.spawned", onMissionOrWorkerEvent);
+    es.addEventListener("worker.reassigned", onMissionOrWorkerEvent);
+    es.addEventListener("worker.profile_updated", onMissionOrWorkerEvent);
+    es.addEventListener("worker.running", onMissionOrWorkerEvent);
+    es.addEventListener("worker.ready_for_review", onMissionOrWorkerEvent);
+    es.addEventListener("worker.aborted", onMissionOrWorkerEvent);
+    es.addEventListener("worker.failed", onMissionOrWorkerEvent);
+    es.addEventListener("worker.destroyed", onMissionOrWorkerEvent);
+    es.addEventListener("chat.message", onChatEvent);
+    es.addEventListener("chat.reply", onChatEvent);
+    es.addEventListener("context.compacted", onContextEvent);
+    es.addEventListener("context.cleared", onContextEvent);
+    es.addEventListener("inbox.asked", onInboxEvent);
+    es.addEventListener("inbox.replied", onInboxEvent);
+    es.addEventListener("schedule.created", onSchedulesChanged);
+    es.addEventListener("schedule.updated", onSchedulesChanged);
+    es.addEventListener("schedule.fired", onSchedulesChanged);
+    es.addEventListener("schedule.deleted", onSchedulesChanged);
+    es.addEventListener("skill.created", onSkillsUpdated);
+    es.addEventListener("skill.updated", onSkillsUpdated);
+    es.addEventListener("skill.deleted", onSkillsUpdated);
+    es.addEventListener("skill.attached", onSkillsUpdated);
+    es.addEventListener("skill.detached", onSkillsUpdated);
+    es.addEventListener("skill.pulled", onSkillsUpdated);
+    es.addEventListener("workspace.updated", onWorkspaceUpdated);
+    es.addEventListener("agent.state", onAgentState);
+    es.addEventListener("pin.created", onPinsChanged);
+    es.addEventListener("pin.updated", onPinsChanged);
+    es.addEventListener("pin.deleted", onPinsChanged);
     es.addEventListener("usage.updated", onUsageUpdated);
+
     return () => {
-      if (anyTimer !== null) {
-        window.clearTimeout(anyTimer);
+      if (fleetSyncTimer !== null) {
+        window.clearTimeout(fleetSyncTimer);
       }
-      if (stateTimer !== null) {
-        window.clearTimeout(stateTimer);
+      if (chatTimer !== null) {
+        window.clearTimeout(chatTimer);
+      }
+      if (detailTimer !== null) {
+        window.clearTimeout(detailTimer);
       }
       if (wsTimer !== null) {
         window.clearTimeout(wsTimer);
       }
+      if (peerTimer !== null) {
+        window.clearTimeout(peerTimer);
+      }
+      if (topoTimer !== null) {
+        window.clearTimeout(topoTimer);
+      }
       if (pinsTimer !== null) {
         window.clearTimeout(pinsTimer);
+      }
+      if (schedulesTimer !== null) {
+        window.clearTimeout(schedulesTimer);
       }
       if (skillsTimer !== null) {
         window.clearTimeout(skillsTimer);
@@ -1253,18 +1686,18 @@ export function App() {
       if (usageTimer !== null) {
         window.clearTimeout(usageTimer);
       }
-      if (workspaceSyncTimer !== null) {
-        window.clearTimeout(workspaceSyncTimer);
-      }
+      setSseConnected(false);
       es.close();
     };
   }, [
     auth?.authenticated,
     client,
     daemonConfig.kind,
-    refreshWorkspace,
+    refreshFleetCore,
+    refreshSchedules,
     refreshSkills,
-    refreshActiveRoom,
+    refreshActiveChatOnly,
+    refreshMissionDetail,
     refreshMissionWorkspace,
     refreshPins,
     refreshPlanUsage,
@@ -1286,7 +1719,7 @@ export function App() {
   );
 
   const missionWorkers = useMemo(
-    () => (selectedMissionId ? workersByMission.get(selectedMissionId) ?? [] : []),
+    () => (selectedMissionId ? workersByMission.get(selectedMissionId) ?? EMPTY_WORKERS : EMPTY_WORKERS),
     [workersByMission, selectedMissionId],
   );
 
@@ -1294,6 +1727,45 @@ export function App() {
     () => (activeWorkerId ? missionWorkers.find((w) => w.id === activeWorkerId) ?? null : null),
     [missionWorkers, activeWorkerId],
   );
+
+  // why: fleet worker lists use ?lite=1 (omitting multi-KB prompts); hydrate the full prompt on demand when opening a crewmate room
+  useEffect(() => {
+    if (
+      !auth?.authenticated ||
+      !selectedMissionId ||
+      !activeWorker ||
+      activeWorker.prompt.length > 0 ||
+      hydratedWorkerPromptIdsRef.current.has(activeWorker.id)
+    ) {
+      return;
+    }
+    const targetMissionId = selectedMissionId;
+    hydratedWorkerPromptIdsRef.current.add(activeWorker.id);
+    let cancelled = false;
+    void client
+      .listWorkers(targetMissionId)
+      .then((res) => {
+        if (cancelled) {
+          return;
+        }
+        setWorkersByMission((prev) => {
+          const prevList = prev.get(targetMissionId);
+          const merged = mergeWorkersPreservingPrompt(prevList, res.workers);
+          if (merged === prevList) {
+            return prev;
+          }
+          const next = new Map(prev);
+          next.set(targetMissionId, merged);
+          return next;
+        });
+      })
+      .catch(() => {
+        return;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [auth?.authenticated, selectedMissionId, activeWorker, client]);
 
   const breadcrumbs = useMemo(
     () => buildBreadcrumbs(missionWorkers, activeWorkerId),
@@ -1324,33 +1796,65 @@ export function App() {
     Object.values(topology?.worker_run_states ?? {}).some((st) => isBusyPhase(st));
 
   useEffect(() => {
-    if (!auth?.authenticated || (!anyAgentBusy && !activePeerConvo && viewMode !== "map")) {
+    if (!auth?.authenticated) {
       return;
     }
-    const timer = window.setInterval(() => {
-      if (viewMode === "map") {
+    const isLiveSse = sseConnected && daemonConfig.kind !== "remote";
+    if (viewMode === "map") {
+      if (isLiveSse && !anyAgentBusy) {
+        return;
+      }
+      const intervalMs = isLiveSse ? 10_000 : 4_000;
+      const timer = window.setInterval(() => {
         setChatRevision((n) => n + 1);
         void refreshTopology();
-      } else if (anyAgentBusy) {
+      }, intervalMs);
+      return () => window.clearInterval(timer);
+    }
+    if (!anyAgentBusy && !activePeerConvo) {
+      return;
+    }
+    if (isLiveSse) {
+      // why: SSE drives real-time chat and agent.state updates; keep only a gentle 20s reconciliation check while busy
+      const timer = window.setInterval(() => {
+        if (anyAgentBusy) {
+          void refreshFleetCore();
+          const curMissionId = desiredMissionIdRef.current;
+          if (curMissionId) {
+            void refreshMissionDetail(curMissionId);
+          }
+        }
+        const curPeer = activePeerConvoRef.current;
+        if (curPeer) {
+          void refreshPeerConvo(curPeer);
+        }
+      }, 20_000);
+      return () => window.clearInterval(timer);
+    }
+    const timer = window.setInterval(() => {
+      if (anyAgentBusy) {
         setChatRevision((n) => n + 1);
-        void refreshWorkspace();
-        if (selectedMissionId) {
-          void refreshActiveRoom(selectedMissionId, activeWorkerId);
+        void refreshFleetCore();
+        const curMissionId = desiredMissionIdRef.current;
+        if (curMissionId) {
+          void refreshActiveRoom(curMissionId, activeWorkerIdRef.current);
         }
       }
-      if (activePeerConvo) {
-        void refreshPeerConvo(activePeerConvo);
+      const curPeer = activePeerConvoRef.current;
+      if (curPeer) {
+        void refreshPeerConvo(curPeer);
       }
-    }, 2500);
+    }, 3_000);
     return () => window.clearInterval(timer);
   }, [
     auth?.authenticated,
-    selectedMissionId,
-    activeWorkerId,
+    sseConnected,
+    daemonConfig.kind,
     viewMode,
     anyAgentBusy,
     activePeerConvo,
-    refreshWorkspace,
+    refreshFleetCore,
+    refreshMissionDetail,
     refreshActiveRoom,
     refreshTopology,
     refreshPeerConvo,
@@ -1438,15 +1942,45 @@ export function App() {
     [roomAttachedSkills],
   );
 
-  const openPinsModal = useCallback((scope: PinScopeTab) => {
-    releaseFocus();
+  const openRoomPins = useCallback(() => {
     setSettingsOpen(false);
     setSchedulesOpen(false);
     setSkillsOpen(false);
-    setPinsOpenScope(scope);
-    setPinsOpenSeq((n) => n + 1);
+    setPinsDisplayMode("modal");
     setPinsOpen(true);
   }, []);
+
+  const togglePinsPage = useCallback(() => {
+    setSettingsOpen(false);
+    setSchedulesOpen(false);
+    setSkillsOpen(false);
+    setActivePeerConvo(null);
+    setPinsDisplayMode("page");
+    setPinsOpen(!pinsPageOpen);
+  }, [pinsPageOpen]);
+
+  useEffect(() => {
+    function onPinsShortcut(e: globalThis.KeyboardEvent) {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.key.toLowerCase() !== "p") {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest("input, textarea, select") ||
+        target?.isContentEditable ||
+        document.querySelector('[aria-modal="true"]')
+      ) {
+        return;
+      }
+      e.preventDefault();
+      togglePinsPage();
+    }
+    window.addEventListener("keydown", onPinsShortcut);
+    return () => window.removeEventListener("keydown", onPinsShortcut);
+  }, [togglePinsPage]);
+
+  const clearPinDraft = useCallback(() => setPinDraft(null), []);
+  const closePins = useCallback(() => setPinsOpen(false), []);
 
   const openRoomTimers = useCallback(() => {
     releaseFocus();
@@ -1468,34 +2002,29 @@ export function App() {
     void refreshSkills();
   }, [refreshSkills]);
 
-  function openSettings(sec: SettingsSection = "usage") {
+  const openSettings = useCallback((sec: SettingsSection = "usage") => {
     setPinsOpen(false);
     setSchedulesOpen(false);
     setSkillsOpen(false);
     setSettingsSection(sec);
     setSettingsOpen(true);
-  }
+  }, []);
 
   const handlePinChatMessage = useCallback(
     (msg: ChatMessage) => {
-      setSettingsOpen(false);
-      setSchedulesOpen(false);
-      setSkillsOpen(false);
+      openRoomPins();
       setPinDraft({
         title: derivePinTitleFromMessage(msg.body, msg.sender_name),
         body: msg.body,
-        scope: activeWorkerId ? "worker" : selectedMissionId ? "mission" : "global",
+        scope: "mission",
         project_id: selectedProject?.id ?? null,
         mission_id: selectedMissionId,
         worker_id: activeWorkerId,
         source_message_id: msg.id,
         source_sender: msg.sender_name,
       });
-      setPinsOpenScope(selectedMissionId ? "room" : "global");
-      setPinsOpenSeq((n) => n + 1);
-      setPinsOpen(true);
     },
-    [selectedMissionId, selectedProject, activeWorkerId],
+    [openRoomPins, selectedMissionId, selectedProject, activeWorkerId],
   );
 
   async function handleAuthSubmit(e: FormEvent) {
@@ -1513,31 +2042,77 @@ export function App() {
     }
   }
 
+  const missionsRef = useRef(missions);
+  missionsRef.current = missions;
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+  const missionWorkersRef = useRef(missionWorkers);
+  missionWorkersRef.current = missionWorkers;
+  const activeWorkerRef = useRef(activeWorker);
+  activeWorkerRef.current = activeWorker;
+  const selectedProjectRef = useRef(selectedProject);
+  selectedProjectRef.current = selectedProject;
+  const peerConvoReturnViewRef = useRef(peerConvoReturnView);
+  peerConvoReturnViewRef.current = peerConvoReturnView;
+
   const handleBack = useCallback(() => {
-    if (!activeWorker) {
+    const cur = activeWorkerRef.current;
+    if (!cur) {
       return;
     }
-    setActiveWorkerId(activeWorker.parent_worker_id);
-  }, [activeWorker]);
+    setActiveWorkerId(cur.parent_worker_id);
+  }, []);
 
-  async function handleOpenFileForMission(missionId: string, path: string) {
-    setFilePaneLoading(true);
-    try {
-      const file = await client.readWorkspaceFile(missionId, path);
-      setOpenedFilePane(file);
-    } catch (eObj) {
-      setLoadErr(eObj instanceof Error ? eObj.message : "Could not open file.");
-    } finally {
-      setFilePaneLoading(false);
-    }
-  }
+  const handleOpenFileForMission = useCallback(
+    async (missionId: string, path: string) => {
+      setFilePaneLoading(true);
+      try {
+        const file = await client.readWorkspaceFile(missionId, path);
+        setOpenedFilePane(file);
+      } catch (eObj) {
+        setLoadErr(eObj instanceof Error ? eObj.message : "Could not open file.");
+      } finally {
+        setFilePaneLoading(false);
+      }
+    },
+    [client],
+  );
 
-  async function handleOpenFile(path: string) {
-    if (!selectedMissionId) {
-      return;
-    }
-    await handleOpenFileForMission(selectedMissionId, path);
-  }
+  const handleOpenFile = useCallback(
+    async (path: string) => {
+      const mid = desiredMissionIdRef.current;
+      if (!mid) {
+        return;
+      }
+      await handleOpenFileForMission(mid, path);
+    },
+    [handleOpenFileForMission],
+  );
+
+  const handleOpenWorkspaceFile = useCallback(
+    (relPath: string) => {
+      void handleOpenFile(relPath);
+    },
+    [handleOpenFile],
+  );
+
+  const resolveSelectedWorkspaceRawUrl = useMemo(
+    () =>
+      selectedMissionId
+        ? (relPath: string) => client.workspaceFileRawUrl(selectedMissionId, relPath)
+        : undefined,
+    [client, selectedMissionId],
+  );
+
+  const handleUploadAttachment = useCallback(
+    (missionId: string, file: File) => client.uploadWorkspaceAttachment(missionId, file),
+    [client],
+  );
+
+  const handleExpandLeftRail = useCallback(() => setLeftRailCollapsed(false), []);
+  const handleCollapseLeftRail = useCallback(() => setLeftRailCollapsed(true), []);
+  const handleExpandRightRail = useCallback(() => setRightRailCollapsed(false), []);
+  const handleCollapseRightRail = useCallback(() => setRightRailCollapsed(true), []);
 
   const openPeerConvo = useCallback(
     (target: PeerConvoTarget, fromView: "chat" | "map") => {
@@ -1550,6 +2125,651 @@ export function App() {
       setViewMode("chat");
     },
     [],
+  );
+
+  const handleOpenChatPeerConvo = useCallback(
+    (target: PeerConvoTarget) => openPeerConvo(target, "chat"),
+    [openPeerConvo],
+  );
+
+  const handleOpenPlanUsage = useCallback(() => openSettings("usage"), [openSettings]);
+
+  const handleOpenSettingsFromSidebar = useCallback(
+    (sec?: SettingsSection) => openSettings(sec ?? "usage"),
+    [openSettings],
+  );
+
+  const handleToggleTheme = useCallback(
+    () => setTheme((t) => (t === "dark" ? "light" : "dark")),
+    [],
+  );
+
+  const handleRefreshSystemUpdate = useCallback(() => {
+    void checkSystemUpdate(true).catch(() => {});
+  }, [checkSystemUpdate]);
+
+  const handleSelectCaptain = useCallback((id: string) => {
+    setPinsOpen(false);
+    setSchedulesOpen(false);
+    setSkillsOpen(false);
+    setActivePeerConvo(null);
+    setSelectedMissionId(id);
+    setActiveWorkerId(null);
+    if (viewModeRef.current === "map") {
+      setPlaneFocusMissionId(id);
+    }
+  }, []);
+
+  const handleChangeViewMode = useCallback(
+    (mode: "chat" | "map") => {
+      setPinsOpen(false);
+      setSchedulesOpen(false);
+      setSkillsOpen(false);
+      setActivePeerConvo(null);
+      setViewMode(mode);
+      if (mode === "map") {
+        void refreshTopology();
+      }
+    },
+    [refreshTopology],
+  );
+
+  const handleToggleSchedules = useCallback(() => {
+    setSettingsOpen(false);
+    setPinsOpen(false);
+    setSkillsOpen(false);
+    setActivePeerConvo(null);
+    setSchedulesDisplayMode("page");
+    setSchedulesOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        void refreshSchedules();
+      }
+      return next;
+    });
+  }, [refreshSchedules]);
+
+  const handleToggleSkills = useCallback(() => {
+    setSettingsOpen(false);
+    setPinsOpen(false);
+    setSchedulesOpen(false);
+    setActivePeerConvo(null);
+    setSkillsDisplayMode("page");
+    setSkillsOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        void refreshSkills();
+      }
+      return next;
+    });
+  }, [refreshSkills]);
+
+  const handleOpenNewCaptain = useCallback((projId?: string | null) => {
+    setNewCaptainProjectId(projId ?? projectsRef.current[0]?.id ?? null);
+    setNewCaptainOpen(true);
+  }, []);
+
+  const handleOpenNewProject = useCallback((parentId?: string | null) => {
+    setNewProjectParentId(parentId ?? null);
+    setNewProjectOpen(true);
+  }, []);
+
+  const handleEditProject = useCallback((proj: Project) => setEditingProject(proj), []);
+
+  const handleDeleteProjectFromSidebar = useCallback(
+    async (projectId: string) => {
+      await client.deleteProject(projectId);
+      await refreshWorkspace();
+      if (viewModeRef.current === "map") {
+        await refreshTopology();
+      }
+    },
+    [client, refreshWorkspace, refreshTopology],
+  );
+
+  const handleEditCaptain = useCallback((mission: Mission) => setEditingCaptain(mission), []);
+
+  const handleMoveCaptain = useCallback(
+    async (missionId: string, projectId: string | null) => {
+      const updated = await client.updateMission(missionId, { project_id: projectId });
+      setMissions((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      await refreshFleetCore();
+      if (viewModeRef.current === "map") {
+        await refreshTopology();
+      }
+    },
+    [client, refreshFleetCore, refreshTopology],
+  );
+
+  const handleDeleteCaptain = useCallback(
+    async (missionId: string) => {
+      await client.deleteMission(missionId);
+      for (const key of Array.from(roomCacheRef.current.keys())) {
+        if (key.startsWith(`${missionId}:`)) {
+          roomCacheRef.current.delete(key);
+        }
+      }
+      setActivePeerConvo((prev) =>
+        prev && (prev.sender.missionId === missionId || prev.receiver.missionId === missionId)
+          ? null
+          : prev,
+      );
+      if (desiredMissionIdRef.current === missionId) {
+        const remaining = missionsRef.current.filter((m) => m.id !== missionId);
+        setSelectedMissionId(remaining[0]?.id ?? null);
+        setActiveWorkerId(null);
+      }
+      await refreshWorkspace();
+      if (viewModeRef.current === "map") {
+        await refreshTopology();
+      }
+    },
+    [client, refreshWorkspace, refreshTopology],
+  );
+
+  const handleRefreshUsageVoid = useCallback(() => {
+    void handleRefreshLiveUsage();
+  }, [handleRefreshLiveUsage]);
+
+  const handleOpenBroadcast = useCallback(() => {
+    setSettingsOpen(false);
+    setBroadcastOpen(true);
+  }, []);
+
+  const handleSaveCrewDefaults = useCallback(
+    async (payload: {
+      readonly default_provider: WorkerDefaults["default_provider"];
+      readonly default_model: string;
+      readonly default_reasoning: WorkerDefaults["default_reasoning"];
+      readonly allow_agent_override: boolean;
+      readonly max_concurrent_workers: number;
+    }) => {
+      const proj = selectedProjectRef.current;
+      if (proj) {
+        const updated = await client.updateProjectWorkerDefaults(proj.id, payload);
+        setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      } else {
+        const saved = await client.updateWorkerDefaults(payload);
+        setWorkerDefaults(saved);
+      }
+      await refreshWorkspace();
+    },
+    [client, refreshWorkspace],
+  );
+
+  const handleResetProjectCrewDefaults = useMemo(
+    () =>
+      selectedProject
+        ? async () => {
+            const updated = await client.resetProjectWorkerDefaults(selectedProject.id);
+            setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+            await refreshWorkspace();
+          }
+        : undefined,
+    [client, selectedProject, refreshWorkspace],
+  );
+
+  const handleRefreshCurrentRoom = useCallback(
+    () =>
+      desiredMissionIdRef.current
+        ? refreshActiveRoom(desiredMissionIdRef.current, activeWorkerIdRef.current)
+        : Promise.resolve(),
+    [refreshActiveRoom],
+  );
+
+  const handleNavigateCaptain = useCallback(() => setActiveWorkerId(null), []);
+  const handleNavigateWorker = useCallback((wid: string) => setActiveWorkerId(wid), []);
+
+  const handleSpindownWorker = useCallback(
+    async (wid: string, reason?: string) => {
+      await client.spindownWorker(wid, reason);
+      const mid = desiredMissionIdRef.current;
+      if (mid) {
+        await Promise.all([
+          refreshFleetCore(),
+          refreshActiveRoom(mid, activeWorkerIdRef.current),
+        ]);
+      }
+    },
+    [client, refreshFleetCore, refreshActiveRoom],
+  );
+
+  const handleStopWorker = useCallback(
+    async (wid: string) => {
+      await client.stopWorker(wid);
+      const mid = desiredMissionIdRef.current;
+      if (mid) {
+        await Promise.all([
+          refreshFleetCore(),
+          refreshActiveRoom(mid, activeWorkerIdRef.current),
+        ]);
+      }
+    },
+    [client, refreshFleetCore, refreshActiveRoom],
+  );
+
+  const handleDestroyWorker = useCallback(
+    async (wid: string) => {
+      const res = await client.destroyWorker(wid);
+      const destroyedSet = new Set(res.deleted_ids);
+      let nextWorkerId = activeWorkerIdRef.current;
+      if (nextWorkerId && destroyedSet.has(nextWorkerId)) {
+        const target = missionWorkersRef.current.find((w) => w.id === wid);
+        const fallbackParent = target?.parent_worker_id ?? null;
+        nextWorkerId =
+          fallbackParent && !destroyedSet.has(fallbackParent) ? fallbackParent : null;
+        setActiveWorkerId(nextWorkerId);
+      }
+      const mid = desiredMissionIdRef.current;
+      if (mid) {
+        await Promise.all([
+          refreshFleetCore(),
+          refreshActiveRoom(mid, nextWorkerId),
+        ]);
+      }
+    },
+    [client, refreshFleetCore, refreshActiveRoom],
+  );
+
+  const handleUpdateProfile = useCallback(
+    async (payload: {
+      readonly provider: Worker["provider"];
+      readonly model: string;
+      readonly reasoning_effort: Worker["reasoning_effort"];
+      readonly account_id?: string | null;
+    }) => {
+      const mid = desiredMissionIdRef.current;
+      if (!mid) {
+        return;
+      }
+      const curWorker = activeWorkerRef.current;
+      if (curWorker) {
+        await client.updateWorkerProfile(curWorker.id, payload);
+      } else {
+        await client.updateMissionProfile(mid, payload);
+      }
+      await refreshActiveRoom(mid, activeWorkerIdRef.current);
+    },
+    [client, refreshActiveRoom],
+  );
+
+  const handleCompactContext = useCallback(async () => {
+    const mid = desiredMissionIdRef.current;
+    if (!mid) {
+      return;
+    }
+    const curWorker = activeWorkerRef.current;
+    if (curWorker) {
+      await client.compactWorkerContext(curWorker.id);
+    } else {
+      await client.compactMissionContext(mid);
+    }
+    await Promise.all([
+      refreshActiveRoom(mid, activeWorkerIdRef.current),
+      refreshFleetCore(),
+    ]);
+  }, [client, refreshActiveRoom, refreshFleetCore]);
+
+  const handleClearContext = useCallback(async () => {
+    const mid = desiredMissionIdRef.current;
+    if (!mid) {
+      return;
+    }
+    const curWorker = activeWorkerRef.current;
+    if (curWorker) {
+      await client.clearWorkerContext(curWorker.id);
+    } else {
+      await client.clearMissionContext(mid);
+    }
+    await Promise.all([
+      refreshActiveRoom(mid, activeWorkerIdRef.current),
+      refreshFleetCore(),
+    ]);
+  }, [client, refreshActiveRoom, refreshFleetCore]);
+
+  const handleCancelTurn = useCallback(
+    async (mode?: import("./api/types").CancelTurnMode) => {
+      const mid = desiredMissionIdRef.current;
+      if (!mid) {
+        return;
+      }
+      const curWorker = activeWorkerRef.current;
+      if (curWorker) {
+        const res = await client.cancelWorkerTurn(curWorker.id, mode);
+        setWorkerRunStates((prev) => ({
+          ...prev,
+          [curWorker.id]: res.run_state,
+        }));
+      } else {
+        const res = await client.cancelMissionTurn(mid, mode);
+        setCaptainRunStatesByMission((prev) => ({
+          ...prev,
+          [mid]: res.run_state,
+        }));
+      }
+      void refreshActiveRoom(mid, activeWorkerIdRef.current);
+    },
+    [client, refreshActiveRoom],
+  );
+
+  const handleSendChat = useCallback(
+    async (payload: {
+      readonly mission_id: string;
+      readonly target_worker_id?: string | null;
+      readonly body: string;
+      readonly attachments?: readonly string[];
+    }) => {
+      const created = await client.sendChat(payload);
+      const sentRoomKey = `${payload.mission_id}:${payload.target_worker_id ?? "captain"}`;
+      const sentSeq = ++roomChatSeqCounterRef.current;
+      roomChatSeqMapRef.current.set(sentRoomKey, sentSeq);
+      const prevCached = roomCacheRef.current.get(sentRoomKey);
+      const merged = mergeChatPages(
+        prevCached?.messages ??
+          (desiredRoomKeyRef.current === sentRoomKey ? chatMessagesRef.current : []),
+        [created],
+        "latest",
+      );
+      cacheRoomPage(sentRoomKey, merged, prevCached?.hasMore ?? false);
+      if (desiredRoomKeyRef.current === sentRoomKey) {
+        activeRoomKeyRef.current = sentRoomKey;
+        chatMessagesRef.current = merged;
+        setChatMessages(merged);
+        setLoadedRoomKey(sentRoomKey);
+      }
+      const curMissionId = desiredMissionIdRef.current;
+      if (curMissionId) {
+        void refreshActiveRoom(curMissionId, activeWorkerIdRef.current);
+      }
+      if (payload.attachments && payload.attachments.length > 0) {
+        void refreshMissionWorkspace(payload.mission_id, true);
+      }
+    },
+    [client, cacheRoomPage, refreshActiveRoom, refreshMissionWorkspace],
+  );
+
+  const handlePeerBack = useCallback(() => {
+    setActivePeerConvo(null);
+    if (peerConvoReturnViewRef.current === "map") {
+      setViewMode("map");
+    }
+  }, []);
+
+  const handleOpenParticipantRoom = useCallback(
+    (p: PeerConvoTarget["sender"]) => {
+      setActivePeerConvo(null);
+      setPeerConvoReturnView("chat");
+      setSelectedMissionId(p.missionId);
+      setActiveWorkerId(p.workerId);
+    },
+    [],
+  );
+
+  const handleSendAdminInterject = useCallback(
+    async (body: string) => {
+      const target = activePeerConvoRef.current;
+      if (!target) {
+        return;
+      }
+      await client.interjectPairChat({
+        mission_a: target.sender.missionId,
+        worker_a: target.sender.workerId,
+        mission_b: target.receiver.missionId,
+        worker_b: target.receiver.workerId,
+        body,
+      });
+      const curMissionId = desiredMissionIdRef.current;
+      await Promise.all([
+        refreshPeerConvo(target),
+        curMissionId
+          ? refreshActiveRoom(curMissionId, activeWorkerIdRef.current)
+          : Promise.resolve(),
+      ]);
+    },
+    [client, refreshPeerConvo, refreshActiveRoom],
+  );
+
+  const handleSelectCaptainRoom = useCallback(() => {
+    setActivePeerConvo(null);
+    setActiveWorkerId(null);
+  }, []);
+
+  const handleSelectWorkerRoom = useCallback((wid: string) => {
+    setActivePeerConvo(null);
+    setActiveWorkerId(wid);
+  }, []);
+
+  const handleOpenSpawnWorker = useCallback((parentWid: string | null) => {
+    setSpawnParentId(parentWid);
+    setNewWorkerOpen(true);
+  }, []);
+
+  const handleOpenNewFile = useCallback((folder?: string) => {
+    setFileModalMissionId(desiredMissionIdRef.current);
+    setEditingFile(null);
+    setNewFileFolder(folder ?? "");
+    setFileModalOpen(true);
+  }, []);
+
+  const handleCreateFolder = useCallback(
+    async (folderPath: string) => {
+      const mid = desiredMissionIdRef.current;
+      if (!mid) {
+        return;
+      }
+      const res = await client.createWorkspaceFolder(mid, folderPath);
+      setSharedFiles(res.files);
+      setSharedFolders(res.folders ?? []);
+      setSharedFilesTruncated(Boolean(res.truncated));
+      setWorkspaceLazy(Boolean(res.lazy));
+    },
+    [client],
+  );
+
+  const handleLoadWorkspaceDir = useCallback(
+    async (dirPath: string) => {
+      const mid = desiredMissionIdRef.current;
+      if (!mid) {
+        return { files: [], folders: [] };
+      }
+      const res = await client.listWorkspace(mid, { dir: dirPath });
+      return { files: res.files, folders: res.folders ?? [] };
+    },
+    [client],
+  );
+
+  const handleSearchWorkspace = useCallback(
+    async (query: string) => {
+      const mid = desiredMissionIdRef.current;
+      if (!mid) {
+        return { files: [], folders: [], truncated: false };
+      }
+      const res = await client.listWorkspace(mid, { q: query });
+      return {
+        files: res.files,
+        folders: res.folders ?? [],
+        truncated: Boolean(res.truncated),
+      };
+    },
+    [client],
+  );
+
+  const handleDownloadFile = useCallback(
+    (path: string) => {
+      const mid = desiredMissionIdRef.current;
+      if (mid) {
+        void client.downloadWorkspaceFile(mid, path);
+      }
+    },
+    [client],
+  );
+
+  const handleRefreshCurrentWorkspace = useCallback(() => {
+    const mid = desiredMissionIdRef.current;
+    if (mid) {
+      void refreshMissionWorkspace(mid, true);
+    }
+  }, [refreshMissionWorkspace]);
+
+  const handleReorderCaptains = useCallback(
+    async (targetProjectId: string | null, orderedMissionIds: readonly string[]) => {
+      if (orderedMissionIds.length === 0) {
+        return;
+      }
+      const seq = ++reorderSeqRef.current;
+      const prevMissions = missionsRef.current;
+      const projectIds = new Set(projectsRef.current.map((p) => p.id));
+      const orderRank = new Map<string, number>();
+      orderedMissionIds.forEach((id, idx) => orderRank.set(id, idx));
+
+      const belongsToTarget = (m: Mission): boolean => {
+        const effectiveProj = m.project_id && projectIds.has(m.project_id) ? m.project_id : null;
+        return effectiveProj === targetProjectId;
+      };
+
+      setMissions((prev) => {
+        const updated = prev.map((m) => {
+          const rank = orderRank.get(m.id);
+          if (rank === undefined) {
+            return m;
+          }
+          return { ...m, project_id: targetProjectId, sort_order: rank };
+        });
+        const targetGroup = updated.filter(belongsToTarget).sort((a, b) => {
+          const ra = orderRank.get(a.id);
+          const rb = orderRank.get(b.id);
+          if (ra !== undefined && rb !== undefined) {
+            return ra - rb;
+          }
+          if (ra !== undefined) {
+            return -1;
+          }
+          if (rb !== undefined) {
+            return 1;
+          }
+          return (a.sort_order ?? 0) - (b.sort_order ?? 0);
+        });
+        let cursor = 0;
+        const merged: Mission[] = [];
+        for (const m of updated) {
+          if (belongsToTarget(m)) {
+            const next = targetGroup[cursor];
+            if (next) {
+              merged.push(next);
+              cursor += 1;
+            }
+          } else {
+            merged.push(m);
+          }
+        }
+        while (cursor < targetGroup.length) {
+          const next = targetGroup[cursor];
+          if (next) {
+            merged.push(next);
+          }
+          cursor += 1;
+        }
+        return merged;
+      });
+
+      try {
+        const res = await client.reorderMissions(targetProjectId, orderedMissionIds);
+        if (seq === reorderSeqRef.current) {
+          setMissions(res.missions);
+          setLoadErr(null);
+        }
+        if (viewModeRef.current === "map") {
+          await refreshTopology();
+        }
+      } catch (err) {
+        if (seq === reorderSeqRef.current) {
+          setMissions(prevMissions);
+          setLoadErr(err instanceof Error ? err.message : "Failed to reorder Captains.");
+        }
+      }
+    },
+    [client, refreshTopology],
+  );
+
+  const handleReorderProjects = useCallback(
+    async (parentProjectId: string | null, orderedProjectIds: readonly string[]) => {
+      if (orderedProjectIds.length === 0) {
+        return;
+      }
+      const seq = ++projectReorderSeqRef.current;
+      const prevProjects = projectsRef.current;
+      const projectIds = new Set(prevProjects.map((p) => p.id));
+      const orderRank = new Map<string, number>();
+      orderedProjectIds.forEach((id, idx) => orderRank.set(id, idx));
+
+      const belongsToParent = (p: Project): boolean => {
+        const effectiveParent =
+          p.parent_project_id && projectIds.has(p.parent_project_id) ? p.parent_project_id : null;
+        return effectiveParent === parentProjectId;
+      };
+
+      setProjects((prev) => {
+        const updated = prev.map((p) => {
+          const rank = orderRank.get(p.id);
+          if (rank === undefined) {
+            return p;
+          }
+          return { ...p, parent_project_id: parentProjectId, sort_order: rank };
+        });
+        const targetSiblings = updated.filter(belongsToParent).sort((a, b) => {
+          const ra = orderRank.get(a.id);
+          const rb = orderRank.get(b.id);
+          if (ra !== undefined && rb !== undefined) {
+            return ra - rb;
+          }
+          if (ra !== undefined) {
+            return -1;
+          }
+          if (rb !== undefined) {
+            return 1;
+          }
+          return (a.sort_order ?? 0) - (b.sort_order ?? 0);
+        });
+        let cursor = 0;
+        const merged: Project[] = [];
+        for (const p of updated) {
+          if (belongsToParent(p)) {
+            const next = targetSiblings[cursor];
+            if (next) {
+              merged.push(next);
+              cursor += 1;
+            }
+          } else {
+            merged.push(p);
+          }
+        }
+        while (cursor < targetSiblings.length) {
+          const next = targetSiblings[cursor];
+          if (next) {
+            merged.push(next);
+          }
+          cursor += 1;
+        }
+        return merged;
+      });
+
+      try {
+        const res = await client.reorderProjects(parentProjectId, orderedProjectIds);
+        if (seq === projectReorderSeqRef.current) {
+          setProjects(res.projects);
+          setLoadErr(null);
+        }
+        if (viewModeRef.current === "map") {
+          await refreshTopology();
+        }
+      } catch (err) {
+        if (seq === projectReorderSeqRef.current) {
+          setProjects(prevProjects);
+          setLoadErr(err instanceof Error ? err.message : "Failed to reorder projects.");
+        }
+      }
+    },
+    [client, refreshTopology],
   );
 
   const handleJumpToConvo = useCallback(
@@ -1612,171 +2832,6 @@ export function App() {
         </form>
       </div>
     );
-  }
-
-  async function handleReorderCaptains(
-    targetProjectId: string | null,
-    orderedMissionIds: readonly string[],
-  ) {
-    if (orderedMissionIds.length === 0) {
-      return;
-    }
-    const seq = ++reorderSeqRef.current;
-    const prevMissions = missions;
-    const projectIds = new Set(projects.map((p) => p.id));
-    const orderRank = new Map<string, number>();
-    orderedMissionIds.forEach((id, idx) => orderRank.set(id, idx));
-
-    const belongsToTarget = (m: Mission): boolean => {
-      const effectiveProj = m.project_id && projectIds.has(m.project_id) ? m.project_id : null;
-      return effectiveProj === targetProjectId;
-    };
-
-    setMissions((prev) => {
-      const updated = prev.map((m) => {
-        const rank = orderRank.get(m.id);
-        if (rank === undefined) {
-          return m;
-        }
-        return { ...m, project_id: targetProjectId, sort_order: rank };
-      });
-      const targetGroup = updated.filter(belongsToTarget).sort((a, b) => {
-        const ra = orderRank.get(a.id);
-        const rb = orderRank.get(b.id);
-        if (ra !== undefined && rb !== undefined) {
-          return ra - rb;
-        }
-        if (ra !== undefined) {
-          return -1;
-        }
-        if (rb !== undefined) {
-          return 1;
-        }
-        return (a.sort_order ?? 0) - (b.sort_order ?? 0);
-      });
-      let cursor = 0;
-      const merged: Mission[] = [];
-      for (const m of updated) {
-        if (belongsToTarget(m)) {
-          const next = targetGroup[cursor];
-          if (next) {
-            merged.push(next);
-            cursor += 1;
-          }
-        } else {
-          merged.push(m);
-        }
-      }
-      while (cursor < targetGroup.length) {
-        const next = targetGroup[cursor];
-        if (next) {
-          merged.push(next);
-        }
-        cursor += 1;
-      }
-      return merged;
-    });
-
-    try {
-      const res = await client.reorderMissions(targetProjectId, orderedMissionIds);
-      if (seq === reorderSeqRef.current) {
-        setMissions(res.missions);
-        setLoadErr(null);
-      }
-      if (viewMode === "map") {
-        await refreshTopology();
-      }
-    } catch (err) {
-      if (seq === reorderSeqRef.current) {
-        setMissions(prevMissions);
-        setLoadErr(
-          err instanceof Error ? err.message : "Failed to reorder Captains.",
-        );
-      }
-    }
-  }
-
-  async function handleReorderProjects(
-    parentProjectId: string | null,
-    orderedProjectIds: readonly string[],
-  ) {
-    if (orderedProjectIds.length === 0) {
-      return;
-    }
-    const seq = ++projectReorderSeqRef.current;
-    const prevProjects = projects;
-    const projectIds = new Set(projects.map((p) => p.id));
-    const orderRank = new Map<string, number>();
-    orderedProjectIds.forEach((id, idx) => orderRank.set(id, idx));
-
-    const belongsToParent = (p: Project): boolean => {
-      const effectiveParent =
-        p.parent_project_id && projectIds.has(p.parent_project_id) ? p.parent_project_id : null;
-      return effectiveParent === parentProjectId;
-    };
-
-    setProjects((prev) => {
-      const updated = prev.map((p) => {
-        const rank = orderRank.get(p.id);
-        if (rank === undefined) {
-          return p;
-        }
-        return { ...p, parent_project_id: parentProjectId, sort_order: rank };
-      });
-      const targetSiblings = updated.filter(belongsToParent).sort((a, b) => {
-        const ra = orderRank.get(a.id);
-        const rb = orderRank.get(b.id);
-        if (ra !== undefined && rb !== undefined) {
-          return ra - rb;
-        }
-        if (ra !== undefined) {
-          return -1;
-        }
-        if (rb !== undefined) {
-          return 1;
-        }
-        return (a.sort_order ?? 0) - (b.sort_order ?? 0);
-      });
-      let cursor = 0;
-      const merged: Project[] = [];
-      for (const p of updated) {
-        if (belongsToParent(p)) {
-          const next = targetSiblings[cursor];
-          if (next) {
-            merged.push(next);
-            cursor += 1;
-          }
-        } else {
-          merged.push(p);
-        }
-      }
-      while (cursor < targetSiblings.length) {
-        const next = targetSiblings[cursor];
-        if (next) {
-          merged.push(next);
-        }
-        cursor += 1;
-      }
-      return merged;
-    });
-
-    try {
-      const res = await client.reorderProjects(parentProjectId, orderedProjectIds);
-      if (seq === projectReorderSeqRef.current) {
-        setProjects(res.projects);
-        setLoadErr(null);
-      }
-      if (viewMode === "map") {
-        await refreshTopology();
-      }
-    } catch (err) {
-      if (seq === projectReorderSeqRef.current) {
-        setProjects(prevProjects);
-        setLoadErr(
-          err instanceof Error ? err.message : "Failed to reorder projects.",
-        );
-      }
-    }
   }
 
   return (
@@ -1865,7 +2920,7 @@ export function App() {
           <div
             className={[
               "app-columns",
-              viewMode === "map" || schedulesPageOpen || skillsPageOpen ? "app-columns-map" : "",
+              viewMode === "map" || toolPageOpen ? "app-columns-map" : "",
               leftRailCollapsed ? "app-columns-left-collapsed" : "",
               rightRailCollapsed ? "app-columns-right-collapsed" : "",
               leftRailCollapsed && rightRailCollapsed ? "app-columns-both-collapsed" : "",
@@ -1881,6 +2936,7 @@ export function App() {
                 missions={missions}
                 workersByMission={workersByMission}
                 captainRunStates={captainRunStatesByMission}
+                workerRunStates={workerRunStates}
                 openInboxCounts={openInboxCounts}
                 planUsage={planUsage}
                 selectedMissionId={selectedMissionId}
@@ -1896,128 +2952,33 @@ export function App() {
                 systemUpdateInfo={systemUpdateInfo}
                 systemUpdateStatus={systemUpdateStatus}
                 systemUpdateError={systemUpdateError}
-                onRefreshSystemUpdate={() => {
-                  void checkSystemUpdate(true).catch(() => {});
-                }}
-                onSelectCaptain={(id) => {
-                  setSchedulesOpen(false);
-                  setSkillsOpen(false);
-                  setActivePeerConvo(null);
-                  setSelectedMissionId(id);
-                  setActiveWorkerId(null);
-                  if (viewMode === "map") {
-                    setPlaneFocusMissionId(id);
-                  }
-                }}
-                onChangeViewMode={(mode) => {
-                  setSchedulesOpen(false);
-                  setSkillsOpen(false);
-                  setActivePeerConvo(null);
-                  setViewMode(mode);
-                  if (mode === "map") {
-                    void refreshTopology();
-                  }
-                }}
-                onToggleSchedules={() => {
-                  setSettingsOpen(false);
-                  setPinsOpen(false);
-                  setSkillsOpen(false);
-                  setActivePeerConvo(null);
-                  setSchedulesDisplayMode("page");
-                  setSchedulesOpen((prev) => {
-                    const next = !prev;
-                    if (next) {
-                      void refreshSchedules();
-                    }
-                    return next;
-                  });
-                }}
-                onToggleSkills={() => {
-                  setSettingsOpen(false);
-                  setPinsOpen(false);
-                  setSchedulesOpen(false);
-                  setActivePeerConvo(null);
-                  setSkillsDisplayMode("page");
-                  setSkillsOpen((prev) => {
-                    const next = !prev;
-                    if (next) {
-                      void refreshSkills();
-                    }
-                    return next;
-                  });
-                }}
-                onOpenNewCaptain={(projId) => {
-                  setNewCaptainProjectId(projId ?? projects[0]?.id ?? null);
-                  setNewCaptainOpen(true);
-                }}
-                onOpenNewProject={(parentId) => {
-                  setNewProjectParentId(parentId ?? null);
-                  setNewProjectOpen(true);
-                }}
-                onEditProject={(proj) => setEditingProject(proj)}
+                onRefreshSystemUpdate={handleRefreshSystemUpdate}
+                onSelectCaptain={handleSelectCaptain}
+                onChangeViewMode={handleChangeViewMode}
+                onToggleSchedules={handleToggleSchedules}
+                onToggleSkills={handleToggleSkills}
+                onOpenNewCaptain={handleOpenNewCaptain}
+                onOpenNewProject={handleOpenNewProject}
+                onEditProject={handleEditProject}
                 onReorderProjects={handleReorderProjects}
-                onDeleteProject={async (projectId) => {
-                  await client.deleteProject(projectId);
-                  await refreshWorkspace();
-                  if (viewMode === "map") {
-                    await refreshTopology();
-                  }
-                }}
-                onEditCaptain={(mission) => setEditingCaptain(mission)}
+                onDeleteProject={handleDeleteProjectFromSidebar}
+                onEditCaptain={handleEditCaptain}
                 onReorderCaptains={handleReorderCaptains}
-                onMoveCaptain={async (missionId, projectId) => {
-                  const updated = await client.updateMission(missionId, { project_id: projectId });
-                  setMissions((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
-                  await refreshWorkspace();
-                  if (viewMode === "map") {
-                    await refreshTopology();
-                  }
-                }}
-                onDeleteCaptain={async (missionId) => {
-                  await client.deleteMission(missionId);
-                  for (const key of Array.from(roomCacheRef.current.keys())) {
-                    if (key.startsWith(`${missionId}:`)) {
-                      roomCacheRef.current.delete(key);
-                    }
-                  }
-                  setActivePeerConvo((prev) =>
-                    prev &&
-                    (prev.sender.missionId === missionId || prev.receiver.missionId === missionId)
-                      ? null
-                      : prev,
-                  );
-                  if (selectedMissionId === missionId) {
-                    const remaining = missions.filter((m) => m.id !== missionId);
-                    setSelectedMissionId(remaining[0]?.id ?? null);
-                    setActiveWorkerId(null);
-                  }
-                  await refreshWorkspace();
-                  if (viewMode === "map") {
-                    await refreshTopology();
-                  }
-                }}
-                onRefreshUsage={() => void handleRefreshLiveUsage()}
-                onOpenSettings={(sec) => openSettings(sec ?? "usage")}
-                onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-                onCollapseLeftRail={() => setLeftRailCollapsed(true)}
+                onMoveCaptain={handleMoveCaptain}
+                onDeleteCaptain={handleDeleteCaptain}
+                onRefreshUsage={handleRefreshUsageVoid}
+                onOpenSettings={handleOpenSettingsFromSidebar}
+                onToggleTheme={handleToggleTheme}
+                onCollapseLeftRail={handleCollapseLeftRail}
                 pinsCount={pins.length}
-                pinsOpen={pinsOpen}
-                onTogglePins={() => {
-                  if (pinsOpen) {
-                    setPinsOpen(false);
-                    return;
-                  }
-                  openPinsModal(selectedMissionId ? "all" : "global");
-                }}
+                pinsOpen={pinsPageOpen}
+                onTogglePins={togglePinsPage}
                 broadcastOpen={broadcastOpen}
-                onOpenBroadcast={() => {
-                  setSettingsOpen(false);
-                  setBroadcastOpen(true);
-                }}
+                onOpenBroadcast={handleOpenBroadcast}
               />
             )}
 
-            {schedulesPageOpen || skillsPageOpen ? null : viewMode === "map" ? (
+            {toolPageOpen ? null : viewMode === "map" ? (
               <FleetPlane
                 topology={topology}
                 client={client}
@@ -2050,42 +3011,14 @@ export function App() {
                     loading={peerLoading}
                     leftRailCollapsed={leftRailCollapsed}
                     rightRailCollapsed={rightRailCollapsed}
-                    onExpandLeftRail={() => setLeftRailCollapsed(false)}
-                    onExpandRightRail={() => setRightRailCollapsed(false)}
+                    onExpandLeftRail={handleExpandLeftRail}
+                    onExpandRightRail={handleExpandRightRail}
                     sharedDir={sharedDir}
-                    resolveWorkspaceRawUrl={
-                      selectedMissionId
-                        ? (relPath) => client.workspaceFileRawUrl(selectedMissionId, relPath)
-                        : undefined
-                    }
-                    onOpenWorkspaceFile={(relPath) => void handleOpenFile(relPath)}
-                    onBack={() => {
-                      setActivePeerConvo(null);
-                      if (peerConvoReturnView === "map") {
-                        setViewMode("map");
-                      }
-                    }}
-                    onOpenParticipantRoom={(p) => {
-                      setActivePeerConvo(null);
-                      setPeerConvoReturnView("chat");
-                      setSelectedMissionId(p.missionId);
-                      setActiveWorkerId(p.workerId);
-                    }}
-                    onSendAdminInterject={async (body) => {
-                      await client.interjectPairChat({
-                        mission_a: activePeerConvo.sender.missionId,
-                        worker_a: activePeerConvo.sender.workerId,
-                        mission_b: activePeerConvo.receiver.missionId,
-                        worker_b: activePeerConvo.receiver.workerId,
-                        body,
-                      });
-                      await Promise.all([
-                        refreshPeerConvo(activePeerConvo),
-                        selectedMissionId
-                          ? refreshActiveRoom(selectedMissionId, activeWorkerId)
-                          : Promise.resolve(),
-                      ]);
-                    }}
+                    resolveWorkspaceRawUrl={resolveSelectedWorkspaceRawUrl}
+                    onOpenWorkspaceFile={handleOpenWorkspaceFile}
+                    onBack={handlePeerBack}
+                    onOpenParticipantRoom={handleOpenParticipantRoom}
+                    onSendAdminInterject={handleSendAdminInterject}
                   />
                 ) : (
                   <ChatRoom
@@ -2100,11 +3033,7 @@ export function App() {
                     hasMoreMessages={chatHasMore}
                     loadingOlderMessages={loadingOlderChat}
                     onLoadOlderMessages={handleLoadOlderChat}
-                    runStatus={
-                      activeWorker
-                        ? (workerRunStates[activeWorker.id] ?? null)
-                        : selectedCaptainRunState
-                    }
+                    runStatus={activeRunState}
                     liveModels={liveModels}
                     planUsage={planUsage}
                     providerMode={providerMode}
@@ -2112,205 +3041,42 @@ export function App() {
                     openChatterSignal={openChatterSignal}
                     leftRailCollapsed={leftRailCollapsed}
                     rightRailCollapsed={rightRailCollapsed}
-                    onExpandLeftRail={() => setLeftRailCollapsed(false)}
-                    onExpandRightRail={() => setRightRailCollapsed(false)}
+                    onExpandLeftRail={handleExpandLeftRail}
+                    onExpandRightRail={handleExpandRightRail}
                     sharedDir={sharedDir}
-                    resolveWorkspaceRawUrl={
-                      selectedMissionId
-                        ? (relPath) => client.workspaceFileRawUrl(selectedMissionId, relPath)
-                        : undefined
-                    }
-                    onOpenWorkspaceFile={(relPath) => void handleOpenFile(relPath)}
-                    onUploadAttachment={(missionId, file) =>
-                      client.uploadWorkspaceAttachment(missionId, file)
-                    }
-                    draftsByRoom={draftsByRoom}
-                    setDraftsByRoom={setDraftsByRoom}
-                    sendingByRoom={sendingByRoom}
-                    setSendingByRoom={setSendingByRoom}
-                    pendingAttachmentsByRoom={pendingAttachmentsByRoom}
-                    setPendingAttachmentsByRoom={setPendingAttachmentsByRoom}
+                    resolveWorkspaceRawUrl={resolveSelectedWorkspaceRawUrl}
+                    onOpenWorkspaceFile={handleOpenWorkspaceFile}
+                    onUploadAttachment={handleUploadAttachment}
                     pinnedMessageIds={pinnedMessageIds}
                     onPinMessage={handlePinChatMessage}
-                    pinsOpen={pinsOpen}
+                    pinsOpen={pinsOpen && pinsDisplayMode === "modal"}
                     roomPinCount={roomPinCount}
                     roomActiveTimerCount={roomTimerMeta.activeCount}
                     roomNextTimerRunAt={roomTimerMeta.nextRunAt}
                     roomSkillCount={roomAttachedSkills.length}
                     roomSkillNames={roomSkillNames}
-                    onOpenRoomPins={() => {
-                      if (pinsOpen && pinsOpenScope === "room") {
-                        setPinsOpen(false);
-                        return;
-                      }
-                      openPinsModal("room");
-                    }}
+                    onOpenRoomPins={openRoomPins}
                     onOpenRoomTimers={openRoomTimers}
                     onOpenRoomSkills={openRoomSkills}
                     globalWorkerDefaults={workerDefaults}
                     effectiveWorkerDefaults={selectedProject?.worker_defaults ?? workerDefaults}
-                    onSaveCrewDefaults={async (payload) => {
-                      if (selectedProject) {
-                        const updated = await client.updateProjectWorkerDefaults(
-                          selectedProject.id,
-                          payload,
-                        );
-                        setProjects((prev) =>
-                          prev.map((p) => (p.id === updated.id ? updated : p)),
-                        );
-                      } else {
-                        const saved = await client.updateWorkerDefaults(payload);
-                        setWorkerDefaults(saved);
-                      }
-                      await refreshWorkspace();
-                    }}
-                    onResetProjectCrewDefaults={
-                      selectedProject
-                        ? async () => {
-                            const updated = await client.resetProjectWorkerDefaults(
-                              selectedProject.id,
-                            );
-                            setProjects((prev) =>
-                              prev.map((p) => (p.id === updated.id ? updated : p)),
-                            );
-                            await refreshWorkspace();
-                          }
-                        : undefined
-                    }
+                    onSaveCrewDefaults={handleSaveCrewDefaults}
+                    onResetProjectCrewDefaults={handleResetProjectCrewDefaults}
                     onRefreshModels={handleRefreshModels}
-                    onRefreshRoom={() =>
-                      selectedMissionId
-                        ? refreshActiveRoom(selectedMissionId, activeWorkerId)
-                        : Promise.resolve()
-                    }
-                    onNavigateCaptain={() => setActiveWorkerId(null)}
-                    onNavigateWorker={(wid) => setActiveWorkerId(wid)}
-                    onOpenPeerConvo={(target) => openPeerConvo(target, "chat")}
+                    onRefreshRoom={handleRefreshCurrentRoom}
+                    onNavigateCaptain={handleNavigateCaptain}
+                    onNavigateWorker={handleNavigateWorker}
+                    onOpenPeerConvo={handleOpenChatPeerConvo}
                     onBack={handleBack}
-                    onOpenPlanUsage={() => openSettings("usage")}
-                    onSpindownWorker={async (wid, reason) => {
-                      await client.spindownWorker(wid, reason);
-                      if (selectedMissionId) {
-                        await Promise.all([
-                          refreshWorkspace(),
-                          refreshActiveRoom(selectedMissionId, activeWorkerId),
-                        ]);
-                      }
-                    }}
-                    onStopWorker={async (wid) => {
-                      await client.stopWorker(wid);
-                      if (selectedMissionId) {
-                        await Promise.all([
-                          refreshWorkspace(),
-                          refreshActiveRoom(selectedMissionId, activeWorkerId),
-                        ]);
-                      }
-                    }}
-                    onDestroyWorker={async (wid) => {
-                      const res = await client.destroyWorker(wid);
-                      const destroyedSet = new Set(res.deleted_ids);
-                      let nextWorkerId = activeWorkerId;
-                      if (activeWorkerId && destroyedSet.has(activeWorkerId)) {
-                        const target = missionWorkers.find((w) => w.id === wid);
-                        const fallbackParent = target?.parent_worker_id ?? null;
-                        nextWorkerId =
-                          fallbackParent && !destroyedSet.has(fallbackParent) ? fallbackParent : null;
-                        setActiveWorkerId(nextWorkerId);
-                      }
-                      if (selectedMissionId) {
-                        await Promise.all([
-                          refreshWorkspace(),
-                          refreshActiveRoom(selectedMissionId, nextWorkerId),
-                        ]);
-                      }
-                    }}
-                    onUpdateProfile={async (payload) => {
-                      if (!selectedMissionId) {
-                        return;
-                      }
-                      if (activeWorker) {
-                        await client.updateWorkerProfile(activeWorker.id, payload);
-                      } else {
-                        await client.updateMissionProfile(selectedMissionId, payload);
-                      }
-                      await refreshActiveRoom(selectedMissionId, activeWorkerId);
-                    }}
-                    onCompactContext={async () => {
-                      if (!selectedMissionId) {
-                        return;
-                      }
-                      if (activeWorker) {
-                        await client.compactWorkerContext(activeWorker.id);
-                      } else {
-                        await client.compactMissionContext(selectedMissionId);
-                      }
-                      await Promise.all([
-                        refreshActiveRoom(selectedMissionId, activeWorkerId),
-                        refreshWorkspace(),
-                      ]);
-                    }}
-                    onClearContext={async () => {
-                      if (!selectedMissionId) {
-                        return;
-                      }
-                      if (activeWorker) {
-                        await client.clearWorkerContext(activeWorker.id);
-                      } else {
-                        await client.clearMissionContext(selectedMissionId);
-                      }
-                      await Promise.all([
-                        refreshActiveRoom(selectedMissionId, activeWorkerId),
-                        refreshWorkspace(),
-                      ]);
-                    }}
-                    onCancelTurn={async (mode) => {
-                      if (!selectedMissionId) {
-                        return;
-                      }
-                      if (activeWorker) {
-                        const res = await client.cancelWorkerTurn(activeWorker.id, mode);
-                        setWorkerRunStates((prev) => ({
-                          ...prev,
-                          [activeWorker.id]: res.run_state,
-                        }));
-                      } else {
-                        const res = await client.cancelMissionTurn(selectedMissionId, mode);
-                        setCaptainRunStatesByMission((prev) => ({
-                          ...prev,
-                          [selectedMissionId]: res.run_state,
-                        }));
-                      }
-                      void refreshActiveRoom(selectedMissionId, activeWorkerId);
-                    }}
-                    onSendChat={async (payload) => {
-                      const created = await client.sendChat(payload);
-                      const sentRoomKey = `${payload.mission_id}:${payload.target_worker_id ?? "captain"}`;
-                      const sentSeq = ++roomChatSeqCounterRef.current;
-                      roomChatSeqMapRef.current.set(sentRoomKey, sentSeq);
-                      const prevCached = roomCacheRef.current.get(sentRoomKey);
-                      const merged = mergeChatPages(
-                        prevCached?.messages ??
-                          (desiredRoomKeyRef.current === sentRoomKey
-                            ? chatMessagesRef.current
-                            : []),
-                        [created],
-                        "latest",
-                      );
-                      cacheRoomPage(sentRoomKey, merged, prevCached?.hasMore ?? false);
-                      if (desiredRoomKeyRef.current === sentRoomKey) {
-                        activeRoomKeyRef.current = sentRoomKey;
-                        chatMessagesRef.current = merged;
-                        setChatMessages(merged);
-                        setLoadedRoomKey(sentRoomKey);
-                      }
-                      const curMissionId = desiredMissionIdRef.current;
-                      if (curMissionId) {
-                        void refreshActiveRoom(curMissionId, activeWorkerIdRef.current);
-                      }
-                      if (payload.attachments && payload.attachments.length > 0) {
-                        void refreshWorkspace();
-                      }
-                    }}
+                    onOpenPlanUsage={handleOpenPlanUsage}
+                    onSpindownWorker={handleSpindownWorker}
+                    onStopWorker={handleStopWorker}
+                    onDestroyWorker={handleDestroyWorker}
+                    onUpdateProfile={handleUpdateProfile}
+                    onCompactContext={handleCompactContext}
+                    onClearContext={handleClearContext}
+                    onCancelTurn={handleCancelTurn}
+                    onSendChat={handleSendChat}
                   />
                 )}
 
@@ -2327,64 +3093,17 @@ export function App() {
                     workspaceLazy={workspaceLazy}
                     liveModels={liveModels}
                     planUsage={planUsage}
-                    onSelectCaptainRoom={() => {
-                      setActivePeerConvo(null);
-                      setActiveWorkerId(null);
-                    }}
-                    onSelectWorker={(wid) => {
-                      setActivePeerConvo(null);
-                      setActiveWorkerId(wid);
-                    }}
-                    onOpenSpawnWorker={(parentWid) => {
-                      setSpawnParentId(parentWid);
-                      setNewWorkerOpen(true);
-                    }}
-                    onOpenNewFile={(folder) => {
-                      setFileModalMissionId(selectedMissionId);
-                      setEditingFile(null);
-                      setNewFileFolder(folder ?? "");
-                      setFileModalOpen(true);
-                    }}
-                    onCreateFolder={async (folderPath) => {
-                      if (!selectedMissionId) {
-                        return;
-                      }
-                      const res = await client.createWorkspaceFolder(selectedMissionId, folderPath);
-                      setSharedFiles(res.files);
-                      setSharedFolders(res.folders ?? []);
-                      setSharedFilesTruncated(Boolean(res.truncated));
-                      setWorkspaceLazy(Boolean(res.lazy));
-                    }}
-                    onLoadWorkspaceDir={async (dirPath) => {
-                      if (!selectedMissionId) {
-                        return { files: [], folders: [] };
-                      }
-                      const res = await client.listWorkspace(selectedMissionId, { dir: dirPath });
-                      return { files: res.files, folders: res.folders ?? [] };
-                    }}
-                    onSearchWorkspace={async (query) => {
-                      if (!selectedMissionId) {
-                        return { files: [], folders: [], truncated: false };
-                      }
-                      const res = await client.listWorkspace(selectedMissionId, { q: query });
-                      return {
-                        files: res.files,
-                        folders: res.folders ?? [],
-                        truncated: Boolean(res.truncated),
-                      };
-                    }}
-                    onOpenFile={(path) => void handleOpenFile(path)}
-                    onDownloadFile={(path) => {
-                      if (selectedMissionId) {
-                        void client.downloadWorkspaceFile(selectedMissionId, path);
-                      }
-                    }}
-                    onRefreshWorkspace={() => {
-                      if (selectedMissionId) {
-                        void refreshMissionWorkspace(selectedMissionId, true);
-                      }
-                    }}
-                    onCollapseRightRail={() => setRightRailCollapsed(true)}
+                    onSelectCaptainRoom={handleSelectCaptainRoom}
+                    onSelectWorker={handleSelectWorkerRoom}
+                    onOpenSpawnWorker={handleOpenSpawnWorker}
+                    onOpenNewFile={handleOpenNewFile}
+                    onCreateFolder={handleCreateFolder}
+                    onLoadWorkspaceDir={handleLoadWorkspaceDir}
+                    onSearchWorkspace={handleSearchWorkspace}
+                    onOpenFile={handleOpenWorkspaceFile}
+                    onDownloadFile={handleDownloadFile}
+                    onRefreshWorkspace={handleRefreshCurrentWorkspace}
+                    onCollapseRightRail={handleCollapseRightRail}
                     resizingRightRail={resizingRightRail}
                     onResizeRightRailDown={handleRightRailResizeDown}
                     onResetRightRailWidth={handleResetRightRailWidth}
@@ -2472,6 +3191,40 @@ export function App() {
               </>
             )}
 
+            {pinsOpen && (
+              <PinsPanel
+                mode={pinsDisplayMode}
+                leftRailCollapsed={leftRailCollapsed}
+                onExpandLeftRail={() => setLeftRailCollapsed(false)}
+                onExpandToFullPage={() => {
+                  setActivePeerConvo(null);
+                  setPinsDisplayMode("page");
+                }}
+                pins={pins}
+                projects={projects}
+                missions={missions}
+                workersByMission={workersByMission}
+                activeProject={selectedProject}
+                activeMission={selectedMission}
+                activeWorker={activeWorker}
+                initialDraft={pinDraft}
+                onClearDraft={clearPinDraft}
+                onClose={closePins}
+                onCreatePin={async (payload) => {
+                  const created = await client.createPin(payload);
+                  setPins((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
+                }}
+                onUpdatePin={async (pinId, payload) => {
+                  const updated = await client.updatePin(pinId, payload);
+                  setPins((prev) => [updated, ...prev.filter((p) => p.id !== updated.id)]);
+                }}
+                onDeletePin={async (pinId) => {
+                  await client.deletePin(pinId);
+                  setPins((prev) => prev.filter((p) => p.id !== pinId));
+                }}
+              />
+            )}
+
             {schedulesOpen && (
               <SchedulesPanel
                 mode={schedulesDisplayMode}
@@ -2517,6 +3270,8 @@ export function App() {
                 missions={missions}
                 selectedMission={selectedMission}
                 selectedMissionWorkers={missionWorkers}
+                activeWorker={activeWorker}
+                workersByMission={workersByMission}
                 leftRailCollapsed={leftRailCollapsed}
                 onExpandLeftRail={() => setLeftRailCollapsed(false)}
                 onRefreshSkills={refreshSkills}
@@ -2659,40 +3414,13 @@ export function App() {
           }}
         />
 
-        <PinsPanel
-          open={pinsOpen}
-          openSeq={pinsOpenSeq}
-          initialScopeTab={pinsOpenScope}
-          pins={pins}
-          projects={projects}
-          missions={missions}
-          workersByMission={workersByMission}
-          activeProject={selectedProject}
-          activeMission={selectedMission}
-          activeWorker={activeWorker}
-          initialDraft={pinDraft}
-          onClearDraft={() => setPinDraft(null)}
-          onClose={() => setPinsOpen(false)}
-          onCreatePin={async (payload) => {
-            const created = await client.createPin(payload);
-            setPins((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
-          }}
-          onUpdatePin={async (pinId, payload) => {
-            const updated = await client.updatePin(pinId, payload);
-            setPins((prev) => [updated, ...prev.filter((p) => p.id !== updated.id)]);
-          }}
-          onDeletePin={async (pinId) => {
-            await client.deletePin(pinId);
-            setPins((prev) => prev.filter((p) => p.id !== pinId));
-          }}
-        />
-
         <BroadcastModal
           open={broadcastOpen}
           missions={missions}
           projects={projects}
           workersByMission={workersByMission}
           captainRunStates={captainRunStatesByMission}
+          workerRunStates={workerRunStates}
           selectedProjectId={selectedMission?.project_id ?? null}
           onClose={() => setBroadcastOpen(false)}
           onBroadcast={async (payload) => {
@@ -2708,6 +3436,7 @@ export function App() {
             return res;
           }}
           onSelectRecipient={(missionId, workerId) => {
+            setPinsOpen(false);
             setSchedulesOpen(false);
             setSkillsOpen(false);
             setSettingsOpen(false);

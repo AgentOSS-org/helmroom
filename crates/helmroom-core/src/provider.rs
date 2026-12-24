@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CaptainError, ErrorCode};
+use crate::security::MAX_MESSAGE_BODY_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ProviderPlan {
@@ -802,6 +803,7 @@ pub fn build_start_command(plan: ProviderPlan, prompt: &str) -> HarnessCommand {
                 "run".to_string(),
                 "--format".to_string(),
                 "json".to_string(),
+                "--".to_string(),
                 prompt.to_string(),
             ],
         },
@@ -811,6 +813,7 @@ pub fn build_start_command(plan: ProviderPlan, prompt: &str) -> HarnessCommand {
                 "run".to_string(),
                 "--format".to_string(),
                 "json".to_string(),
+                "--".to_string(),
                 prompt.to_string(),
             ],
         },
@@ -830,12 +833,12 @@ pub fn build_start_command(plan: ProviderPlan, prompt: &str) -> HarnessCommand {
 
 fn flag_insert_index(plan: ProviderPlan, args: &[String]) -> usize {
     match plan {
-        ProviderPlan::Claude | ProviderPlan::Gemini => args.len().saturating_sub(2),
-        ProviderPlan::Grok => args.len().saturating_sub(5),
-        ProviderPlan::Codex
+        ProviderPlan::Claude
+        | ProviderPlan::Gemini
         | ProviderPlan::OpenCode
-        | ProviderPlan::OpenCodeGo
-        | ProviderPlan::OpenRouter => args.len().saturating_sub(1),
+        | ProviderPlan::OpenCodeGo => args.len().saturating_sub(2),
+        ProviderPlan::Grok => args.len().saturating_sub(5),
+        ProviderPlan::Codex | ProviderPlan::OpenRouter => args.len().saturating_sub(1),
     }
 }
 
@@ -947,13 +950,6 @@ fn append_effort_args(
                 ],
             );
         }
-        ProviderPlan::OpenCode | ProviderPlan::OpenCodeGo if effort != ReasoningEffort::Off => {
-            let insert_at = flag_insert_index(plan, args);
-            args.splice(
-                insert_at..insert_at,
-                ["--variant".to_string(), effort.as_str().to_string()],
-            );
-        }
         ProviderPlan::OpenRouter => {
             let insert_at = flag_insert_index(plan, args);
             args.splice(
@@ -961,8 +957,26 @@ fn append_effort_args(
                 ["--thinking".to_string(), effort.as_str().to_string()],
             );
         }
+        // why: `opencode run` has no effort flag; the effort is the `#variant` suffix added in `resolve_model_arg`
         ProviderPlan::OpenCode | ProviderPlan::OpenCodeGo => {}
     }
+}
+
+fn resolve_model_arg(plan: ProviderPlan, clean_model: &str, effort: ReasoningEffort) -> String {
+    let mut resolved =
+        if plan == ProviderPlan::OpenCodeGo && !clean_model.starts_with("opencode-go/") {
+            format!("opencode-go/{clean_model}")
+        } else {
+            clean_model.to_string()
+        };
+    if matches!(plan, ProviderPlan::OpenCode | ProviderPlan::OpenCodeGo)
+        && effort != ReasoningEffort::Off
+        && !resolved.contains('#')
+    {
+        resolved.push('#');
+        resolved.push_str(effort.as_str());
+    }
+    resolved
 }
 
 #[must_use]
@@ -975,12 +989,7 @@ pub fn build_start_command_with_profile(
     let mut cmd = build_start_command(plan, prompt);
     let clean_model = model.trim();
     if !clean_model.is_empty() {
-        let resolved_model =
-            if plan == ProviderPlan::OpenCodeGo && !clean_model.starts_with("opencode-go/") {
-                format!("opencode-go/{clean_model}")
-            } else {
-                clean_model.to_string()
-            };
+        let resolved_model = resolve_model_arg(plan, clean_model, effort);
         let model_flag = if plan == ProviderPlan::Grok {
             "-m"
         } else {
@@ -1034,12 +1043,7 @@ pub fn build_resume_command_with_profile(
     let mut cmd = build_resume_command(plan, session_id, message);
     let clean_model = model.trim();
     if !clean_model.is_empty() {
-        let resolved_model =
-            if plan == ProviderPlan::OpenCodeGo && !clean_model.starts_with("opencode-go/") {
-                format!("opencode-go/{clean_model}")
-            } else {
-                clean_model.to_string()
-            };
+        let resolved_model = resolve_model_arg(plan, clean_model, effort);
         let model_flag = if plan == ProviderPlan::Grok {
             "-m"
         } else {
@@ -1150,6 +1154,7 @@ pub fn build_resume_command(plan: ProviderPlan, session_id: &str, message: &str)
                 session_id.to_string(),
                 "--format".to_string(),
                 "json".to_string(),
+                "--".to_string(),
                 message.to_string(),
             ],
         },
@@ -1161,6 +1166,7 @@ pub fn build_resume_command(plan: ProviderPlan, session_id: &str, message: &str)
                 session_id.to_string(),
                 "--format".to_string(),
                 "json".to_string(),
+                "--".to_string(),
                 message.to_string(),
             ],
         },
@@ -1190,6 +1196,9 @@ pub enum StreamEvent {
     Failed { reason: String },
 }
 
+pub const CACHE_TTL_1H_SECS: u32 = 3_600;
+pub const CACHE_TTL_5M_SECS: u32 = 300;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StreamUsageDelta {
     pub input_tokens: u64,
@@ -1197,6 +1206,8 @@ pub struct StreamUsageDelta {
     pub reasoning_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Prompt cache lifetime the provider reported for this usage; `None` when it reported none.
+    pub cache_ttl_secs: Option<u32>,
 }
 
 impl StreamUsageDelta {
@@ -1231,8 +1242,9 @@ pub struct ParsedStreamFrame {
     pub usage_dedup_id: Option<String>,
 }
 
-const MAX_STREAM_LINE_BYTES: usize = 262_144;
-const MAX_STREAM_TEXT_BYTES: usize = 8_192;
+// why: a full-size reply arrives JSON-escaped inside one stream line, so the line cap must stay well above the text cap or the whole reply is dropped
+const MAX_STREAM_LINE_BYTES: usize = 4 * MAX_MESSAGE_BODY_BYTES;
+const MAX_STREAM_TEXT_BYTES: usize = MAX_MESSAGE_BODY_BYTES;
 
 fn extract_content_blocks_text(val: &serde_json::Value) -> Option<String> {
     if let Some(s) = val.as_str() {
@@ -1298,6 +1310,27 @@ fn extract_error_string(val: &serde_json::Value) -> Option<String> {
         }
     }
     None
+}
+
+/// Only Claude reports which fixed cache lifetime it wrote; every other CLI leaves the lifetime unpublished.
+fn extract_cache_ttl_secs(plan: ProviderPlan, usage: &serde_json::Value) -> Option<u32> {
+    if plan != ProviderPlan::Claude {
+        return None;
+    }
+    let creation = usage.get("cache_creation")?;
+    let wrote = |key: &str| {
+        creation
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|tokens| tokens > 0)
+    };
+    if wrote("ephemeral_1h_input_tokens") {
+        Some(CACHE_TTL_1H_SECS)
+    } else if wrote("ephemeral_5m_input_tokens") {
+        Some(CACHE_TTL_5M_SECS)
+    } else {
+        None
+    }
 }
 
 fn extract_usage_delta(plan: ProviderPlan, v: &serde_json::Value) -> Option<StreamUsageDelta> {
@@ -1379,6 +1412,7 @@ fn extract_usage_delta(plan: ProviderPlan, v: &serde_json::Value) -> Option<Stre
         reasoning_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cache_ttl_secs: extract_cache_ttl_secs(plan, u),
     };
     (!delta.is_empty()).then_some(delta)
 }

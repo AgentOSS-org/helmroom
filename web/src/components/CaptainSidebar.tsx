@@ -1,4 +1,4 @@
-import { useState, type DragEvent, type KeyboardEvent } from "react";
+import { memo, useState, type DragEvent, type KeyboardEvent } from "react";
 import { AvatarPortrait, EditPencilIcon, HelmroomLogo, PanelLeftIcon } from "./Avatars";
 import { BroadcastIcon } from "./BroadcastModal";
 import { Modal } from "./Modal";
@@ -19,12 +19,20 @@ import {
   type Worker,
 } from "../api/types";
 import type { SettingsSection } from "./SettingsPage";
+import {
+  classifyWorkerActivity,
+  formatIdleDuration,
+  isCaptainInactive,
+  useActivityClockSecs,
+  useInactiveThresholdMins,
+} from "../utils/workerActivity";
 
 interface Props {
   readonly projects: readonly Project[];
   readonly missions: readonly Mission[];
   readonly workersByMission: ReadonlyMap<string, readonly Worker[]>;
   readonly captainRunStates: Readonly<Record<string, AgentRunStatus>>;
+  readonly workerRunStates?: Readonly<Record<string, AgentRunStatus>>;
   readonly openInboxCounts: Readonly<Record<string, number>>;
   readonly planUsage: readonly PlanUsageSummary[];
   readonly selectedMissionId: string | null;
@@ -85,6 +93,9 @@ function resolveCaptainSidebarStatus(
   runState: AgentRunStatus | null,
   openInboxCount: number,
   connectedPlans: ReadonlySet<ProviderPlan>,
+  nowSecs: number,
+  thresholdMins: number,
+  workerRunStates: Readonly<Record<string, AgentRunStatus>>,
 ): SidebarStatusInfo {
   const phase = runState?.phase ?? "idle";
   if (phase === "queued") {
@@ -161,7 +172,14 @@ function resolveCaptainSidebarStatus(
       title: "Crewmates are actively running under this Captain",
     };
   }
-  if (crew.some((w) => w.state === "ready_for_review")) {
+  if (
+    crew.some(
+      (w) =>
+        w.state === "ready_for_review" &&
+        classifyWorkerActivity(w, workerRunStates[w.id] ?? null, nowSecs, thresholdMins) ===
+          "live",
+    )
+  ) {
     return {
       tone: "review",
       label: "Ready for review",
@@ -173,6 +191,24 @@ function resolveCaptainSidebarStatus(
       tone: "prompt",
       label: "Needs prompt",
       title: "Waiting for your prompt to start a session",
+    };
+  }
+  if (
+    isCaptainInactive(
+      mission,
+      crew,
+      runState,
+      openInboxCount,
+      nowSecs,
+      thresholdMins,
+      workerRunStates,
+    )
+  ) {
+    const idleDur = formatIdleDuration(mission.updated_at, nowSecs);
+    return {
+      tone: "muted",
+      label: "Inactive",
+      title: `No activity for ${idleDur} · message to wake`,
     };
   }
   return {
@@ -195,11 +231,12 @@ function headroomBarClass(leftPct: number | null): string {
   return "usage-fill usage-fill-ok";
 }
 
-export function CaptainSidebar({
+export const CaptainSidebar = memo(function CaptainSidebar({
   projects,
   missions,
   workersByMission,
   captainRunStates,
+  workerRunStates = {},
   openInboxCounts,
   planUsage,
   selectedMissionId,
@@ -239,6 +276,9 @@ export function CaptainSidebar({
   broadcastOpen = false,
   onOpenBroadcast,
 }: Props) {
+  const toolPageOpen = pinsOpen || schedulesOpen || skillsOpen;
+  const inactiveThresholdMins = useInactiveThresholdMins();
+  const activityNowSecs = useActivityClockSecs();
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [draggingMissionId, setDraggingMissionId] = useState<string | null>(null);
   const [draggingProjectId, setDraggingProjectId] = useState<string | null>(null);
@@ -662,7 +702,13 @@ export function CaptainSidebar({
     const active = m.id === selectedMissionId;
     const crew = workersByMission.get(m.id) ?? [];
     const liveCount = crew.filter(
-      (w) => w.state !== "aborted" && w.state !== "failed" && w.state !== "merged",
+      (w) =>
+        classifyWorkerActivity(
+          w,
+          workerRunStates[w.id] ?? null,
+          activityNowSecs,
+          inactiveThresholdMins,
+        ) === "live",
     ).length;
     const status = resolveCaptainSidebarStatus(
       m,
@@ -670,6 +716,9 @@ export function CaptainSidebar({
       captainRunStates[m.id] ?? null,
       openInboxCounts[m.id] ?? 0,
       connectedPlans,
+      activityNowSecs,
+      inactiveThresholdMins,
+      workerRunStates,
     );
     const indicatorPos =
       dropIndicator && dropIndicator.missionId === m.id ? dropIndicator.position : null;
@@ -1045,9 +1094,9 @@ export function CaptainSidebar({
         <button
           type="button"
           role="tab"
-          aria-selected={viewMode === "chat" && !skillsOpen}
+          aria-selected={viewMode === "chat" && !toolPageOpen}
           data-view-tab="chat"
-          className={`sidebar-mode-btn ${viewMode === "chat" && !skillsOpen ? "sidebar-mode-btn-active" : ""}`}
+          className={`sidebar-mode-btn ${viewMode === "chat" && !toolPageOpen ? "sidebar-mode-btn-active" : ""}`}
           onClick={() => onChangeViewMode("chat")}
         >
           Chat
@@ -1055,9 +1104,9 @@ export function CaptainSidebar({
         <button
           type="button"
           role="tab"
-          aria-selected={viewMode === "map" && !skillsOpen}
+          aria-selected={viewMode === "map" && !toolPageOpen}
           data-view-tab="map"
-          className={`sidebar-mode-btn ${viewMode === "map" && !skillsOpen ? "sidebar-mode-btn-active" : ""}`}
+          className={`sidebar-mode-btn ${viewMode === "map" && !toolPageOpen ? "sidebar-mode-btn-active" : ""}`}
           onClick={() => onChangeViewMode("map")}
           title="2D visual plane of all Captains, crewmates, message signals, and shared workspaces (Alt+M)"
         >
@@ -1075,7 +1124,7 @@ export function CaptainSidebar({
               aria-pressed={pinsOpen}
               className={`sidebar-tool-btn ${pinsOpen ? "sidebar-tool-btn-active" : ""}`}
               onClick={onTogglePins}
-              title="Open Helmroom Pins"
+              title="Pins from every Captain and project (Alt+P)"
             >
               <PinIcon size={12} className="sidebar-tool-icon" />
               <span>Pins</span>
@@ -1435,22 +1484,54 @@ export function CaptainSidebar({
         >
           {(() => {
             const crew = workersByMission.get(pendingDeleteCaptain.id) ?? [];
-            const activeCrew = crew.filter(
-              (w) => w.state !== "aborted" && w.state !== "failed" && w.state !== "merged",
+            const liveCrew = crew.filter(
+              (w) =>
+                classifyWorkerActivity(
+                  w,
+                  workerRunStates[w.id] ?? null,
+                  activityNowSecs,
+                  inactiveThresholdMins,
+                ) === "live",
+            );
+            const inactiveCrew = crew.filter(
+              (w) =>
+                classifyWorkerActivity(
+                  w,
+                  workerRunStates[w.id] ?? null,
+                  activityNowSecs,
+                  inactiveThresholdMins,
+                ) === "inactive",
             );
             return (
               <>
-                {activeCrew.length > 0 && (
+                {liveCrew.length > 0 && (
                   <div className="kill-cascade-warn" role="alert">
                     <strong>Active crew:</strong> Removing{" "}
                     <strong>{pendingDeleteCaptain.captain_name}</strong> will immediately stop{" "}
-                    <strong>{activeCrew.length}</strong> active{" "}
-                    {activeCrew.length === 1 ? "crewmate" : "crewmates"} (
-                    {activeCrew
+                    <strong>{liveCrew.length}</strong> live{" "}
+                    {liveCrew.length === 1 ? "crewmate" : "crewmates"} (
+                    {liveCrew
                       .slice(0, 4)
                       .map((w) => w.name)
                       .join(", ")}
-                    {activeCrew.length > 4 ? ` +${activeCrew.length - 4} more` : ""}).
+                    {liveCrew.length > 4 ? ` +${liveCrew.length - 4} more` : ""})
+                    {inactiveCrew.length > 0
+                      ? ` and ${inactiveCrew.length} inactive ${inactiveCrew.length === 1 ? "crewmate" : "crewmates"}`
+                      : ""}
+                    .
+                  </div>
+                )}
+                {liveCrew.length === 0 && inactiveCrew.length > 0 && (
+                  <div className="kill-cascade-note" role="status">
+                    <strong>Inactive crew:</strong> Removing{" "}
+                    <strong>{pendingDeleteCaptain.captain_name}</strong> will also remove{" "}
+                    <strong>{inactiveCrew.length}</strong> inactive{" "}
+                    {inactiveCrew.length === 1 ? "crewmate" : "crewmates"} (
+                    {inactiveCrew
+                      .slice(0, 4)
+                      .map((w) => w.name)
+                      .join(", ")}
+                    {inactiveCrew.length > 4 ? ` +${inactiveCrew.length - 4} more` : ""}).
                   </div>
                 )}
 
@@ -1561,4 +1642,4 @@ export function CaptainSidebar({
       )}
     </aside>
   );
-}
+});

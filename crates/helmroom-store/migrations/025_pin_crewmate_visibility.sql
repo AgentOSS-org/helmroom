@@ -1,0 +1,1 @@
+ALTER TABLE pins ADD COLUMN visible_to_crewmates INTEGER NOT NULL DEFAULT 1;

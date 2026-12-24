@@ -3218,6 +3218,15 @@ textarea:focus-visible {
   gap: 16px;
 }
 
+.sp-card-row-wrap {
+  flex-wrap: wrap;
+}
+
+.sp-row-copy {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
 .sp-row-title {
   font-size: 13.5px;
   font-weight: 600;
@@ -4487,6 +4496,18 @@ textarea:focus-visible {
   gap: 2px;
 }
 
+.seg-control-multi {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.seg-control-multi .seg-btn {
+  padding: 0 10px;
+  white-space: nowrap;
+}
+
 .seg-btn {
   height: 28px;
   padding: 0 12px;
@@ -5376,6 +5397,44 @@ textarea:focus-visible {
   opacity: 0.62;
 }
 
+.crew-inactive-section {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.crew-inactive-paren {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.crew-tree-item-inactive {
+  opacity: 0.78;
+}
+
+.crew-tree-item-inactive:hover,
+.crew-tree-item-inactive.crew-tree-item-active {
+  opacity: 1;
+}
+
+.crew-inactive-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  padding: 1px 6px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .crew-past-section {
   margin-top: 12px;
   padding-top: 8px;
@@ -5451,6 +5510,17 @@ textarea:focus-visible {
   border: 1px solid rgba(248, 113, 113, 0.35);
   background: var(--danger-subtle);
   color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.48;
+  margin-bottom: 10px;
+}
+
+.kill-cascade-note {
+  padding: 9px 11px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-elevated);
+  color: var(--ink-secondary);
   font-size: 12.5px;
   line-height: 1.48;
   margin-bottom: 10px;
@@ -6123,6 +6193,16 @@ textarea:focus-visible {
 
 .plane-node-past {
   opacity: 0.62;
+}
+
+.plane-node-inactive {
+  opacity: 0.72;
+  border-style: dashed;
+}
+
+.plane-node-inactive:hover,
+.plane-node-inactive.plane-node-selected {
+  opacity: 1;
 }
 
 .plane-node-can-see {
@@ -7947,6 +8027,15 @@ textarea:focus-visible {
   display: block;
 }
 
+.cache-ttl-dot {
+  width: 6px;
+  height: 6px;
+  margin: 0 2px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
 .cache-ttl-track {
   fill: none;
   stroke: var(--line-strong);
@@ -8009,6 +8098,25 @@ textarea:focus-visible {
 
 .cache-ttl-cold .cache-ttl-fill {
   stroke: var(--ink-muted);
+}
+
+.cache-ttl-managed {
+  border-color: rgba(52, 211, 153, 0.26);
+  background: rgba(52, 211, 153, 0.06);
+}
+
+.cache-ttl-managed .cache-ttl-dot {
+  background: var(--ok);
+}
+
+.cache-ttl-primed .cache-ttl-dot {
+  background: var(--ink-muted);
+}
+
+.cache-ttl-miss {
+  border-color: rgba(245, 158, 11, 0.36);
+  background: rgba(245, 158, 11, 0.08);
+  color: var(--warn);
 }
 
 @keyframes cache-urgent-pulse {

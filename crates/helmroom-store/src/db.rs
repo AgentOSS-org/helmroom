@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use helmroom_core::auth::{ActorType, Principal, Scope};
 use helmroom_core::clock::{Clock, SystemClock, Timestamp};
@@ -16,9 +17,9 @@ use helmroom_core::provider::{
     lookup_model,
 };
 use helmroom_core::security::{
-    MAX_ATTACHMENT_UPLOAD_BYTES, MAX_CHAT_ATTACHMENTS, extract_attachment_display_name,
-    sanitize_attachment_filename, sanitize_chat_body, sanitize_user_text, validate_shared_rel_path,
-    validate_worktree_rel_path,
+    MAX_ATTACHMENT_UPLOAD_BYTES, MAX_CHAT_ATTACHMENTS, MAX_MESSAGE_BODY_BYTES,
+    extract_attachment_display_name, sanitize_attachment_filename, sanitize_chat_body,
+    sanitize_user_text, validate_shared_rel_path, validate_worktree_rel_path,
 };
 use helmroom_core::state::{
     ChatNodeRef, WorkerState, WorkerTransition, apply_worker_transition, detect_file_overlaps,
@@ -27,11 +28,14 @@ use helmroom_core::state::{
 use helmroom_core::types::{
     AccountId, AuditEntry, ChatAttachment, ChatMessage, ChatRelation, Event, InboxId, InboxItem,
     InboxKind, InboxStatus, MAX_PROJECT_NESTING_DEPTH, Mission, MissionId, MissionMessage,
-    MissionStatus, PlanUsageSummary, Project, ProjectId, ProviderAccount, SharedFile,
-    SharedFileMeta, TokenUsage, UsageBucket, Worker, WorkerDefaults, WorkerId, WorkspaceId,
+    MissionStatus, PlanUsageSummary, Project, ProjectId, PromptCacheTelemetry, ProviderAccount,
+    SharedFile, SharedFileMeta, TokenUsage, UsageBucket, Worker, WorkerDefaults, WorkerId,
+    WorkspaceId,
 };
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -105,13 +109,22 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (22, include_str!("../migrations/022_chat_attachments.sql")),
     (23, include_str!("../migrations/023_skill_proposals.sql")),
     (24, include_str!("../migrations/024_sidebar_sort_order.sql")),
+    (
+        25,
+        include_str!("../migrations/025_pin_crewmate_visibility.sql"),
+    ),
+    (26, include_str!("../migrations/026_skill_pulls.sql")),
+    (27, include_str!("../migrations/027_prompt_cache_ttl.sql")),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
 
-const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order";
+const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens";
 
-const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens";
+const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens";
+
+// why: list views never render full prompts, summaries, or touched files, which are nearly all of the bytes in a large fleet
+const WORKER_LITE_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, '' AS prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, '[]' AS touched_files_json, overlap_with_json, substr(last_summary, 1, 240) AS last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens";
 
 const ACCOUNT_SELECT_COLS: &str = "id, workspace_id, provider, label, config_dir, env_var_name, secret_value, enabled, is_default, five_hour_left_pct, five_hour_resets_at, weekly_left_pct, weekly_resets_at, credit_balance_micros, local_tokens_5h, local_tokens_7d, cache_hit_pct, estimated_cost_micros, status_note, last_probed_at, created_at, updated_at, auth_method, workspace_ref, usage_buckets_json, cli_command";
 
@@ -201,7 +214,17 @@ pub struct PersistentAgentRun {
     pub updated_at: Timestamp,
 }
 
+const SHARED_PATH_LOOKUP_CHUNK: usize = 400;
+const MAX_RECORDED_FILES_WITHOUT_DISK: usize = 600;
+const READ_POOL_SIZE: usize = 4;
+const BUSY_TIMEOUT_MS: i64 = 5_000;
+const PAGE_CACHE_KIB: i64 = 32_768;
+const MMAP_BYTES: i64 = 268_435_456;
+
 pub struct CaptainStore {
+    // why: fields drop in order, and only a writable last connection can checkpoint and remove the WAL, so readers must close before `conn`
+    read_pool: Vec<Mutex<Connection>>,
+    read_cursor: AtomicUsize,
     pub(crate) conn: Mutex<Connection>,
     pub(crate) db_path: PathBuf,
     pub(crate) clock: Arc<dyn Clock>,
@@ -246,17 +269,46 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(map_sql_err)?;
-        conn.pragma_update(None, "busy_timeout", 5000i64)
-            .map_err(map_sql_err)?;
+        apply_speed_pragmas(&conn)?;
         set_file_mode_0600(&db_path)?;
 
-        let store = Self {
+        let mut store = Self {
+            read_pool: Vec::new(),
+            read_cursor: AtomicUsize::new(0),
             conn: Mutex::new(conn),
             db_path,
             clock,
         };
         store.run_migrations()?;
+        store.read_pool = store.open_read_pool()?;
         Ok(store)
+    }
+
+    fn open_read_pool(&self) -> Result<Vec<Mutex<Connection>>, CaptainError> {
+        let journal_mode: String = self
+            .conn
+            .lock()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .map_err(map_sql_err)?;
+        // why: an in-memory database is private to its connection, and without WAL extra readers would block the writer instead of running beside it
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Ok(Vec::new());
+        }
+        (0..READ_POOL_SIZE)
+            .map(|_| {
+                let conn = Connection::open_with_flags(
+                    &self.db_path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                        | OpenFlags::SQLITE_OPEN_URI,
+                )
+                .map_err(map_sql_err)?;
+                apply_speed_pragmas(&conn)?;
+                conn.pragma_update(None, "query_only", "ON")
+                    .map_err(map_sql_err)?;
+                Ok(Mutex::new(conn))
+            })
+            .collect()
     }
 
     #[must_use]
@@ -271,6 +323,21 @@ impl CaptainStore {
 
     pub(crate) fn lock_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
         self.conn.lock()
+    }
+
+    /// Borrows a read-only connection that sees every committed write and never waits for a writer.
+    /// Falls back to the main connection when the database has no reader pool.
+    pub(crate) fn read_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        let size = self.read_pool.len();
+        if size == 0 {
+            return self.conn.lock();
+        }
+        let start = self.read_cursor.fetch_add(1, Ordering::Relaxed) % size;
+        self.read_pool[start..]
+            .iter()
+            .chain(&self.read_pool[..start])
+            .find_map(Mutex::try_lock)
+            .unwrap_or_else(|| self.read_pool[start].lock())
     }
 
     pub(crate) fn clock_now(&self) -> Timestamp {
@@ -349,8 +416,12 @@ impl CaptainStore {
                     .map_err(map_sql_err)?;
                 }
             } else {
-                let skip_sql = target_version == 22
-                    && table_has_column(&tx, "chat_messages", "attachments_json")?;
+                let skip_sql = match target_version {
+                    22 => table_has_column(&tx, "chat_messages", "attachments_json")?,
+                    25 => table_has_column(&tx, "pins", "visible_to_crewmates")?,
+                    27 => table_has_column(&tx, "missions", "cache_ttl_secs")?,
+                    _ => false,
+                };
                 if !skip_sql {
                     tx.execute_batch(sql).map_err(map_sql_err)?;
                 }
@@ -432,7 +503,7 @@ impl CaptainStore {
     }
 
     pub fn integrity_check(&self) -> Result<String, CaptainError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .map_err(map_sql_err)
     }
@@ -441,7 +512,7 @@ impl CaptainStore {
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<MetricsSnapshot, CaptainError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let ws = workspace_id.as_str();
         let missions_active: i64 = conn
             .query_row(
@@ -482,7 +553,7 @@ impl CaptainStore {
     }
 
     pub fn has_any_operator(&self, workspace_id: &WorkspaceId) -> Result<bool, CaptainError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM operators WHERE workspace_id = ?1 AND disabled_at IS NULL",
@@ -744,7 +815,7 @@ impl CaptainStore {
     ) -> Result<Option<Principal>, CaptainError> {
         let now = self.clock.now().unix_secs();
         let token_hash = hash_token(raw_cookie);
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let row: Option<(String, String, i64, Option<i64>)> = conn
             .query_row(
                 "SELECT workspace_id, handle, expires_at, revoked_at FROM operator_sessions WHERE token_hash = ?1",
@@ -863,7 +934,7 @@ impl CaptainStore {
 
         let now = self.clock.now().unix_secs();
         let token_hash = hash_token(raw_token);
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let row = conn
             .query_row(
                 "SELECT id, workspace_id, actor_type, actor_id, mission_scope, worker_scope, scopes_json, expires_at, revoked_at FROM auth_tokens WHERE token_hash = ?1",
@@ -917,7 +988,7 @@ impl CaptainStore {
 
     pub fn is_token_alive(&self, token_id: &str) -> Result<bool, CaptainError> {
         let now = self.clock.now().unix_secs();
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let row: Option<(Option<i64>, Option<i64>)> = conn
             .query_row(
                 "SELECT expires_at, revoked_at FROM auth_tokens WHERE id = ?1",
@@ -966,7 +1037,7 @@ impl CaptainStore {
 
     pub fn list_tokens(&self, principal: &Principal) -> Result<Vec<TokenMetadata>, CaptainError> {
         principal.require_scope(Scope::AdminTokens)?;
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(
                 "SELECT id, workspace_id, label, actor_type, actor_id, mission_scope, worker_scope, scopes_json, created_at, revoked_at FROM auth_tokens WHERE workspace_id = ?1 ORDER BY created_at DESC LIMIT 200",
@@ -1129,7 +1200,7 @@ impl CaptainStore {
         let clean_goal = if goal.trim().is_empty() {
             String::new()
         } else {
-            sanitize_user_text("goal", goal, 8192)?
+            sanitize_user_text("goal", goal, MAX_MESSAGE_BODY_BYTES)?
         };
         let clean_repo = if repo_path.trim().is_empty() {
             String::new()
@@ -1251,6 +1322,11 @@ impl CaptainStore {
             captain_session_id: None,
             briefing_version: 0,
             sort_order: next_sort_order,
+            cache_ttl_secs: None,
+            cache_touched_at: None,
+            last_turn_cache_read_tokens: 0,
+            last_turn_cache_write_tokens: 0,
+            last_turn_input_tokens: 0,
             status: MissionStatus::Active,
             created_at: now,
             updated_at: now,
@@ -1259,7 +1335,7 @@ impl CaptainStore {
 
     pub fn list_missions(&self, principal: &Principal) -> Result<Vec<Mission>, CaptainError> {
         principal.require_scope(Scope::MissionRead)?;
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT {MISSION_SELECT_COLS} FROM missions WHERE workspace_id = ?1 ORDER BY sort_order ASC, created_at ASC, rowid ASC LIMIT 200"
         );
@@ -1280,7 +1356,7 @@ impl CaptainStore {
         mission_id: &MissionId,
     ) -> Result<Mission, CaptainError> {
         principal.require_scope(Scope::MissionRead)?;
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT {MISSION_SELECT_COLS} FROM missions WHERE workspace_id = ?1 AND id = ?2"
         );
@@ -1354,7 +1430,7 @@ impl CaptainStore {
             prev_provider != provider.id() || prev_account_id.as_deref() != next_account_str;
         if reset_session {
             tx.execute(
-                "UPDATE missions SET captain_provider = ?1, captain_model = ?2, captain_reasoning = ?3, account_id = ?4, captain_session_id = NULL, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = 0, estimated_cost_micros = 0, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
+                "UPDATE missions SET captain_provider = ?1, captain_model = ?2, captain_reasoning = ?3, account_id = ?4, captain_session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = 0, estimated_cost_micros = 0, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
                 params![
                     provider.id(),
                     clean_model,
@@ -1368,7 +1444,7 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
         } else {
             tx.execute(
-                "UPDATE missions SET captain_provider = ?1, captain_model = ?2, captain_reasoning = ?3, account_id = ?4, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
+                "UPDATE missions SET cache_ttl_secs = CASE WHEN captain_model <> ?2 THEN NULL ELSE cache_ttl_secs END, cache_touched_at = CASE WHEN captain_model <> ?2 THEN NULL ELSE cache_touched_at END, last_turn_cache_read_tokens = CASE WHEN captain_model <> ?2 THEN 0 ELSE last_turn_cache_read_tokens END, last_turn_cache_write_tokens = CASE WHEN captain_model <> ?2 THEN 0 ELSE last_turn_cache_write_tokens END, last_turn_input_tokens = CASE WHEN captain_model <> ?2 THEN 0 ELSE last_turn_input_tokens END, captain_provider = ?1, captain_model = ?2, captain_reasoning = ?3, account_id = ?4, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
                 params![
                     provider.id(),
                     clean_model,
@@ -1735,7 +1811,7 @@ impl CaptainStore {
         let now = self.clock.now().unix_secs();
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE missions SET captain_session_id = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+            "UPDATE missions SET cache_ttl_secs = CASE WHEN captain_session_id <> ?1 THEN NULL ELSE cache_ttl_secs END, cache_touched_at = CASE WHEN captain_session_id <> ?1 THEN NULL ELSE cache_touched_at END, last_turn_cache_read_tokens = CASE WHEN captain_session_id <> ?1 THEN 0 ELSE last_turn_cache_read_tokens END, last_turn_cache_write_tokens = CASE WHEN captain_session_id <> ?1 THEN 0 ELSE last_turn_cache_write_tokens END, last_turn_input_tokens = CASE WHEN captain_session_id <> ?1 THEN 0 ELSE last_turn_input_tokens END, captain_session_id = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
             params![session_id, now, workspace_id.as_str(), mission_id.as_str()],
         )
         .map_err(map_sql_err)?;
@@ -1750,7 +1826,7 @@ impl CaptainStore {
         let now = self.clock.now().unix_secs();
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE missions SET captain_session_id = NULL, briefing_version = 0, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            "UPDATE missions SET captain_session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, briefing_version = 0, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
             params![now, workspace_id.as_str(), mission_id.as_str()],
         )
         .map_err(map_sql_err)?;
@@ -1781,7 +1857,7 @@ impl CaptainStore {
         let now = self.clock.now().unix_secs();
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE workers SET session_id = NULL, briefing_version = 0, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            "UPDATE workers SET session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, briefing_version = 0, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
             params![now, workspace_id.as_str(), worker_id.as_str()],
         )
         .map_err(map_sql_err)?;
@@ -1960,7 +2036,7 @@ impl CaptainStore {
         hop_depth: u8,
         body: &str,
     ) -> Result<MissionMessage, CaptainError> {
-        let clean_body = sanitize_user_text("body", body, 8192)?;
+        let clean_body = sanitize_user_text("body", body, MAX_MESSAGE_BODY_BYTES)?;
         let effective_from = from_mission_id.or(principal.mission_scope.as_ref());
         let corr = match correlation_id {
             Some(raw) if !raw.trim().is_empty() => sanitize_user_text("correlation_id", raw, 96)?,
@@ -2108,7 +2184,7 @@ impl CaptainStore {
         mission_id: &MissionId,
     ) -> Result<Vec<MissionMessage>, CaptainError> {
         principal.require_scope(Scope::MissionRead)?;
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(
                 "SELECT id, workspace_id, from_mission_id, to_mission_id, sender_actor, correlation_id, hop_depth, body, created_at FROM mission_messages WHERE workspace_id = ?1 AND (to_mission_id = ?2 OR from_mission_id = ?2) ORDER BY created_at ASC LIMIT 200",
@@ -2221,7 +2297,7 @@ impl CaptainStore {
             Some(raw) if !raw.trim().is_empty() => validate_avatar_value(raw)?,
             _ => "orb".to_string(),
         };
-        let clean_prompt = sanitize_user_text("prompt", prompt, 16_384)?;
+        let clean_prompt = sanitize_user_text("prompt", prompt, MAX_MESSAGE_BODY_BYTES)?;
         let requested_model = match model {
             Some(raw) if !raw.trim().is_empty() => Some(sanitize_user_text("model", raw, 128)?),
             _ => None,
@@ -2451,6 +2527,11 @@ impl CaptainStore {
             worktree_path: full_worktree,
             session_id: None,
             briefing_version: 0,
+            cache_ttl_secs: None,
+            cache_touched_at: None,
+            last_turn_cache_read_tokens: 0,
+            last_turn_cache_write_tokens: 0,
+            last_turn_input_tokens: 0,
             state: WorkerState::Queued,
             files_changed: 0,
             lines_added: 0,
@@ -2470,7 +2551,26 @@ impl CaptainStore {
         principal: &Principal,
         mission_id: Option<&MissionId>,
     ) -> Result<Vec<Worker>, CaptainError> {
-        self.list_workers_with_limit(principal, mission_id, Self::MAX_WORKERS_LIST)
+        self.list_workers_with_limit(
+            principal,
+            mission_id,
+            Self::MAX_WORKERS_LIST,
+            WORKER_SELECT_COLS,
+        )
+    }
+
+    /// Like `list_workers`, with `prompt` and `touched_files` left empty and `last_summary` cut to 240 characters.
+    pub fn list_workers_lite(
+        &self,
+        principal: &Principal,
+        mission_id: Option<&MissionId>,
+    ) -> Result<Vec<Worker>, CaptainError> {
+        self.list_workers_with_limit(
+            principal,
+            mission_id,
+            Self::MAX_WORKERS_LIST,
+            WORKER_LITE_SELECT_COLS,
+        )
     }
 
     fn list_workers_with_limit(
@@ -2478,15 +2578,16 @@ impl CaptainStore {
         principal: &Principal,
         mission_id: Option<&MissionId>,
         limit: usize,
+        select_cols: &str,
     ) -> Result<Vec<Worker>, CaptainError> {
         principal.require_scope(Scope::WorkerRead)?;
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut out = Vec::new();
         if let Some(mid) = mission_id {
             let sql = format!(
                 "SELECT {WORKER_SELECT_COLS} FROM ( \
-                    SELECT {WORKER_SELECT_COLS} FROM workers \
+                    SELECT {select_cols} FROM workers \
                     WHERE workspace_id = ?1 AND mission_id = ?2 \
                     ORDER BY \
                         CASE WHEN state IN ('merged', 'aborted', 'failed') THEN 1 ELSE 0 END ASC, \
@@ -2509,7 +2610,7 @@ impl CaptainStore {
         } else {
             let sql = format!(
                 "SELECT {WORKER_SELECT_COLS} FROM ( \
-                    SELECT {WORKER_SELECT_COLS} FROM workers \
+                    SELECT {select_cols} FROM workers \
                     WHERE workspace_id = ?1 \
                     ORDER BY \
                         CASE WHEN state IN ('merged', 'aborted', 'failed') THEN 1 ELSE 0 END ASC, \
@@ -2534,7 +2635,7 @@ impl CaptainStore {
     }
 
     pub fn list_inflight_workers_all_workspaces(&self) -> Result<Vec<Worker>, CaptainError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT {WORKER_SELECT_COLS} FROM workers WHERE state IN ('running', 'queued') ORDER BY updated_at ASC LIMIT 1000"
         );
@@ -2553,7 +2654,7 @@ impl CaptainStore {
         worker_id: &WorkerId,
     ) -> Result<Worker, CaptainError> {
         principal.require_scope(Scope::WorkerRead)?;
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql =
             format!("SELECT {WORKER_SELECT_COLS} FROM workers WHERE workspace_id = ?1 AND id = ?2");
         conn.query_row(
@@ -2627,7 +2728,7 @@ impl CaptainStore {
             prev_provider != provider.id() || prev_account_id.as_deref() != next_account_str;
         if reset_session {
             tx.execute(
-                "UPDATE workers SET provider = ?1, model = ?2, reasoning_effort = ?3, account_id = ?4, session_id = NULL, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = 0, estimated_cost_micros = 0, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
+                "UPDATE workers SET provider = ?1, model = ?2, reasoning_effort = ?3, account_id = ?4, session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = 0, estimated_cost_micros = 0, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
                 params![
                     provider.id(),
                     clean_model,
@@ -2641,7 +2742,7 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
         } else {
             tx.execute(
-                "UPDATE workers SET provider = ?1, model = ?2, reasoning_effort = ?3, account_id = ?4, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
+                "UPDATE workers SET cache_ttl_secs = CASE WHEN model <> ?2 THEN NULL ELSE cache_ttl_secs END, cache_touched_at = CASE WHEN model <> ?2 THEN NULL ELSE cache_touched_at END, last_turn_cache_read_tokens = CASE WHEN model <> ?2 THEN 0 ELSE last_turn_cache_read_tokens END, last_turn_cache_write_tokens = CASE WHEN model <> ?2 THEN 0 ELSE last_turn_cache_write_tokens END, last_turn_input_tokens = CASE WHEN model <> ?2 THEN 0 ELSE last_turn_input_tokens END, provider = ?1, model = ?2, reasoning_effort = ?3, account_id = ?4, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
                 params![
                     provider.id(),
                     clean_model,
@@ -2689,7 +2790,7 @@ impl CaptainStore {
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<WorkerDefaults, CaptainError> {
-        let mut conn = self.conn.lock();
+        let mut conn = self.read_conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(map_sql_err)?;
@@ -2701,7 +2802,7 @@ impl CaptainStore {
         workspace_id: &WorkspaceId,
         mission_id: &MissionId,
     ) -> Result<WorkerDefaults, CaptainError> {
-        let mut conn = self.conn.lock();
+        let mut conn = self.read_conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(map_sql_err)?;
@@ -3036,6 +3137,85 @@ impl CaptainStore {
         })
     }
 
+    /// Stores the prompt cache activity of one finished turn for a Captain, or for `worker_id` when given.
+    ///
+    /// `turn.touched_at` is ignored; the store clock is used. Nothing is written when the node has moved to
+    /// another provider or model since the turn started.
+    pub fn record_node_cache_turn(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker_id: Option<&WorkerId>,
+        plan: ProviderPlan,
+        model: &str,
+        turn: PromptCacheTelemetry,
+    ) -> Result<(), CaptainError> {
+        let (table, provider_col, model_col, node_id) = match worker_id {
+            Some(wid) => ("workers", "provider", "model", wid.as_str()),
+            None => (
+                "missions",
+                "captain_provider",
+                "captain_model",
+                mission_id.as_str(),
+            ),
+        };
+        // why: a Claude turn that only read the cache reports no lifetime, but the read refreshed the entry an earlier turn already verified
+        let sql = format!(
+            "UPDATE {table} SET \
+                cache_ttl_secs = CASE \
+                    WHEN {provider_col} <> ?1 THEN NULL \
+                    WHEN ?2 IS NOT NULL THEN ?2 \
+                    WHEN ?4 > 0 THEN cache_ttl_secs \
+                    ELSE NULL END, \
+                cache_touched_at = ?3, \
+                last_turn_cache_read_tokens = ?4, \
+                last_turn_cache_write_tokens = ?5, \
+                last_turn_input_tokens = ?6 \
+             WHERE workspace_id = ?7 AND id = ?8 AND {provider_col} = ?9 AND {model_col} IN (?10, '')"
+        );
+        let conn = self.conn.lock();
+        conn.execute(
+            &sql,
+            params![
+                ProviderPlan::Claude.id(),
+                turn.ttl_secs,
+                self.clock.now().unix_secs(),
+                i64::try_from(turn.read_tokens).unwrap_or(i64::MAX),
+                i64::try_from(turn.write_tokens).unwrap_or(i64::MAX),
+                i64::try_from(turn.input_tokens).unwrap_or(i64::MAX),
+                workspace_id.as_str(),
+                node_id,
+                plan.id(),
+                model,
+            ],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    /// Reads only the prompt cache columns, for status updates that do not need the whole row.
+    pub fn get_node_cache_telemetry(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker_id: Option<&WorkerId>,
+    ) -> Result<PromptCacheTelemetry, CaptainError> {
+        let (table, node_id) = match worker_id {
+            Some(wid) => ("workers", wid.as_str()),
+            None => ("missions", mission_id.as_str()),
+        };
+        let sql = format!(
+            "SELECT cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens FROM {table} WHERE workspace_id = ?1 AND id = ?2"
+        );
+        let conn = self.read_conn();
+        conn.query_row(&sql, params![workspace_id.as_str(), node_id], |r| {
+            read_cache_telemetry(r, 0)
+        })
+        .optional()
+        .map(Option::unwrap_or_default)
+        .map_err(map_sql_err)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn reset_node_context_and_checkpoint(
         &self,
@@ -3050,14 +3230,14 @@ impl CaptainStore {
         let now = self.clock.now();
         let msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let clean_label = sanitize_user_text("checkpoint_label", checkpoint_label, 80)?;
-        let clean_body = sanitize_user_text("body", summary_body, 8192)?;
+        let clean_body = sanitize_user_text("body", summary_body, MAX_MESSAGE_BODY_BYTES)?;
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
         if let Some(wid) = worker_id {
             tx.execute(
-                "UPDATE workers SET session_id = NULL, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = ?1, estimated_cost_micros = 0, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                "UPDATE workers SET session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = ?1, estimated_cost_micros = 0, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
                 params![
                     i64::try_from(estimated_context_tokens).unwrap_or(i64::MAX),
                     now.unix_secs(),
@@ -3068,7 +3248,7 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
         } else {
             tx.execute(
-                "UPDATE missions SET captain_session_id = NULL, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = ?1, estimated_cost_micros = 0, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                "UPDATE missions SET captain_session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, briefing_version = 0, input_tokens = 0, output_tokens = 0, reasoning_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, context_tokens = ?1, estimated_cost_micros = 0, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
                 params![
                     i64::try_from(estimated_context_tokens).unwrap_or(i64::MAX),
                     now.unix_secs(),
@@ -3232,7 +3412,7 @@ impl CaptainStore {
 
     pub fn list_projects(&self, principal: &Principal) -> Result<Vec<Project>, CaptainError> {
         principal.require_scope(Scope::MissionRead)?;
-        let mut conn = self.conn.lock();
+        let mut conn = self.read_conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(map_sql_err)?;
@@ -3832,7 +4012,7 @@ impl CaptainStore {
         workspace_id: &WorkspaceId,
         provider: Option<ProviderPlan>,
     ) -> Result<Vec<ProviderAccount>, CaptainError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut out = Vec::new();
         if let Some(plan) = provider {
             let sql = format!(
@@ -4255,7 +4435,7 @@ impl CaptainStore {
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<Vec<(ProviderAccount, String)>, CaptainError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT {ACCOUNT_SELECT_COLS} FROM provider_accounts WHERE workspace_id = ?1 ORDER BY provider ASC, is_default DESC, created_at ASC"
         );
@@ -4279,7 +4459,7 @@ impl CaptainStore {
         workspace_id: &WorkspaceId,
         provider: ProviderPlan,
     ) -> Result<bool, CaptainError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM provider_accounts WHERE workspace_id = ?1 AND provider = ?2 AND enabled = 1",
@@ -4291,7 +4471,7 @@ impl CaptainStore {
     }
 
     pub fn max_event_seq(&self, workspace_id: &WorkspaceId) -> Result<i64, CaptainError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let seq: i64 = conn
             .query_row(
                 "SELECT COALESCE(MAX(seq), 0) FROM events WHERE workspace_id = ?1",
@@ -4392,7 +4572,7 @@ impl CaptainStore {
         }
 
         let mut map: BTreeMap<ProviderPlan, PlanAccum> = BTreeMap::new();
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
 
         {
             let mut stmt = conn
@@ -4663,7 +4843,7 @@ impl CaptainStore {
         worker_id: &WorkerId,
     ) -> Result<(Worker, String, Vec<String>), CaptainError> {
         let worker = self.get_worker(principal, worker_id)?;
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let (diff_cache, logs_json): (String, String) = conn
             .query_row(
                 "SELECT diff_cache, logs_json FROM workers WHERE workspace_id = ?1 AND id = ?2",
@@ -4716,7 +4896,7 @@ impl CaptainStore {
         for node in &subtree {
             if !node.state.is_terminal() {
                 tx.execute(
-                    "UPDATE workers SET state = 'aborted', session_id = NULL, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+                    "UPDATE workers SET state = 'aborted', session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
                     params![now.unix_secs(), principal.workspace_id.as_str(), node.id.as_str()],
                 )
                 .map_err(map_sql_err)?;
@@ -4833,7 +5013,7 @@ impl CaptainStore {
                 from_worker.name,
                 summary.trim()
             ),
-            8192,
+            MAX_MESSAGE_BODY_BYTES,
         )?;
         let msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let mut conn = self.conn.lock();
@@ -5292,7 +5472,7 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
         if let Some(sid) = session_id {
             tx.execute(
-                "UPDATE workers SET session_id = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                "UPDATE workers SET cache_ttl_secs = CASE WHEN session_id <> ?1 THEN NULL ELSE cache_ttl_secs END, cache_touched_at = CASE WHEN session_id <> ?1 THEN NULL ELSE cache_touched_at END, last_turn_cache_read_tokens = CASE WHEN session_id <> ?1 THEN 0 ELSE last_turn_cache_read_tokens END, last_turn_cache_write_tokens = CASE WHEN session_id <> ?1 THEN 0 ELSE last_turn_cache_write_tokens END, last_turn_input_tokens = CASE WHEN session_id <> ?1 THEN 0 ELSE last_turn_input_tokens END, session_id = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
                 params![sid, now, workspace_id.as_str(), worker_id.as_str()],
             )
             .map_err(map_sql_err)?;
@@ -5489,7 +5669,7 @@ impl CaptainStore {
         only_open: bool,
     ) -> Result<Vec<InboxItem>, CaptainError> {
         principal.require_scope(Scope::InboxRead)?;
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = match (mission_id.is_some(), only_open) {
             (true, true) => {
                 "SELECT id, workspace_id, mission_id, worker_id, kind, question, reply, status, created_at, answered_at FROM inbox_items WHERE workspace_id = ?1 AND mission_id = ?2 AND status = 'open' ORDER BY created_at DESC LIMIT 200"
@@ -5641,7 +5821,7 @@ impl CaptainStore {
     ) -> Result<Vec<Event>, CaptainError> {
         principal.require_scope(Scope::MissionRead)?;
         let cap = i64::try_from(limit.min(500)).unwrap_or(500);
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(
                 "SELECT seq, workspace_id, mission_id, worker_id, actor_type, actor_id, kind, summary, created_at FROM events WHERE workspace_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
@@ -5679,6 +5859,7 @@ impl CaptainStore {
                 kind,
                 summary,
                 created_at: Timestamp::from_unix_secs(created),
+                run_status: None,
             });
         }
         Ok(out)
@@ -5691,7 +5872,7 @@ impl CaptainStore {
     ) -> Result<Vec<AuditEntry>, CaptainError> {
         principal.require_scope(Scope::AdminAudit)?;
         let cap = i64::try_from(limit.min(500)).unwrap_or(500);
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(
                 "SELECT seq, workspace_id, actor_type, actor_id, action, target_id, summary, created_at FROM audit_log WHERE workspace_id = ?1 ORDER BY seq DESC LIMIT ?2",
@@ -5893,7 +6074,7 @@ impl CaptainStore {
 
     #[must_use]
     pub fn is_agent_run_cancelled(&self, run_id: &str) -> bool {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT status FROM agent_runs WHERE id = ?1",
             params![run_id],
@@ -5973,7 +6154,7 @@ impl CaptainStore {
     }
 
     pub fn list_unfinished_agent_runs(&self) -> Result<Vec<PersistentAgentRun>, CaptainError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(
                 "SELECT id, workspace_id, mission_id, worker_id, actor_name, provider, model, program, workdir, reply_dest_json, had_session, steer_message, status, pid, stdout_path, stderr_path, exit_path, started_at, created_at, updated_at FROM agent_runs WHERE status IN ('running', 'queued') ORDER BY created_at ASC LIMIT 256",
@@ -6088,60 +6269,89 @@ impl CaptainStore {
         Ok((files, folders))
     }
 
-    fn load_shared_file_metadata_maps(
+    /// Joins files found on disk with their recorded author and readers, looking up only those paths.
+    fn attach_shared_file_metadata(
         &self,
         principal: &Principal,
         mission_id: &MissionId,
-    ) -> Result<SharedFileMetaMaps, CaptainError> {
-        let mut db_map: BTreeMap<String, (u64, String, i64)> = BTreeMap::new();
-        let mut reads_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let conn = self.conn.lock();
+        disk_map: BTreeMap<String, (u64, i64)>,
+    ) -> Result<Vec<SharedFileMeta>, CaptainError> {
+        let paths: Vec<&str> = disk_map.keys().map(String::as_str).collect();
+        let mut authors: BTreeMap<String, (String, i64)> = BTreeMap::new();
+        let conn = self.read_conn();
+        for chunk in paths.chunks(SHARED_PATH_LOOKUP_CHUNK) {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT path, updated_by, updated_at FROM shared_files WHERE workspace_id = ? AND mission_id = ? AND path IN ({})",
+                    sql_placeholders(chunk.len())
+                ))
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(shared_path_params(principal, mission_id, chunk), |r| {
+                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+                })
+                .map_err(map_sql_err)?;
+            for row in rows {
+                let (path, author) = row.map_err(map_sql_err)?;
+                authors.insert(path, author);
+            }
+        }
+        let mut readers = load_shared_file_readers(&conn, principal, mission_id, &paths)?;
+        drop(conn);
+        Ok(disk_map
+            .into_iter()
+            .map(|(path, (size_bytes, disk_mtime))| {
+                let (updated_by, updated_at) = authors.remove(&path).map_or_else(
+                    || ("agent".to_string(), disk_mtime),
+                    |(by, db_ts)| (by, db_ts.max(disk_mtime)),
+                );
+                SharedFileMeta {
+                    read_by: readers.remove(&path).unwrap_or_default(),
+                    path,
+                    size_bytes,
+                    updated_by,
+                    updated_at: Timestamp::from_unix_secs(updated_at),
+                }
+            })
+            .collect())
+    }
+
+    /// Lists recorded files in path order, for missions whose shared directory is missing from disk.
+    fn list_recorded_shared_files(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        limit: Option<usize>,
+    ) -> Result<Vec<SharedFileMeta>, CaptainError> {
+        let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(
-                "SELECT path, size_bytes, updated_by, updated_at FROM shared_files WHERE workspace_id = ?1 AND mission_id = ?2 ORDER BY path ASC",
+                "SELECT path, size_bytes, updated_by, updated_at FROM shared_files WHERE workspace_id = ?1 AND mission_id = ?2 ORDER BY path ASC LIMIT ?3",
             )
             .map_err(map_sql_err)?;
-        let rows = stmt
+        let mut files = stmt
             .query_map(
-                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                params![principal.workspace_id.as_str(), mission_id.as_str(), limit],
                 |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                    ))
+                    Ok(SharedFileMeta {
+                        path: r.get(0)?,
+                        size_bytes: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                        updated_by: r.get(2)?,
+                        updated_at: Timestamp::from_unix_secs(r.get(3)?),
+                        read_by: Vec::new(),
+                    })
                 },
             )
+            .map_err(map_sql_err)?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(map_sql_err)?;
-        for row in rows {
-            let (path, sz, updated_by, updated_at) = row.map_err(map_sql_err)?;
-            db_map.insert(
-                path,
-                (
-                    u64::try_from(sz.max(0)).unwrap_or(0),
-                    updated_by,
-                    updated_at,
-                ),
-            );
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        let mut readers = load_shared_file_readers(&conn, principal, mission_id, &paths)?;
+        for file in &mut files {
+            file.read_by = readers.remove(&file.path).unwrap_or_default();
         }
-
-        let mut r_stmt = conn
-            .prepare(
-                "SELECT path, reader_name FROM shared_file_reads WHERE workspace_id = ?1 AND mission_id = ?2 ORDER BY read_at ASC, reader_name ASC",
-            )
-            .map_err(map_sql_err)?;
-        let r_rows = r_stmt
-            .query_map(
-                params![principal.workspace_id.as_str(), mission_id.as_str()],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .map_err(map_sql_err)?;
-        for row in r_rows {
-            let (path, reader) = row.map_err(map_sql_err)?;
-            reads_map.entry(path).or_default().push(reader);
-        }
-        Ok((db_map, reads_map))
+        Ok(files)
     }
 
     pub fn list_shared_workspace_preview(
@@ -6152,43 +6362,15 @@ impl CaptainStore {
     ) -> Result<(Vec<SharedFileMeta>, Vec<String>), CaptainError> {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
-        let (db_map, mut reads_map) = self.load_shared_file_metadata_maps(principal, mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
-        let disk_exists = disk_root.is_dir();
+        if !disk_root.is_dir() {
+            let files = self.list_recorded_shared_files(principal, mission_id, Some(max_files))?;
+            return Ok((files, Vec::new()));
+        }
         let (disk_map, folders, _hit_cap) =
             scan_shared_workspace_disk_bounded(&disk_root, max_files, 64);
-
-        let mut merged: BTreeMap<String, SharedFileMeta> = BTreeMap::new();
-        for (path, (disk_sz, disk_mtime)) in disk_map {
-            let (updated_by, updated_at) = match db_map.get(&path) {
-                Some((_, by, db_ts)) => (by.clone(), (*db_ts).max(disk_mtime)),
-                None => ("agent".to_string(), disk_mtime),
-            };
-            let read_by = reads_map.remove(&path).unwrap_or_default();
-            merged.insert(
-                path.clone(),
-                SharedFileMeta {
-                    path,
-                    size_bytes: disk_sz,
-                    updated_by,
-                    updated_at: Timestamp::from_unix_secs(updated_at),
-                    read_by,
-                },
-            );
-        }
-        if !disk_exists {
-            for (path, (sz, updated_by, updated_at)) in db_map.into_iter().take(max_files) {
-                let read_by = reads_map.remove(&path).unwrap_or_default();
-                merged.entry(path.clone()).or_insert(SharedFileMeta {
-                    path,
-                    size_bytes: sz,
-                    updated_by,
-                    updated_at: Timestamp::from_unix_secs(updated_at),
-                    read_by,
-                });
-            }
-        }
-        Ok((merged.into_values().collect(), folders))
+        let files = self.attach_shared_file_metadata(principal, mission_id, disk_map)?;
+        Ok((files, folders))
     }
 
     pub fn list_shared_dir_entries(
@@ -6205,13 +6387,20 @@ impl CaptainStore {
         } else {
             validate_shared_rel_path(clean_dir)?
         };
-        let (db_map, mut reads_map) = self.load_shared_file_metadata_maps(principal, mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
         let target_dir = if validated_prefix.is_empty() {
             disk_root.clone()
         } else {
             disk_root.join(&validated_prefix)
         };
+        if validated_prefix.is_empty() && !disk_root.is_dir() {
+            let files = self.list_recorded_shared_files(
+                principal,
+                mission_id,
+                Some(MAX_RECORDED_FILES_WITHOUT_DISK),
+            )?;
+            return Ok((files, Vec::new()));
+        }
         let mut files = BTreeMap::new();
         let mut folders = BTreeSet::new();
 
@@ -6269,40 +6458,13 @@ impl CaptainStore {
                             .ok()
                             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-                        let (updated_by, updated_at) = match db_map.get(&clean_rel) {
-                            Some((_, by, db_ts)) => (by.clone(), (*db_ts).max(mtime)),
-                            None => ("agent".to_string(), mtime),
-                        };
-                        let read_by = reads_map.remove(&clean_rel).unwrap_or_default();
-                        files.insert(
-                            clean_rel.clone(),
-                            SharedFileMeta {
-                                path: clean_rel,
-                                size_bytes: meta.len(),
-                                updated_by,
-                                updated_at: Timestamp::from_unix_secs(updated_at),
-                                read_by,
-                            },
-                        );
+                        files.insert(clean_rel, (meta.len(), mtime));
                     }
                 }
             }
-        } else if !disk_root.is_dir() && validated_prefix.is_empty() {
-            for (path, (sz, updated_by, updated_at)) in db_map {
-                let read_by = reads_map.remove(&path).unwrap_or_default();
-                files.insert(
-                    path.clone(),
-                    SharedFileMeta {
-                        path,
-                        size_bytes: sz,
-                        updated_by,
-                        updated_at: Timestamp::from_unix_secs(updated_at),
-                        read_by,
-                    },
-                );
-            }
         }
-        Ok((files.into_values().collect(), folders.into_iter().collect()))
+        let files = self.attach_shared_file_metadata(principal, mission_id, files)?;
+        Ok((files, folders.into_iter().collect()))
     }
 
     pub fn list_shared_workspace_adaptive(
@@ -6314,7 +6476,17 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
-        let disk_exists = disk_root.is_dir();
+        if !disk_root.is_dir() {
+            let files =
+                self.list_recorded_shared_files(principal, mission_id, Some(eager_limit))?;
+            let total = if files.len() < eager_limit {
+                files.len()
+            } else {
+                self.count_recorded_shared_files(principal, mission_id)?
+            };
+            let lazy = total > files.len();
+            return Ok((files, Vec::new(), total, lazy));
+        }
         // why: return full tree instantly for small workspaces (<= eager_limit files) and switch to O(1) lazy directory browsing for massive workspaces
         let (disk_map, folders, hit_cap) =
             scan_shared_workspace_disk_bounded(&disk_root, eager_limit, eager_limit);
@@ -6324,39 +6496,25 @@ impl CaptainStore {
             let count = root_files.len();
             return Ok((root_files, root_folders, count, true));
         }
-        let (db_map, mut reads_map) = self.load_shared_file_metadata_maps(principal, mission_id)?;
-        let mut merged: BTreeMap<String, SharedFileMeta> = BTreeMap::new();
-        for (path, (disk_sz, disk_mtime)) in disk_map {
-            let (updated_by, updated_at) = match db_map.get(&path) {
-                Some((_, by, db_ts)) => (by.clone(), (*db_ts).max(disk_mtime)),
-                None => ("agent".to_string(), disk_mtime),
-            };
-            let read_by = reads_map.remove(&path).unwrap_or_default();
-            merged.insert(
-                path.clone(),
-                SharedFileMeta {
-                    path,
-                    size_bytes: disk_sz,
-                    updated_by,
-                    updated_at: Timestamp::from_unix_secs(updated_at),
-                    read_by,
-                },
-            );
-        }
-        if !disk_exists {
-            for (path, (sz, updated_by, updated_at)) in db_map {
-                let read_by = reads_map.remove(&path).unwrap_or_default();
-                merged.entry(path.clone()).or_insert(SharedFileMeta {
-                    path,
-                    size_bytes: sz,
-                    updated_by,
-                    updated_at: Timestamp::from_unix_secs(updated_at),
-                    read_by,
-                });
-            }
-        }
-        let total = merged.len();
-        Ok((merged.into_values().collect(), folders, total, false))
+        let files = self.attach_shared_file_metadata(principal, mission_id, disk_map)?;
+        let total = files.len();
+        Ok((files, folders, total, false))
+    }
+
+    fn count_recorded_shared_files(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+    ) -> Result<usize, CaptainError> {
+        let count: i64 = self
+            .read_conn()
+            .query_row(
+                "SELECT COUNT(*) FROM shared_files WHERE workspace_id = ?1 AND mission_id = ?2",
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     pub fn search_shared_workspace(
@@ -6374,7 +6532,6 @@ impl CaptainStore {
                 self.list_shared_workspace_adaptive(principal, mission_id, 600)?;
             return Ok((files, folders, lazy));
         }
-        let (db_map, mut reads_map) = self.load_shared_file_metadata_maps(principal, mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
         let mut files = BTreeMap::new();
         let mut folders = BTreeSet::new();
@@ -6436,30 +6593,13 @@ impl CaptainStore {
                             .ok()
                             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-                        let (updated_by, updated_at) = match db_map.get(&clean_rel) {
-                            Some((_, by, db_ts)) => (by.clone(), (*db_ts).max(mtime)),
-                            None => ("agent".to_string(), mtime),
-                        };
-                        let read_by = reads_map.remove(&clean_rel).unwrap_or_default();
-                        files.insert(
-                            clean_rel.clone(),
-                            SharedFileMeta {
-                                path: clean_rel,
-                                size_bytes: meta.len(),
-                                updated_by,
-                                updated_at: Timestamp::from_unix_secs(updated_at),
-                                read_by,
-                            },
-                        );
+                        files.insert(clean_rel, (meta.len(), mtime));
                     }
                 }
             }
         }
-        Ok((
-            files.into_values().collect(),
-            folders.into_iter().collect(),
-            truncated,
-        ))
+        let files = self.attach_shared_file_metadata(principal, mission_id, files)?;
+        Ok((files, folders.into_iter().collect(), truncated))
     }
 
     pub fn list_shared_workspace_with_stats(
@@ -6469,51 +6609,17 @@ impl CaptainStore {
     ) -> Result<(Vec<SharedFileMeta>, Vec<String>, usize, bool), CaptainError> {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
-        let (db_map, mut reads_map) = self.load_shared_file_metadata_maps(principal, mission_id)?;
-
         let disk_root = self.shared_workspace_dir(mission_id);
-        let disk_exists = disk_root.is_dir();
-        let (disk_map, folders, disk_truncated) = scan_shared_workspace_disk_stats(&disk_root);
-
-        let mut merged: BTreeMap<String, SharedFileMeta> = BTreeMap::new();
-        for (path, (disk_sz, disk_mtime)) in disk_map {
-            let (updated_by, updated_at) = match db_map.get(&path) {
-                Some((_, by, db_ts)) => (by.clone(), (*db_ts).max(disk_mtime)),
-                None => ("agent".to_string(), disk_mtime),
-            };
-            let read_by = reads_map.remove(&path).unwrap_or_default();
-            merged.insert(
-                path.clone(),
-                SharedFileMeta {
-                    path,
-                    size_bytes: disk_sz,
-                    updated_by,
-                    updated_at: Timestamp::from_unix_secs(updated_at),
-                    read_by,
-                },
-            );
-        }
-
-        if !disk_exists {
-            for (path, (sz, updated_by, updated_at)) in db_map {
-                let read_by = reads_map.remove(&path).unwrap_or_default();
-                merged.entry(path.clone()).or_insert(SharedFileMeta {
-                    path,
-                    size_bytes: sz,
-                    updated_by,
-                    updated_at: Timestamp::from_unix_secs(updated_at),
-                    read_by,
-                });
-            }
-        }
-
-        let total_files = merged.len();
-        Ok((
-            merged.into_values().collect(),
-            folders,
-            total_files,
-            disk_truncated,
-        ))
+        let (files, folders, truncated) = if disk_root.is_dir() {
+            let (disk_map, folders, truncated) = scan_shared_workspace_disk_stats(&disk_root);
+            let files = self.attach_shared_file_metadata(principal, mission_id, disk_map)?;
+            (files, folders, truncated)
+        } else {
+            let files = self.list_recorded_shared_files(principal, mission_id, None)?;
+            (files, Vec::new(), false)
+        };
+        let total_files = files.len();
+        Ok((files, folders, total_files, truncated))
     }
 
     pub fn list_shared_folders(
@@ -7481,7 +7587,8 @@ impl CaptainStore {
                 format!("Attach {MAX_CHAT_ATTACHMENTS} or fewer files per message."),
             ));
         }
-        let clean_body = sanitize_chat_body(body, !attachment_paths.is_empty(), 8192)?;
+        let clean_body =
+            sanitize_chat_body(body, !attachment_paths.is_empty(), MAX_MESSAGE_BODY_BYTES)?;
         let effective_from_mission_pre = match principal.actor_type {
             ActorType::Captain | ActorType::Worker => {
                 principal.mission_scope.as_ref().or(from_mission_id)
@@ -7749,7 +7856,7 @@ impl CaptainStore {
     ) -> Result<ChatMessage, CaptainError> {
         let now = self.clock.now();
         let msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
-        let clean_body = sanitize_user_text("body", body, 8192)?;
+        let clean_body = sanitize_user_text("body", body, MAX_MESSAGE_BODY_BYTES)?;
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -7821,7 +7928,7 @@ impl CaptainStore {
         let now = self.clock.now();
         let target_msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let sender_msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
-        let clean_body = sanitize_user_text("body", body, 8192)?;
+        let clean_body = sanitize_user_text("body", body, MAX_MESSAGE_BODY_BYTES)?;
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -7913,7 +8020,7 @@ impl CaptainStore {
         let now = self.clock.now();
         let target_msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let sender_msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
-        let clean_body = sanitize_user_text("body", body, 8192)?;
+        let clean_body = sanitize_user_text("body", body, MAX_MESSAGE_BODY_BYTES)?;
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -8000,7 +8107,7 @@ impl CaptainStore {
         }
         let wa = worker_a.map_or("", WorkerId::as_str);
         let wb = worker_b.map_or("", WorkerId::as_str);
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT {CHAT_SELECT_COLS} FROM chat_messages
              WHERE workspace_id = ?1
@@ -8069,7 +8176,7 @@ impl CaptainStore {
             ));
         }
         principal.require_scope(Scope::ChatSend)?;
-        let clean_body = sanitize_user_text("body", body, 8192)?;
+        let clean_body = sanitize_user_text("body", body, MAX_MESSAGE_BODY_BYTES)?;
         let now = self.clock.now();
         let msg_a_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let msg_b_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
@@ -8217,7 +8324,7 @@ impl CaptainStore {
         }
         let take = limit.unwrap_or(120).clamp(1, 300);
         let fetch_limit = i64::try_from(take + 1).unwrap_or(301);
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
 
         let before_cursor: Option<(i64, i64)> = if let Some(bid) =
             before_id.map(str::trim).filter(|s| !s.is_empty())
@@ -8348,6 +8455,7 @@ impl CaptainStore {
         Ok((out, has_more))
     }
 
+    /// Returns recent agent-to-agent messages with each body cut to 240 characters.
     pub fn list_recent_workspace_signals(
         &self,
         principal: &Principal,
@@ -8355,9 +8463,11 @@ impl CaptainStore {
     ) -> Result<Vec<ChatMessage>, CaptainError> {
         principal.require_scope(Scope::MissionRead)?;
         let capped = limit.clamp(1, 120);
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
+        // why: callers show a one-line preview, so a poll must not load up to 1 MiB per message
+        let cols = CHAT_SELECT_COLS.replace(" body,", " substr(body, 1, 240) AS body,");
         let sql = format!(
-            "SELECT {CHAT_SELECT_COLS} FROM chat_messages WHERE workspace_id = ?1 AND relation IN ('parent_child', 'sibling', 'peer_captain') AND ((to_mission_id IS NULL) OR (mission_id = to_mission_id AND COALESCE(room_worker_id, '') = COALESCE(to_worker_id, ''))) ORDER BY created_at DESC, rowid DESC LIMIT ?2"
+            "SELECT {cols} FROM chat_messages WHERE workspace_id = ?1 AND relation IN ('parent_child', 'sibling', 'peer_captain') AND ((to_mission_id IS NULL) OR (mission_id = to_mission_id AND COALESCE(room_worker_id, '') = COALESCE(to_worker_id, ''))) ORDER BY created_at DESC, rowid DESC LIMIT ?2"
         );
         let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
         let rows = stmt
@@ -8390,6 +8500,60 @@ impl CaptainStore {
         .map_err(map_sql_err)?;
         Ok(())
     }
+}
+
+fn sql_placeholders(count: usize) -> String {
+    vec!["?"; count].join(", ")
+}
+
+fn shared_path_params<'a>(
+    principal: &'a Principal,
+    mission_id: &'a MissionId,
+    paths: &'a [&'a str],
+) -> rusqlite::ParamsFromIter<impl Iterator<Item = &'a str>> {
+    params_from_iter(
+        [principal.workspace_id.as_str(), mission_id.as_str()]
+            .into_iter()
+            .chain(paths.iter().copied()),
+    )
+}
+
+fn load_shared_file_readers(
+    conn: &Connection,
+    principal: &Principal,
+    mission_id: &MissionId,
+    paths: &[&str],
+) -> Result<BTreeMap<String, Vec<String>>, CaptainError> {
+    let mut readers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for chunk in paths.chunks(SHARED_PATH_LOOKUP_CHUNK) {
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "SELECT path, reader_name FROM shared_file_reads WHERE workspace_id = ? AND mission_id = ? AND path IN ({}) ORDER BY read_at ASC, reader_name ASC",
+                sql_placeholders(chunk.len())
+            ))
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(shared_path_params(principal, mission_id, chunk), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(map_sql_err)?;
+        for row in rows {
+            let (path, reader) = row.map_err(map_sql_err)?;
+            readers.entry(path).or_default().push(reader);
+        }
+    }
+    Ok(readers)
+}
+
+fn apply_speed_pragmas(conn: &Connection) -> Result<(), CaptainError> {
+    conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)
+        .map_err(map_sql_err)?;
+    conn.pragma_update(None, "cache_size", -PAGE_CACHE_KIB)
+        .map_err(map_sql_err)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")
+        .map_err(map_sql_err)?;
+    conn.pragma_update(None, "mmap_size", MMAP_BYTES)
+        .map_err(map_sql_err)
 }
 
 fn load_chat_node_tx(
@@ -9361,6 +9525,23 @@ fn pool_account_buckets(plan: ProviderPlan, accounts: &[ProviderAccount]) -> Vec
     }
 }
 
+fn read_cache_telemetry(
+    r: &rusqlite::Row<'_>,
+    first_col: usize,
+) -> rusqlite::Result<PromptCacheTelemetry> {
+    let ttl: Option<i64> = r.get(first_col)?;
+    let read_tokens: i64 = r.get(first_col + 2)?;
+    let write_tokens: i64 = r.get(first_col + 3)?;
+    let input_tokens: i64 = r.get(first_col + 4)?;
+    Ok(PromptCacheTelemetry {
+        ttl_secs: ttl.and_then(|t| u32::try_from(t).ok()).filter(|t| *t > 0),
+        touched_at: r.get(first_col + 1)?,
+        read_tokens: u64::try_from(read_tokens.max(0)).unwrap_or(0),
+        write_tokens: u64::try_from(write_tokens.max(0)).unwrap_or(0),
+        input_tokens: u64::try_from(input_tokens.max(0)).unwrap_or(0),
+    })
+}
+
 fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, CaptainError>> {
     let id_s: String = r.get(0)?;
     let ws_s: String = r.get(1)?;
@@ -9388,6 +9569,7 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
     let briefing_version: i64 = r.get(23).unwrap_or(0);
     let context_tokens: i64 = r.get(24).unwrap_or(0);
     let sort_order: i64 = r.get(25).unwrap_or(0);
+    let cache = read_cache_telemetry(r, 26)?;
     Ok((|| {
         let captain_provider = ProviderPlan::parse(&prov_s)?;
         let captain_model = if raw_model.trim().is_empty() {
@@ -9425,6 +9607,11 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
             captain_session_id: session_id,
             briefing_version,
             sort_order,
+            cache_ttl_secs: cache.ttl_secs,
+            cache_touched_at: cache.touched_at,
+            last_turn_cache_read_tokens: cache.read_tokens,
+            last_turn_cache_write_tokens: cache.write_tokens,
+            last_turn_input_tokens: cache.input_tokens,
             status: MissionStatus::parse(&status_s)?,
             created_at: Timestamp::from_unix_secs(created),
             updated_at: Timestamp::from_unix_secs(updated),
@@ -9466,6 +9653,7 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Capt
     let updated: i64 = r.get(30)?;
     let briefing_version: i64 = r.get(31).unwrap_or(0);
     let context_tokens: i64 = r.get(32).unwrap_or(0);
+    let cache = read_cache_telemetry(r, 33)?;
     Ok((|| {
         let touched_files: Vec<String> = serde_json::from_str(&touched_json).unwrap_or_default();
         let overlap_with: Vec<WorkerId> = serde_json::from_str(&overlap_json).unwrap_or_default();
@@ -9511,6 +9699,11 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Capt
             worktree_path,
             session_id,
             briefing_version,
+            cache_ttl_secs: cache.ttl_secs,
+            cache_touched_at: cache.touched_at,
+            last_turn_cache_read_tokens: cache.read_tokens,
+            last_turn_cache_write_tokens: cache.write_tokens,
+            last_turn_input_tokens: cache.input_tokens,
             state: WorkerState::parse(&state_s)?,
             files_changed: u32::try_from(files_changed.max(0)).unwrap_or(0),
             lines_added: u32::try_from(lines_added.max(0)).unwrap_or(0),
@@ -9891,11 +10084,6 @@ fn resolve_principal_display_name(
     }
     principal.actor_id.clone()
 }
-
-type SharedFileMetaMaps = (
-    BTreeMap<String, (u64, String, i64)>,
-    BTreeMap<String, Vec<String>>,
-);
 
 #[derive(Debug, Clone)]
 pub struct SharedFileRangeChunk {
@@ -11035,10 +11223,213 @@ mod mission_update_tests {
             )?;
         }
 
-        let capped = store.list_workers_with_limit(&op, None, 4)?;
+        let capped = store.list_workers_with_limit(&op, None, 4, WORKER_SELECT_COLS)?;
         let ids: Vec<&str> = capped.iter().map(|w| w.id.as_str()).collect();
         assert_eq!(ids, vec!["w-term-new", "w-act-1", "w-act-2", "w-act-3"]);
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod read_path_tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn operator() -> Principal {
+        Principal::operator(WorkspaceId::default_workspace(), "operator")
+    }
+
+    fn add_mission(store: &CaptainStore, name: &str) -> Result<Mission, CaptainError> {
+        store.create_mission_named(
+            &operator(),
+            Some(name),
+            Some("nova"),
+            name,
+            "",
+            "",
+            "",
+            ProviderPlan::Claude,
+        )
+    }
+
+    fn add_shared_file_row(
+        store: &CaptainStore,
+        mission: &Mission,
+        path: &str,
+        author: &str,
+    ) -> Result<(), rusqlite::Error> {
+        store.conn.lock().execute(
+            "INSERT INTO shared_files (workspace_id, mission_id, path, content, size_bytes, updated_by, updated_at) VALUES (?1, ?2, ?3, '', 7, ?4, 100)",
+            params![mission.workspace_id.as_str(), mission.id.as_str(), path, author],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn readers_see_commits_at_once_and_never_wait_for_an_open_write() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let store = CaptainStore::open(tmp.path().join("captain.db"))?;
+        assert_eq!(store.read_pool.len(), READ_POOL_SIZE);
+        add_mission(&store, "Alpha")?;
+        assert_eq!(store.list_missions(&operator())?.len(), 1);
+
+        let mut writer = store.conn.lock();
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("UPDATE missions SET title = 'uncommitted'", [])?;
+        let titles: Vec<String> = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..READ_POOL_SIZE * 2)
+                .map(|_| scope.spawn(|| store.list_missions(&operator())))
+                .collect();
+            readers
+                .into_iter()
+                .map(|r| Ok(r.join().expect("reader thread")?.remove(0).title))
+                .collect::<Result<_, CaptainError>>()
+        })?;
+        assert!(titles.iter().all(|t| t == "Alpha"), "{titles:?}");
+        tx.commit()?;
+        drop(writer);
+        assert_eq!(store.list_missions(&operator())?[0].title, "uncommitted");
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_connections_refuse_writes_and_closing_removes_the_wal() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("captain.db");
+        let store = CaptainStore::open(&db_path)?;
+        add_mission(&store, "Alpha")?;
+        for _ in 0..READ_POOL_SIZE {
+            let reader = store.read_conn();
+            assert!(reader.execute("DELETE FROM missions", []).is_err());
+        }
+        let wal = tmp.path().join("captain.db-wal");
+        assert!(wal.exists());
+        drop(store);
+        assert!(
+            !wal.exists(),
+            "the writer must close last and fold in the WAL"
+        );
+        assert_eq!(
+            CaptainStore::open(&db_path)?
+                .list_missions(&operator())?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn in_memory_store_reads_through_the_main_connection() -> TestResult {
+        let store = CaptainStore::open(":memory:")?;
+        assert!(store.read_pool.is_empty());
+        add_mission(&store, "Alpha")?;
+        assert_eq!(store.list_missions(&operator())?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn lite_workers_drop_only_the_heavy_fields() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let store = CaptainStore::open(tmp.path().join("captain.db"))?;
+        let mission = add_mission(&store, "Alpha")?;
+        let prompt = "p".repeat(5_000);
+        store.spawn_worker(
+            &operator(),
+            &mission.id,
+            "Task",
+            &prompt,
+            ProviderPlan::Claude,
+        )?;
+        store.conn.lock().execute(
+            "UPDATE workers SET last_summary = ?1, touched_files_json = '[\"a.rs\"]'",
+            params!["é".repeat(1_000)],
+        )?;
+
+        let full = store.list_workers(&operator(), Some(&mission.id))?;
+        assert_eq!(full[0].prompt, prompt);
+        assert_eq!(full[0].touched_files, ["a.rs"]);
+        let mut expected = full;
+        expected[0].prompt.clear();
+        expected[0].touched_files.clear();
+        expected[0].last_summary = "é".repeat(240);
+        assert_eq!(
+            store.list_workers_lite(&operator(), Some(&mission.id))?,
+            expected
+        );
+        assert_eq!(store.list_workers_lite(&operator(), None)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_listings_join_disk_files_with_recorded_authors_and_readers() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let store = CaptainStore::open(tmp.path().join("captain.db"))?;
+        let op = operator();
+        let mission = add_mission(&store, "Alpha")?;
+        let root = store.shared_workspace_dir(&mission.id);
+        fs::create_dir_all(root.join("docs"))?;
+        for i in 0..SHARED_PATH_LOOKUP_CHUNK + 5 {
+            fs::write(root.join(format!("docs/f{i:04}.md")), "x")?;
+            add_shared_file_row(&store, &mission, &format!("docs/f{i:04}.md"), "Scout")?;
+        }
+        fs::write(root.join("new.md"), "hello")?;
+        add_shared_file_row(&store, &mission, "deleted.md", "Ghost")?;
+        for reader in ["Zed", "Amy"] {
+            store.record_shared_file_read(
+                &mission.workspace_id,
+                &mission.id,
+                "docs/f0404.md",
+                reader,
+            )?;
+        }
+
+        let (all, folders, total, _) = store.list_shared_workspace_with_stats(&op, &mission.id)?;
+        assert_eq!(
+            (all.len(), total),
+            (406, 406),
+            "deleted.md is gone from disk"
+        );
+        assert_eq!(folders, ["docs"]);
+        assert_eq!(all[404].path, "docs/f0404.md");
+        assert_eq!(all[404].updated_by, "Scout");
+        assert_eq!(all[404].read_by, ["Amy", "Zed"]);
+        assert_eq!((all[405].path.as_str(), all[405].size_bytes), ("new.md", 5));
+        assert_eq!(all[405].updated_by, "agent");
+
+        let (browse, _, _, lazy) = store.list_shared_workspace_adaptive(&op, &mission.id, 600)?;
+        assert_eq!((browse, lazy), (all.clone(), false));
+        let (in_dir, _) = store.list_shared_dir_entries(&op, &mission.id, "docs")?;
+        assert_eq!(in_dir, all[..405]);
+        let (found, _, _) = store.search_shared_workspace(&op, &mission.id, "F0404", 200)?;
+        assert_eq!(found, all[404..405]);
+        let (preview, _) = store.list_shared_workspace_preview(&op, &mission.id, 24)?;
+        assert_eq!(preview.len(), 24);
+        assert!(preview.iter().all(|f| all.contains(f)));
+        Ok(())
+    }
+
+    #[test]
+    fn listings_without_a_shared_directory_are_capped_but_report_the_real_total() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let store = CaptainStore::open(tmp.path().join("captain.db"))?;
+        let op = operator();
+        let mission = add_mission(&store, "Alpha")?;
+        let _ = fs::remove_dir_all(store.shared_workspace_dir(&mission.id));
+        for i in 0..30 {
+            add_shared_file_row(&store, &mission, &format!("f{i:02}.md"), "Scout")?;
+        }
+        let (preview, _) = store.list_shared_workspace_preview(&op, &mission.id, 24)?;
+        assert_eq!(preview.len(), 24);
+        assert_eq!(
+            (preview[0].path.as_str(), preview[0].size_bytes),
+            ("f00.md", 7)
+        );
+        let (files, _, total, lazy) = store.list_shared_workspace_adaptive(&op, &mission.id, 10)?;
+        assert_eq!((files.len(), total, lazy), (10, 30, true));
+        let (files, _, total, lazy) = store.list_shared_workspace_adaptive(&op, &mission.id, 30)?;
+        assert_eq!((files.len(), total, lazy), (30, 30, false));
         Ok(())
     }
 }

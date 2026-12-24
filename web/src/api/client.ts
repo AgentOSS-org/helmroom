@@ -477,9 +477,19 @@ export class CaptainClient {
     return this.request("GET", "/v1/topology");
   }
 
-  listWorkers(missionId?: string): Promise<{ readonly workers: readonly Worker[] }> {
-    const q = missionId ? `?mission_id=${encodeURIComponent(missionId)}` : "";
-    return this.request("GET", `/v1/workers${q}`);
+  listWorkers(
+    missionId?: string,
+    opts?: { readonly lite?: boolean },
+  ): Promise<{ readonly workers: readonly Worker[] }> {
+    const params = new URLSearchParams();
+    if (missionId) {
+      params.set("mission_id", missionId);
+    }
+    if (opts?.lite) {
+      params.set("lite", "1");
+    }
+    const qs = params.toString();
+    return this.request("GET", `/v1/workers${qs ? `?${qs}` : ""}`);
   }
 
   createMission(payload: {

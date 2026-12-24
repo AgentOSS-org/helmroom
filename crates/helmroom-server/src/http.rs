@@ -41,7 +41,9 @@ use helmroom_core::contract::{
 };
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::provider::{LiveModelInfo, ProviderPlan, ReasoningEffort, catalog_live_models};
-use helmroom_core::security::{MAX_ATTACHMENT_UPLOAD_BYTES, sanitize_user_text};
+use helmroom_core::security::{
+    MAX_ATTACHMENT_UPLOAD_BYTES, MAX_MESSAGE_BODY_BYTES, sanitize_user_text,
+};
 use helmroom_core::types::{
     AccountId, InboxId, InboxKind, MissionId, MissionStatus, ProjectId, WorkerId, WorkspaceId,
 };
@@ -52,7 +54,8 @@ use helmroom_store::{
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Semaphore, watch};
-use tokio::time::interval;
+use tokio::task::JoinHandle;
+use tokio::time::{MissedTickBehavior, interval};
 
 use crate::auth_flows::{AuthFlowManager, extract_claude_setup_token};
 use crate::live_probe::{
@@ -66,7 +69,8 @@ include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
 
 const SESSION_COOKIE_NAME: &str = "helmroom_session";
 const LEGACY_SESSION_COOKIE_NAME: &str = "captain_session";
-const MAX_BODY_BYTES: usize = 262_144;
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const SSE_SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_UPLOAD_BODY_BYTES: usize = MAX_ATTACHMENT_UPLOAD_BYTES + 64 * 1024;
 const MAX_INFLIGHT_REQUESTS: usize = 128;
 const MAX_AUTH_INFLIGHT: usize = 8;
@@ -574,6 +578,33 @@ pub fn resolve_request_principal(
     ))
 }
 
+/// Runs an authenticated read on the blocking pool, so database, disk, and JSON work never stall SSE delivery.
+async fn blocking_read<F>(state: Arc<AppState>, headers: HeaderMap, read: F) -> Response
+where
+    F: FnOnce(&Arc<AppState>, &Principal) -> Result<Response, CaptainError> + Send + 'static,
+{
+    let permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        // why: blocking work keeps running after a client disconnects, so it must keep its concurrency slot until it ends
+        let _permit = permit;
+        check_proto(&headers)?;
+        let principal = resolve_request_principal(&state, &headers, false)?;
+        read(&state, &principal)
+    });
+    match task.await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => err_response(err),
+        Err(err) => err_response(CaptainError::new(
+            ErrorCode::Internal,
+            format!("Read task failed: {err}"),
+            "Retry the request.",
+        )),
+    }
+}
+
 async fn healthz(State(state): State<Arc<AppState>>) -> Response {
     ok_json(HealthResponse {
         ok: true,
@@ -899,20 +930,13 @@ async fn openapi_json() -> Response {
 }
 
 async fn list_providers(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    if let Err(err) = resolve_request_principal(&state, &headers, false) {
-        return err_response(err);
-    }
-    ok_json(ProvidersResponse {
-        mode: state.supervisor.mode().as_str().to_string(),
-        providers: state.supervisor.probe_providers(),
+    blocking_read(state, headers, |state, _principal| {
+        Ok(ok_json(ProvidersResponse {
+            mode: state.supervisor.mode().as_str().to_string(),
+            providers: state.supervisor.probe_providers(),
+        }))
     })
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -947,33 +971,15 @@ async fn list_models(
 }
 
 async fn plan_usage(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let providers = state.supervisor.probe_providers();
-    let plans = match state
-        .store
-        .compute_plan_usage(&principal.workspace_id, &providers)
-    {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let worker_defaults = match state.store.get_worker_defaults(&principal.workspace_id) {
-        Ok(d) => d,
-        Err(err) => return err_response(err),
-    };
-    ok_json(PlanUsageResponse {
-        plans,
-        worker_defaults,
+    blocking_read(state, headers, |state, principal| {
+        let providers = state.supervisor.probe_providers();
+        let ws = &principal.workspace_id;
+        Ok(ok_json(PlanUsageResponse {
+            plans: state.store.compute_plan_usage(ws, &providers)?,
+            worker_defaults: state.store.get_worker_defaults(ws)?,
+        }))
     })
+    .await
 }
 
 async fn refresh_plan_usage(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1000,6 +1006,7 @@ async fn refresh_plan_usage(State(state): State<Arc<AppState>>, headers: HeaderM
         discover_live_models_with_remote(&state.store, &principal.workspace_id),
     );
     state.model_cache.set(models.clone());
+    state.supervisor.invalidate_provider_probe_cache();
     let providers = state.supervisor.probe_providers();
     let plans = match state
         .store
@@ -1020,21 +1027,11 @@ async fn refresh_plan_usage(State(state): State<Arc<AppState>>, headers: HeaderM
 }
 
 async fn list_projects(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    match state.store.list_projects(&principal) {
-        Ok(projects) => ok_json(ListProjectsResponse { projects }),
-        Err(err) => err_response(err),
-    }
+    blocking_read(state, headers, |state, principal| {
+        let projects = state.store.list_projects(principal)?;
+        Ok(ok_json(ListProjectsResponse { projects }))
+    })
+    .await
 }
 
 async fn create_project(
@@ -1140,6 +1137,7 @@ async fn delete_project(
     match state.store.delete_project(&principal, &pid) {
         Ok(()) => {
             state.model_cache.invalidate();
+            state.supervisor.invalidate_provider_probe_cache();
             state.supervisor.publish_latest_events(&principal, 0);
             ok_json(json!({ "deleted": true, "id": id }))
         }
@@ -1504,6 +1502,7 @@ async fn create_account(
                 }
             }
             state.model_cache.invalidate();
+            state.supervisor.invalidate_provider_probe_cache();
             state.supervisor.publish_latest_events(&principal, 0);
             ok_json(account)
         }
@@ -1618,6 +1617,7 @@ async fn poll_account_auth(
         Ok(status) => {
             if status.state == "completed" {
                 state.model_cache.invalidate();
+                state.supervisor.invalidate_provider_probe_cache();
             }
             ok_json(status)
         }
@@ -1661,6 +1661,7 @@ async fn complete_account_auth(
         Ok(status) => {
             if status.state == "completed" {
                 state.model_cache.invalidate();
+                state.supervisor.invalidate_provider_probe_cache();
                 state.supervisor.publish_latest_events(&principal, 0);
             }
             ok_json(status)
@@ -1740,6 +1741,7 @@ async fn gemini_oauth_callback(
     {
         Ok(acc) => {
             state.model_cache.invalidate();
+            state.supervisor.invalidate_provider_probe_cache();
             let label_safe = escape_html(&acc.label);
             callback_html_response(
                 StatusCode::OK,
@@ -1792,6 +1794,7 @@ async fn update_account(
                 }
             }
             state.model_cache.invalidate();
+            state.supervisor.invalidate_provider_probe_cache();
             state.supervisor.publish_latest_events(&principal, 0);
             ok_json(account)
         }
@@ -1822,6 +1825,7 @@ async fn delete_account(
     match state.store.delete_provider_account(&principal, &aid) {
         Ok(()) => {
             state.model_cache.invalidate();
+            state.supervisor.invalidate_provider_probe_cache();
             state.supervisor.publish_latest_events(&principal, 0);
             ok_json(json!({ "deleted": true, "id": id }))
         }
@@ -1885,6 +1889,7 @@ async fn doctor(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         return err_response(err);
     }
     let db_integrity = state.store.integrity_check().unwrap_or_else(|e| e.message);
+    state.supervisor.invalidate_provider_probe_cache();
     let providers = state.supervisor.probe_providers();
     let ready = providers.iter().filter(|p| p.available).count();
     let checks = vec![
@@ -2209,37 +2214,33 @@ async fn revoke_token(
     }
 }
 
+fn count_open_inbox(
+    state: &AppState,
+    principal: &Principal,
+) -> std::collections::BTreeMap<String, u32> {
+    let mut counts = std::collections::BTreeMap::new();
+    for item in state
+        .store
+        .list_inbox(principal, None, true)
+        .unwrap_or_default()
+    {
+        *counts
+            .entry(item.mission_id.as_str().to_string())
+            .or_insert(0) += 1;
+    }
+    counts
+}
+
 async fn list_missions(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    match state.store.list_missions(&principal) {
-        Ok(missions) => {
-            let run_states = state.supervisor.get_all_captain_run_states(&missions);
-            let mut open_inbox_counts = std::collections::BTreeMap::new();
-            if let Ok(open_items) = state.store.list_inbox(&principal, None, true) {
-                for item in open_items {
-                    *open_inbox_counts
-                        .entry(item.mission_id.as_str().to_string())
-                        .or_insert(0) += 1;
-                }
-            }
-            ok_json(ListMissionsResponse {
-                missions,
-                run_states,
-                open_inbox_counts,
-            })
-        }
-        Err(err) => err_response(err),
-    }
+    blocking_read(state, headers, |state, principal| {
+        let missions = state.store.list_missions(principal)?;
+        Ok(ok_json(ListMissionsResponse {
+            run_states: state.supervisor.get_all_captain_run_states(&missions),
+            open_inbox_counts: count_open_inbox(state, principal),
+            missions,
+        }))
+    })
+    .await
 }
 
 async fn create_mission(
@@ -2412,91 +2413,44 @@ async fn get_mission(
     Query(q): Query<MissionDetailQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mid = match MissionId::parse(&id) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    let mission = match state.store.get_mission(&principal, &mid) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    let workers = match state.store.list_workers(&principal, Some(&mid)) {
-        Ok(w) => w,
-        Err(err) => return err_response(err),
-    };
-    let inbox = match state.store.list_inbox(&principal, Some(&mid), false) {
-        Ok(i) => i,
-        Err(err) => return err_response(err),
-    };
-    let messages = match state.store.list_mission_messages(&principal, &mid) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    let shared_dir = state.store.shared_workspace_dir(&mid).display().to_string();
-    // why: web console room refreshes pass lite=true so SSE ticks do not scan tens of thousands of workspace files on every event
-    let is_lite = matches!(
-        q.lite.as_deref().map(str::trim),
-        Some("1" | "true" | "TRUE" | "yes")
-    );
-    let (chat_messages, shared_files, shared_folders, shared_files_truncated) = if is_lite {
-        (Vec::new(), Vec::new(), Vec::new(), false)
-    } else {
-        let chat_messages = match state.store.list_chat_messages(&principal, &mid, None) {
-            Ok(c) => c,
-            Err(err) => return err_response(err),
+    blocking_read(state, headers, move |state, principal| {
+        let store = &state.store;
+        let mid = MissionId::parse(&id)?;
+        let mission = store.get_mission(principal, &mid)?;
+        let workers = store.list_workers(principal, Some(&mid))?;
+        let inbox = store.list_inbox(principal, Some(&mid), false)?;
+        let messages = store.list_mission_messages(principal, &mid)?;
+        let shared_dir = store.shared_workspace_dir(&mid).display().to_string();
+        // why: web console room refreshes pass lite=true so SSE ticks do not scan tens of thousands of workspace files on every event
+        let is_lite = matches!(
+            q.lite.as_deref().map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes")
+        );
+        let (chat_messages, shared_files, shared_folders, shared_files_truncated) = if is_lite {
+            (Vec::new(), Vec::new(), Vec::new(), false)
+        } else {
+            let chat_messages = store.list_chat_messages(principal, &mid, None)?;
+            let (files, folders, _total, truncated) =
+                store.list_shared_workspace_with_stats(principal, &mid)?;
+            (chat_messages, files, folders, truncated)
         };
-        let store_ws = Arc::clone(&state.store);
-        let principal_ws = principal.clone();
-        let mid_ws = mid.clone();
-        let (shared_files, shared_folders, _total_files, shared_files_truncated) =
-            match tokio::task::spawn_blocking(move || {
-                store_ws.list_shared_workspace_with_stats(&principal_ws, &mid_ws)
-            })
-            .await
-            {
-                Ok(Ok(stats)) => stats,
-                Ok(Err(err)) => return err_response(err),
-                Err(err) => {
-                    return err_response(CaptainError::new(
-                        ErrorCode::Internal,
-                        format!("Workspace scan task failed: {err}"),
-                        "Retry the request.",
-                    ));
-                }
-            };
-        (
+        let (captain_run_state, worker_run_states) =
+            state.supervisor.get_mission_run_states(&mission, &workers);
+        Ok(ok_json(MissionDetailResponse {
+            mission,
+            workers,
+            inbox,
+            messages,
             chat_messages,
             shared_files,
             shared_folders,
+            shared_dir: helmroom_core::security::redact_secrets(&shared_dir),
             shared_files_truncated,
-        )
-    };
-    let (captain_run_state, worker_run_states) =
-        state.supervisor.get_mission_run_states(&mission, &workers);
-    ok_json(MissionDetailResponse {
-        mission,
-        workers,
-        inbox,
-        messages,
-        chat_messages,
-        shared_files,
-        shared_folders,
-        shared_dir: helmroom_core::security::redact_secrets(&shared_dir),
-        shared_files_truncated,
-        captain_run_state: Some(captain_run_state),
-        worker_run_states,
+            captain_run_state: Some(captain_run_state),
+            worker_run_states,
+        }))
     })
+    .await
 }
 
 async fn cancel_mission_turn(
@@ -2829,6 +2783,8 @@ async fn clear_worker_context(
 struct MissionFilterQuery {
     mission_id: Option<String>,
     only_open: Option<bool>,
+    #[serde(default)]
+    lite: Option<String>,
 }
 
 async fn list_workers(
@@ -2836,25 +2792,16 @@ async fn list_workers(
     Query(q): Query<MissionFilterQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mid = match q.mission_id.as_deref().map(MissionId::parse).transpose() {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    match state.store.list_workers(&principal, mid.as_ref()) {
-        Ok(workers) => ok_json(ListWorkersResponse { workers }),
-        Err(err) => err_response(err),
-    }
+    blocking_read(state, headers, move |state, principal| {
+        let mid = q.mission_id.as_deref().map(MissionId::parse).transpose()?;
+        let workers = if is_truthy_query_flag(q.lite.as_deref()) {
+            state.store.list_workers_lite(principal, mid.as_ref())?
+        } else {
+            state.store.list_workers(principal, mid.as_ref())?
+        };
+        Ok(ok_json(ListWorkersResponse { workers }))
+    })
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -2893,35 +2840,19 @@ async fn list_chat(
     Query(q): Query<ChatQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mid = match MissionId::parse(&q.mission_id) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    let wid = match q.worker_id.as_deref().map(WorkerId::parse).transpose() {
-        Ok(w) => w,
-        Err(err) => return err_response(err),
-    };
-    match state.store.list_chat_messages_page(
-        &principal,
-        &mid,
-        wid.as_ref(),
-        q.limit,
-        q.before_id.as_deref(),
-    ) {
-        Ok((messages, has_more)) => ok_json(ListChatResponse { messages, has_more }),
-        Err(err) => err_response(err),
-    }
+    blocking_read(state, headers, move |state, principal| {
+        let mid = MissionId::parse(&q.mission_id)?;
+        let wid = q.worker_id.as_deref().map(WorkerId::parse).transpose()?;
+        let (messages, has_more) = state.store.list_chat_messages_page(
+            principal,
+            &mid,
+            wid.as_ref(),
+            q.limit,
+            q.before_id.as_deref(),
+        )?;
+        Ok(ok_json(ListChatResponse { messages, has_more }))
+    })
+    .await
 }
 
 async fn send_chat(
@@ -3126,7 +3057,7 @@ async fn broadcast_chat(
     {
         return err_response(err);
     }
-    let body = match sanitize_user_text("body", &req.body, 8192) {
+    let body = match sanitize_user_text("body", &req.body, MAX_MESSAGE_BODY_BYTES) {
         Ok(b) => b,
         Err(err) => return err_response(err),
     };
@@ -3471,58 +3402,30 @@ async fn list_pair_chat(
     Query(q): Query<PairChatQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mid_a = match MissionId::parse(&q.mission_a) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    let wid_a = match q
-        .worker_a
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(WorkerId::parse)
-        .transpose()
-    {
-        Ok(w) => w,
-        Err(err) => return err_response(err),
-    };
-    let mid_b = match MissionId::parse(&q.mission_b) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    let wid_b = match q
-        .worker_b
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(WorkerId::parse)
-        .transpose()
-    {
-        Ok(w) => w,
-        Err(err) => return err_response(err),
-    };
-    match state.store.list_pair_chat_messages(
-        &principal,
-        &mid_a,
-        wid_a.as_ref(),
-        &mid_b,
-        wid_b.as_ref(),
-    ) {
-        Ok(messages) => ok_json(ListChatResponse {
+    blocking_read(state, headers, move |state, principal| {
+        let parse_worker = |raw: &Option<String>| {
+            raw.as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(WorkerId::parse)
+                .transpose()
+        };
+        let mid_a = MissionId::parse(&q.mission_a)?;
+        let wid_a = parse_worker(&q.worker_a)?;
+        let mid_b = MissionId::parse(&q.mission_b)?;
+        let wid_b = parse_worker(&q.worker_b)?;
+        let messages = state.store.list_pair_chat_messages(
+            principal,
+            &mid_a,
+            wid_a.as_ref(),
+            &mid_b,
+            wid_b.as_ref(),
+        )?;
+        Ok(ok_json(ListChatResponse {
             messages,
             has_more: false,
-        }),
-        Err(err) => err_response(err),
-    }
+        }))
+    })
+    .await
 }
 
 async fn interject_pair_chat(
@@ -3682,104 +3585,73 @@ async fn create_workspace_folder(
 }
 
 async fn get_topology(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let projects = match state.store.list_projects(&principal) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let missions = match state.store.list_missions(&principal) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    let workers = match state.store.list_workers(&principal, None) {
-        Ok(w) => w,
-        Err(err) => return err_response(err),
-    };
-    let captain_run_states = state.supervisor.get_all_captain_run_states(&missions);
-    let worker_run_states = state.supervisor.get_all_worker_run_states(&workers);
-    let mut open_inbox_counts = std::collections::BTreeMap::new();
-    if let Ok(open_items) = state.store.list_inbox(&principal, None, true) {
-        for item in open_items {
-            *open_inbox_counts
-                .entry(item.mission_id.as_str().to_string())
-                .or_insert(0) += 1;
-        }
-    }
-    let store_ws = Arc::clone(&state.store);
-    let principal_ws = principal.clone();
-    let mission_ids: Vec<MissionId> = missions.iter().map(|m| m.id.clone()).collect();
-    let workspaces = tokio::task::spawn_blocking(move || {
-        let mut out = Vec::with_capacity(mission_ids.len());
-        for mid in mission_ids {
-            let shared_dir = store_ws.shared_workspace_dir(&mid).display().to_string();
-            // why: fleet map dock only renders up to 6 file chips per mission so topology must not walk tens of thousands of files on every poll
-            let (files, folders) = store_ws
-                .list_shared_workspace_preview(&principal_ws, &mid, 24)
-                .unwrap_or_default();
-            out.push(TopologyMissionWorkspace {
-                mission_id: mid,
-                shared_dir: helmroom_core::security::redact_secrets(&shared_dir),
-                files,
-                folders,
-            });
-        }
-        out
+    blocking_read(state, headers, |state, principal| {
+        let projects = state.store.list_projects(principal)?;
+        let missions = state.store.list_missions(principal)?;
+        let workers = state.store.list_workers_lite(principal, None)?;
+        let workspaces = missions
+            .iter()
+            .map(|mission| {
+                let shared_dir = state.store.shared_workspace_dir(&mission.id);
+                // why: fleet map dock only renders up to 6 file chips per mission so topology must not walk tens of thousands of files on every poll
+                let (files, folders) = state
+                    .store
+                    .list_shared_workspace_preview(principal, &mission.id, 24)
+                    .unwrap_or_default();
+                TopologyMissionWorkspace {
+                    mission_id: mission.id.clone(),
+                    shared_dir: helmroom_core::security::redact_secrets(
+                        &shared_dir.display().to_string(),
+                    ),
+                    files,
+                    folders,
+                }
+            })
+            .collect();
+        let recent_signals = state
+            .store
+            .list_recent_workspace_signals(principal, 48)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| {
+                let preview: String = if m.body.trim().is_empty() && !m.attachments.is_empty() {
+                    let names: Vec<&str> = m.attachments.iter().map(|a| a.name.as_str()).collect();
+                    format!("Attached {}", names.join(", "))
+                        .chars()
+                        .take(120)
+                        .collect()
+                } else {
+                    m.body.chars().take(120).collect()
+                };
+                let to_mid = m.to_mission_id.unwrap_or_else(|| m.mission_id.clone());
+                let to_wid = m.to_worker_id.or(m.room_worker_id);
+                TopologySignal {
+                    id: m.id,
+                    mission_id: m.mission_id,
+                    from_mission_id: m.from_mission_id,
+                    from_worker_id: m.from_worker_id,
+                    to_mission_id: to_mid,
+                    to_worker_id: to_wid,
+                    sender_name: m.sender_name,
+                    recipient_name: m.recipient_name,
+                    relation: m.relation,
+                    preview,
+                    created_at: m.created_at,
+                }
+            })
+            .collect();
+        Ok(ok_json(TopologyResponse {
+            captain_run_states: state.supervisor.get_all_captain_run_states(&missions),
+            worker_run_states: state.supervisor.get_all_worker_run_states(&workers),
+            open_inbox_counts: count_open_inbox(state, principal),
+            projects,
+            missions,
+            workers,
+            workspaces,
+            recent_signals,
+        }))
     })
     .await
-    .unwrap_or_default();
-    let raw_signals = state
-        .store
-        .list_recent_workspace_signals(&principal, 48)
-        .unwrap_or_default();
-    let recent_signals = raw_signals
-        .into_iter()
-        .map(|m| {
-            let preview: String = if m.body.trim().is_empty() && !m.attachments.is_empty() {
-                let names: Vec<&str> = m.attachments.iter().map(|a| a.name.as_str()).collect();
-                format!("Attached {}", names.join(", "))
-                    .chars()
-                    .take(120)
-                    .collect()
-            } else {
-                m.body.chars().take(120).collect()
-            };
-            let to_mid = m.to_mission_id.unwrap_or_else(|| m.mission_id.clone());
-            let to_wid = m.to_worker_id.or(m.room_worker_id);
-            TopologySignal {
-                id: m.id,
-                mission_id: m.mission_id,
-                from_mission_id: m.from_mission_id,
-                from_worker_id: m.from_worker_id,
-                to_mission_id: to_mid,
-                to_worker_id: to_wid,
-                sender_name: m.sender_name,
-                recipient_name: m.recipient_name,
-                relation: m.relation,
-                preview,
-                created_at: m.created_at,
-            }
-        })
-        .collect();
-    ok_json(TopologyResponse {
-        projects,
-        missions,
-        workers,
-        captain_run_states,
-        worker_run_states,
-        open_inbox_counts,
-        workspaces,
-        recent_signals,
-    })
 }
 
 async fn read_workspace_file(
@@ -5451,28 +5323,13 @@ async fn list_inbox(
     Query(q): Query<MissionFilterQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mid = match q.mission_id.as_deref().map(MissionId::parse).transpose() {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    match state
-        .store
-        .list_inbox(&principal, mid.as_ref(), q.only_open.unwrap_or(false))
-    {
-        Ok(items) => ok_json(ListInboxResponse { items }),
-        Err(err) => err_response(err),
-    }
+    blocking_read(state, headers, move |state, principal| {
+        let mid = q.mission_id.as_deref().map(MissionId::parse).transpose()?;
+        let only_open = q.only_open.unwrap_or(false);
+        let items = state.store.list_inbox(principal, mid.as_ref(), only_open)?;
+        Ok(ok_json(ListInboxResponse { items }))
+    })
+    .await
 }
 
 async fn ask_inbox(
@@ -5579,6 +5436,27 @@ async fn events_recent(
     }
 }
 
+fn is_stream_session_alive(
+    store: &CaptainStore,
+    token_id: Option<&str>,
+    raw_cookie: Option<&str>,
+) -> bool {
+    token_id.is_none_or(|tid| store.is_token_alive(tid).unwrap_or(false))
+        && raw_cookie.is_none_or(|cookie| {
+            store
+                .resolve_session_cookie(cookie)
+                .is_ok_and(|p| p.is_some())
+        })
+}
+
+/// Waits for the running session check, treating a crashed check as a dead session.
+async fn session_check_result(check: &mut Option<JoinHandle<bool>>) -> bool {
+    match check {
+        Some(handle) => handle.await.unwrap_or(false),
+        None => std::future::pending().await,
+    }
+}
+
 async fn events_stream(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(err) = check_proto(&headers) {
         return err_response(err);
@@ -5594,9 +5472,13 @@ async fn events_stream(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     let store = Arc::clone(&state.store);
     let ws_id = principal.workspace_id;
 
+    let mut tick = interval(SSE_SESSION_CHECK_INTERVAL);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let needs_check = token_id.is_some() || raw_cookie.is_some();
+
     let stream = futures_util::stream::unfold(
-        (rx, shutdown, interval(Duration::from_millis(800))),
-        move |(mut rx, mut shutdown, mut tick)| {
+        (rx, shutdown, tick, None),
+        move |(mut rx, mut shutdown, mut tick, mut check)| {
             let store = Arc::clone(&store);
             let token_id = token_id.clone();
             let raw_cookie = raw_cookie.clone();
@@ -5610,15 +5492,21 @@ async fn events_stream(State(state): State<Arc<AppState>>, headers: HeaderMap) -
                                 return None;
                             }
                         }
-                        _ = tick.tick() => {
-                            if let Some(tid) = &token_id
-                                && !store.is_token_alive(tid).unwrap_or(false)
-                            {
-                                return None;
-                            }
-                            if let Some(cookie) = &raw_cookie
-                                && store.resolve_session_cookie(cookie).ok().flatten().is_none()
-                            {
+                        _ = tick.tick(), if needs_check && check.is_none() => {
+                            let store = Arc::clone(&store);
+                            let token_id = token_id.clone();
+                            let raw_cookie = raw_cookie.clone();
+                            check = Some(tokio::task::spawn_blocking(move || {
+                                is_stream_session_alive(
+                                    &store,
+                                    token_id.as_deref(),
+                                    raw_cookie.as_deref(),
+                                )
+                            }));
+                        }
+                        alive = session_check_result(&mut check), if check.is_some() => {
+                            check = None;
+                            if !alive {
                                 return None;
                             }
                         }
@@ -5626,7 +5514,8 @@ async fn events_stream(State(state): State<Arc<AppState>>, headers: HeaderMap) -
                             match recv {
                                 Ok(ev) if ev.workspace_id == ws_id => {
                                     let data = serde_json::to_string(&ev).unwrap_or_default();
-                                    return Some((Ok::<SseEvent, Infallible>(SseEvent::default().event(ev.kind).data(data)), (rx, shutdown, tick)));
+                                    let frame = SseEvent::default().event(ev.kind).data(data);
+                                    return Some((Ok::<SseEvent, Infallible>(frame), (rx, shutdown, tick, check)));
                                 }
                                 Ok(_) => continue,
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,

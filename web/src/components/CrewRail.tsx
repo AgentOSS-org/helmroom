@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useMemo,
   useState,
@@ -19,6 +20,12 @@ import {
   type SharedFileMeta,
   type Worker,
 } from "../api/types";
+import {
+  classifyWorkerActivity,
+  formatIdleDuration,
+  useActivityClockSecs,
+  useInactiveThresholdMins,
+} from "../utils/workerActivity";
 
 interface Props {
   readonly mission: Mission | null;
@@ -422,14 +429,17 @@ function terminalStateLabel(state: Worker["state"]): string {
   }
 }
 
-export function CrewRail({
+const EMPTY_WORKER_RUN_STATES: Readonly<Record<string, AgentRunStatus>> = {};
+const EMPTY_SHARED_FOLDERS: readonly string[] = [];
+
+export const CrewRail = memo(function CrewRail({
   mission,
   activeWorker,
   allWorkers,
   captainRunState = null,
-  workerRunStates = {},
+  workerRunStates = EMPTY_WORKER_RUN_STATES,
   sharedFiles,
-  sharedFolders = [],
+  sharedFolders = EMPTY_SHARED_FOLDERS,
   sharedFilesTruncated = false,
   workspaceLazy = false,
   liveModels,
@@ -450,7 +460,10 @@ export function CrewRail({
   onResetRightRailWidth,
 }: Props) {
   const [tab, setTab] = useState<"workers" | "workspace">("workers");
+  const [inactiveOpen, setInactiveOpen] = useState(false);
   const [pastOpen, setPastOpen] = useState(false);
+  const inactiveThresholdMins = useInactiveThresholdMins();
+  const activityNowSecs = useActivityClockSecs();
   const [collapsedCrewNodes, setCollapsedCrewNodes] = useState<Readonly<Record<string, boolean>>>(
     {},
   );
@@ -585,22 +598,43 @@ export function CrewRail({
     }
     return m;
   }, [allWorkers]);
-  const activeWorkers = useMemo(
-    () => allWorkers.filter((w) => !isTerminalWorkerState(w.state)),
-    [allWorkers],
-  );
-  const pastWorkers = useMemo(
-    () => allWorkers.filter((w) => isTerminalWorkerState(w.state)),
-    [allWorkers],
-  );
+  const { liveWorkers, inactiveWorkers, pastWorkers } = useMemo(() => {
+    const live: Worker[] = [];
+    const inactive: Worker[] = [];
+    const past: Worker[] = [];
+    for (const w of allWorkers) {
+      const activity = classifyWorkerActivity(
+        w,
+        workerRunStates[w.id] ?? null,
+        activityNowSecs,
+        inactiveThresholdMins,
+      );
+      if (activity === "live") {
+        live.push(w);
+      } else if (activity === "inactive") {
+        inactive.push(w);
+      } else {
+        past.push(w);
+      }
+    }
+    return { liveWorkers: live, inactiveWorkers: inactive, pastWorkers: past };
+  }, [allWorkers, workerRunStates, activityNowSecs, inactiveThresholdMins]);
   const captainLabel = mission?.captain_name ?? "Captain";
   const activeTreeEntries = useMemo(
-    () => flattenWorkerTree(activeWorkers, collapsedCrewNodes, captainLabel, allWorkersById),
-    [activeWorkers, collapsedCrewNodes, captainLabel, allWorkersById],
+    () => flattenWorkerTree(liveWorkers, collapsedCrewNodes, captainLabel, allWorkersById),
+    [liveWorkers, collapsedCrewNodes, captainLabel, allWorkersById],
   );
   const activeHighlights = useMemo(
     () => computeTreeHighlights(activeTreeEntries, activeWorker?.id ?? null),
     [activeTreeEntries, activeWorker?.id],
+  );
+  const inactiveTreeEntries = useMemo(
+    () => flattenWorkerTree(inactiveWorkers, {}, captainLabel, allWorkersById),
+    [inactiveWorkers, captainLabel, allWorkersById],
+  );
+  const inactiveHighlights = useMemo(
+    () => computeTreeHighlights(inactiveTreeEntries, activeWorker?.id ?? null),
+    [inactiveTreeEntries, activeWorker?.id],
   );
   const pastTreeEntries = useMemo(
     () => flattenWorkerTree(pastWorkers, {}, captainLabel, allWorkersById),
@@ -611,9 +645,24 @@ export function CrewRail({
     [pastTreeEntries, activeWorker?.id],
   );
   const neighbors = useMemo(
-    () => computeDirectNeighbors(activeWorker, activeWorkers),
-    [activeWorker, activeWorkers],
+    () => computeDirectNeighbors(activeWorker, liveWorkers),
+    [activeWorker, liveWorkers],
   );
+
+  useEffect(() => {
+    if (!activeWorker) {
+      return;
+    }
+    const activity = classifyWorkerActivity(
+      activeWorker,
+      workerRunStates[activeWorker.id] ?? null,
+      activityNowSecs,
+      inactiveThresholdMins,
+    );
+    if (activity === "inactive") {
+      setInactiveOpen(true);
+    }
+  }, [activeWorker?.id]);
 
   function toggleCrewBranch(workerId: string) {
     setCollapsedCrewNodes((prev) => ({
@@ -684,7 +733,7 @@ export function CrewRail({
           onClick={() => setTab("workers")}
         >
           Crew
-          <span className="rail-tab-count">{activeWorkers.length}</span>
+          <span className="rail-tab-count">{liveWorkers.length}</span>
         </button>
         <button
           type="button"
@@ -934,6 +983,69 @@ export function CrewRail({
                 })
               )}
             </div>
+
+            {inactiveTreeEntries.length > 0 && (
+              <div className="crew-inactive-section" data-crew-inactive-section="true">
+                <button
+                  type="button"
+                  className="crew-past-toggle crew-inactive-toggle"
+                  data-action="toggle-inactive-crew"
+                  aria-expanded={inactiveOpen}
+                  onClick={() => setInactiveOpen((v) => !v)}
+                >
+                  <span className="crew-past-chev" aria-hidden="true">
+                    {inactiveOpen ? "▾" : "▸"}
+                  </span>
+                  <span>
+                    Inactive{" "}
+                    <span className="crew-inactive-paren mono">({inactiveWorkers.length})</span>
+                  </span>
+                </button>
+                {inactiveOpen && (
+                  <div className="crew-past-list" data-crew-inactive-list="true">
+                    {inactiveTreeEntries.map((entry, rowIdx) => {
+                      const { worker: w, hasChildren, lineageLabel } = entry;
+                      const isSelected = activeWorker?.id === w.id;
+                      const stubActive = inactiveHighlights.activeStubRows.has(rowIdx);
+                      const idleDur = formatIdleDuration(w.updated_at, activityNowSecs);
+                      return (
+                        <div key={w.id} className="crew-tree-row" data-crew-activity="inactive">
+                          {renderTreeGuides(entry, rowIdx, inactiveHighlights)}
+                          <div
+                            className={`crew-tree-item crew-tree-item-inactive ${isSelected ? "crew-tree-item-active" : ""} ${hasChildren ? "crew-tree-item-has-children" : ""} ${stubActive ? "crew-tree-item-active-stub" : ""}`}
+                            title={`${lineageLabel} · Inactive for ${idleDur} · message to wake`}
+                          >
+                            <button
+                              type="button"
+                              className="crew-node-btn"
+                              onClick={() => onSelectWorker(w.id)}
+                            >
+                              <AvatarPortrait avatarId={w.avatar} name={w.name} size={22} />
+                              <div className="crew-node-info">
+                                <div className="crew-node-top">
+                                  <span className="crew-node-name">{w.name}</span>
+                                  {w.depth >= 2 && (
+                                    <span className="crew-depth-chip mono">L{w.depth}</span>
+                                  )}
+                                  <span
+                                    className="crew-inactive-badge"
+                                    title={`No activity for ${idleDur} · message to wake`}
+                                  >
+                                    <span className="w-dot w-dot-off" aria-hidden="true" />
+                                    <span>Inactive · {idleDur}</span>
+                                  </span>
+                                </div>
+                                <div className="crew-node-sub">{w.title}</div>
+                              </div>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
             {pastTreeEntries.length > 0 && (
               <div className="crew-past-section">
@@ -1356,4 +1468,4 @@ export function CrewRail({
       )}
     </aside>
   );
-}
+});

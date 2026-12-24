@@ -8,7 +8,7 @@ use helmroom_core::schedules::{
     ScheduleId, ScheduleKind, ScheduleRun, ScheduleRunId, ScheduleRunOutcome, ScheduleStatus,
     ScheduledPrompt, UpdateScheduleRequest, next_fire_for_spec, validate_schedule_spec,
 };
-use helmroom_core::security::sanitize_user_text;
+use helmroom_core::security::{MAX_MESSAGE_BODY_BYTES, sanitize_user_text};
 use helmroom_core::types::{
     ChatMessage, ChatRelation, MissionId, MissionStatus, WorkerId, WorkspaceId,
 };
@@ -474,7 +474,7 @@ impl CaptainStore {
         schedule_id: &ScheduleId,
     ) -> Result<ScheduledPrompt, CaptainError> {
         let now = self.clock_now();
-        let mut conn = self.lock_conn();
+        let mut conn = self.read_conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(map_sql_err)?;
@@ -496,7 +496,7 @@ impl CaptainStore {
         schedule_id: &ScheduleId,
     ) -> Result<ScheduledPrompt, CaptainError> {
         let now = self.clock_now();
-        let mut conn = self.lock_conn();
+        let mut conn = self.read_conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(map_sql_err)?;
@@ -527,7 +527,7 @@ impl CaptainStore {
         let effective_mission = mission_filter.or(principal.mission_scope.as_ref());
 
         let now = self.clock_now();
-        let mut conn = self.lock_conn();
+        let mut conn = self.read_conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(map_sql_err)?;
@@ -1336,7 +1336,7 @@ impl CaptainStore {
     ) -> Result<Vec<ScheduleRun>, CaptainError> {
         let now = self.clock_now();
         let capped = i64::try_from(limit.clamp(1, 200)).unwrap_or(30);
-        let mut conn = self.lock_conn();
+        let mut conn = self.read_conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(map_sql_err)?;
@@ -1383,7 +1383,7 @@ impl CaptainStore {
         prompt: &str,
     ) -> Result<ChatMessage, CaptainError> {
         let attributed = format!("[Scheduled: {schedule_name}]\n{prompt}");
-        let clean_body = sanitize_user_text("body", &attributed, 8192)?;
+        let clean_body = sanitize_user_text("body", &attributed, MAX_MESSAGE_BODY_BYTES)?;
         let now = self.clock_now();
         let msg_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let sender_name = format!("Scheduled: {}", truncate_chars(schedule_name, 80));

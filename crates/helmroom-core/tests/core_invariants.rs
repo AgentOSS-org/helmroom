@@ -5,12 +5,13 @@ use helmroom_core::clock::{Clock, FixedClock};
 use helmroom_core::contract::{PROTOCOL_VERSION, validate_protocol_header};
 use helmroom_core::error::ErrorCode;
 use helmroom_core::provider::{
-    ProviderPlan, ReasoningEffort, StreamEvent, build_resume_command, build_start_command,
-    build_start_command_with_profile, parse_stream_frame, parse_stream_line,
+    ProviderPlan, ReasoningEffort, StreamEvent, build_resume_command,
+    build_resume_command_with_profile, build_start_command, build_start_command_with_profile,
+    parse_stream_frame, parse_stream_line,
 };
 use helmroom_core::security::{
-    redact_secrets, sanitize_user_text, solve_pow, validate_cli_url, validate_shared_rel_path,
-    validate_worktree_rel_path, verify_pow,
+    MAX_MESSAGE_BODY_BYTES, redact_secrets, sanitize_user_text, solve_pow, validate_cli_url,
+    validate_shared_rel_path, validate_worktree_rel_path, verify_pow,
 };
 use helmroom_core::state::{
     ChatNodeRef, MAX_MESSAGE_HOPS, WorkerState, WorkerTransition, apply_worker_transition,
@@ -144,11 +145,17 @@ fn seven_locked_provider_plans_map_to_expected_native_harnesses() {
         ReasoningEffort::Xhigh,
         "hello",
     );
-    assert!(
-        opencode_prof
-            .args
-            .windows(2)
-            .any(|w| w == ["--variant", "xhigh"])
+    assert_eq!(
+        opencode_prof.args,
+        vec![
+            "run",
+            "--format",
+            "json",
+            "--model",
+            "openai/gpt-5.4#xhigh",
+            "--",
+            "hello",
+        ]
     );
     let pi_minimal = build_start_command_with_profile(
         ProviderPlan::OpenRouter,
@@ -1349,4 +1356,139 @@ fn six_provider_usage_parsing_and_cost_invariants() {
         c_without_reas, c_with_reas,
         "reasoning tokens are already included in output_tokens and must not be double-billed"
     );
+}
+
+#[test]
+fn full_size_streamed_replies_are_not_truncated_or_dropped() {
+    // Newlines double in size when JSON-escaped, so this also covers the line cap.
+    let reply = "ab\n".repeat(MAX_MESSAGE_BODY_BYTES / 3);
+    let line = serde_json::json!({ "type": "result", "result": reply }).to_string();
+    let Some(StreamEvent::Completed { summary }) = parse_stream_line(ProviderPlan::Claude, &line)
+    else {
+        panic!("expected a completed reply");
+    };
+    assert_eq!(summary, reply.trim());
+}
+
+#[test]
+fn events_without_run_status_keep_their_old_shape() {
+    let raw = serde_json::json!({
+        "seq": 1, "workspace_id": "default", "mission_id": null, "worker_id": null,
+        "actor_type": "system", "actor_id": "s", "kind": "k", "summary": "s", "created_at": 5
+    });
+    let event: helmroom_core::types::Event =
+        serde_json::from_value(raw).expect("old payload parses");
+    assert!(event.run_status.is_none());
+    let encoded = serde_json::to_value(&event).expect("encode");
+    assert!(encoded.get("run_status").is_none());
+}
+
+#[test]
+fn opencode_commands_only_use_flags_from_opencode_run_help() {
+    // Flags listed by `opencode run --help` (v2.6.3).
+    const RUN_FLAGS: &[&str] = &[
+        "--continue",
+        "--session",
+        "--fork",
+        "--worktree",
+        "--model",
+        "--agent",
+        "--format",
+        "--file",
+        "--title",
+        "--archived",
+        "--thinking",
+        "--auto",
+    ];
+    let model_arg = |args: &[String]| {
+        args.windows(2)
+            .find(|w| w[0] == "--model")
+            .map(|w| w[1].clone())
+    };
+    let message = "--looks-like-a-flag";
+    for plan in [ProviderPlan::OpenCode, ProviderPlan::OpenCodeGo] {
+        for effort in [
+            ReasoningEffort::Off,
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Xhigh,
+            ReasoningEffort::Max,
+        ] {
+            for model in ["", "opencode-go/grok-4.7", "opencode-go/grok-4.7#low"] {
+                for cmd in [
+                    build_start_command_with_profile(plan, model, effort, message),
+                    build_resume_command_with_profile(plan, model, effort, "ses_1", message),
+                ] {
+                    assert_eq!(cmd.program, "opencode");
+                    assert_eq!(cmd.args[0], "run");
+                    let split = cmd.args.len() - 2;
+                    assert_eq!(cmd.args[split..], ["--", message]);
+                    for flag in cmd.args[..split].iter().filter(|a| a.starts_with('-')) {
+                        assert!(RUN_FLAGS.contains(&flag.as_str()), "unknown flag {flag}");
+                    }
+                    let expected = match (model, effort) {
+                        ("", _) => None,
+                        (m, ReasoningEffort::Off) => Some(m.to_string()),
+                        (m, _) if m.contains('#') => Some(m.to_string()),
+                        (m, e) => Some(format!("{m}#{}", e.as_str())),
+                    };
+                    assert_eq!(model_arg(&cmd.args), expected);
+                }
+            }
+        }
+    }
+    let bare = build_start_command_with_profile(
+        ProviderPlan::OpenCodeGo,
+        "grok-4.7",
+        ReasoningEffort::High,
+        "hi",
+    );
+    assert_eq!(
+        model_arg(&bare.args).as_deref(),
+        Some("opencode-go/grok-4.7#high")
+    );
+}
+
+#[test]
+fn cache_ttl_comes_only_from_claude_cache_creation() {
+    let usage = |one_hour: u64, five_min: u64| {
+        format!(
+            r#"{{"input_tokens":2,"cache_creation_input_tokens":936,"cache_read_input_tokens":142670,"cache_creation":{{"ephemeral_5m_input_tokens":{five_min},"ephemeral_1h_input_tokens":{one_hour}}}}}"#
+        )
+    };
+    let ttl = |plan: ProviderPlan, line: &str| {
+        parse_stream_frame(plan, line)
+            .usage
+            .expect("usage")
+            .cache_ttl_secs
+    };
+    for (one_hour, five_min, expected) in [
+        (936, 0, Some(3_600)),
+        (0, 936, Some(300)),
+        (1, 935, Some(3_600)),
+        (0, 0, None),
+    ] {
+        let u = usage(one_hour, five_min);
+        let assistant = format!(
+            r#"{{"type":"assistant","message":{{"id":"m1","role":"assistant","content":[],"usage":{u}}}}}"#
+        );
+        let result = format!(r#"{{"type":"result","result":"ok","usage":{u}}}"#);
+        for line in [&assistant, &result] {
+            assert_eq!(ttl(ProviderPlan::Claude, line), expected);
+        }
+        for plan in [
+            ProviderPlan::Codex,
+            ProviderPlan::Gemini,
+            ProviderPlan::Grok,
+            ProviderPlan::OpenCode,
+            ProviderPlan::OpenCodeGo,
+            ProviderPlan::OpenRouter,
+        ] {
+            assert_eq!(ttl(plan, &result), None, "{plan:?} publishes no lifetime");
+        }
+    }
+    let no_breakdown = r#"{"type":"result","result":"ok","usage":{"input_tokens":2,"cache_creation_input_tokens":936}}"#;
+    assert_eq!(ttl(ProviderPlan::Claude, no_breakdown), None);
 }

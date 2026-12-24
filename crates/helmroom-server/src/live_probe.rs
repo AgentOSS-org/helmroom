@@ -495,6 +495,7 @@ impl CodexRolloutScan {
                 reasoning_tokens: read("reasoning_output_tokens"),
                 cache_read_tokens: read("cached_input_tokens"),
                 cache_write_tokens: 0,
+                cache_ttl_secs: None,
             };
             // why: Codex input_tokens already includes cached_input_tokens and output_tokens already includes reasoning_output_tokens
             let total = |d: &StreamUsageDelta| d.input_tokens.saturating_add(d.output_tokens);
@@ -765,6 +766,7 @@ pub(crate) fn read_codex_rollout_usage(
                 reasoning_tokens: reas,
                 cache_read_tokens: cr,
                 cache_write_tokens: 0,
+                cache_ttl_secs: None,
             };
             if !candidate.is_empty() {
                 total_usage = candidate;
@@ -2821,6 +2823,7 @@ impl LiveUsageRefresher {
             kind: "usage.updated".to_string(),
             summary: provider.display_name().to_string(),
             created_at: SystemClock.now(),
+            run_status: None,
         });
         true
     }
