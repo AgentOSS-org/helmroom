@@ -38,7 +38,7 @@ import {
   updateRoomAttachments,
   useRoomComposerState,
 } from "../lib/chatComposerStore";
-import { draftAfterSend, messageTooLargeError } from "../lib/composerSend";
+import { draftAfterSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
 import { CrewDefaultsPopover } from "./CrewDefaultsPopover";
 import { MarkdownBody } from "./MarkdownBody";
 import { Modal } from "./Modal";
@@ -1611,7 +1611,7 @@ const ChatComposer = memo(function ChatComposer({
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     onClipboardKeyDown(e);
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !isImeComposing(e)) {
       e.preventDefault();
       void submitMessage();
     }

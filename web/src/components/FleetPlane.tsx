@@ -42,10 +42,19 @@ import {
   useClipboardImagePaste,
   hasDraggedFiles,
   isImageAttachment,
-  revokePendingPreview,
   type PendingAttachment,
 } from "./ChatAttachments";
-import { draftAfterSend, messageTooLargeError } from "../lib/composerSend";
+import {
+  getRoomAttachments,
+  getRoomDraft,
+  isRoomSending,
+  removeRoomAttachment,
+  setRoomDraft,
+  setRoomSending,
+  updateRoomAttachments,
+  useRoomComposerState,
+} from "../lib/chatComposerStore";
+import { draftAfterSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
 import { MarkdownBody } from "./MarkdownBody";
 import { WorkspaceFilePane, fileExtTag } from "./WorkspaceFilePane";
 import {
@@ -65,7 +74,7 @@ interface Props {
   readonly chatRevision: number;
   readonly focusMissionId: string | null;
   readonly onRefreshTopology: () => Promise<void>;
-  readonly onOpenFile: (missionId: string, path: string) => void;
+  readonly onDownloadFile: (missionId: string, path: string) => void;
   readonly onOpenNewFile: (missionId: string) => void;
   readonly onExpandToRoom: (
     missionId: string,
@@ -207,6 +216,10 @@ function mergePopPages(
 
 function nodeKey(missionId: string, workerId: string | null): string {
   return workerId ? `w:${workerId}` : `m:${missionId}`;
+}
+
+function composerRoomKey(missionId: string, workerId: string | null): string {
+  return `${missionId}:${workerId ?? "captain"}`;
 }
 
 function isTerminalState(state: Worker["state"]): boolean {
@@ -472,7 +485,7 @@ export function FleetPlane({
   chatRevision,
   focusMissionId,
   onRefreshTopology,
-  onOpenFile,
+  onDownloadFile,
   onOpenNewFile,
   onExpandToRoom,
   onOpenPeerConvo,
@@ -526,13 +539,6 @@ export function FleetPlane({
   const [popWindowStartId, setPopWindowStartId] = useState<string | null>(null);
   const [popScrolledUp, setPopScrolledUp] = useState(false);
   const [popLoading, setPopLoading] = useState(false);
-  const [popDraftsByKey, setPopDraftsByKey] = useState<Readonly<Record<string, string>>>({});
-  const [popSendingByKey, setPopSendingByKey] = useState<Readonly<Record<string, boolean>>>({});
-  const [popAttachmentsByKey, setPopAttachmentsByKey] = useState<
-    Readonly<Record<string, readonly PendingAttachment[]>>
-  >({});
-  const popAttachmentsRef = useRef(popAttachmentsByKey);
-  popAttachmentsRef.current = popAttachmentsByKey;
   const [popDraggingFiles, setPopDraggingFiles] = useState(false);
   const popDragDepthRef = useRef(0);
   const popFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -546,9 +552,13 @@ export function FleetPlane({
   );
   const popSeqMapRef = useRef<Map<string, number>>(new Map());
   const popSeqCounterRef = useRef(0);
-  const popText = activePopKey ? popDraftsByKey[activePopKey] ?? "" : "";
-  const popSending = activePopKey ? Boolean(popSendingByKey[activePopKey]) : false;
-  const popPendingAttachments = activePopKey ? popAttachmentsByKey[activePopKey] ?? [] : [];
+  // why: the map popup shares the room composer store, so drafts and uploads survive switching to Chat and back
+  const popRoomKey = poppedNode ? composerRoomKey(poppedNode.missionId, poppedNode.workerId) : "";
+  const {
+    draft: popText,
+    sending: popSending,
+    attachments: popPendingAttachments,
+  } = useRoomComposerState(popRoomKey);
   const popReadyAttachments = popPendingAttachments.filter(
     (item) => item.status === "ready" && item.uploaded !== null,
   );
@@ -561,43 +571,13 @@ export function FleetPlane({
     setPopDraggingFiles(false);
   }, [activePopKey]);
 
-  useEffect(() => {
-    return () => {
-      for (const list of Object.values(popAttachmentsRef.current)) {
-        for (const item of list) {
-          revokePendingPreview(item);
-        }
-      }
-    };
-  }, []);
-
-  function removePopAttachment(targetKey: string, localId: string) {
-    setPopAttachmentsByKey((prev) => {
-      const existing = prev[targetKey];
-      if (!existing) {
-        return prev;
-      }
-      const removed = existing.find((item) => item.localId === localId);
-      if (removed) {
-        revokePendingPreview(removed);
-      }
-      const nextList = existing.filter((item) => item.localId !== localId);
-      if (nextList.length === 0) {
-        const next = { ...prev };
-        delete next[targetKey];
-        return next;
-      }
-      return { ...prev, [targetKey]: nextList };
-    });
-  }
-
   function handlePopAttachFiles(incoming: readonly File[]) {
     if (!poppedNode || !poppedMission || poppedIsTerminal || incoming.length === 0) {
       return;
     }
-    const targetKey = poppedNode.key;
+    const targetRoomKey = popRoomKey;
     const targetMissionId = poppedNode.missionId;
-    const existingCount = (popAttachmentsRef.current[targetKey] ?? []).length;
+    const existingCount = getRoomAttachments(targetRoomKey).length;
     const remainingSlots = Math.max(0, MAX_CHAT_ATTACHMENTS - existingCount);
     if (remainingSlots === 0) {
       setPopErr(`A message can include at most ${MAX_CHAT_ATTACHMENTS} attachments.`);
@@ -643,54 +623,37 @@ export function FleetPlane({
       return;
     }
 
-    setPopAttachmentsByKey((prev) => ({
-      ...prev,
-      [targetKey]: [...(prev[targetKey] ?? []), ...queued.map((q) => q.entry)],
-    }));
+    updateRoomAttachments(targetRoomKey, (prev) => [...prev, ...queued.map((q) => q.entry)]);
 
     for (const { entry, file } of queued) {
       void client
         .uploadWorkspaceAttachment(targetMissionId, file)
         .then((uploaded) => {
-          setPopAttachmentsByKey((prev) => {
-            const list = prev[targetKey];
-            if (!list) {
-              return prev;
-            }
-            return {
-              ...prev,
-              [targetKey]: list.map((item) =>
-                item.localId === entry.localId
-                  ? {
-                      ...item,
-                      name: uploaded.name || item.name,
-                      mimeType: uploaded.mime_type || item.mimeType,
-                      sizeBytes: uploaded.size_bytes,
-                      status: "ready" as const,
-                      uploaded,
-                      error: null,
-                    }
-                  : item,
-              ),
-            };
-          });
+          updateRoomAttachments(targetRoomKey, (list) =>
+            list.map((item) =>
+              item.localId === entry.localId
+                ? {
+                    ...item,
+                    name: uploaded.name || item.name,
+                    mimeType: uploaded.mime_type || item.mimeType,
+                    sizeBytes: uploaded.size_bytes,
+                    status: "ready" as const,
+                    uploaded,
+                    error: null,
+                  }
+                : item,
+            ),
+          );
         })
         .catch((eObj: unknown) => {
           const msg = eObj instanceof Error ? eObj.message : "Upload failed.";
-          setPopAttachmentsByKey((prev) => {
-            const list = prev[targetKey];
-            if (!list) {
-              return prev;
-            }
-            return {
-              ...prev,
-              [targetKey]: list.map((item) =>
-                item.localId === entry.localId
-                  ? { ...item, status: "error" as const, error: msg }
-                  : item,
-              ),
-            };
-          });
+          updateRoomAttachments(targetRoomKey, (list) =>
+            list.map((item) =>
+              item.localId === entry.localId
+                ? { ...item, status: "error" as const, error: msg }
+                : item,
+            ),
+          );
         });
     }
   }
@@ -744,39 +707,6 @@ export function FleetPlane({
     }
   }
 
-  function setPopDraft(key: string, val: string) {
-    if (!key) {
-      return;
-    }
-    setPopDraftsByKey((prev) => {
-      if (val.length === 0) {
-        if (!(key in prev)) {
-          return prev;
-        }
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      }
-      return { ...prev, [key]: val };
-    });
-  }
-
-  function setPopNodeSending(key: string, active: boolean) {
-    if (!key) {
-      return;
-    }
-    setPopSendingByKey((prev) => {
-      if (!active) {
-        if (!(key in prev)) {
-          return prev;
-        }
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      }
-      return { ...prev, [key]: true };
-    });
-  }
   const [popErr, setPopErr] = useState<string | null>(null);
   const [popAwaitingReply, setPopAwaitingReply] = useState<{
     readonly key: string;
@@ -2167,15 +2097,16 @@ export function FleetPlane({
       return;
     }
     const targetKey = poppedNode.key;
-    const sentDraft = popDraftsByKey[targetKey] ?? "";
+    const targetRoomKey = popRoomKey;
+    const sentDraft = getRoomDraft(targetRoomKey);
     const trimmed = sentDraft.trim();
-    const pendingList = popAttachmentsRef.current[targetKey] ?? [];
+    const pendingList = getRoomAttachments(targetRoomKey);
     const uploadingNow = pendingList.some((item) => item.status === "uploading");
     const sentAttachments = pendingList.filter(
       (item) => item.status === "ready" && item.uploaded !== null,
     );
     const readyPaths = sentAttachments.map((item) => item.uploaded!.rel_path);
-    if ((!trimmed && readyPaths.length === 0) || popSendingByKey[targetKey] || uploadingNow) {
+    if ((!trimmed && readyPaths.length === 0) || isRoomSending(targetRoomKey) || uploadingNow) {
       return;
     }
     const tooLarge = messageTooLargeError(trimmed);
@@ -2184,7 +2115,7 @@ export function FleetPlane({
       return;
     }
     setPopErr(null);
-    setPopNodeSending(targetKey, true);
+    setRoomSending(targetRoomKey, true);
     const prevReplies = popAgentReplyCount;
     try {
       const created = await client.sendChat({
@@ -2193,13 +2124,9 @@ export function FleetPlane({
         body: trimmed,
         ...(readyPaths.length > 0 ? { attachments: readyPaths } : {}),
       });
-      setPopDraftsByKey((prev) => {
-        const { [targetKey]: current = "", ...others } = prev;
-        const rest = draftAfterSend(current, sentDraft);
-        return rest ? { ...others, [targetKey]: rest } : others;
-      });
+      setRoomDraft(targetRoomKey, draftAfterSend(getRoomDraft(targetRoomKey), sentDraft));
       for (const item of sentAttachments) {
-        removePopAttachment(targetKey, item.localId);
+        removeRoomAttachment(targetRoomKey, item.localId);
       }
       popForceScrollBottomRef.current = true;
       const sentSeq = ++popSeqCounterRef.current;
@@ -2229,7 +2156,7 @@ export function FleetPlane({
     } catch (eObj) {
       setPopErr(eObj instanceof Error ? eObj.message : "Failed sending message.");
     } finally {
-      setPopNodeSending(targetKey, false);
+      setRoomSending(targetRoomKey, false);
     }
   }
 
@@ -2244,7 +2171,7 @@ export function FleetPlane({
 
   function handlePopKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     popClipboardPaste.onKeyDown(e);
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !isImeComposing(e)) {
       e.preventDefault();
       void submitPopChat();
     }
@@ -2620,7 +2547,11 @@ export function FleetPlane({
                     <button
                       type="button"
                       className="plane-file-chip-main"
-                      onClick={() => {
+                      onClick={(e) => {
+                        // why: the second click of a double-click must not close the file the first one opened
+                        if (e.detail > 1) {
+                          return;
+                        }
                         if (
                           isPinned &&
                           openedMapFile?.path === chip.file.path &&
@@ -2633,7 +2564,6 @@ export function FleetPlane({
                           void openMapFilePane(chip.missionId, chip.file.path, chip.id);
                         }
                       }}
-                      onDoubleClick={() => onOpenFile(chip.missionId, chip.file.path)}
                       title={`Click to open ${chip.file.path} and inspect which agents can see or have read it`}
                     >
                       <span className={`file-ext-badge file-ext-${ext.kind} file-ext-mini`}>
@@ -2655,7 +2585,7 @@ export function FleetPlane({
                       title={`Download ${chip.file.path}`}
                       onClick={(e) => {
                         e.stopPropagation();
-                        void client.downloadWorkspaceFile(chip.missionId, chip.file.path);
+                        onDownloadFile(chip.missionId, chip.file.path);
                       }}
                     >
                       <svg
@@ -3362,7 +3292,7 @@ export function FleetPlane({
                 <PendingAttachmentBar
                   items={popPendingAttachments}
                   disabled={popSending}
-                  onRemove={(localId) => removePopAttachment(activePopKey, localId)}
+                  onRemove={(localId) => removeRoomAttachment(popRoomKey, localId)}
                 />
                 <div className="composer-input-row">
                   <button
@@ -3383,7 +3313,7 @@ export function FleetPlane({
                     aria-label={`Direct message ${poppedWorker ? poppedWorker.name : poppedMission.captain_name}`}
                     value={popText}
                     disabled={poppedIsTerminal}
-                    onChange={(e) => setPopDraft(activePopKey, e.target.value)}
+                    onChange={(e) => setRoomDraft(popRoomKey, e.target.value)}
                     onKeyDown={handlePopKeyDown}
                     onPaste={popClipboardPaste.onPaste}
                     placeholder={

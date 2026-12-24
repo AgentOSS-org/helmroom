@@ -1,5 +1,4 @@
 import { Fragment, memo, useState, type ReactNode } from "react";
-import { openExternalUrl } from "../api/externalLink";
 
 export interface MarkdownBodyProps {
   readonly text: string;
@@ -635,10 +634,6 @@ function renderInline(text: string, keyPrefix: string, ctx: InlineContext): Reac
                 href={href}
                 target="_blank"
                 rel="noopener noreferrer"
-                onClick={(e) => {
-                  e.preventDefault();
-                  openExternalUrl(href);
-                }}
               >
                 {label}
               </a>,

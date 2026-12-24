@@ -597,7 +597,7 @@ export function BroadcastModal({
                     }}
                   />
                   <span className="broadcast-crewmates-label">
-                    Also include active crewmates (
+                    Also include crewmates (
                     {inactiveCrewmateCount > 0
                       ? `+${liveCrewmateCount} live · ${inactiveCrewmateCount} inactive`
                       : `+${liveCrewmateCount}`}

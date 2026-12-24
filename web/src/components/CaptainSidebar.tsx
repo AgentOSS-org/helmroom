@@ -42,6 +42,7 @@ interface Props {
   readonly skillsOpen?: boolean;
   readonly skillsCount?: number;
   readonly daemonConfig: DaemonConnectionConfig;
+  readonly connectionLost?: boolean;
   readonly theme: "dark" | "light";
   readonly refreshingUsage: boolean;
   readonly daemonVersion?: string | null;
@@ -246,6 +247,7 @@ export const CaptainSidebar = memo(function CaptainSidebar({
   skillsOpen = false,
   skillsCount = 0,
   daemonConfig,
+  connectionLost = false,
   theme,
   refreshingUsage,
   daemonVersion = null,
@@ -1377,9 +1379,9 @@ export const CaptainSidebar = memo(function CaptainSidebar({
           title="Daemon connection settings"
         >
           <span
-            className={`status-dot ${daemonConfig.kind === "remote" ? "status-dot-remote" : "status-dot-ok"}`}
+            className={`status-dot ${connectionLost ? "status-dot-lost" : daemonConfig.kind === "remote" ? "status-dot-remote" : "status-dot-ok"}`}
           />
-          <span className="conn-label">{hostText}</span>
+          <span className="conn-label">{connectionLost ? "Reconnecting..." : hostText}</span>
         </button>
         <div className="footer-actions">
           <button

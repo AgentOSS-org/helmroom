@@ -11,7 +11,7 @@ import type { ChatMessage, PeerConvoTarget, PeerParticipant } from "../api/types
 import { AvatarPortrait, PanelLeftIcon, PanelRightIcon } from "./Avatars";
 import { MessageAttachmentGrid } from "./ChatAttachments";
 import { MarkdownBody } from "./MarkdownBody";
-import { draftAfterSend, messageTooLargeError } from "../lib/composerSend";
+import { draftAfterSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
 
 const PEER_WINDOW_STEP = 25;
 
@@ -225,7 +225,7 @@ export const PeerConvoView = memo(function PeerConvoView({
   }
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !isImeComposing(e)) {
       e.preventDefault();
       void submitAdminMessage();
     }

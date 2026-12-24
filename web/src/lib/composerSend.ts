@@ -14,6 +14,15 @@ export function messageTooLargeError(body: string): string | null {
   return `Message is ${mib.toFixed(2)} MiB, over the 1 MiB limit. Shorten it or split it into smaller messages.`;
 }
 
+/** True while an IME is composing, when Enter confirms the candidate instead of sending. */
+export function isImeComposing(e: {
+  readonly keyCode: number;
+  readonly nativeEvent: { readonly isComposing: boolean };
+}): boolean {
+  // why: Safari ends composition before the confirming keydown, which it still reports as key code 229
+  return e.nativeEvent.isComposing || e.keyCode === 229;
+}
+
 /** Returns what stays in the composer after `sent` is delivered, keeping text typed during the send. */
 export function draftAfterSend(current: string, sent: string): string {
   return current.startsWith(sent) ? current.slice(sent.length).trimStart() : current;

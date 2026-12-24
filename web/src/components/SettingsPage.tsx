@@ -214,6 +214,9 @@ export function SettingsPage({
   const [confirmDeleteProject, setConfirmDeleteProject] = useState<Project | null>(null);
   const [deletingProject, setDeletingProject] = useState(false);
   const [deleteProjectErr, setDeleteProjectErr] = useState<string | null>(null);
+  const [confirmDeleteAccount, setConfirmDeleteAccount] = useState<ProviderAccount | null>(null);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteAccountErr, setDeleteAccountErr] = useState<string | null>(null);
   const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
   const [editAccLabel, setEditAccLabel] = useState("");
   const [editAccCmd, setEditAccCmd] = useState("");
@@ -597,6 +600,22 @@ export function SettingsPage({
     }
   }
 
+  async function handleConfirmDeleteAccount() {
+    if (!confirmDeleteAccount || deletingAccount) {
+      return;
+    }
+    setDeletingAccount(true);
+    setDeleteAccountErr(null);
+    try {
+      await onDeleteAccount(confirmDeleteAccount.id);
+      setConfirmDeleteAccount(null);
+    } catch (eObj) {
+      setDeleteAccountErr(eObj instanceof Error ? eObj.message : "Failed removing account.");
+    } finally {
+      setDeletingAccount(false);
+    }
+  }
+
   return (
     <div className="settings-shell" aria-label="Settings">
       <aside className="settings-nav">
@@ -862,7 +881,10 @@ export function SettingsPage({
                                       <button
                                         type="button"
                                         className="acc-remove-btn"
-                                        onClick={() => void onDeleteAccount(acc.id)}
+                                        onClick={() => {
+                                          setDeleteAccountErr(null);
+                                          setConfirmDeleteAccount(acc);
+                                        }}
                                         title={`Remove ${plan.display_name} ${acc.label}`}
                                       >
                                         Remove
@@ -1612,6 +1634,47 @@ export function SettingsPage({
               {deletingProject ? "Removing..." : "Yes, remove project"}
             </button>
           </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={confirmDeleteAccount !== null}
+        title="Remove account?"
+        subtitle="Disconnects this seat from Helmroom. You can connect it again later."
+        onClose={() => {
+          if (!deletingAccount) {
+            setConfirmDeleteAccount(null);
+          }
+        }}
+      >
+        <p className="kill-modal-copy">
+          Remove{" "}
+          <strong>
+            {confirmDeleteAccount
+              ? `${providerLabel(confirmDeleteAccount.provider)} ${confirmDeleteAccount.label}`
+              : ""}
+          </strong>
+          ? Captains and crewmates stop using it, and any sign-in saved for it in Helmroom is deleted.
+        </p>
+        {deleteAccountErr && <div className="m-banner m-banner-err">{deleteAccountErr}</div>}
+        <div className="kill-modal-actions">
+          <button
+            type="button"
+            className="btn-pill btn-pill-ghost"
+            disabled={deletingAccount}
+            onClick={() => setConfirmDeleteAccount(null)}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn-pill btn-pill-danger"
+            data-action="confirm-remove-account"
+            disabled={deletingAccount}
+            onClick={() => void handleConfirmDeleteAccount()}
+          >
+            {deletingAccount ? "Removing..." : "Remove account"}
+          </button>
         </div>
       </Modal>
     </div>

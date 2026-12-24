@@ -4,7 +4,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,8 @@ const DEFAULT_LOCAL_URL: &str = "http://127.0.0.1:7710/";
 const DAEMON_START_TIMEOUT_SECS: u64 = 12;
 const HEALTHZ_READ_LIMIT: u64 = 8192;
 const MAX_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
+// why: Linux and macOS limit a name to 255 bytes, which must also fit the " (n)" suffix for duplicates
+const MAX_DOWNLOAD_NAME_BYTES: usize = 180;
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_CLIPBOARD_LISTING_BYTES: usize = 64 * 1024;
@@ -288,11 +290,8 @@ fn spawn_detached_daemon(data_dir: &Path) -> std::io::Result<()> {
         // why: DETACHED_PROCESS leaves the daemon with no console, so Windows opens a visible one for every CLI it starts
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
-    let mut child = cmd.spawn()?;
     // why: reap an immediately exiting duplicate helmroomd so no defunct zombie lingers while keeping a running daemon detached in its own process group
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    reap_in_background(cmd.spawn()?);
     Ok(())
 }
 
@@ -378,23 +377,26 @@ fn sanitize_download_filename(raw: &str) -> Result<String, String> {
         cleaned
     };
 
-    let capped: String = if cleaned.chars().count() > 180 {
-        if let Some((stem, ext)) = cleaned.rsplit_once('.')
-            && !stem.is_empty()
-            && !ext.is_empty()
-            && ext.chars().count() <= 16
-        {
-            let ext_len = ext.chars().count() + 1;
-            let keep = 180usize.saturating_sub(ext_len).max(1);
-            let stem_cut: String = stem.chars().take(keep).collect();
-            format!("{stem_cut}.{ext}")
-        } else {
-            cleaned.chars().take(180).collect()
+    if cleaned.len() <= MAX_DOWNLOAD_NAME_BYTES {
+        return Ok(cleaned.to_string());
+    }
+    let ext = match cleaned.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.chars().count() <= 16 => {
+            &cleaned[stem.len()..]
         }
-    } else {
-        cleaned.to_string()
+        _ => "",
     };
-    Ok(capped)
+    let stem = &cleaned[..cleaned.len() - ext.len()];
+    let stem = truncate_to_bytes(stem, MAX_DOWNLOAD_NAME_BYTES - ext.len());
+    Ok(format!("{stem}{ext}"))
+}
+
+fn truncate_to_bytes(text: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn split_stem_and_ext(filename: &str) -> (&str, &str) {
@@ -541,6 +543,13 @@ fn save_download_to_downloads(
     Ok(saved_path.to_string_lossy().to_string())
 }
 
+fn reap_in_background(mut child: Child) {
+    // why: an exited opener stays a zombie process until its parent waits for it
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let validated = validate_external_url(&url)?;
@@ -563,7 +572,7 @@ fn open_external_url(url: String) -> Result<(), String> {
                     .spawn()
             });
         opened
-            .map(|_| ())
+            .map(reap_in_background)
             .map_err(|e| format!("Failed opening URL: {e}"))
     }
 
@@ -575,7 +584,7 @@ fn open_external_url(url: String) -> Result<(), String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map(|_| ())
+            .map(reap_in_background)
             .map_err(|e| format!("Failed opening URL: {e}"))
     }
 
@@ -587,7 +596,7 @@ fn open_external_url(url: String) -> Result<(), String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map(|_| ())
+            .map(reap_in_background)
             .map_err(|e| format!("Failed opening URL: {e}"))
     }
 }
@@ -1052,9 +1061,28 @@ mod tests {
             "production tauri.conf.json must not set build.devUrl"
         );
         assert_eq!(prod["build"]["frontendDist"], "../../web/dist");
+        assert_eq!(
+            prod["app"]["windows"][0]["dragDropEnabled"], false,
+            "the native drag handler blocks sidebar reordering and file drops in the web console"
+        );
 
         let dev: serde_json::Value = serde_json::from_str(include_str!("../tauri.dev.conf.json"))?;
         assert_eq!(dev["build"]["devUrl"], "http://127.0.0.1:5173");
+        Ok(())
+    }
+
+    #[test]
+    fn long_multibyte_download_names_fit_filesystem_limit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TempTestDir::new("helmroom-long-names")?;
+        let name = format!("{}.txt", "資".repeat(120));
+        let clean = sanitize_download_filename(&name)?;
+        assert!(clean.len() <= 180);
+        assert!(clean.ends_with("資.txt"));
+        let first = save_bytes_to_dir(dir.path(), &name, b"one")?;
+        let second = save_bytes_to_dir(dir.path(), &name, b"two")?;
+        assert_ne!(first, second);
+        assert_eq!(fs::read(second)?, b"two");
         Ok(())
     }
 

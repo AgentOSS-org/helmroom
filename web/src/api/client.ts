@@ -138,6 +138,15 @@ export class CaptainApiError extends Error {
   }
 }
 
+function daemonUnreachableError(): CaptainApiError {
+  return new CaptainApiError(
+    "E_UNREACHABLE",
+    "Could not reach the Helmroom daemon. Check that it is running, then try again.",
+    "Start helmroomd or check the connection in Settings.",
+    0,
+  );
+}
+
 export class CaptainClient {
   private readonly baseUrl: string;
   private readonly bearerToken: string;
@@ -199,7 +208,7 @@ export class CaptainClient {
           504,
         );
       }
-      throw eObj;
+      throw daemonUnreachableError();
     } finally {
       if (timer !== null) {
         window.clearTimeout(timer);
@@ -785,7 +794,7 @@ export class CaptainClient {
           504,
         );
       }
-      throw eObj;
+      throw daemonUnreachableError();
     } finally {
       if (timer !== null) {
         window.clearTimeout(timer);

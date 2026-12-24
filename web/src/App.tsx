@@ -331,6 +331,22 @@ function releaseFocus(): void {
   }
 }
 
+function isAltShortcut(e: globalThis.KeyboardEvent, letter: string): boolean {
+  if (!e.altKey || e.ctrlKey || e.metaKey) {
+    return false;
+  }
+  if (e.key.toLowerCase() === letter) {
+    return true;
+  }
+  // why: macOS Option+letter reports a symbol such as "µ", so match the physical key unless the user is typing it
+  const target = e.target instanceof HTMLElement ? e.target : null;
+  return (
+    e.code === `Key${letter.toUpperCase()}` &&
+    !e.getModifierState("AltGraph") &&
+    !target?.closest("input, textarea, select, [contenteditable]")
+  );
+}
+
 export function App() {
   const [daemonConfig, setDaemonConfig] = useState<DaemonConnectionConfig>(() =>
     loadDaemonConfig(),
@@ -368,6 +384,9 @@ export function App() {
   }, []);
 
   const [sseConnected, setSseConnected] = useState(false);
+  const [connectionLost, setConnectionLost] = useState(false);
+  const [sseEpoch, setSseEpoch] = useState(0);
+  const sseMissedEventsRef = useRef(false);
   const [chatMessages, setChatMessages] = useState<readonly ChatMessage[]>([]);
   const [loadedRoomKey, setLoadedRoomKey] = useState("");
   const [chatHasMore, setChatHasMore] = useState(false);
@@ -1252,14 +1271,17 @@ export function App() {
 
   useEffect(() => {
     function onViewShortcut(e: globalThis.KeyboardEvent) {
-      if (e.altKey && (e.key === "m" || e.key === "M")) {
+      if (isAltShortcut(e, "m")) {
         e.preventDefault();
         setSettingsOpen(false);
         setPinsOpen(false);
+        setSchedulesOpen(false);
+        setSkillsOpen(false);
+        setActivePeerConvo(null);
         setViewMode((prev) => (prev === "map" ? "chat" : "map"));
         return;
       }
-      if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "b" || e.key === "B")) {
+      if (isAltShortcut(e, "b")) {
         const target = e.target as HTMLElement | null;
         const tag = target?.tagName;
         if (
@@ -1282,6 +1304,32 @@ export function App() {
   useEffect(() => {
     void refreshWorkspace();
   }, [refreshWorkspace]);
+
+  // why: the live event stream only starts after a first successful load, so nothing else would notice the daemon coming up
+  useEffect(() => {
+    if (auth || !loadErr) {
+      return;
+    }
+    const timer = window.setTimeout(() => void refreshWorkspace(), 3000);
+    return () => window.clearTimeout(timer);
+  }, [auth, loadErr, refreshWorkspace]);
+
+  useEffect(() => {
+    // why: a file dropped outside a drop zone would otherwise navigate the whole app away to that file
+    const onStrayFileDrag = (e: globalThis.DragEvent) => {
+      if (e.defaultPrevented || !e.dataTransfer?.types.includes("Files")) {
+        return;
+      }
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "none";
+    };
+    window.addEventListener("dragover", onStrayFileDrag);
+    window.addEventListener("drop", onStrayFileDrag);
+    return () => {
+      window.removeEventListener("dragover", onStrayFileDrag);
+      window.removeEventListener("drop", onStrayFileDrag);
+    };
+  }, []);
 
   useEffect(() => {
     if (!auth?.authenticated) {
@@ -1357,6 +1405,7 @@ export function App() {
   useEffect(() => {
     if (!auth?.authenticated || daemonConfig.kind === "remote") {
       setSseConnected(false);
+      setConnectionLost(false);
       return;
     }
     const es = new EventSource(client.eventsUrl(), { withCredentials: true });
@@ -1373,12 +1422,54 @@ export function App() {
     let usageTimer: number | null = null;
     let lastFleetSyncAt = 0;
     let lastTopologySyncAt = 0;
+    let lostBannerTimer: number | null = null;
+    let reopenTimer: number | null = null;
 
     es.onopen = () => {
+      if (lostBannerTimer !== null) {
+        window.clearTimeout(lostBannerTimer);
+        lostBannerTimer = null;
+      }
       setSseConnected(true);
+      setConnectionLost(false);
+      if (!sseMissedEventsRef.current) {
+        return;
+      }
+      sseMissedEventsRef.current = false;
+      // why: the daemon does not replay events, so reload everything that may have changed while disconnected
+      void refreshWorkspace();
+      void refreshSkills();
+      const curMissionId = desiredMissionIdRef.current;
+      if (curMissionId) {
+        void refreshActiveRoom(curMissionId, activeWorkerIdRef.current);
+        void refreshMissionWorkspace(curMissionId, true);
+      }
+      const curPeer = activePeerConvoRef.current;
+      if (curPeer) {
+        void refreshPeerConvo(curPeer);
+      }
+      if (viewModeRef.current === "map") {
+        setChatRevision((n) => n + 1);
+        void refreshTopology();
+      }
     };
     es.onerror = () => {
       setSseConnected(false);
+      sseMissedEventsRef.current = true;
+      if (lostBannerTimer === null) {
+        // why: wait briefly so a momentary blip does not flash the banner
+        lostBannerTimer = window.setTimeout(() => setConnectionLost(true), 1000);
+      }
+      if (es.readyState === EventSource.CLOSED && reopenTimer === null) {
+        // why: browsers stop retrying after an HTTP error response, for example an expired session
+        reopenTimer = window.setTimeout(() => {
+          void client
+            .authStatus()
+            .then(setAuth)
+            .catch(() => {})
+            .finally(() => setSseEpoch((n) => n + 1));
+        }, 3000);
+      }
     };
 
     // why: throttle fleet-core fetches under 200-agent SSE bursts without touching auth/providers/pins/schedules/skills/usage
@@ -1656,6 +1747,12 @@ export function App() {
     es.addEventListener("usage.updated", onUsageUpdated);
 
     return () => {
+      if (lostBannerTimer !== null) {
+        window.clearTimeout(lostBannerTimer);
+      }
+      if (reopenTimer !== null) {
+        window.clearTimeout(reopenTimer);
+      }
       if (fleetSyncTimer !== null) {
         window.clearTimeout(fleetSyncTimer);
       }
@@ -1693,6 +1790,9 @@ export function App() {
     auth?.authenticated,
     client,
     daemonConfig.kind,
+    sseEpoch,
+    refreshWorkspace,
+    refreshActiveRoom,
     refreshFleetCore,
     refreshSchedules,
     refreshSkills,
@@ -1727,6 +1827,21 @@ export function App() {
     () => (activeWorkerId ? missionWorkers.find((w) => w.id === activeWorkerId) ?? null : null),
     [missionWorkers, activeWorkerId],
   );
+
+  // why: another tab, the CLI, or an agent can remove the open crewmate, and its room id must not leak into the Captain room
+  const lastActiveWorkerRef = useRef<Worker | null>(null);
+  useEffect(() => {
+    if (!activeWorkerId || activeWorker) {
+      lastActiveWorkerRef.current = activeWorker;
+      return;
+    }
+    const removed = lastActiveWorkerRef.current;
+    if (removed?.id !== activeWorkerId) {
+      return;
+    }
+    const parentId = removed.parent_worker_id;
+    setActiveWorkerId(parentId && missionWorkers.some((w) => w.id === parentId) ? parentId : null);
+  }, [activeWorkerId, activeWorker, missionWorkers]);
 
   // why: fleet worker lists use ?lite=1 (omitting multi-KB prompts); hydrate the full prompt on demand when opening a crewmate room
   useEffect(() => {
@@ -1860,6 +1975,19 @@ export function App() {
     refreshPeerConvo,
   ]);
 
+  // why: a Captain can be deleted elsewhere while its conversation is open, leaving nothing to show or reply to
+  useEffect(() => {
+    if (
+      activePeerConvo &&
+      missions.length > 0 &&
+      [activePeerConvo.sender, activePeerConvo.receiver].some(
+        (side) => !missions.some((m) => m.id === side.missionId),
+      )
+    ) {
+      setActivePeerConvo(null);
+    }
+  }, [activePeerConvo, missions]);
+
   const spawnParentWorker = useMemo(
     () => (spawnParentId ? missionWorkers.find((w) => w.id === spawnParentId) ?? null : null),
     [missionWorkers, spawnParentId],
@@ -1961,7 +2089,7 @@ export function App() {
 
   useEffect(() => {
     function onPinsShortcut(e: globalThis.KeyboardEvent) {
-      if (!e.altKey || e.ctrlKey || e.metaKey || e.key.toLowerCase() !== "p") {
+      if (!isAltShortcut(e, "p")) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -2594,14 +2722,23 @@ export function App() {
     [client],
   );
 
+  const handleDownloadFileForMission = useCallback(
+    (missionId: string, path: string) => {
+      void client.downloadWorkspaceFile(missionId, path).catch((eObj: unknown) => {
+        setLoadErr(eObj instanceof Error ? eObj.message : "Could not download file.");
+      });
+    },
+    [client],
+  );
+
   const handleDownloadFile = useCallback(
     (path: string) => {
       const mid = desiredMissionIdRef.current;
       if (mid) {
-        void client.downloadWorkspaceFile(mid, path);
+        handleDownloadFileForMission(mid, path);
       }
     },
-    [client],
+    [handleDownloadFileForMission],
   );
 
   const handleRefreshCurrentWorkspace = useCallback(() => {
@@ -2821,7 +2958,7 @@ export function App() {
               className="m-input"
               value={authPassword}
               onChange={(e) => setAuthPassword(e.target.value)}
-              minLength={12}
+              minLength={auth.bootstrapped ? undefined : 10}
               required
             />
           </div>
@@ -2842,7 +2979,12 @@ export function App() {
             <span>Connecting to Helmroom daemon...</span>
           </div>
         )}
-        {loadErr && (
+        {connectionLost && (
+          <div className="top-toast" role="status" data-connection-lost="true">
+            <span>Lost connection to the Helmroom daemon. Reconnecting...</span>
+          </div>
+        )}
+        {loadErr && !connectionLost && (
           <div className="top-toast" role="alert">
             <span>{loadErr}</span>
             <div className="top-toast-actions">
@@ -2946,6 +3088,7 @@ export function App() {
                 skillsOpen={skillsPageOpen}
                 skillsCount={skills.length}
                 daemonConfig={daemonConfig}
+                connectionLost={connectionLost}
                 theme={theme}
                 refreshingUsage={refreshingUsage}
                 daemonVersion={daemonVersion}
@@ -2992,7 +3135,7 @@ export function App() {
                 onRefreshTopology={async () => {
                   await Promise.all([refreshTopology(), refreshWorkspace()]);
                 }}
-                onOpenFile={(mid, path) => void handleOpenFileForMission(mid, path)}
+                onDownloadFile={handleDownloadFileForMission}
                 onOpenNewFile={(mid) => {
                   setFileModalMissionId(mid);
                   setEditingFile(null);
