@@ -235,21 +235,6 @@ export function removeRoomAttachment(roomKey: string, localId: string): void {
   refreshRoomSnapshot(roomKey);
 }
 
-export function clearRoomAttachments(roomKey: string): void {
-  if (!roomKey) {
-    return;
-  }
-  const prev = attachmentsByRoom.get(roomKey);
-  if (!prev || prev.length === 0) {
-    return;
-  }
-  for (const item of prev) {
-    revokePendingPreview(item);
-  }
-  attachmentsByRoom.delete(roomKey);
-  refreshRoomSnapshot(roomKey);
-}
-
 export function revokeAllPendingAttachments(): void {
   for (const list of attachmentsByRoom.values()) {
     for (const item of list) {

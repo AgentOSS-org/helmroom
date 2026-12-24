@@ -29,7 +29,6 @@ import {
   type PendingAttachment,
 } from "./ChatAttachments";
 import {
-  clearRoomAttachments,
   getRoomAttachments,
   getRoomDraft,
   isRoomSending,
@@ -39,6 +38,7 @@ import {
   updateRoomAttachments,
   useRoomComposerState,
 } from "../lib/chatComposerStore";
+import { draftAfterSend, messageTooLargeError } from "../lib/composerSend";
 import { CrewDefaultsPopover } from "./CrewDefaultsPopover";
 import { MarkdownBody } from "./MarkdownBody";
 import { Modal } from "./Modal";
@@ -1558,13 +1558,20 @@ const ChatComposer = memo(function ChatComposer({
 
   const submitMessage = async (interruptActive = false) => {
     const targetRoomKey = roomKey;
-    const trimmed = getRoomDraft(targetRoomKey).trim();
+    const sentDraft = getRoomDraft(targetRoomKey);
+    const trimmed = sentDraft.trim();
     const roomPending = getRoomAttachments(targetRoomKey);
     const uploadingNow = roomPending.some((item) => item.status === "uploading");
-    const readyPaths = roomPending
-      .filter((item) => item.status === "ready" && item.uploaded !== null)
-      .map((item) => item.uploaded!.rel_path);
+    const sentAttachments = roomPending.filter(
+      (item) => item.status === "ready" && item.uploaded !== null,
+    );
+    const readyPaths = sentAttachments.map((item) => item.uploaded!.rel_path);
     if ((!trimmed && readyPaths.length === 0) || isRoomSending(targetRoomKey) || uploadingNow) {
+      return;
+    }
+    const tooLarge = messageTooLargeError(trimmed);
+    if (tooLarge) {
+      onComposerError(tooLarge, false);
       return;
     }
     onComposerError(null, false);
@@ -1576,8 +1583,10 @@ const ChatComposer = memo(function ChatComposer({
         body: trimmed,
         ...(readyPaths.length > 0 ? { attachments: readyPaths } : {}),
       });
-      setRoomDraft(targetRoomKey, "");
-      clearRoomAttachments(targetRoomKey);
+      setRoomDraft(targetRoomKey, draftAfterSend(getRoomDraft(targetRoomKey), sentDraft));
+      for (const item of sentAttachments) {
+        removeRoomAttachment(targetRoomKey, item.localId);
+      }
       if (interruptActive && onCancelTurn) {
         await onCancelTurn("deliver_queued");
       }

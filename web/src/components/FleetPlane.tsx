@@ -45,6 +45,7 @@ import {
   revokePendingPreview,
   type PendingAttachment,
 } from "./ChatAttachments";
+import { draftAfterSend, messageTooLargeError } from "../lib/composerSend";
 import { MarkdownBody } from "./MarkdownBody";
 import { WorkspaceFilePane, fileExtTag } from "./WorkspaceFilePane";
 import {
@@ -587,21 +588,6 @@ export function FleetPlane({
         return next;
       }
       return { ...prev, [targetKey]: nextList };
-    });
-  }
-
-  function clearPopAttachments(targetKey: string) {
-    setPopAttachmentsByKey((prev) => {
-      const existing = prev[targetKey];
-      if (!existing) {
-        return prev;
-      }
-      for (const item of existing) {
-        revokePendingPreview(item);
-      }
-      const next = { ...prev };
-      delete next[targetKey];
-      return next;
     });
   }
 
@@ -2181,13 +2167,20 @@ export function FleetPlane({
       return;
     }
     const targetKey = poppedNode.key;
-    const trimmed = (popDraftsByKey[targetKey] ?? "").trim();
+    const sentDraft = popDraftsByKey[targetKey] ?? "";
+    const trimmed = sentDraft.trim();
     const pendingList = popAttachmentsRef.current[targetKey] ?? [];
     const uploadingNow = pendingList.some((item) => item.status === "uploading");
-    const readyPaths = pendingList
-      .filter((item) => item.status === "ready" && item.uploaded !== null)
-      .map((item) => item.uploaded!.rel_path);
+    const sentAttachments = pendingList.filter(
+      (item) => item.status === "ready" && item.uploaded !== null,
+    );
+    const readyPaths = sentAttachments.map((item) => item.uploaded!.rel_path);
     if ((!trimmed && readyPaths.length === 0) || popSendingByKey[targetKey] || uploadingNow) {
+      return;
+    }
+    const tooLarge = messageTooLargeError(trimmed);
+    if (tooLarge) {
+      setPopErr(tooLarge);
       return;
     }
     setPopErr(null);
@@ -2200,8 +2193,14 @@ export function FleetPlane({
         body: trimmed,
         ...(readyPaths.length > 0 ? { attachments: readyPaths } : {}),
       });
-      setPopDraft(targetKey, "");
-      clearPopAttachments(targetKey);
+      setPopDraftsByKey((prev) => {
+        const { [targetKey]: current = "", ...others } = prev;
+        const rest = draftAfterSend(current, sentDraft);
+        return rest ? { ...others, [targetKey]: rest } : others;
+      });
+      for (const item of sentAttachments) {
+        removePopAttachment(targetKey, item.localId);
+      }
       popForceScrollBottomRef.current = true;
       const sentSeq = ++popSeqCounterRef.current;
       popSeqMapRef.current.set(targetKey, sentSeq);

@@ -10122,6 +10122,24 @@ textarea:focus-visible {
   .app-columns.app-columns-map.app-columns-left-collapsed {
     grid-template-columns: minmax(0, 1fr);
   }
+  .brand-header {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .brand-lockup {
+    gap: 6px;
+  }
+  .brand-wordmark {
+    font-size: 14px;
+  }
+  .brand-header-actions {
+    gap: 4px;
+  }
+  .brand-header-actions .btn-pill {
+    padding: 0 8px;
+    font-size: 11.5px;
+    height: 26px;
+  }
 }
 
 @media (max-width: 1080px) {
@@ -10140,22 +10158,10 @@ textarea:focus-visible {
     grid-template-columns: minmax(0, 1fr);
   }
   .brand-header {
-    padding: 0 10px;
-    gap: 6px;
-  }
-  .brand-lockup {
-    gap: 6px;
+    padding: 0 8px;
   }
   .brand-wordmark {
-    font-size: 14px;
-  }
-  .brand-header-actions {
-    gap: 4px;
-  }
-  .brand-header-actions .btn-pill {
-    padding: 0 8px;
-    font-size: 11.5px;
-    height: 26px;
+    display: none;
   }
   .rail-tabs {
     padding: 0 7px;
@@ -10210,5 +10216,15 @@ textarea:focus-visible {
     width: calc(100vw - 32px);
     grid-template-columns: 1fr;
     height: auto;
+  }
+}
+
+@media (max-height: 720px) {
+  .usage-panel {
+    max-height: 32vh;
+    overflow-y: auto;
+  }
+  .usage-panel > * {
+    flex-shrink: 0;
   }
 }

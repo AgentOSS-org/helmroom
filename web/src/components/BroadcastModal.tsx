@@ -8,6 +8,7 @@ import type {
   Project,
   Worker,
 } from "../api/types";
+import { messageTooLargeError } from "../lib/composerSend";
 import {
   classifyWorkerActivity,
   isRunStateBusy,
@@ -243,6 +244,11 @@ export function BroadcastModal({
   const handleSend = useCallback(async () => {
     const trimmed = draft.trim();
     if (!trimmed || targetCaptains.length === 0 || sending) {
+      return;
+    }
+    const tooLarge = messageTooLargeError(trimmed);
+    if (tooLarge) {
+      setError(tooLarge);
       return;
     }
     setSending(true);
