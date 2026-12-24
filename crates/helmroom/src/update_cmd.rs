@@ -47,6 +47,7 @@ impl TempUpdateDir {
         for _ in 0..16 {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let candidate = root.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -1456,10 +1457,21 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn cli_updater_swaps_optional_desktop_when_present_and_preserves_when_absent()
     -> Result<(), Box<dyn std::error::Error>> {
+        let exe = std::env::consts::EXE_SUFFIX;
+        let (cli, daemon, desktop) = (
+            format!("helmroom{exe}"),
+            format!("helmroomd{exe}"),
+            format!("helmroom-desktop{exe}"),
+        );
+        let (cli, daemon, desktop) = (cli.as_str(), daemon.as_str(), desktop.as_str());
+        let (create, ext) = if cfg!(windows) {
+            ("-acf", "zip")
+        } else {
+            ("-czf", "tar.gz")
+        };
         let work = TempUpdateDir::new("helmroom-cli-optional-desktop")?;
         let stage_with = work.path().join("stage-with");
         let stage_without = work.path().join("stage-without");
@@ -1468,46 +1480,39 @@ mod tests {
         fs::create_dir_all(&stage_without)?;
         fs::create_dir_all(&install_dir)?;
 
-        fs::write(stage_with.join("helmroom"), b"cli-1.1")?;
-        fs::write(stage_with.join("helmroomd"), b"daemon-1.1")?;
-        fs::write(stage_with.join("helmroom-desktop"), b"desktop-1.1")?;
-        let archive_with = work.path().join("with.tar.gz");
+        fs::write(stage_with.join(cli), b"cli-1.1")?;
+        fs::write(stage_with.join(daemon), b"daemon-1.1")?;
+        fs::write(stage_with.join(desktop), b"desktop-1.1")?;
+        let archive_with = work.path().join(format!("with.{ext}"));
         let st1 = Command::new(tar_program())
-            .args(["-czf"])
+            .args([create])
             .arg(&archive_with)
             .arg("-C")
             .arg(&stage_with)
-            .args(["helmroom", "helmroomd", "helmroom-desktop"])
+            .args([cli, daemon, desktop])
             .stdin(Stdio::null())
             .status()?;
         assert!(st1.success());
 
         let unpack_with = work.path().join("unpack-with");
-        let staged_with = inspect_and_extract_archive(
-            &archive_with,
-            &unpack_with,
-            &["helmroom", "helmroomd"],
-            "helmroom-desktop",
-        )?;
+        let staged_with =
+            inspect_and_extract_archive(&archive_with, &unpack_with, &[cli, daemon], desktop)?;
         assert_eq!(staged_with.len(), 3);
         assert!(staged_with[0].verify_version_cli);
         assert!(staged_with[1].verify_version_cli);
         assert!(!staged_with[2].verify_version_cli);
         atomic_swap_binaries(&staged_with, &install_dir)?;
-        assert_eq!(
-            fs::read(install_dir.join("helmroom-desktop"))?,
-            b"desktop-1.1"
-        );
+        assert_eq!(fs::read(install_dir.join(desktop))?, b"desktop-1.1");
 
-        fs::write(stage_without.join("helmroom"), b"cli-1.2")?;
-        fs::write(stage_without.join("helmroomd"), b"daemon-1.2")?;
-        let archive_without = work.path().join("without.tar.gz");
+        fs::write(stage_without.join(cli), b"cli-1.2")?;
+        fs::write(stage_without.join(daemon), b"daemon-1.2")?;
+        let archive_without = work.path().join(format!("without.{ext}"));
         let st2 = Command::new(tar_program())
-            .args(["-czf"])
+            .args([create])
             .arg(&archive_without)
             .arg("-C")
             .arg(&stage_without)
-            .args(["helmroom", "helmroomd"])
+            .args([cli, daemon])
             .stdin(Stdio::null())
             .status()?;
         assert!(st2.success());
@@ -1516,17 +1521,14 @@ mod tests {
         let staged_without = inspect_and_extract_archive(
             &archive_without,
             &unpack_without,
-            &["helmroom", "helmroomd"],
-            "helmroom-desktop",
+            &[cli, daemon],
+            desktop,
         )?;
         assert_eq!(staged_without.len(), 2);
         atomic_swap_binaries(&staged_without, &install_dir)?;
-        assert_eq!(fs::read(install_dir.join("helmroom"))?, b"cli-1.2");
-        assert_eq!(fs::read(install_dir.join("helmroomd"))?, b"daemon-1.2");
-        assert_eq!(
-            fs::read(install_dir.join("helmroom-desktop"))?,
-            b"desktop-1.1"
-        );
+        assert_eq!(fs::read(install_dir.join(cli))?, b"cli-1.2");
+        assert_eq!(fs::read(install_dir.join(daemon))?, b"daemon-1.2");
+        assert_eq!(fs::read(install_dir.join(desktop))?, b"desktop-1.1");
         Ok(())
     }
 }

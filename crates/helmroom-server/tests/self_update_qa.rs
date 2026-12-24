@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// why: the tests that need shell scripts are Unix-only, which leaves their helpers unused on Windows
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
