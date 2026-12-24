@@ -14,6 +14,10 @@ use helmroom_core::contract::{
     ReassignWorkerResponse, SpindownWorkerResponse, WorkerHandoffSummary,
 };
 use helmroom_core::error::{CaptainError, ErrorCode};
+use helmroom_core::platform::{
+    WINDOWS_NO_WINDOW, expand_home, find_executable_at, find_executable_in_dir,
+    resolve_launch_target, user_home_dir,
+};
 use helmroom_core::provider::{
     CACHE_TTL_5M_SECS, ProviderPlan, ProviderStatus, ReasoningEffort, StreamEvent,
     StreamUsageDelta, build_resume_command_with_system, build_start_command_with_system,
@@ -8022,7 +8026,33 @@ fn resolve_helmroom_cli_binary() -> Option<PathBuf> {
     resolve_cli_binary("helmroom").or_else(|| resolve_cli_binary("captain"))
 }
 
-fn build_augmented_path() -> Option<std::ffi::OsString> {
+/// Builds a command for a provider CLI. Every place that starts one must use this.
+pub(crate) fn provider_std_command(resolved: &Path) -> std::process::Command {
+    let target = resolve_launch_target(resolved, || resolve_cli_binary("node"));
+    let mut cmd = std::process::Command::new(&target.program);
+    cmd.args(&target.prefix_args);
+    if let Some(path) = build_augmented_path(resolved) {
+        cmd.env("PATH", path);
+    }
+    hide_console_window(&mut cmd);
+    cmd
+}
+
+pub(crate) fn provider_command(resolved: &Path) -> Command {
+    Command::from(provider_std_command(resolved))
+}
+
+fn hide_console_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(WINDOWS_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = (cmd, WINDOWS_NO_WINDOW);
+}
+
+fn build_augmented_path(resolved: &Path) -> Option<std::ffi::OsString> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(helmroom_bin) = resolve_helmroom_cli_binary()
         && let Some(dir) = helmroom_bin.parent()
@@ -8037,7 +8067,7 @@ fn build_augmented_path() -> Option<std::ffi::OsString> {
             dirs.push(dir_buf);
         }
     }
-    if let Some(home_dir) = current_user_home_dir() {
+    if let Some(home_dir) = user_home_dir() {
         let grok_bin_dir = home_dir.join(".grok").join("bin");
         if grok_bin_dir.is_dir() && !dirs.contains(&grok_bin_dir) {
             // why: prepend ~/.grok/bin ahead of /usr/bin so Ubuntu's legacy regex grok never shadows Grok Build
@@ -8049,6 +8079,17 @@ fn build_augmented_path() -> Option<std::ffi::OsString> {
             if !dirs.contains(&p) {
                 dirs.push(p);
             }
+        }
+    }
+    // why: apps started from Finder get a PATH without Homebrew or nvm, so a `#!/usr/bin/env node` CLI cannot find node
+    let resolved_dir = resolved.parent().filter(|d| d.is_absolute());
+    for dir in resolved_dir
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(cli_search_dirs())
+    {
+        if dir.is_dir() && !dirs.contains(&dir) {
+            dirs.push(dir);
         }
     }
     if dirs.is_empty() {
@@ -8535,7 +8576,7 @@ fn spawn_detached_harness(
             cmd.env("HELMROOM_BIN", &helmroom_bin);
             cmd.env("CAPTAIN_BIN", &helmroom_bin);
         }
-        if let Some(aug_path) = build_augmented_path() {
+        if let Some(aug_path) = build_augmented_path(resolved) {
             cmd.env("PATH", aug_path);
         }
         for (k, v) in base_envs {
@@ -8563,14 +8604,11 @@ fn spawn_detached_harness(
 
     #[cfg(not(unix))]
     let child = {
-        let mut cmd = std::process::Command::new(resolved);
+        let mut cmd = provider_std_command(resolved);
         strip_host_provider_envs_std(&mut cmd);
         if let Some(helmroom_bin) = resolve_helmroom_cli_binary() {
             cmd.env("HELMROOM_BIN", &helmroom_bin);
             cmd.env("CAPTAIN_BIN", &helmroom_bin);
-        }
-        if let Some(aug_path) = build_augmented_path() {
-            cmd.env("PATH", aug_path);
         }
         for (k, v) in base_envs {
             cmd.env(k, v);
@@ -9046,10 +9084,14 @@ async fn tail_detached_harness(
             break;
         }
 
-        if pid == 0 || !is_os_pid_or_group_alive(pid) {
+        // why: try_wait above already answers for a child this daemon started
+        if child.is_none() && (pid == 0 || !is_os_pid_or_group_alive(pid)) {
             tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             if let Some(code) = read_exit_code(exit_path) {
                 out.exit_code = Some(code);
+            } else if cfg!(windows) && (out.turn_result_seen || out.turn_ended_seen) {
+                // why: Windows runs have no shell wrapper to write the exit file, so a finished turn must not be repeated
+                out.exit_code = Some(0);
             } else {
                 lost_process = true;
             }
@@ -9100,7 +9142,7 @@ async fn tail_detached_harness(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_harness_once(
-    resolved: &PathBuf,
+    resolved: &Path,
     args: &[String],
     workdir: &PathBuf,
     provider: ProviderPlan,
@@ -9123,14 +9165,11 @@ async fn run_harness_once(
         workdir,
         ARGV_LIMITS,
     )?;
-    let mut cmd = Command::new(resolved);
+    let mut cmd = provider_command(resolved);
     strip_host_provider_envs(&mut cmd);
     if let Some(helmroom_bin) = resolve_helmroom_cli_binary() {
         cmd.env("HELMROOM_BIN", &helmroom_bin);
         cmd.env("CAPTAIN_BIN", &helmroom_bin);
-    }
-    if let Some(aug_path) = build_augmented_path() {
-        cmd.env("PATH", aug_path);
     }
     cmd.args(&effective_args)
         .current_dir(workdir)
@@ -9224,22 +9263,47 @@ fn resolve_run_actor_name(state_target: &RunStateTarget<'_>) -> String {
     "agent".to_string()
 }
 
+#[cfg(target_os = "linux")]
 fn is_os_pid_alive(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let stat_path = format!("/proc/{pid}/stat");
-        let Ok(content) = std::fs::read_to_string(stat_path) else {
-            return false;
-        };
-        if let Some(after_comm) = content.rsplit_once(')').map(|(_, r)| r) {
-            let state = after_comm.split_whitespace().next().unwrap_or("");
-            return !matches!(state, "Z" | "X" | "x");
-        }
-        true
+    let Ok(content) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    if let Some(after_comm) = content.rsplit_once(')').map(|(_, r)| r) {
+        let state = after_comm.split_whitespace().next().unwrap_or("");
+        return !matches!(state, "Z" | "X" | "x");
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        pid > 0
+    true
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_os_pid_alive(pid: u32) -> bool {
+    // why: `kill -0` also succeeds for a zombie, so read the process state instead
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match out {
+        Ok(out) => {
+            let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            !state.is_empty() && !state.starts_with('Z')
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(windows)]
+fn is_os_pid_alive(pid: u32) -> bool {
+    let mut cmd = std::process::Command::new("tasklist");
+    cmd.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    hide_console_window(&mut cmd);
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+        }
+        _ => true,
     }
 }
 
@@ -9298,16 +9362,43 @@ fn is_os_process_group_alive(pgid: u32) -> bool {
     }
 }
 
-fn is_os_pid_or_group_alive(pid: u32) -> bool {
+fn is_os_pid_or_group_alive_now(pid: u32) -> bool {
     pid > 0 && (is_os_pid_alive(pid) || is_os_process_group_alive(pid))
 }
 
+#[cfg(target_os = "linux")]
+fn is_os_pid_or_group_alive(pid: u32) -> bool {
+    is_os_pid_or_group_alive_now(pid)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_os_pid_or_group_alive(pid: u32) -> bool {
+    // why: without /proc each check starts a process, and status polling asks several times a second
+    const MAX_AGE: Duration = Duration::from_secs(2);
+    static RECENT: Mutex<BTreeMap<u32, (Instant, bool)>> = Mutex::new(BTreeMap::new());
+    if pid == 0 {
+        return false;
+    }
+    if let Some((_, alive)) = RECENT
+        .lock()
+        .get(&pid)
+        .filter(|(at, _)| at.elapsed() < MAX_AGE)
+    {
+        return *alive;
+    }
+    let alive = is_os_pid_or_group_alive_now(pid);
+    let mut recent = RECENT.lock();
+    recent.retain(|_, (at, _)| at.elapsed() < MAX_AGE);
+    recent.insert(pid, (Instant::now(), alive));
+    alive
+}
+
+#[cfg(unix)]
 async fn kill_process_tree(pid: u32, hard: bool) {
     if pid == 0 {
         return;
     }
     let sig = if hard { "-KILL" } else { "-TERM" };
-    #[cfg(unix)]
     {
         let pgrp = format!("-{pid}");
         let _ = Command::new("kill")
@@ -9328,13 +9419,12 @@ async fn kill_process_tree(pid: u32, hard: bool) {
     // why: wait for the process group to actually exit and escalate to SIGKILL if needed so no child keeps holding provider session locks after returning
     let soft_polls = if hard { 10 } else { 25 };
     for _ in 0..soft_polls {
-        if !is_os_pid_or_group_alive(pid) {
+        if !is_os_pid_or_group_alive_now(pid) {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     }
-    if !hard && is_os_pid_or_group_alive(pid) {
-        #[cfg(unix)]
+    if !hard && is_os_pid_or_group_alive_now(pid) {
         {
             let pgrp = format!("-{pid}");
             let _ = Command::new("kill")
@@ -9353,11 +9443,32 @@ async fn kill_process_tree(pid: u32, hard: bool) {
             .status()
             .await;
         for _ in 0..10 {
-            if !is_os_pid_or_group_alive(pid) {
+            if !is_os_pid_or_group_alive_now(pid) {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
         }
+    }
+}
+
+#[cfg(windows)]
+async fn kill_process_tree(pid: u32, _hard: bool) {
+    if pid == 0 {
+        return;
+    }
+    // why: Windows has no TERM signal, and console programs ignore taskkill without /F
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_console_window(&mut cmd);
+    let _ = Command::from(cmd).status().await;
+    for _ in 0..10 {
+        if !is_os_pid_or_group_alive_now(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
     }
 }
 
@@ -9567,13 +9678,6 @@ const fn legacy_plan_binary_override_env(plan: ProviderPlan) -> &'static str {
     }
 }
 
-fn current_user_home_dir() -> Option<PathBuf> {
-    env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
-}
-
 #[must_use]
 pub fn grok_default_install_path(home_dir: &Path) -> PathBuf {
     let bin = if cfg!(windows) { "grok.exe" } else { "grok" };
@@ -9608,7 +9712,7 @@ pub fn is_grok_build_version(output: &str) -> bool {
 }
 
 fn probe_binary_version_text(path: &Path) -> Option<String> {
-    let out = std::process::Command::new(path)
+    let out = provider_std_command(path)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -9639,7 +9743,6 @@ pub fn resolve_grok_binary_with_env(
     home_dir: Option<&Path>,
     path_var: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
-    let grok_bin_name = if cfg!(windows) { "grok.exe" } else { "grok" };
     if let Some(raw) = override_raw.map(str::trim).filter(|s| !s.is_empty()) {
         let candidate = if let Some(rest) = raw.strip_prefix("~/")
             && let Some(home) = home_dir
@@ -9649,13 +9752,16 @@ pub fn resolve_grok_binary_with_env(
             PathBuf::from(raw)
         };
         if candidate.components().count() > 1 {
-            if candidate.is_file() && !is_legacy_regex_grok_binary(&candidate) {
-                return Some(candidate);
+            if let Some(found) = find_executable_at(&candidate)
+                && !is_legacy_regex_grok_binary(&found)
+            {
+                return Some(found);
             }
         } else if let Some(pv) = path_var {
             for dir in env::split_paths(pv) {
-                let p = dir.join(raw);
-                if p.is_file() && !is_legacy_regex_grok_binary(&p) {
+                if let Some(p) = find_executable_in_dir(&dir, raw)
+                    && !is_legacy_regex_grok_binary(&p)
+                {
                     return Some(p);
                 }
             }
@@ -9669,16 +9775,18 @@ pub fn resolve_grok_binary_with_env(
     }
     if let Some(pv) = path_var {
         for dir in env::split_paths(pv) {
-            let candidate = dir.join(grok_bin_name);
-            if candidate.is_file() && is_valid_grok_build_binary(&candidate) {
+            if let Some(candidate) = find_executable_in_dir(&dir, "grok")
+                && is_valid_grok_build_binary(&candidate)
+            {
                 return Some(candidate);
             }
         }
     }
     if let Some(home) = home_dir {
-        for rel in [".local/bin", ".cargo/bin"] {
-            let candidate = home.join(rel).join(grok_bin_name);
-            if candidate.is_file() && is_valid_grok_build_binary(&candidate) {
+        for rel in [".local/bin", ".cargo/bin", "AppData/Roaming/npm"] {
+            if let Some(candidate) = find_executable_in_dir(&home.join(rel), "grok")
+                && is_valid_grok_build_binary(&candidate)
+            {
                 return Some(candidate);
             }
         }
@@ -9690,8 +9798,9 @@ pub fn resolve_grok_binary_with_env(
         "/bin",
         "/snap/bin",
     ] {
-        let candidate = PathBuf::from(sys_dir).join(grok_bin_name);
-        if candidate.is_file() && is_valid_grok_build_binary(&candidate) {
+        if let Some(candidate) = find_executable_in_dir(Path::new(sys_dir), "grok")
+            && is_valid_grok_build_binary(&candidate)
+        {
             return Some(candidate);
         }
     }
@@ -9704,18 +9813,9 @@ pub fn resolve_cli_command(raw: &str) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
-        && let Some(home) = current_user_home_dir()
-    {
-        home.join(rest)
-    } else {
-        PathBuf::from(trimmed)
-    };
+    let expanded = expand_home(trimmed);
     if expanded.components().count() > 1 {
-        if expanded.is_file() {
-            return Some(expanded);
-        }
-        return None;
+        return find_executable_at(&expanded);
     }
     resolve_cli_binary(trimmed)
 }
@@ -9724,7 +9824,7 @@ pub fn resolve_cli_command(raw: &str) -> Option<PathBuf> {
 pub fn resolve_cli_binary_for_plan(plan: ProviderPlan) -> Option<PathBuf> {
     if plan == ProviderPlan::Grok {
         let override_raw = env_var_compat("HELMROOM_GROK_BIN", "CAPTAIN_GROK_BIN");
-        let home = current_user_home_dir();
+        let home = user_home_dir();
         let path_var = env::var_os("PATH");
         return resolve_grok_binary_with_env(
             override_raw.as_deref(),
@@ -9741,33 +9841,29 @@ pub fn resolve_cli_binary_for_plan(plan: ProviderPlan) -> Option<PathBuf> {
         env_keys.push("CAPTAIN_AGY_BIN");
     }
     for key in env_keys {
-        if let Ok(raw) = env::var(key) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let candidate = PathBuf::from(trimmed);
-                if candidate.components().count() > 1 {
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                } else if let Some(found) = resolve_cli_binary(trimmed) {
-                    return Some(found);
-                }
-            }
+        if let Ok(raw) = env::var(key)
+            && let Some(found) = resolve_cli_command(&raw)
+        {
+            return Some(found);
         }
     }
     resolve_cli_binary(plan.binary_name())
 }
 
 pub fn resolve_cli_binary(binary: &str) -> Option<PathBuf> {
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            let candidate = dir.join(binary);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Some(home_dir) = current_user_home_dir() {
+    let path_dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|p| env::split_paths(&p).collect())
+        .unwrap_or_default();
+    path_dirs
+        .into_iter()
+        .chain(cli_search_dirs())
+        .find_map(|dir| find_executable_in_dir(&dir, binary))
+}
+
+/// Where installers put CLIs, for when PATH does not list them.
+fn cli_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = user_home_dir() {
         for rel in [
             ".grok/bin",
             ".local/bin",
@@ -9782,49 +9878,60 @@ pub fn resolve_cli_binary(binary: &str) -> Option<PathBuf> {
             ".local/share/mise/shims",
             ".nix-profile/bin",
         ] {
-            let candidate = home_dir.join(rel).join(binary);
-            if candidate.is_file() {
-                return Some(candidate);
+            dirs.push(home.join(rel));
+        }
+        if cfg!(target_os = "macos") {
+            dirs.push(home.join("Library/pnpm"));
+        }
+        if cfg!(windows) {
+            for rel in [
+                "AppData/Roaming/npm",
+                "AppData/Local/pnpm",
+                "AppData/Local/Volta/bin",
+                "AppData/Local/Microsoft/WinGet/Links",
+                "scoop/shims",
+            ] {
+                dirs.push(home.join(rel));
             }
         }
-        let nvm_root = home_dir.join(".nvm/versions/node");
-        if let Ok(entries) = std::fs::read_dir(nvm_root) {
-            let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            versions.sort();
-            versions.reverse();
-            for ver_dir in versions {
-                let candidate = ver_dir.join("bin").join(binary);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
+        let mut node_roots = vec![
+            (home.join(".nvm/versions/node"), "bin"),
+            (
+                home.join(".local/share/fnm/node-versions"),
+                "installation/bin",
+            ),
+        ];
+        if cfg!(target_os = "macos") {
+            node_roots.push((
+                home.join("Library/Application Support/fnm/node-versions"),
+                "installation/bin",
+            ));
         }
-        let fnm_root = home_dir.join(".local/share/fnm/node-versions");
-        if let Ok(entries) = std::fs::read_dir(fnm_root) {
-            let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            versions.sort();
-            versions.reverse();
-            for ver_dir in versions {
-                let candidate = ver_dir.join("installation/bin").join(binary);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+        for (root, bin) in node_roots {
+            if let Ok(entries) = std::fs::read_dir(root) {
+                let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                versions.sort();
+                dirs.extend(versions.iter().rev().map(|v| v.join(bin)));
             }
         }
     }
-    for sys_dir in [
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-        "/usr/bin",
-        "/bin",
-        "/snap/bin",
-    ] {
-        let candidate = PathBuf::from(sys_dir).join(binary);
-        if candidate.is_file() {
-            return Some(candidate);
+    if cfg!(windows) {
+        if let Some(program_files) = env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(program_files).join("nodejs"));
         }
+    } else {
+        dirs.extend(
+            [
+                "/usr/local/bin",
+                "/opt/homebrew/bin",
+                "/usr/bin",
+                "/bin",
+                "/snap/bin",
+            ]
+            .map(PathBuf::from),
+        );
     }
-    None
+    dirs
 }
 
 #[must_use]
@@ -9963,6 +10070,58 @@ mod tests {
         let out = spill_oversized_args(args, tmp.path(), TEST_LIMITS).expect("spill");
         assert_eq!(out[0], "a".repeat(7_000));
         assert!(out[1].contains("7500-byte message"));
+    }
+
+    #[tokio::test]
+    async fn killing_a_process_tree_ends_a_real_process() {
+        let mut cmd = if cfg!(windows) {
+            let mut cmd = std::process::Command::new("ping");
+            cmd.args(["-n", "60", "127.0.0.1"]);
+            cmd
+        } else {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("60");
+            cmd
+        };
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        assert!(is_os_pid_or_group_alive_now(pid));
+        kill_process_tree(pid, true).await;
+        assert!(!child.wait().expect("wait").success());
+        assert!(!is_os_pid_or_group_alive_now(pid));
+    }
+
+    #[test]
+    fn provider_path_includes_the_cli_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = build_augmented_path(&tmp.path().join("codex")).expect("path");
+        assert!(env::split_paths(&path).any(|dir| dir == tmp.path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn npm_shim_keeps_multiline_prompts_intact() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let script = tmp.path().join("node_modules").join("tool").join("cli.js");
+        std::fs::create_dir_all(script.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&script, "process.stdout.write(process.argv[2])").expect("script");
+        std::fs::write(tmp.path().join("tool"), "#!/bin/sh\n").expect("sh");
+        std::fs::write(
+            tmp.path().join("tool.cmd"),
+            "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\node_modules\\tool\\cli.js\" %*\r\n",
+        )
+        .expect("shim");
+        let found = find_executable_in_dir(tmp.path(), "tool").expect("shim is found");
+        let prompt = format!("line \"one\" & 100%\n{}", "x".repeat(20_000));
+        let out = provider_std_command(&found)
+            .arg(&prompt)
+            .output()
+            .expect("run");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), prompt);
     }
 
     #[cfg(unix)]

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use helmroom_core::clock::{Clock, SystemClock, Timestamp};
 use helmroom_core::contract::LocalProfileCandidate;
 use helmroom_core::error::{CaptainError, ErrorCode};
+use helmroom_core::platform::expand_home;
 use helmroom_core::provider::{
     LiveModelInfo, ProviderPlan, ReasoningEffort, StreamUsageDelta, catalog_live_models,
     catalog_models, estimate_cost_micros, harness_allowed_efforts, supported_efforts_for,
@@ -23,7 +24,9 @@ use tokio::sync::{broadcast, watch};
 use crate::auth_flows::{
     CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_TOKEN_URL, encode_form_urlencoded, write_secure_json_file,
 };
-use crate::supervisor::{resolve_cli_binary_for_plan, resolve_cli_command};
+use crate::supervisor::{
+    provider_command, provider_std_command, resolve_cli_binary_for_plan, resolve_cli_command,
+};
 
 const MODEL_CACHE_TTL_SECS: u64 = 600;
 
@@ -58,21 +61,6 @@ impl LiveModelCache {
         let mut guard = self.inner.lock();
         *guard = None;
     }
-}
-
-fn expand_home(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    if trimmed == "~"
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home);
-    }
-    PathBuf::from(trimmed)
 }
 
 fn offline_mode_enabled() -> bool {
@@ -1281,7 +1269,7 @@ fn detect_codex_client_version() -> String {
     let Some(codex_bin) = resolve_cli_binary_for_plan(ProviderPlan::Codex) else {
         return "0.162.1".to_string();
     };
-    if let Ok(output) = Command::new(&codex_bin)
+    if let Ok(output) = provider_std_command(&codex_bin)
         .arg("--version")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1366,7 +1354,7 @@ pub async fn verify_agy_cli_signed_in() -> Result<(), CaptainError> {
             ),
         ));
     };
-    let mut cmd = tokio::process::Command::new(&bin);
+    let mut cmd = provider_command(&bin);
     cmd.args(["login", "--status"])
         .env_remove("GEMINI_API_KEY")
         .env_remove("GOOGLE_API_KEY")
@@ -1804,7 +1792,7 @@ fn extract_json_value_from_stdout(stdout_str: &str) -> Option<Value> {
 }
 
 async fn run_agy_probe_args(bin: &Path, args: &[&str]) -> Option<(String, String)> {
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = provider_command(bin);
     cmd.args(args)
         .env_remove("GEMINI_API_KEY")
         .env_remove("GOOGLE_API_KEY")
@@ -2000,7 +1988,7 @@ async fn run_grok_cli_args(
     args: &[&str],
     timeout: Duration,
 ) -> Result<GrokCliOutput, GrokCliFailure> {
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = provider_command(bin);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3627,7 +3615,7 @@ async fn fetch_agy_live_models() -> Vec<LiveModelInfo> {
     let Some(bin) = resolve_cli_binary_for_plan(ProviderPlan::Gemini) else {
         return Vec::new();
     };
-    let mut cmd = tokio::process::Command::new(&bin);
+    let mut cmd = provider_command(&bin);
     cmd.arg("models")
         .env_remove("GEMINI_API_KEY")
         .env_remove("GOOGLE_API_KEY")

@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use helmroom_core::auth::{ActorType, Principal, Scope};
 use helmroom_core::clock::Timestamp;
 use helmroom_core::error::{CaptainError, ErrorCode};
+use helmroom_core::platform::{expand_home, user_home_dir};
 use helmroom_core::security::sanitize_user_text;
 use helmroom_core::skills::{
     AttachedSkillRef, CreateSkillProposalRequest, CreateSkillRequest, DiscoveredLocalSkill,
@@ -623,7 +624,7 @@ impl CaptainStore {
                 "Pass an existing local skill directory path such as `~/.agents/skills/my-skill`.",
             ));
         }
-        let expanded = expand_tilde_path(raw_path);
+        let expanded = expand_home(raw_path);
         let canon_src = fs::canonicalize(&expanded).map_err(|err| {
             CaptainError::new(
                 ErrorCode::NotFound,
@@ -802,8 +803,7 @@ impl CaptainStore {
             "Only a human operator may discover local skill folders.",
         )?;
         let mut roots = Vec::new();
-        if let Some(home) = std::env::var_os("HOME") {
-            let home_dir = PathBuf::from(home);
+        if let Some(home_dir) = user_home_dir() {
             roots.push(home_dir.join(".agents").join("skills"));
             roots.push(home_dir.join(".claude").join("skills"));
         }
@@ -3024,20 +3024,6 @@ fn sanitize_skill_lookup_key(raw: &str) -> Result<String, CaptainError> {
         ));
     }
     Ok(trimmed.to_string())
-}
-
-fn expand_tilde_path(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    if raw == "~"
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return PathBuf::from(home);
-    }
-    PathBuf::from(raw)
 }
 
 fn is_ignored_skill_dir(name: &str) -> bool {

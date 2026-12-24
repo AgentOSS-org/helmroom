@@ -2465,12 +2465,14 @@ async fn handle_feedback(
 
 fn handle_uninstall(json_mode: bool, purge_data: bool, dry_run: bool) -> Result<(), CaptainError> {
     let mut targets = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        let h = PathBuf::from(home);
+    if let Some(h) = helmroom_core::platform::user_home_dir() {
         for rel in [
             ".local/bin/helmroom",
             ".local/bin/helmroomd",
             ".local/bin/helmroom-desktop",
+            ".local/bin/helmroom.exe",
+            ".local/bin/helmroomd.exe",
+            ".local/bin/helmroom-desktop.exe",
             ".local/share/bash-completion/completions/helmroom",
             ".zfunc/_helmroom",
             ".config/fish/completions/helmroom.fish",
@@ -2493,10 +2495,18 @@ fn handle_uninstall(json_mode: bool, purge_data: bool, dry_run: bool) -> Result<
     let mut removed = Vec::new();
     for p in &targets {
         if !dry_run {
-            if p.is_dir() {
-                let _ = std::fs::remove_dir_all(p);
+            let result = if p.is_dir() {
+                std::fs::remove_dir_all(p)
             } else {
-                let _ = std::fs::remove_file(p);
+                std::fs::remove_file(p)
+            };
+            // why: Windows refuses to delete a running program, including this one
+            if let Err(err) = result {
+                eprintln!(
+                    "Could not remove {}: {err}. Delete it by hand.",
+                    p.display()
+                );
+                continue;
             }
         }
         removed.push(p.display().to_string());

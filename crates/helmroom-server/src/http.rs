@@ -1379,15 +1379,8 @@ async fn create_account(
                 crate::supervisor::resolve_cli_binary_for_plan(ProviderPlan::Grok)
             };
             if req.auth_method.eq_ignore_ascii_case("grok_cli") {
-                let grok_home = (!custom_dir.is_empty()).then(|| {
-                    if let Some(rest) = custom_dir.strip_prefix("~/")
-                        && let Ok(home) = std::env::var("HOME")
-                    {
-                        std::path::PathBuf::from(home).join(rest)
-                    } else {
-                        std::path::PathBuf::from(&custom_dir)
-                    }
-                });
+                let grok_home = (!custom_dir.is_empty())
+                    .then(|| helmroom_core::platform::expand_home(&custom_dir));
                 match crate::live_probe::probe_grok_whoami(
                     resolved_bin.as_deref(),
                     grok_home.as_deref(),

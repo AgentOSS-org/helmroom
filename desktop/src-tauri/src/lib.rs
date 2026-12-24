@@ -17,8 +17,11 @@ const DAEMON_START_TIMEOUT_SECS: u64 = 12;
 const HEALTHZ_READ_LIMIT: u64 = 8192;
 const MAX_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_CLIPBOARD_LISTING_BYTES: usize = 64 * 1024;
-const CLIPBOARD_CHILD_TIMEOUT: Duration = Duration::from_secs(2);
+// why: osascript and PowerShell can take seconds to start the first time
+const CLIPBOARD_CHILD_TIMEOUT: Duration =
+    Duration::from_secs(if cfg!(target_os = "linux") { 2 } else { 10 });
 
 fn local_daemon_url() -> &'static str {
     DEFAULT_LOCAL_URL
@@ -60,10 +63,14 @@ fn user_home_dir() -> Option<PathBuf> {
 fn cleanup_stale_windows_old_desktop_binary() {
     if let Ok(exe) = std::env::current_exe() {
         let cleaned = clean_current_exe_path(&exe);
-        if let Some(dir) = cleaned.parent() {
-            let old = dir.join("helmroom-desktop.exe.old");
-            if old.exists() {
-                let _ = std::fs::remove_file(old);
+        let Some(entries) = cleaned.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("helmroom-desktop.exe.") && name.ends_with(".old") {
+                let _ = std::fs::remove_file(entry.path());
             }
         }
     }
@@ -277,8 +284,9 @@ fn spawn_detached_daemon(data_dir: &Path) -> std::io::Result<()> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // why: DETACHED_PROCESS leaves the daemon with no console, so Windows opens a visible one for every CLI it starts
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn()?;
     // why: reap an immediately exiting duplicate helmroomd so no defunct zombie lingers while keeping a running daemon detached in its own process group
@@ -293,14 +301,17 @@ fn daemon_health_probe() -> bool {
     local_daemon_healthz_ok()
 }
 
-fn validate_external_url(url: &str) -> Result<&str, String> {
+fn validate_external_url(url: &str) -> Result<String, String> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
         || trimmed.chars().any(char::is_control)
     {
         return Err("Only http:// and https:// URLs may be opened externally.".to_string());
     }
-    Ok(trimmed)
+    // why: parsing percent-encodes spaces and quotes, which would otherwise change how Windows splits the command line
+    tauri::Url::parse(trimmed)
+        .map(String::from)
+        .map_err(|err| format!("Invalid URL: {err}"))
 }
 
 fn resolve_downloads_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -349,6 +360,23 @@ fn sanitize_download_filename(raw: &str) -> Result<String, String> {
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         return Ok("download".to_string());
     }
+
+    // why: Windows treats these names as devices, with or without an extension
+    let base = cleaned.split('.').next().unwrap_or("").trim_end();
+    let is_device = ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|name| base.eq_ignore_ascii_case(name))
+        || (base.len() == 4
+            && base.is_char_boundary(3)
+            && (base[..3].eq_ignore_ascii_case("COM") || base[..3].eq_ignore_ascii_case("LPT"))
+            && base.ends_with(|c: char| matches!(c, '1'..='9')));
+    let prefixed;
+    let cleaned = if is_device {
+        prefixed = format!("_{cleaned}");
+        prefixed.as_str()
+    } else {
+        cleaned
+    };
 
     let capped: String = if cleaned.chars().count() > 180 {
         if let Some((stem, ext)) = cleaned.rsplit_once('.')
@@ -515,7 +543,8 @@ fn save_download_to_downloads(
 
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
-    let trimmed = validate_external_url(&url)?;
+    let validated = validate_external_url(&url)?;
+    let trimmed = validated.as_str();
 
     #[cfg(target_os = "linux")]
     {
@@ -707,10 +736,34 @@ fn read_platform_clipboard_image() -> Result<Option<(&'static str, Vec<u8>)>, St
         if let Some(bytes) =
             capture_child_stdout(cmd, MAX_CLIPBOARD_IMAGE_BYTES, CLIPBOARD_CHILD_TIMEOUT)?
         {
-            return Ok(Some(("image/png", bytes)));
+            return Ok(png_prefix(&bytes).map(|png| ("image/png", png.to_vec())));
         }
     }
-    Ok(None)
+    // why: pngpaste is a Homebrew extra, while osascript ships with macOS and converts copied TIFF images itself
+    const SCRIPT: &str = "ObjC.import('AppKit'); \
+        const pb = $.NSPasteboard.generalPasteboard; \
+        let data = pb.dataForType('public.png'); \
+        if (data.isNil()) { \
+        const tiff = pb.dataForType('public.tiff'); \
+        if (!tiff.isNil()) { \
+        data = $.NSBitmapImageRep.imageRepWithData(tiff).representationUsingTypeProperties(4, $()); } } \
+        if (!data.isNil()) { $.NSFileHandle.fileHandleWithStandardOutput.writeData(data); } \
+        ''";
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.args(["-l", "JavaScript", "-e", SCRIPT]);
+    let bytes = capture_child_stdout(cmd, MAX_CLIPBOARD_IMAGE_BYTES, CLIPBOARD_CHILD_TIMEOUT)?;
+    Ok(bytes.and_then(|data| png_prefix(&data).map(|png| ("image/png", png.to_vec()))))
+}
+
+/// The PNG at the start of `data`, without the newline osascript prints after it.
+#[cfg(any(target_os = "macos", test))]
+fn png_prefix(data: &[u8]) -> Option<&[u8]> {
+    const TRAILER: &[u8] = b"IEND\xaeB`\x82";
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let end = data.windows(TRAILER.len()).rposition(|w| w == TRAILER)?;
+    data.get(..end + TRAILER.len())
 }
 
 #[cfg(target_os = "windows")]
@@ -846,8 +899,9 @@ mod tests {
     use super::capture_child_stdout;
     use super::{
         daemon_healthz_ok_at, decode_base64, encode_base64, helmroomd_bin_name, local_daemon_url,
-        parse_healthz_http_response, preferred_clipboard_image_mime, resolve_helmroomd_binary_from,
-        sanitize_download_filename, save_bytes_to_dir, unique_download_path, validate_external_url,
+        parse_healthz_http_response, png_prefix, preferred_clipboard_image_mime,
+        resolve_helmroomd_binary_from, sanitize_download_filename, save_bytes_to_dir,
+        unique_download_path, validate_external_url,
     };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1015,6 +1069,10 @@ mod tests {
             validate_external_url("http://127.0.0.1:7710/")?,
             "http://127.0.0.1:7710/"
         );
+        assert_eq!(
+            validate_external_url("https://example.com/a b?x=1&y=\"2\"")?,
+            "https://example.com/a%20b?x=1&y=%222%22"
+        );
         assert!(validate_external_url("").is_err());
         assert!(validate_external_url("javascript:alert(1)").is_err());
         assert!(validate_external_url("file:///etc/passwd").is_err());
@@ -1040,6 +1098,9 @@ mod tests {
         );
         assert_eq!(sanitize_download_filename("   ")?, "download");
         assert_eq!(sanitize_download_filename(".")?, "download");
+        assert_eq!(sanitize_download_filename("nul.txt")?, "_nul.txt");
+        assert_eq!(sanitize_download_filename("COM1")?, "_COM1");
+        assert_eq!(sanitize_download_filename("console.log")?, "console.log");
 
         assert!(sanitize_download_filename("../secret.txt").is_err());
         assert!(sanitize_download_filename("..").is_err());
@@ -1121,6 +1182,47 @@ mod tests {
     }
 
     #[test]
+    fn png_prefix_drops_trailing_output_and_rejects_other_data() {
+        let png = b"\x89PNG\r\n\x1a\n....IEND\xaeB`\x82";
+        let mut printed = png.to_vec();
+        printed.push(b'\n');
+        assert_eq!(png_prefix(&printed), Some(&png[..]));
+        assert_eq!(png_prefix(b"\n"), None);
+        assert_eq!(png_prefix(&png[..12]), None);
+    }
+
+    /// Replaces the clipboard, so it runs only in CI.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn copied_image_is_read_back_as_png() -> Result<(), Box<dyn std::error::Error>> {
+        if std::env::var_os("CI").is_none() {
+            return Ok(());
+        }
+        let icon = concat!(env!("CARGO_MANIFEST_DIR"), "/icons/32x32.png");
+        #[cfg(target_os = "macos")]
+        let status = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(format!(
+                "set the clipboard to (read (POSIX file \"{icon}\") as «class PNGf»)"
+            ))
+            .status()?;
+        #[cfg(target_os = "windows")]
+        let status = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-STA", "-Command"])
+            .arg(format!(
+                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+                [System.Windows.Forms.Clipboard]::SetImage([System.Drawing.Image]::FromFile('{icon}'))"
+            ))
+            .status()?;
+        assert!(status.success());
+        let (mime, bytes) =
+            super::read_platform_clipboard_image()?.ok_or("no image on the clipboard")?;
+        assert_eq!(mime, "image/png");
+        assert!(bytes.starts_with(b"\x89PNG"));
+        Ok(())
+    }
+
+    #[test]
     fn clipboard_mime_picker_prefers_png_and_ignores_text_targets() {
         assert_eq!(
             preferred_clipboard_image_mime("TARGETS\nimage/webp\nimage/png\n"),
@@ -1151,7 +1253,10 @@ mod tests {
             capture_child_stdout(sh("printf image"), 16, limit)?,
             Some(b"image".to_vec())
         );
-        assert_eq!(capture_child_stdout(sh("printf x; exit 1"), 16, limit)?, None);
+        assert_eq!(
+            capture_child_stdout(sh("printf x; exit 1"), 16, limit)?,
+            None
+        );
         assert_eq!(capture_child_stdout(sh("true"), 16, limit)?, None);
         assert!(capture_child_stdout(sh("head -c 4096 /dev/zero"), 1024, limit).is_err());
         let missing = std::process::Command::new("helmroom-no-such-clipboard-tool");
