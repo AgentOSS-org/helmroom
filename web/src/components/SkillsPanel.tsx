@@ -21,6 +21,7 @@ import type {
   SkillFileMeta,
   SkillProposalFileChange,
   SkillProposalSummary,
+  SkillPullRecord,
   SkillSummary,
   Worker,
 } from "../api/types";
@@ -34,6 +35,8 @@ interface Props {
   readonly missions: readonly Mission[];
   readonly selectedMission: Mission | null;
   readonly selectedMissionWorkers: readonly Worker[];
+  readonly activeWorker?: Worker | null | undefined;
+  readonly workersByMission?: ReadonlyMap<string, readonly Worker[]> | undefined;
   readonly leftRailCollapsed: boolean;
   readonly onExpandLeftRail: () => void;
   readonly onRefreshSkills: () => Promise<void>;
@@ -45,7 +48,18 @@ interface Props {
 const SKILL_FILE_MAX_BYTES = 1_048_576;
 
 type LeftTab = "skills" | "proposals";
+type SkillScopeFilter = "visible" | "all";
 type ProposalFilter = "pending" | "all" | "approved" | "rejected";
+
+interface VisibilityBadge {
+  readonly kind: "global" | "project" | "captain" | "crewmate";
+  readonly label: string;
+}
+
+interface RowPullSummary {
+  readonly count: number;
+  readonly title: string;
+}
 
 interface DiffLine {
   readonly kind: "context" | "add" | "remove";
@@ -132,6 +146,94 @@ function isAttachedTo(
     return skill.default_global || skill.attachments.some((a) => a.scope === "global");
   }
   return skill.attachments.some((a) => a.scope === scope && a.target_id === targetId);
+}
+
+function getVisibilityBadges(
+  skill: SkillSummary,
+  viewingMission: Mission | null,
+  viewingWorker: Worker | null,
+  projectsById: ReadonlyMap<string, Project>,
+): readonly VisibilityBadge[] {
+  if (!viewingMission) {
+    return [];
+  }
+  const badges: VisibilityBadge[] = [];
+  if (isAttachedTo(skill, "global")) {
+    badges.push({ kind: "global", label: "Global" });
+  }
+  if (
+    viewingMission.project_id !== null &&
+    isAttachedTo(skill, "project", viewingMission.project_id)
+  ) {
+    const proj = projectsById.get(viewingMission.project_id);
+    badges.push({
+      kind: "project",
+      label: `Project: ${proj ? proj.name : viewingMission.project_id}`,
+    });
+  }
+  if (isAttachedTo(skill, "mission", viewingMission.id)) {
+    badges.push({ kind: "captain", label: "Captain" });
+  }
+  if (viewingWorker !== null && isAttachedTo(skill, "worker", viewingWorker.id)) {
+    badges.push({ kind: "crewmate", label: "Crewmate" });
+  }
+  return badges;
+}
+
+function computeRowPullSummary(
+  skill: SkillSummary,
+  scopeFilter: SkillScopeFilter,
+  viewingMission: Mission | null,
+  viewingWorker: Worker | null,
+): RowPullSummary {
+  const pulls = skill.pulls ?? [];
+  if (scopeFilter === "visible" && viewingMission) {
+    if (viewingWorker) {
+      const rec = pulls.find(
+        (p) => p.mission_id === viewingMission.id && p.worker_id === viewingWorker.id,
+      );
+      const count = rec?.pull_count ?? 0;
+      const title =
+        count > 0
+          ? `Pulled ${count} ${count === 1 ? "time" : "times"} by ${viewingWorker.name}`
+          : `Not pulled by ${viewingWorker.name} yet`;
+      return { count, title };
+    }
+    let captainCount = 0;
+    let crewCount = 0;
+    for (const p of pulls) {
+      if (p.mission_id !== viewingMission.id) {
+        continue;
+      }
+      if (p.worker_id === null) {
+        captainCount += p.pull_count;
+      } else {
+        crewCount += p.pull_count;
+      }
+    }
+    const total = captainCount + crewCount;
+    let title: string;
+    if (total === 0) {
+      title = `Not pulled by Captain ${viewingMission.captain_name} or crew yet`;
+    } else if (captainCount > 0 && crewCount > 0) {
+      title = `Captain ${viewingMission.captain_name}: ${captainCount} · Crewmates: ${crewCount}`;
+    } else if (captainCount > 0) {
+      title = `Pulled ${captainCount} ${captainCount === 1 ? "time" : "times"} by Captain ${viewingMission.captain_name}`;
+    } else {
+      title = `Pulled ${crewCount} ${crewCount === 1 ? "time" : "times"} by crewmates under ${viewingMission.captain_name}`;
+    }
+    return { count: total, title };
+  }
+  const total = skill.pull_count ?? 0;
+  const title =
+    total > 0
+      ? `Pulled ${total} ${total === 1 ? "time" : "times"} across all agents`
+      : "Not pulled by any agent yet";
+  return { count: total, title };
+}
+
+function encodePerspective(missionId: string, workerId: string | null): string {
+  return workerId ? `worker:${missionId}:${workerId}` : `mission:${missionId}`;
 }
 
 function computeLineDiff(beforeText: string, afterText: string): readonly DiffLine[] {
@@ -237,6 +339,8 @@ export function SkillsPanel({
   missions,
   selectedMission,
   selectedMissionWorkers,
+  activeWorker = null,
+  workersByMission,
   leftRailCollapsed,
   onExpandLeftRail,
   onRefreshSkills,
@@ -247,6 +351,11 @@ export function SkillsPanel({
   const isModal = mode === "modal";
   const modalShellRef = useRef<HTMLDivElement | null>(null);
   const [activeTab, setActiveTab] = useState<LeftTab>("skills");
+  const [scopeFilter, setScopeFilter] = useState<SkillScopeFilter>(() =>
+    selectedMission || missions.length > 0 ? "visible" : "all",
+  );
+  const [pulledOnly, setPulledOnly] = useState(false);
+  const [customPerspectiveKey, setCustomPerspectiveKey] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(
     skills[0]?.id ?? null,
@@ -445,22 +554,156 @@ export function SkillsPanel({
     setExpandedPaths(proposalId, next);
   }
 
-  const filteredSkills = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) {
-      return skills;
+  const projectsById = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
+
+  const missionsById = useMemo(() => new Map(missions.map((m) => [m.id, m])), [missions]);
+
+  const getWorkersForMission = useCallback(
+    (missionId: string): readonly Worker[] => {
+      const fromMap = workersByMission?.get(missionId);
+      if (fromMap && fromMap.length > 0) {
+        return fromMap;
+      }
+      if (selectedMission && selectedMission.id === missionId) {
+        return selectedMissionWorkers;
+      }
+      return fromMap ?? [];
+    },
+    [workersByMission, selectedMission, selectedMissionWorkers],
+  );
+
+  const allWorkersById = useMemo(() => {
+    const map = new Map<string, Worker>();
+    if (workersByMission) {
+      for (const list of workersByMission.values()) {
+        for (const w of list) {
+          map.set(w.id, w);
+        }
+      }
     }
-    return skills.filter((s) =>
-      `${s.slug} ${s.name} ${s.description}`.toLowerCase().includes(q),
-    );
-  }, [skills, search]);
+    for (const w of selectedMissionWorkers) {
+      map.set(w.id, w);
+    }
+    if (activeWorker) {
+      map.set(activeWorker.id, activeWorker);
+    }
+    return map;
+  }, [workersByMission, selectedMissionWorkers, activeWorker]);
 
   useEffect(() => {
+    setCustomPerspectiveKey(null);
+  }, [selectedMission?.id, activeWorker?.id]);
+
+  const defaultPerspectiveKey = useMemo(() => {
+    if (selectedMission) {
+      if (activeWorker && activeWorker.mission_id === selectedMission.id) {
+        return encodePerspective(selectedMission.id, activeWorker.id);
+      }
+      return encodePerspective(selectedMission.id, null);
+    }
+    if (missions[0]) {
+      return encodePerspective(missions[0].id, null);
+    }
+    return "";
+  }, [selectedMission, activeWorker, missions]);
+
+  const effectivePerspectiveKey = customPerspectiveKey ?? defaultPerspectiveKey;
+
+  const { viewingMission, viewingWorker } = useMemo<{
+    readonly viewingMission: Mission | null;
+    readonly viewingWorker: Worker | null;
+  }>(() => {
+    if (!effectivePerspectiveKey) {
+      return { viewingMission: null, viewingWorker: null };
+    }
+    if (effectivePerspectiveKey.startsWith("worker:")) {
+      const parts = effectivePerspectiveKey.split(":");
+      const mid = parts[1] ?? "";
+      const wid = parts[2] ?? "";
+      const m = missionsById.get(mid) ?? null;
+      const w = allWorkersById.get(wid) ?? null;
+      if (m && w) {
+        return { viewingMission: m, viewingWorker: w };
+      }
+      if (m) {
+        return { viewingMission: m, viewingWorker: null };
+      }
+    } else if (effectivePerspectiveKey.startsWith("mission:")) {
+      const mid = effectivePerspectiveKey.slice("mission:".length);
+      const m = missionsById.get(mid) ?? null;
+      if (m) {
+        return { viewingMission: m, viewingWorker: null };
+      }
+    }
+    const fallbackMission = selectedMission ?? missions[0] ?? null;
+    return { viewingMission: fallbackMission, viewingWorker: null };
+  }, [effectivePerspectiveKey, missionsById, allWorkersById, selectedMission, missions]);
+
+  const viewingLabel = useMemo(() => {
+    if (viewingWorker && viewingMission) {
+      return `${viewingWorker.name} (${viewingMission.captain_name})`;
+    }
+    if (viewingMission) {
+      return `Captain ${viewingMission.captain_name}`;
+    }
+    return "No Captain";
+  }, [viewingMission, viewingWorker]);
+
+  const effectiveScopeFilter: SkillScopeFilter =
+    viewingMission === null ? "all" : scopeFilter;
+
+  const visibleSkills = useMemo(() => {
+    if (!viewingMission) {
+      return skills;
+    }
+    return skills.filter(
+      (s) => getVisibilityBadges(s, viewingMission, viewingWorker, projectsById).length > 0,
+    );
+  }, [skills, viewingMission, viewingWorker, projectsById]);
+
+  const filteredSkills = useMemo(() => {
+    const base = effectiveScopeFilter === "visible" ? visibleSkills : skills;
+    const q = search.trim().toLowerCase();
+    return base.filter((s) => {
+      if (pulledOnly) {
+        const pullInfo = computeRowPullSummary(
+          s,
+          effectiveScopeFilter,
+          viewingMission,
+          viewingWorker,
+        );
+        if (pullInfo.count === 0) {
+          return false;
+        }
+      }
+      if (!q) {
+        return true;
+      }
+      return `${s.slug} ${s.name} ${s.description}`.toLowerCase().includes(q);
+    });
+  }, [
+    effectiveScopeFilter,
+    visibleSkills,
+    skills,
+    search,
+    pulledOnly,
+    viewingMission,
+    viewingWorker,
+  ]);
+
+  useEffect(() => {
+    if (selectedSkillId && filteredSkills.some((s) => s.id === selectedSkillId)) {
+      return;
+    }
+    if (filteredSkills.length > 0) {
+      setSelectedSkillId(filteredSkills[0]?.id ?? null);
+      return;
+    }
     if (selectedSkillId && skills.some((s) => s.id === selectedSkillId)) {
       return;
     }
     setSelectedSkillId(skills[0]?.id ?? null);
-  }, [skills, selectedSkillId]);
+  }, [filteredSkills, skills, selectedSkillId]);
 
   const selectedSkill = useMemo(
     () => skills.find((s) => s.id === selectedSkillId) ?? null,
@@ -820,6 +1063,13 @@ export function SkillsPanel({
       });
       await onRefreshSkills();
       setActiveTab("skills");
+      if (
+        viewingMission &&
+        getVisibilityBadges(created, viewingMission, viewingWorker, projectsById).length === 0
+      ) {
+        setScopeFilter("all");
+      }
+      setPulledOnly(false);
       setSelectedSkillId(created.id);
       setNewSkillOpen(false);
       setNewName("");
@@ -869,6 +1119,13 @@ export function SkillsPanel({
       });
       await onRefreshSkills();
       setActiveTab("skills");
+      if (
+        viewingMission &&
+        getVisibilityBadges(imported, viewingMission, viewingWorker, projectsById).length === 0
+      ) {
+        setScopeFilter("all");
+      }
+      setPulledOnly(false);
       setSelectedSkillId(imported.id);
       const res = await client.discoverSkills();
       setDiscovered(res.skills);
@@ -895,6 +1152,13 @@ export function SkillsPanel({
       });
       await onRefreshSkills();
       setActiveTab("skills");
+      if (
+        viewingMission &&
+        getVisibilityBadges(imported, viewingMission, viewingWorker, projectsById).length === 0
+      ) {
+        setScopeFilter("all");
+      }
+      setPulledOnly(false);
       setSelectedSkillId(imported.id);
       setImportOpen(false);
       setImportPath("");
@@ -1030,7 +1294,7 @@ export function SkillsPanel({
 
   function resolveProposerLabel(proposal: SkillProposalSummary): string {
     if (proposal.worker_id) {
-      const w = selectedMissionWorkers.find((item) => item.id === proposal.worker_id);
+      const w = allWorkersById.get(proposal.worker_id);
       if (w) {
         return `${w.name} (${proposal.proposed_by})`;
       }
@@ -1042,6 +1306,17 @@ export function SkillsPanel({
       }
     }
     return proposal.proposed_by;
+  }
+
+  function resolvePullActorLabel(record: SkillPullRecord): string {
+    const m = missionsById.get(record.mission_id);
+    const captainName = m ? m.captain_name : record.mission_id;
+    if (record.worker_id) {
+      const w = allWorkersById.get(record.worker_id);
+      const workerName = w ? w.name : record.worker_id;
+      return `${workerName} (${captainName})`;
+    }
+    return `Captain ${captainName}`;
   }
 
   const otherMissions = useMemo(
@@ -1068,12 +1343,12 @@ export function SkillsPanel({
         const m = missions.find((item) => item.id === att.target_id);
         labels.push(`Captain: ${m ? m.captain_name : att.target_id}`);
       } else if (att.scope === "worker") {
-        const w = selectedMissionWorkers.find((item) => item.id === att.target_id);
+        const w = allWorkersById.get(att.target_id);
         labels.push(`Crew: ${w ? w.name : att.target_id}`);
       }
     }
     return labels;
-  }, [selectedSkill, projects, missions, selectedMissionWorkers]);
+  }, [selectedSkill, projects, missions, allWorkersById]);
 
   function renderProposalFileCard(
     proposal: SkillProposalSummary,
@@ -1312,14 +1587,108 @@ export function SkillsPanel({
                 </div>
 
                 {activeTab === "skills" ? (
-                  <input
-                    type="search"
-                    className="skills-search-input"
-                    placeholder="Search skills..."
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    aria-label="Search skills"
-                  />
+                  <>
+                    {missions.length > 0 && (
+                      <div className="skills-perspective-row">
+                        <label
+                          htmlFor="skills-perspective-select"
+                          className="skills-perspective-label"
+                        >
+                          Viewing
+                        </label>
+                        <select
+                          id="skills-perspective-select"
+                          className="skills-perspective-select"
+                          value={
+                            viewingMission
+                              ? encodePerspective(
+                                  viewingMission.id,
+                                  viewingWorker ? viewingWorker.id : null,
+                                )
+                              : ""
+                          }
+                          onChange={(e) => setCustomPerspectiveKey(e.target.value)}
+                          aria-label="Agent perspective"
+                        >
+                          {missions.map((m) => {
+                            const mWorkers = getWorkersForMission(m.id).filter(
+                              (w) => w.state !== "aborted" && w.state !== "failed",
+                            );
+                            const missionOption = (
+                              <option
+                                key={`m:${m.id}`}
+                                value={encodePerspective(m.id, null)}
+                              >
+                                Captain {m.captain_name}
+                              </option>
+                            );
+                            if (mWorkers.length === 0) {
+                              return missionOption;
+                            }
+                            return (
+                              <optgroup key={`g:${m.id}`} label={`Captain ${m.captain_name}`}>
+                                {missionOption}
+                                {mWorkers.map((w) => (
+                                  <option
+                                    key={`w:${w.id}`}
+                                    value={encodePerspective(m.id, w.id)}
+                                  >
+                                    ↳ {w.name} ({m.captain_name})
+                                  </option>
+                                ))}
+                              </optgroup>
+                            );
+                          })}
+                        </select>
+                      </div>
+                    )}
+
+                    <div className="skills-scope-filter-row">
+                      <div
+                        className="skills-scope-seg"
+                        role="group"
+                        aria-label="Filter skills by visibility"
+                      >
+                        {viewingMission !== null && (
+                          <button
+                            type="button"
+                            className={`skills-scope-seg-btn ${effectiveScopeFilter === "visible" ? "skills-scope-seg-btn-active" : ""}`}
+                            onClick={() => setScopeFilter("visible")}
+                            data-filter="visible"
+                          >
+                            Visible ({visibleSkills.length})
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className={`skills-scope-seg-btn ${effectiveScopeFilter === "all" ? "skills-scope-seg-btn-active" : ""}`}
+                          onClick={() => setScopeFilter("all")}
+                          data-filter="all"
+                        >
+                          All ({skills.length})
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        className={`skills-pulled-toggle ${pulledOnly ? "skills-pulled-toggle-active" : ""}`}
+                        aria-pressed={pulledOnly}
+                        onClick={() => setPulledOnly((prev) => !prev)}
+                        data-filter="pulled-only"
+                        title="Show only skills pulled by agents"
+                      >
+                        Pulled
+                      </button>
+                    </div>
+
+                    <input
+                      type="search"
+                      className="skills-search-input"
+                      placeholder="Search skills..."
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      aria-label="Search skills"
+                    />
+                  </>
                 ) : (
                   <div className="proposals-filter-bar">
                     <div className="proposals-filter-pills" role="group" aria-label="Filter proposals">
@@ -1362,6 +1731,40 @@ export function SkillsPanel({
                           No skills yet. Create a reusable folder with <code>SKILL.md</code> and
                           helper scripts, or import from <code>~/.agents/skills</code>.
                         </div>
+                      ) : effectiveScopeFilter === "visible" &&
+                        visibleSkills.length === 0 &&
+                        viewingMission ? (
+                        <>
+                          <div>
+                            No skills are currently visible to <strong>{viewingLabel}</strong>.
+                          </div>
+                          <button
+                            type="button"
+                            className="btn-pill btn-pill-accent"
+                            data-action="browse-all-skills"
+                            onClick={() => {
+                              setScopeFilter("all");
+                              setPulledOnly(false);
+                            }}
+                          >
+                            Browse all {skills.length}{" "}
+                            {skills.length === 1 ? "skill" : "skills"}
+                          </button>
+                        </>
+                      ) : pulledOnly ? (
+                        <>
+                          <div>
+                            No pulled skills match
+                            {search.trim() ? ` "${search.trim()}"` : " this view"}.
+                          </div>
+                          <button
+                            type="button"
+                            className="btn-pill btn-pill-ghost"
+                            onClick={() => setPulledOnly(false)}
+                          >
+                            Show unpulled too
+                          </button>
+                        </>
                       ) : (
                         <div>No skills match &ldquo;{search}&rdquo;.</div>
                       )}
@@ -1369,14 +1772,23 @@ export function SkillsPanel({
                   ) : (
                     filteredSkills.map((skill) => {
                       const active = skill.id === selectedSkillId;
+                      const visibilityBadges = getVisibilityBadges(
+                        skill,
+                        viewingMission,
+                        viewingWorker,
+                        projectsById,
+                      );
+                      const isVisibleToViewed = visibilityBadges.length > 0;
                       const isGlobal = isAttachedTo(skill, "global");
-                      const scopedAttachments = skill.attachments.filter((a) => a.scope !== "global");
-                      const attachedToSelected =
-                        selectedMission !== null &&
-                        (isGlobal ||
-                          isAttachedTo(skill, "mission", selectedMission.id) ||
-                          (selectedMission.project_id !== null &&
-                            isAttachedTo(skill, "project", selectedMission.project_id)));
+                      const scopedAttachments = skill.attachments.filter(
+                        (a) => a.scope !== "global",
+                      );
+                      const pullSummary = computeRowPullSummary(
+                        skill,
+                        effectiveScopeFilter,
+                        viewingMission,
+                        viewingWorker,
+                      );
                       return (
                         <button
                           key={skill.id}
@@ -1390,27 +1802,50 @@ export function SkillsPanel({
                         >
                           <div className="skill-list-item-top">
                             <span className="skill-list-name">{skill.name}</span>
+                            <span
+                              className={`skill-pull-pill ${pullSummary.count > 0 ? "skill-pull-pill-active" : "skill-pull-pill-idle"}`}
+                              title={pullSummary.title}
+                            >
+                              {pullSummary.count > 0
+                                ? `Pulled ×${pullSummary.count}`
+                                : "Not pulled"}
+                            </span>
+                          </div>
+                          <div className="skill-list-subline">
+                            <span className="skill-list-slug">{skill.slug}</span>
                             <span className="skill-list-files-pill">
                               {skill.file_count} {skill.file_count === 1 ? "file" : "files"}
                             </span>
                           </div>
-                          <span className="skill-list-slug">{skill.slug}</span>
                           {skill.description && (
                             <span className="skill-list-desc">{skill.description}</span>
                           )}
                           <div className="skill-list-badges">
-                            {isGlobal && (
-                              <span className="skill-badge skill-badge-global">Global</span>
-                            )}
-                            {attachedToSelected && !isGlobal && selectedMission && (
-                              <span className="skill-badge skill-badge-attached">
-                                {selectedMission.captain_name}
-                              </span>
-                            )}
-                            {scopedAttachments.length > 0 && (
-                              <span className="skill-badge">
-                                {scopedAttachments.length} attached
-                              </span>
+                            {effectiveScopeFilter === "visible" ? (
+                              visibilityBadges.map((badge) => (
+                                <span
+                                  key={`${badge.kind}:${badge.label}`}
+                                  className={`skill-badge ${badge.kind === "global" ? "skill-badge-global" : "skill-badge-attached"}`}
+                                >
+                                  {badge.label}
+                                </span>
+                              ))
+                            ) : (
+                              <>
+                                {viewingMission !== null && isVisibleToViewed && (
+                                  <span className="skill-badge skill-badge-visible">
+                                    Visible
+                                  </span>
+                                )}
+                                {isGlobal && (
+                                  <span className="skill-badge skill-badge-global">Global</span>
+                                )}
+                                {scopedAttachments.length > 0 && (
+                                  <span className="skill-badge">
+                                    {scopedAttachments.length} attached
+                                  </span>
+                                )}
+                              </>
                             )}
                           </div>
                         </button>
@@ -1763,6 +2198,47 @@ export function SkillsPanel({
                         ))}
                       </div>
                     )}
+
+                    <div className="skills-pull-activity" aria-label="Skill pull activity">
+                      <div className="skills-pull-activity-top">
+                        <span className="skills-pull-activity-title">Pull Activity</span>
+                        <span
+                          className={`skill-pull-pill ${selectedSkill.pull_count > 0 ? "skill-pull-pill-active" : "skill-pull-pill-idle"}`}
+                        >
+                          {selectedSkill.pull_count > 0
+                            ? `${selectedSkill.pull_count} ${selectedSkill.pull_count === 1 ? "pull" : "pulls"}`
+                            : "Not pulled by any agent yet"}
+                        </span>
+                        {selectedSkill.last_pulled_at !== null &&
+                          selectedSkill.last_pulled_at > 0 && (
+                            <span className="skills-pull-last-at">
+                              Last pulled {formatProposalTimestamp(selectedSkill.last_pulled_at)}
+                            </span>
+                          )}
+                      </div>
+                      {selectedSkill.pulls.length > 0 && (
+                        <div className="skills-pull-chips">
+                          {selectedSkill.pulls.map((rec) => (
+                            <span
+                              key={`${rec.mission_id}:${rec.worker_id ?? "captain"}`}
+                              className="skills-pull-chip"
+                            >
+                              <span className="skills-pull-chip-actor">
+                                {resolvePullActorLabel(rec)}
+                              </span>
+                              <span className="skills-pull-chip-count">×{rec.pull_count}</span>
+                              <span className="skills-pull-chip-time">
+                                {formatProposalTimestamp(rec.last_pulled_at)}
+                              </span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="skills-pull-helper-note">
+                        Deterministically incremented when an agent reads SKILL.md or skill files
+                        via tool call, CLI, or MCP.
+                      </div>
+                    </div>
 
                     {attachmentsOpen && (
                       <div className="skills-attach-drawer">

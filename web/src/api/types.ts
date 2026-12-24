@@ -1421,6 +1421,7 @@ export interface PinItem {
   readonly body: string;
   readonly tags: readonly string[];
   readonly include_in_agent_context: boolean;
+  readonly visible_to_crewmates: boolean;
   readonly pinned_by: string;
   readonly created_at: number;
   readonly updated_at: number;
@@ -1436,6 +1437,7 @@ export interface CreatePinPayload {
   readonly body?: string | null;
   readonly tags?: readonly string[];
   readonly include_in_agent_context?: boolean;
+  readonly visible_to_crewmates?: boolean;
 }
 
 export interface UpdatePinPayload {
@@ -1447,6 +1449,7 @@ export interface UpdatePinPayload {
   readonly worker_id?: string | null;
   readonly tags?: readonly string[];
   readonly include_in_agent_context?: boolean;
+  readonly visible_to_crewmates?: boolean;
 }
 
 export interface ListPinsResponse {
@@ -1527,6 +1530,13 @@ export interface SkillAttachment {
   readonly created_at: number;
 }
 
+export interface SkillPullRecord {
+  readonly mission_id: string;
+  readonly worker_id: string | null;
+  readonly pull_count: number;
+  readonly last_pulled_at: number;
+}
+
 export interface SkillSummary {
   readonly id: string;
   readonly workspace_id: string;
@@ -1542,6 +1552,9 @@ export interface SkillSummary {
   readonly created_at: number;
   readonly updated_at: number;
   readonly attachments: readonly SkillAttachment[];
+  readonly pull_count: number;
+  readonly last_pulled_at: number | null;
+  readonly pulls: readonly SkillPullRecord[];
 }
 
 export interface SkillFileMeta {

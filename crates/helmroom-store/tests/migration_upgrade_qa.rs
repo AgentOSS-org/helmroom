@@ -1439,3 +1439,61 @@ fn pre_v24_db_upgrades_cleanly_backfills_sort_order_and_is_idempotent() {
         Some("p-third")
     );
 }
+
+#[test]
+fn pre_v25_pins_default_to_crewmate_visible_and_migration_is_idempotent() {
+    use helmroom_core::pins::{PinFilter, PinId, UpdatePinRequest};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("captain.db");
+    drop(CaptainStore::open(&db_path).expect("open store"));
+    {
+        let raw = Connection::open(&db_path).expect("raw sqlite");
+        raw.execute_batch(
+            "ALTER TABLE pins DROP COLUMN visible_to_crewmates;
+             DELETE FROM schema_migrations WHERE version >= 25;
+             INSERT INTO pins (id, scope, title, body, include_in_agent_context, pinned_by, created_at, updated_at)
+             VALUES ('pin-legacy01', 'global', 'Legacy', 'Before visibility', 1, 'dub', 1700000000, 1700000000);",
+        )
+        .expect("rewind to v24 with a legacy pin");
+    }
+
+    let op = Principal::operator(WorkspaceId::default_workspace(), "dub");
+    let pin_id = PinId::parse("pin-legacy01").expect("pin id");
+    let store = CaptainStore::open(&db_path).expect("upgrade through migration 025");
+    assert!(
+        store
+            .get_pin(&op, &pin_id)
+            .expect("legacy pin")
+            .visible_to_crewmates
+    );
+    store
+        .update_pin(
+            &op,
+            &pin_id,
+            &UpdatePinRequest {
+                visible_to_crewmates: Some(false),
+                ..UpdatePinRequest::default()
+            },
+        )
+        .expect("hide legacy pin");
+    drop(store);
+
+    {
+        let raw = Connection::open(&db_path).expect("raw sqlite rewind");
+        raw.execute("DELETE FROM schema_migrations WHERE version >= 25", [])
+            .expect("rewind migration 25");
+    }
+    let reopened = CaptainStore::open(&db_path).expect("reopen idempotent migration 025");
+    let captain_only = reopened
+        .list_pins(
+            &op,
+            &PinFilter {
+                visible_to_crewmates: Some(false),
+                ..PinFilter::default()
+            },
+        )
+        .expect("list captain-only pins");
+    assert_eq!(captain_only.len(), 1);
+    assert_eq!(captain_only[0].id, pin_id);
+}

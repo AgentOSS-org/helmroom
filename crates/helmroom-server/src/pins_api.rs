@@ -26,10 +26,33 @@ pub struct ListPinsQuery {
     pub worker_id: Option<String>,
     pub tag: Option<String>,
     pub q: Option<String>,
+    pub visible_to_crewmates: Option<String>,
 }
 
 fn opt_non_empty(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn parse_visibility_param(raw: Option<&str>) -> Result<Option<bool>, CaptainError> {
+    match opt_non_empty(raw) {
+        None => Ok(None),
+        Some("true" | "1") => Ok(Some(true)),
+        Some("false" | "0") => Ok(Some(false)),
+        Some(other) => Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("Invalid visible_to_crewmates value: '{other}'"),
+            "Use visible_to_crewmates=true or visible_to_crewmates=false.",
+        )),
+    }
+}
+
+// why: crewmates can read workspace events, so summaries must not carry Captain-only pin titles
+fn pin_event_label(pin: &PinItem) -> String {
+    if pin.is_captain_only() {
+        format!("Captain-only pin {}", pin.id.as_str())
+    } else {
+        format!("'{}'", pin.title)
+    }
 }
 
 fn parse_pin_filter(
@@ -39,6 +62,7 @@ fn parse_pin_filter(
     worker_id: Option<&str>,
     tag: Option<&str>,
     q: Option<&str>,
+    visible_to_crewmates: Option<bool>,
 ) -> Result<PinFilter, CaptainError> {
     Ok(PinFilter {
         scope: opt_non_empty(scope).map(PinScope::parse).transpose()?,
@@ -51,6 +75,7 @@ fn parse_pin_filter(
         worker_id: opt_non_empty(worker_id).map(WorkerId::parse).transpose()?,
         tag: opt_non_empty(tag).map(ToString::to_string),
         q: opt_non_empty(q).map(ToString::to_string),
+        visible_to_crewmates,
     })
 }
 
@@ -67,7 +92,7 @@ pub fn create_pin_with_audit(
         principal.actor_type,
         &principal.actor_id,
         "pin.created",
-        &format!("Pinned '{}' ({})", pin.title, pin.scope.as_str()),
+        &format!("Pinned {} ({})", pin_event_label(&pin), pin.scope.as_str()),
     )?;
     state.store.record_audit(
         &principal.workspace_id,
@@ -95,7 +120,11 @@ pub fn update_pin_with_audit(
         principal.actor_type,
         &principal.actor_id,
         "pin.updated",
-        &format!("Updated pin '{}' ({})", pin.title, pin.scope.as_str()),
+        &format!(
+            "Updated pin {} ({})",
+            pin_event_label(&pin),
+            pin.scope.as_str()
+        ),
     )?;
     state.store.record_audit(
         &principal.workspace_id,
@@ -122,7 +151,7 @@ pub fn delete_pin_with_audit(
         principal.actor_type,
         &principal.actor_id,
         "pin.deleted",
-        &format!("Deleted pin '{}'", deleted.title),
+        &format!("Deleted pin {}", pin_event_label(&deleted)),
     )?;
     state.store.record_audit(
         &principal.workspace_id,
@@ -155,6 +184,10 @@ pub async fn list_pins(
         Ok(p) => p,
         Err(err) => return err_response(err),
     };
+    let visible_to_crewmates = match parse_visibility_param(query.visible_to_crewmates.as_deref()) {
+        Ok(v) => v,
+        Err(err) => return err_response(err),
+    };
     let filter = match parse_pin_filter(
         query.scope.as_deref(),
         query.project_id.as_deref(),
@@ -162,6 +195,7 @@ pub async fn list_pins(
         query.worker_id.as_deref(),
         query.tag.as_deref(),
         query.q.as_deref(),
+        visible_to_crewmates,
     ) {
         Ok(f) => f,
         Err(err) => return err_response(err),
@@ -301,6 +335,19 @@ fn parse_mcp_tags(args: &Value) -> Result<Option<Vec<String>>, CaptainError> {
     Ok(Some(tags))
 }
 
+fn parse_mcp_visibility(args: &Value) -> Result<Option<bool>, CaptainError> {
+    match args.get("visible_to_crewmates") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(v)) => Ok(Some(*v)),
+        // why: silently ignoring a mistyped value would publish a pin meant to stay Captain-only
+        Some(_) => Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            "Argument 'visible_to_crewmates' must be a boolean.",
+            "Pass true for Captain and crewmates, or false for Captain only.",
+        )),
+    }
+}
+
 fn req_pin_id(args: &Value) -> Result<PinId, CaptainError> {
     let raw = args
         .get("pin_id")
@@ -339,6 +386,7 @@ pub fn dispatch_pin_mcp_tool(
                 args.get("worker_id").and_then(Value::as_str),
                 args.get("tag").and_then(Value::as_str),
                 args.get("q").and_then(Value::as_str),
+                parse_mcp_visibility(args)?,
             )?;
             let pins = state.store.list_pins(principal, &filter)?;
             serde_json::to_value(ListPinsResponse { pins }).map_err(map_ser_err)
@@ -380,6 +428,7 @@ pub fn dispatch_pin_mcp_tool(
                 .get("include_in_agent_context")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let visible_to_crewmates = parse_mcp_visibility(args)?.unwrap_or(true);
 
             let req = CreatePinRequest {
                 scope,
@@ -391,6 +440,7 @@ pub fn dispatch_pin_mcp_tool(
                 body,
                 tags,
                 include_in_agent_context,
+                visible_to_crewmates,
             };
             let pin = create_pin_with_audit(state, principal, &req)?;
             serde_json::to_value(pin).map_err(map_ser_err)
@@ -426,6 +476,7 @@ pub fn dispatch_pin_mcp_tool(
                 include_in_agent_context: args
                     .get("include_in_agent_context")
                     .and_then(Value::as_bool),
+                visible_to_crewmates: parse_mcp_visibility(args)?,
             };
             let pin = update_pin_with_audit(state, principal, &pin_id, &req)?;
             serde_json::to_value(pin).map_err(map_ser_err)
@@ -444,7 +495,7 @@ pub fn pin_mcp_tool_schemas() -> Vec<Value> {
     vec![
         json!({
             "name": "pin_list",
-            "description": "List persistent Helmroom Pins visible to the caller, filtered by scope, project, mission, worker, tag, or substring query.",
+            "description": "List persistent Helmroom Pins visible to the caller, filtered by scope, project, mission, worker, tag, crewmate visibility, or substring query.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -453,7 +504,8 @@ pub fn pin_mcp_tool_schemas() -> Vec<Value> {
                     "mission_id": { "type": "string" },
                     "worker_id": { "type": "string" },
                     "tag": { "type": "string" },
-                    "q": { "type": "string" }
+                    "q": { "type": "string" },
+                    "visible_to_crewmates": { "type": "boolean", "description": "Return only pins with this crewmate visibility." }
                 }
             }
         }),
@@ -472,13 +524,14 @@ pub fn pin_mcp_tool_schemas() -> Vec<Value> {
                     "mission_id": { "type": "string" },
                     "worker_id": { "type": "string" },
                     "tags": { "type": "array", "items": { "type": "string" } },
-                    "include_in_agent_context": { "type": "boolean" }
+                    "include_in_agent_context": { "type": "boolean" },
+                    "visible_to_crewmates": { "type": "boolean", "description": "false keeps the pin Captain-only in reads and prompts; true (default) also shares it with crewmates." }
                 }
             }
         }),
         json!({
             "name": "pin_update",
-            "description": "Update an existing pin's title, body, scope, tags, or agent context sharing setting.",
+            "description": "Update an existing pin's title, body, scope, tags, crewmate visibility, or agent context sharing setting.",
             "inputSchema": {
                 "type": "object",
                 "required": ["pin_id"],
@@ -491,7 +544,8 @@ pub fn pin_mcp_tool_schemas() -> Vec<Value> {
                     "mission_id": { "type": "string" },
                     "worker_id": { "type": "string" },
                     "tags": { "type": "array", "items": { "type": "string" } },
-                    "include_in_agent_context": { "type": "boolean" }
+                    "include_in_agent_context": { "type": "boolean" },
+                    "visible_to_crewmates": { "type": "boolean", "description": "false keeps the pin Captain-only in reads and prompts; true also shares it with crewmates." }
                 }
             }
         }),
