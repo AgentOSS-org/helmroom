@@ -5398,17 +5398,12 @@ textarea:focus-visible {
 }
 
 .crew-inactive-section {
-  margin-top: 10px;
+  margin-top: 12px;
   padding-top: 8px;
   border-top: 1px solid var(--line);
   display: flex;
   flex-direction: column;
   gap: 4px;
-}
-
-.crew-inactive-paren {
-  font-size: 10.5px;
-  color: var(--ink-muted);
 }
 
 .crew-tree-item-inactive {
