@@ -44,6 +44,12 @@ import { MarkdownBody } from "./MarkdownBody";
 import { Modal } from "./Modal";
 import { PinIcon } from "./PinsPanel";
 import {
+  classifyWorkerActivity,
+  formatIdleDuration,
+  useActivityClockSecs,
+  useInactiveThresholdMins,
+} from "../utils/workerActivity";
+import {
   PROVIDER_PLANS,
   REASONING_LABELS,
   allModelSpecs,
@@ -610,6 +616,7 @@ function buildPeerTargetForMessage(
 interface LiveModelStatePillProps {
   readonly lifecycleBusy: "spindown" | "kill" | "destroy" | null;
   readonly isTerminalWorker: boolean;
+  readonly activeWorker: Worker | null;
   readonly activeWorkerState: Worker["state"] | null;
   readonly contextAction: "compact" | "clear" | null;
   readonly isLiveQueued: boolean;
@@ -631,6 +638,7 @@ interface LiveModelStatePillProps {
 const LiveModelStatePill = memo(function LiveModelStatePill({
   lifecycleBusy,
   isTerminalWorker,
+  activeWorker,
   activeWorkerState,
   contextAction,
   isLiveQueued,
@@ -651,6 +659,11 @@ const LiveModelStatePill = memo(function LiveModelStatePill({
   const isLiveBusy = isLiveQueued || isLiveRunning;
   const effectiveBusy = isLiveBusy || isThinking;
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const inactiveThresholdMins = useInactiveThresholdMins();
+  const activityNowSecs = useActivityClockSecs();
+  const activeWorkerActivity = activeWorker
+    ? classifyWorkerActivity(activeWorker, runStatus, activityNowSecs, inactiveThresholdMins)
+    : null;
 
   useEffect(() => {
     if (!effectiveBusy) {
@@ -745,6 +758,14 @@ const LiveModelStatePill = memo(function LiveModelStatePill({
         tooltip: `Connect a ${providerLabel(activeProvider)} plan in Settings to message this agent`,
       };
     }
+    if (activeWorker && activeWorkerActivity === "inactive") {
+      const idleDur = formatIdleDuration(activeWorker.updated_at, activityNowSecs);
+      return {
+        tone: "muted" as const,
+        label: `Inactive · ${idleDur}`,
+        tooltip: `${activeName} has had no activity for ${idleDur}. Send a message to wake it immediately.`,
+      };
+    }
     if (activeSessionId || runStatus?.session_active) {
       return {
         tone: "active" as const,
@@ -776,6 +797,7 @@ const LiveModelStatePill = memo(function LiveModelStatePill({
   return (
     <span
       className={`model-state-pill model-state-${modelStateInfo.tone}`}
+      data-worker-activity={activeWorkerActivity ?? undefined}
       title={modelStateInfo.tooltip}
       role="status"
     >
@@ -2880,6 +2902,7 @@ export const ChatRoom = memo(function ChatRoom({
               <LiveModelStatePill
                 lifecycleBusy={lifecycleBusy}
                 isTerminalWorker={isTerminalWorker}
+                activeWorker={activeWorker}
                 activeWorkerState={activeWorker?.state ?? null}
                 contextAction={contextAction}
                 isLiveQueued={isLiveQueued}

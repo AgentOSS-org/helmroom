@@ -28,6 +28,11 @@ import {
 } from "../api/types";
 import { InlineConnectDrawer } from "./InlineConnectDrawer";
 import { Modal } from "./Modal";
+import {
+  INACTIVITY_PRESETS,
+  setInactiveThresholdMins,
+  useInactiveThresholdMins,
+} from "../utils/workerActivity";
 
 export type SettingsSection = "general" | "usage" | "defaults" | "projects" | "daemon";
 
@@ -204,6 +209,7 @@ export function SettingsPage({
   onResetProjectWorkerDefaults,
 }: Props) {
   const [expandedProviders, setExpandedProviders] = useState<Record<string, boolean>>({});
+  const inactiveThresholdMins = useInactiveThresholdMins();
   const [connectModalProvider, setConnectModalProvider] = useState<ProviderPlan | null>(null);
   const [confirmDeleteProject, setConfirmDeleteProject] = useState<Project | null>(null);
   const [deletingProject, setDeletingProject] = useState(false);
@@ -649,6 +655,42 @@ export function SettingsPage({
                     >
                       Light
                     </button>
+                  </div>
+                </div>
+              </section>
+
+              <section className="sp-card">
+                <div className="sp-card-row sp-card-row-wrap">
+                  <div className="sp-row-copy">
+                    <div className="sp-row-title">Agent inactivity timeout</div>
+                    <div className="sp-row-sub">
+                      Agents with no active turn for this duration are shown as Inactive and
+                      excluded from live crew counts. Messaging an inactive agent wakes it
+                      immediately.
+                    </div>
+                  </div>
+                  <div
+                    className="seg-control seg-control-multi"
+                    role="radiogroup"
+                    aria-label="Agent inactivity timeout"
+                    data-inactivity-timeout-control="true"
+                  >
+                    {INACTIVITY_PRESETS.map((preset) => {
+                      const selected = inactiveThresholdMins === preset.mins;
+                      return (
+                        <button
+                          key={preset.mins}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          data-inactivity-preset={preset.mins}
+                          className={`seg-btn ${selected ? "seg-btn-active" : ""}`}
+                          onClick={() => setInactiveThresholdMins(preset.mins)}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               </section>
