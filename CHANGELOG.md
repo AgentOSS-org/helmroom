@@ -11,9 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Agent-Visible Skills View & Deterministic Skill Pull Tracking:** Added migration `026` (`skill_pulls` and per-turn `skill_pull_runs` deduplication) to deterministically increment skill pulls when a Captain or crewmate reads a skill via HTTP/MCP (`helmroom skill show`/`files`/`read`) or via structured harness tool calls across all 7 providers (excluding operator UI clicks and plain assistant prose), streaming live `skill.pulled` SSE updates. Both the full-page Skills workbench and chatbox Skills modal now provide `Visible` / `All` / `Pulled` filters, an agent perspective selector, provenance badges (`Global`, `Project`, `Captain`, `Crewmate`), per-row `Pulled ×N` / `Not pulled` pills, and a Pull Activity breakdown.
 - **Crewmate Visibility for Pins:** Every Captain, project, and global pin now has an explicit `visible_to_crewmates` setting (migration `025`, existing pins stay visible). Captain-only pins are hidden from crewmates in HTTP, MCP, CLI, event summaries, and prompt context, and crewmates cannot edit or delete them. Set it with `helmroom pin add --captain-only` or `--crewmates-visible <true|false>`, `visible_to_crewmates` in the HTTP and MCP APIs, or the `Captain only` / `Captain & Crewmates` control in the console.
 - **Full-Page Pins:** Sidebar `Pins` (`Alt+P`) now opens a full-width workspace with scope tabs, project and Captain filters, visibility filters, tags, and search across every pin.
+- **Provider-Verified Prompt Cache Status:** Helmroom now reads the cache lifetime Claude reports for each turn (1 hour or 5 minutes) and stores it with that turn's cached, written, and uncached token counts (migration `027`). The chat header counts down only a lifetime the provider reported. Every other provider shows the last turn's hit rate and age instead of an assumed 5-minute countdown. Clearing or compacting context, or switching provider, account, or model, resets it.
+- **Crew Default in Agent Briefings:** Captains and crewmates are now told the configured default crewmate provider, model, and reasoning level, and to spawn with it unless that plan is out of headroom or you ask for something else.
 
 ### Changed
 - **Chatbox Pins Modal:** `Pins` in the chat header and `Pin` on a message open a modal scoped to the current Captain or crewmate room and its project, with a `Full view` button. New Captain pins default to `Captain only`; new project pins default to `Captain & Crewmates`.
+- **Crewmate Spawn Prompts up to 1 MiB:** Spawn prompts now share the chat message limit instead of stopping at 16 KiB.
+
+### Fixed
+- **OpenCode and OpenCode Go Reasoning Levels:** `opencode run` has no `--variant` flag, so every turn with a reasoning level failed. The level is now sent as `provider/model#level`, and messages that start with `-` are no longer read as flags.
+- **Pin Command in Agent Briefings:** Captains were told to run `helmroom pin create`, which does not exist. The briefing now lists `helmroom pin add|list|show|edit|delete`.
 
 ## [1.0.6] - 2026-12-23
 

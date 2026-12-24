@@ -15,9 +15,9 @@ use helmroom_core::contract::{
 };
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::provider::{
-    ProviderPlan, ProviderStatus, ReasoningEffort, StreamEvent, StreamUsageDelta,
-    build_resume_command_with_system, build_start_command_with_system, lookup_model,
-    parse_stream_frame,
+    CACHE_TTL_5M_SECS, ProviderPlan, ProviderStatus, ReasoningEffort, StreamEvent,
+    StreamUsageDelta, build_resume_command_with_system, build_start_command_with_system,
+    lookup_model, parse_stream_frame,
 };
 use helmroom_core::security::{MAX_MESSAGE_BODY_BYTES, redact_secrets};
 use helmroom_core::skills::{
@@ -27,7 +27,8 @@ use helmroom_core::skills::{
 use helmroom_core::state::{WorkerState, WorkerTransition};
 use helmroom_core::types::{
     AgentRunStatus, ChatAttachment, ChatMessage, ChatRelation, Event, InboxKind, Mission,
-    MissionId, QueuedTurnKind, QueuedTurnSummary, UsageBucket, Worker, WorkerId, WorkspaceId,
+    MissionId, PromptCacheTelemetry, QueuedTurnKind, QueuedTurnSummary, TokenUsage, UsageBucket,
+    Worker, WorkerDefaults, WorkerId, WorkspaceId,
 };
 use helmroom_store::{AccountProbeUpdate, CaptainStore, NewAgentRun, PersistentAgentRun};
 use parking_lot::Mutex;
@@ -38,7 +39,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 
 use crate::live_probe::LiveUsageRefresher;
 
-const CURRENT_BRIEFING_VERSION: i64 = 12;
+const CURRENT_BRIEFING_VERSION: i64 = 13;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorkerReplyDestination {
@@ -523,6 +524,11 @@ impl Supervisor {
                 waiting_on_background: false,
                 last_output_preview: None,
                 pid_alive: (pid_val > 0).then_some(true),
+                cache_ttl_secs: None,
+                cache_touched_at: None,
+                last_turn_cache_read_tokens: 0,
+                last_turn_cache_write_tokens: 0,
+                last_turn_input_tokens: 0,
             },
         );
         let sup = Arc::clone(self);
@@ -926,6 +932,11 @@ impl Supervisor {
                         waiting_on_background: false,
                         last_output_preview: None,
                         pid_alive: None,
+                        cache_ttl_secs: None,
+                        cache_touched_at: None,
+                        last_turn_cache_read_tokens: 0,
+                        last_turn_cache_write_tokens: 0,
+                        last_turn_input_tokens: 0,
                     },
                 );
                 touched_workspaces.insert(w.workspace_id, ());
@@ -1000,6 +1011,11 @@ impl Supervisor {
                                     waiting_on_background: false,
                                     last_output_preview: None,
                                     pid_alive: Some(false),
+                                    cache_ttl_secs: None,
+                                    cache_touched_at: None,
+                                    last_turn_cache_read_tokens: 0,
+                                    last_turn_cache_write_tokens: 0,
+                                    last_turn_input_tokens: 0,
                                 },
                             );
                         }
@@ -1048,6 +1064,11 @@ impl Supervisor {
                                     waiting_on_background: false,
                                     last_output_preview: None,
                                     pid_alive: Some(false),
+                                    cache_ttl_secs: None,
+                                    cache_touched_at: None,
+                                    last_turn_cache_read_tokens: 0,
+                                    last_turn_cache_write_tokens: 0,
+                                    last_turn_input_tokens: 0,
                                 },
                             );
                         }
@@ -1182,6 +1203,11 @@ impl Supervisor {
                         waiting_on_background: false,
                         last_output_preview: None,
                         pid_alive: None,
+                        cache_ttl_secs: None,
+                        cache_touched_at: None,
+                        last_turn_cache_read_tokens: 0,
+                        last_turn_cache_write_tokens: 0,
+                        last_turn_input_tokens: 0,
                     },
                 );
             }
@@ -1219,6 +1245,11 @@ impl Supervisor {
             status.pid_alive = None;
             status.waiting_on_background = false;
         }
+        status.set_cache_telemetry(
+            self.store
+                .get_node_cache_telemetry(workspace_id, mission_id, worker_id)
+                .unwrap_or_default(),
+        );
         let summary = format!("{} ({}): {}", status.phase, status.model, status.detail);
         // why: clients apply `run_status` directly, so events must leave in the same order the states were written
         let mut states = self.run_states.lock();
@@ -1538,7 +1569,13 @@ impl Supervisor {
         ))
     }
 
-    fn enrich_run_status(&self, key: &str, mut st: AgentRunStatus) -> AgentRunStatus {
+    fn enrich_run_status(
+        &self,
+        key: &str,
+        mut st: AgentRunStatus,
+        cache: PromptCacheTelemetry,
+    ) -> AgentRunStatus {
+        st.set_cache_telemetry(cache);
         let (total, human, auto, items) = self.queue_snapshot(key);
         if st.is_busy() || total > 0 {
             st.queued_turns = total;
@@ -1625,14 +1662,15 @@ impl Supervisor {
                 .unwrap_or_else(|| {
                     AgentRunStatus::idle(w.provider, &w.model, w.session_id.is_some(), w.updated_at)
                 });
-            raw_worker_states.push((w.id.as_str().to_string(), w_key, st));
+            raw_worker_states.push((w.id.as_str().to_string(), w_key, st, w.cache_telemetry()));
         }
         drop(states);
 
-        let captain_state = self.enrich_run_status(&cap_key, captain_state);
+        let captain_state =
+            self.enrich_run_status(&cap_key, captain_state, mission.cache_telemetry());
         let mut worker_states = BTreeMap::new();
-        for (wid_s, w_key, st) in raw_worker_states {
-            worker_states.insert(wid_s, self.enrich_run_status(&w_key, st));
+        for (wid_s, w_key, st, cache) in raw_worker_states {
+            worker_states.insert(wid_s, self.enrich_run_status(&w_key, st, cache));
         }
 
         (captain_state, worker_states)
@@ -1672,12 +1710,17 @@ impl Supervisor {
                         mission.updated_at,
                     )
                 });
-            raw.push((mission.id.as_str().to_string(), cap_key, st));
+            raw.push((
+                mission.id.as_str().to_string(),
+                cap_key,
+                st,
+                mission.cache_telemetry(),
+            ));
         }
         drop(states);
         let mut out = BTreeMap::new();
-        for (mid_s, cap_key, st) in raw {
-            out.insert(mid_s, self.enrich_run_status(&cap_key, st));
+        for (mid_s, cap_key, st, cache) in raw {
+            out.insert(mid_s, self.enrich_run_status(&cap_key, st, cache));
         }
         out
     }
@@ -1709,12 +1752,12 @@ impl Supervisor {
                 .unwrap_or_else(|| {
                     AgentRunStatus::idle(w.provider, &w.model, w.session_id.is_some(), w.updated_at)
                 });
-            raw.push((w.id.as_str().to_string(), key, st));
+            raw.push((w.id.as_str().to_string(), key, st, w.cache_telemetry()));
         }
         drop(states);
         let mut out = BTreeMap::new();
-        for (wid_s, key, st) in raw {
-            out.insert(wid_s, self.enrich_run_status(&key, st));
+        for (wid_s, key, st, cache) in raw {
+            out.insert(wid_s, self.enrich_run_status(&key, st, cache));
         }
         out
     }
@@ -1749,6 +1792,28 @@ impl Supervisor {
         (section, fp)
     }
 
+    fn build_prompt_with_defaults(
+        &self,
+        mission: &Mission,
+        worker: Option<&Worker>,
+        parent_name: Option<&str>,
+        project_name: Option<&str>,
+        skills_section: &str,
+    ) -> String {
+        let crew_defaults = self
+            .store
+            .get_mission_worker_defaults(&mission.workspace_id, &mission.id)
+            .ok();
+        build_captain_system_prompt(
+            mission,
+            worker,
+            parent_name,
+            project_name,
+            skills_section,
+            crew_defaults.as_ref(),
+        )
+    }
+
     #[must_use]
     pub fn render_node_system_prompt(
         &self,
@@ -1761,7 +1826,7 @@ impl Supervisor {
         let key = run_state_key(&mission.id, worker.map(|w| &w.id));
         self.last_skills_fingerprints.lock().insert(key, fp);
         let mut prompt =
-            build_captain_system_prompt(mission, worker, parent_name, project_name, &section);
+            self.build_prompt_with_defaults(mission, worker, parent_name, project_name, &section);
         self.append_context_pins_to_prompt(mission, worker, &mut prompt);
         prompt
     }
@@ -3658,6 +3723,11 @@ impl Supervisor {
                 waiting_on_background: false,
                 last_output_preview: None,
                 pid_alive: None,
+                cache_ttl_secs: None,
+                cache_touched_at: None,
+                last_turn_cache_read_tokens: 0,
+                last_turn_cache_write_tokens: 0,
+                last_turn_input_tokens: 0,
             };
             self.set_run_state(&mission.workspace_id, &mission.id, None, starting);
             let (cur_state, _) = self.get_mission_run_states(mission, &[]);
@@ -3665,12 +3735,13 @@ impl Supervisor {
             return Ok(cur_state);
         }
 
-        let idle = AgentRunStatus::idle(
+        let mut idle = AgentRunStatus::idle(
             mission.captain_provider,
             &mission.captain_model,
             mission.captain_session_id.is_some(),
             SystemClock.now(),
         );
+        idle.set_cache_telemetry(mission.cache_telemetry());
         self.set_run_state(&mission.workspace_id, &mission.id, None, idle.clone());
         self.publish_latest_events(principal, 0);
         Ok(idle)
@@ -3809,6 +3880,11 @@ impl Supervisor {
                 waiting_on_background: false,
                 last_output_preview: None,
                 pid_alive: None,
+                cache_ttl_secs: None,
+                cache_touched_at: None,
+                last_turn_cache_read_tokens: 0,
+                last_turn_cache_write_tokens: 0,
+                last_turn_input_tokens: 0,
             };
             self.set_run_state(
                 &mission.workspace_id,
@@ -3841,12 +3917,13 @@ impl Supervisor {
                 Some("Turn stopped by operator"),
             );
         }
-        let idle = AgentRunStatus::idle(
+        let mut idle = AgentRunStatus::idle(
             worker.provider,
             &worker.model,
             worker.session_id.is_some(),
             SystemClock.now(),
         );
+        idle.set_cache_telemetry(worker.cache_telemetry());
         self.set_run_state(
             &mission.workspace_id,
             &mission.id,
@@ -4653,6 +4730,11 @@ impl Supervisor {
                         waiting_on_background: false,
                         last_output_preview: None,
                         pid_alive: None,
+                        cache_ttl_secs: None,
+                        cache_touched_at: None,
+                        last_turn_cache_read_tokens: 0,
+                        last_turn_cache_write_tokens: 0,
+                        last_turn_input_tokens: 0,
                     },
                 );
             }
@@ -4727,7 +4809,7 @@ impl Supervisor {
                 .and_then(|list| list.into_iter().find(|p| &p.id == pid).map(|p| p.name))
         });
         let (skills_section, skills_fp) = self.resolve_skills_prompt_for_node(&mission, None);
-        let mut sys_prompt = build_captain_system_prompt(
+        let mut sys_prompt = self.build_prompt_with_defaults(
             &mission,
             None,
             None,
@@ -4839,6 +4921,11 @@ impl Supervisor {
                 waiting_on_background: false,
                 last_output_preview: None,
                 pid_alive: None,
+                cache_ttl_secs: None,
+                cache_touched_at: None,
+                last_turn_cache_read_tokens: 0,
+                last_turn_cache_write_tokens: 0,
+                last_turn_input_tokens: 0,
             },
         );
         let cap_pid = Arc::new(AtomicU32::new(0));
@@ -4910,6 +4997,11 @@ impl Supervisor {
                         waiting_on_background: false,
                         last_output_preview: None,
                         pid_alive: None,
+                        cache_ttl_secs: None,
+                        cache_touched_at: None,
+                        last_turn_cache_read_tokens: 0,
+                        last_turn_cache_write_tokens: 0,
+                        last_turn_input_tokens: 0,
                     },
                 );
                 let _ = self.store.append_chat_reply(
@@ -5147,6 +5239,11 @@ impl Supervisor {
                         waiting_on_background: false,
                         last_output_preview: None,
                         pid_alive: None,
+                        cache_ttl_secs: None,
+                        cache_touched_at: None,
+                        last_turn_cache_read_tokens: 0,
+                        last_turn_cache_write_tokens: 0,
+                        last_turn_input_tokens: 0,
                     },
                 );
             }
@@ -5270,7 +5367,7 @@ impl Supervisor {
                     .and_then(|pid| self.store.get_worker(&sys, pid).ok())
                     .map(|pw| pw.name);
                 let (sec, fp) = self.resolve_skills_prompt_for_node(&mission, Some(&worker));
-                let mut sp = build_captain_system_prompt(
+                let mut sp = self.build_prompt_with_defaults(
                     &mission,
                     Some(&worker),
                     parent_name.as_deref(),
@@ -5390,6 +5487,11 @@ impl Supervisor {
                 waiting_on_background: false,
                 last_output_preview: None,
                 pid_alive: None,
+                cache_ttl_secs: None,
+                cache_touched_at: None,
+                last_turn_cache_read_tokens: 0,
+                last_turn_cache_write_tokens: 0,
+                last_turn_input_tokens: 0,
             },
         );
         let resolved = account_exec
@@ -5460,6 +5562,11 @@ impl Supervisor {
                         waiting_on_background: false,
                         last_output_preview: None,
                         pid_alive: None,
+                        cache_ttl_secs: None,
+                        cache_touched_at: None,
+                        last_turn_cache_read_tokens: 0,
+                        last_turn_cache_write_tokens: 0,
+                        last_turn_input_tokens: 0,
                     },
                 );
                 let _ = self.store.append_chat_reply(
@@ -5644,6 +5751,36 @@ impl Supervisor {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn record_cache_turn(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker_id: Option<&WorkerId>,
+        provider: ProviderPlan,
+        model: &str,
+        turn: StreamUsageDelta,
+        ttl_secs: Option<u32>,
+    ) {
+        if turn.input_tokens == 0 && turn.cache_read_tokens == 0 && turn.cache_write_tokens == 0 {
+            return;
+        }
+        let _ = self.store.record_node_cache_turn(
+            workspace_id,
+            mission_id,
+            worker_id,
+            provider,
+            model,
+            PromptCacheTelemetry {
+                ttl_secs,
+                touched_at: None,
+                read_tokens: turn.cache_read_tokens,
+                write_tokens: turn.cache_write_tokens,
+                input_tokens: turn.input_tokens,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_harness_outcome_usage(
         &self,
         workspace_id: &WorkspaceId,
@@ -5704,25 +5841,22 @@ impl Supervisor {
                         ctx,
                         !r.total_usage.is_empty(),
                     );
+                    self.record_cache_turn(
+                        workspace_id,
+                        mission_id,
+                        worker_id,
+                        provider,
+                        model,
+                        cumulative_turn_delta(total, &prev_usage),
+                        None,
+                    );
                 }
                 return;
             }
             let total = outcome.effective_usage();
             if !total.is_empty() {
                 let model_ctx = lookup_model(provider, model).context_window;
-                let turn_delta = StreamUsageDelta {
-                    input_tokens: total.input_tokens.saturating_sub(prev_usage.input_tokens),
-                    output_tokens: total.output_tokens.saturating_sub(prev_usage.output_tokens),
-                    reasoning_tokens: total
-                        .reasoning_tokens
-                        .saturating_sub(prev_usage.reasoning_tokens),
-                    cache_read_tokens: total
-                        .cache_read_tokens
-                        .saturating_sub(prev_usage.cache_read_tokens),
-                    cache_write_tokens: total
-                        .cache_write_tokens
-                        .saturating_sub(prev_usage.cache_write_tokens),
-                };
+                let turn_delta = cumulative_turn_delta(total, &prev_usage);
                 let delta_fp = turn_delta.context_footprint();
                 let safe_ctx = if outcome.step_context_tokens > 0
                     && outcome.step_context_tokens <= model_ctx
@@ -5749,6 +5883,15 @@ impl Supervisor {
                     safe_ctx,
                     false,
                 );
+                self.record_cache_turn(
+                    workspace_id,
+                    mission_id,
+                    worker_id,
+                    provider,
+                    model,
+                    turn_delta,
+                    None,
+                );
             }
             return;
         }
@@ -5764,6 +5907,15 @@ impl Supervisor {
                 total.cache_read_tokens,
                 total.cache_write_tokens,
                 outcome.effective_context_tokens(provider, model),
+            );
+            self.record_cache_turn(
+                workspace_id,
+                mission_id,
+                worker_id,
+                provider,
+                model,
+                total,
+                outcome.cache_ttl_secs,
             );
         }
     }
@@ -5906,6 +6058,11 @@ impl Supervisor {
                     waiting_on_background: false,
                     last_output_preview: None,
                     pid_alive: None,
+                    cache_ttl_secs: None,
+                    cache_touched_at: None,
+                    last_turn_cache_read_tokens: 0,
+                    last_turn_cache_write_tokens: 0,
+                    last_turn_input_tokens: 0,
                 },
             );
         }
@@ -5995,6 +6152,11 @@ impl Supervisor {
                     waiting_on_background: false,
                     last_output_preview: None,
                     pid_alive: None,
+                    cache_ttl_secs: None,
+                    cache_touched_at: None,
+                    last_turn_cache_read_tokens: 0,
+                    last_turn_cache_write_tokens: 0,
+                    last_turn_input_tokens: 0,
                 },
             );
         }
@@ -6097,6 +6259,11 @@ impl Supervisor {
                     waiting_on_background: false,
                     last_output_preview: None,
                     pid_alive: None,
+                    cache_ttl_secs: None,
+                    cache_touched_at: None,
+                    last_turn_cache_read_tokens: 0,
+                    last_turn_cache_write_tokens: 0,
+                    last_turn_input_tokens: 0,
                 },
             );
 
@@ -6168,6 +6335,11 @@ impl Supervisor {
                             waiting_on_background: false,
                             last_output_preview: None,
                             pid_alive: None,
+                            cache_ttl_secs: None,
+                            cache_touched_at: None,
+                            last_turn_cache_read_tokens: 0,
+                            last_turn_cache_write_tokens: 0,
+                            last_turn_input_tokens: 0,
                         },
                     );
                     let _ = sup.store.append_chat_reply(
@@ -6519,6 +6691,11 @@ impl Supervisor {
                     waiting_on_background: false,
                     last_output_preview: None,
                     pid_alive: None,
+                    cache_ttl_secs: None,
+                    cache_touched_at: None,
+                    last_turn_cache_read_tokens: 0,
+                    last_turn_cache_write_tokens: 0,
+                    last_turn_input_tokens: 0,
                 },
             );
         }
@@ -7524,6 +7701,7 @@ fn build_captain_system_prompt(
     parent_name: Option<&str>,
     project_name: Option<&str>,
     skills_section: &str,
+    crew_defaults: Option<&WorkerDefaults>,
 ) -> String {
     let mut lines = vec![
         "You are operating inside Helmroom, a local multi-agent command room desktop app."
@@ -7599,6 +7777,19 @@ fn build_captain_system_prompt(
             "- Message another Captain (wakes them to reply): `helmroom mission message <target_mission_id> \"<msg>\" --from-mission \"$HELMROOM_MISSION_ID\"`".to_string(),
         );
     }
+    if let Some(d) = crew_defaults {
+        let usage_rule = if d.allow_agent_override {
+            "UNLESS `helmroom usage --json` shows that default plan has no headroom left or the human explicitly asks for another provider/model"
+        } else {
+            "because the user turned off agent model overrides"
+        };
+        lines.push(format!(
+            "- Configured Crew Default: {} / {} ({}). Always omit --provider, --model, and --reasoning on `helmroom crewmate spawn` so Helmroom uses the user's configured default, {usage_rule}.",
+            d.default_provider.display_name(),
+            d.default_model,
+            d.default_reasoning.as_str(),
+        ));
+    }
     lines.push(
         "- List all crewmates in this mission (every depth 1, 2, 3, ...; returns id, parent_worker_id, depth, name, title, prompt, provider, model, reasoning_effort, state, last_summary, usage): `helmroom crewmate list --mission \"$HELMROOM_MISSION_ID\" --json`"
             .to_string(),
@@ -7649,7 +7840,7 @@ fn build_captain_system_prompt(
                 .to_string(),
         );
         lines.push(
-            "- Pinned notes (persist key info & commands across turns): `helmroom pin create|list|delete --mission \"$HELMROOM_MISSION_ID\" ...`"
+            "- Pinned notes (persist key info & commands across turns): `helmroom pin add|list|show|edit|delete ...` (pass `--mission \"$HELMROOM_MISSION_ID\"` to `add` and `list`)"
                 .to_string(),
         );
     }
@@ -7782,6 +7973,11 @@ impl RunStateTarget<'_> {
                 waiting_on_background: phase == "waiting_bg",
                 last_output_preview: preview.or(existing_preview),
                 pid_alive: (raw_pid > 0).then_some(true),
+                cache_ttl_secs: None,
+                cache_touched_at: None,
+                last_turn_cache_read_tokens: 0,
+                last_turn_cache_write_tokens: 0,
+                last_turn_input_tokens: 0,
             },
         );
     }
@@ -7877,6 +8073,10 @@ struct HarnessRunOutcome {
     step_usages: Vec<(Option<String>, StreamUsageDelta)>,
     step_context_tokens: u64,
     fallback_context_tokens: u64,
+    /// Longest cache lifetime the provider reported for the main conversation in this turn.
+    cache_ttl_secs: Option<u32>,
+    main_step_seen: bool,
+    main_step_wrote_cache: bool,
     tool_calls_seen: u32,
     had_error_frame: bool,
     turn_result_seen: bool,
@@ -7900,6 +8100,24 @@ impl HarnessRunOutcome {
             return;
         }
         self.step_usages.push((dedup_id, delta));
+    }
+
+    fn observe_cache_ttl(&mut self, usage: StreamUsageDelta, is_summary: bool, is_main_step: bool) {
+        if is_summary {
+            // why: the summary adds in subagent calls, which write 5-minute entries that say nothing about the main conversation's cache
+            let from_subagents = usage.cache_ttl_secs == Some(CACHE_TTL_5M_SECS)
+                && self.main_step_seen
+                && !self.main_step_wrote_cache;
+            if from_subagents {
+                return;
+            }
+        } else if is_main_step {
+            self.main_step_seen = true;
+            self.main_step_wrote_cache |= usage.cache_write_tokens > 0;
+        } else {
+            return;
+        }
+        self.cache_ttl_secs = self.cache_ttl_secs.max(usage.cache_ttl_secs);
     }
 
     fn effective_usage(&self) -> StreamUsageDelta {
@@ -8097,6 +8315,7 @@ fn process_harness_line(
         out.tool_calls_seen = out.tool_calls_seen.saturating_add(1);
     }
     if let Some(u) = parsed.usage {
+        out.observe_cache_ttl(u, parsed.is_turn_summary, parsed.usage_updates_context);
         if parsed.is_turn_summary {
             out.summary_usage = Some(u);
             let fp = u.context_footprint();
@@ -9174,12 +9393,36 @@ fn min_free_ram_mb(total_mb: u64) -> u64 {
     (total_mb / 10).clamp(2048, 4096)
 }
 
+/// Codex reports running totals for the whole thread; the turn is what they grew by.
+fn cumulative_turn_delta(total: StreamUsageDelta, prev: &TokenUsage) -> StreamUsageDelta {
+    // why: totals below the stored ones mean a new thread, whose totals are this turn
+    let is_new_thread = total.input_tokens < prev.input_tokens
+        || total.output_tokens < prev.output_tokens
+        || total.cache_read_tokens < prev.cache_read_tokens;
+    if is_new_thread {
+        return total;
+    }
+    StreamUsageDelta {
+        input_tokens: total.input_tokens.saturating_sub(prev.input_tokens),
+        output_tokens: total.output_tokens.saturating_sub(prev.output_tokens),
+        reasoning_tokens: total.reasoning_tokens.saturating_sub(prev.reasoning_tokens),
+        cache_read_tokens: total
+            .cache_read_tokens
+            .saturating_sub(prev.cache_read_tokens),
+        cache_write_tokens: total
+            .cache_write_tokens
+            .saturating_sub(prev.cache_write_tokens),
+        cache_ttl_secs: None,
+    }
+}
+
 fn max_usage(acc: &mut StreamUsageDelta, next: StreamUsageDelta) {
     acc.input_tokens = acc.input_tokens.max(next.input_tokens);
     acc.output_tokens = acc.output_tokens.max(next.output_tokens);
     acc.reasoning_tokens = acc.reasoning_tokens.max(next.reasoning_tokens);
     acc.cache_read_tokens = acc.cache_read_tokens.max(next.cache_read_tokens);
     acc.cache_write_tokens = acc.cache_write_tokens.max(next.cache_write_tokens);
+    acc.cache_ttl_secs = acc.cache_ttl_secs.max(next.cache_ttl_secs);
 }
 
 const HOST_PROVIDER_ENV_VARS: &[&str] = &[
@@ -9882,7 +10125,7 @@ mod tests {
             )
             .expect("spawn worker");
 
-        let captain_prompt = build_captain_system_prompt(&mission, None, None, None, "");
+        let captain_prompt = build_captain_system_prompt(&mission, None, None, None, "", None);
         assert!(captain_prompt.contains("[SILENT]"));
 
         let worker_prompt = build_captain_system_prompt(
@@ -9891,6 +10134,7 @@ mod tests {
             Some(&mission.captain_name),
             None,
             "",
+            None,
         );
         assert!(!worker_prompt.contains("[SILENT]"));
     }
@@ -9967,6 +10211,11 @@ mod tests {
                 waiting_on_background: false,
                 last_output_preview: None,
                 pid_alive: None,
+                cache_ttl_secs: None,
+                cache_touched_at: None,
+                last_turn_cache_read_tokens: 0,
+                last_turn_cache_write_tokens: 0,
+                last_turn_input_tokens: 0,
             },
         );
         sup.agent_inboxes
@@ -10092,6 +10341,11 @@ mod tests {
                 waiting_on_background: false,
                 last_output_preview: None,
                 pid_alive: None,
+                cache_ttl_secs: None,
+                cache_touched_at: None,
+                last_turn_cache_read_tokens: 0,
+                last_turn_cache_write_tokens: 0,
+                last_turn_input_tokens: 0,
             },
         );
 
@@ -10260,6 +10514,7 @@ mod tests {
                 reasoning_tokens: 0,
                 cache_read_tokens: 40,
                 cache_write_tokens: 0,
+                cache_ttl_secs: None,
             }),
             exit_code: Some(0),
             ..HarnessRunOutcome::default()
@@ -10335,11 +10590,11 @@ mod tests {
                 ProviderPlan::Claude,
             )
             .expect("mission");
-        let cap_prompt = build_captain_system_prompt(&mission, None, None, None, "");
+        let cap_prompt = build_captain_system_prompt(&mission, None, None, None, "", None);
         assert!(cap_prompt.contains("helmroom schedule create"));
         assert!(cap_prompt.contains("--in 1m"));
         assert!(cap_prompt.contains("--every 1m"));
-        assert!(cap_prompt.contains("helmroom pin create|list|delete"));
+        assert!(cap_prompt.contains("helmroom pin add|list|show|edit|delete"));
 
         let worker = store
             .spawn_worker(
@@ -10350,9 +10605,195 @@ mod tests {
                 ProviderPlan::Claude,
             )
             .expect("worker");
-        let worker_prompt = build_captain_system_prompt(&mission, Some(&worker), None, None, "");
+        let worker_prompt =
+            build_captain_system_prompt(&mission, Some(&worker), None, None, "", None);
         assert!(worker_prompt.contains("helmroom schedule create"));
         assert!(worker_prompt.contains("--crewmate \"$HELMROOM_CREWMATE_ID\""));
         assert!(worker_prompt.contains("--in 1m"));
+    }
+
+    fn outcome_from_lines(
+        sup: &Supervisor,
+        mission: &Mission,
+        provider: ProviderPlan,
+        lines: &[&str],
+    ) -> HarnessRunOutcome {
+        let mut target = RunStateTarget {
+            sup,
+            workspace_id: &mission.workspace_id,
+            mission_id: &mission.id,
+            worker_id: None,
+            provider,
+            model: &mission.captain_model,
+            session_active: true,
+            started_at: SystemClock.now(),
+            pid_atom: Arc::new(AtomicU32::new(0)),
+            last_activity_at: Arc::new(AtomicI64::new(0)),
+        };
+        let mut out = HarnessRunOutcome {
+            exit_code: Some(0),
+            ..HarnessRunOutcome::default()
+        };
+        for line in lines {
+            process_harness_line(
+                line,
+                provider,
+                None,
+                "",
+                &[],
+                &mut std::collections::BTreeSet::new(),
+                &[],
+                &mut std::collections::BTreeSet::new(),
+                &mut out,
+                &mut false,
+                &mut target,
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn finished_claude_turns_publish_verified_cache_telemetry() {
+        let (_tmp, store, sup) = setup_live_supervisor();
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws.clone(), "operator");
+        let mission = store
+            .create_mission(&op, "Cap", "Cache", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        store
+            .set_captain_session(&ws, &mission.id, "sess-1")
+            .expect("session");
+        let mut events = sup.subscribe_events();
+        let mut finish = |lines: &[&str]| {
+            let outcome = outcome_from_lines(&sup, &mission, ProviderPlan::Claude, lines);
+            sup.finalize_captain_turn(
+                ws.clone(),
+                &mission.id,
+                &mission.captain_name,
+                ProviderPlan::Claude,
+                mission.captain_model.clone(),
+                "claude",
+                true,
+                &WorkerReplyDestination::Human,
+                false,
+                &outcome,
+                "run-cache",
+            );
+            let mut idle = None;
+            while let Ok(ev) = events.try_recv() {
+                idle = ev.run_status.filter(|st| st.phase == "idle").or(idle);
+            }
+            let row = store.get_mission(&op, &mission.id).expect("mission");
+            let (from_api, _) = sup.get_mission_run_states(&row, &[]);
+            let from_event = idle.expect("idle agent.state event");
+            for st in [&from_api, &from_event] {
+                assert_eq!(st.cache_ttl_secs, row.cache_ttl_secs);
+                assert_eq!(st.cache_touched_at, row.cache_touched_at);
+                assert_eq!(
+                    st.last_turn_cache_read_tokens,
+                    row.last_turn_cache_read_tokens
+                );
+            }
+            row.cache_telemetry()
+        };
+
+        let wrote_1h = finish(&[
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":936,"cache_read_input_tokens":142670,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":936}}}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"t1","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"sub"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":50,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":50,"ephemeral_1h_input_tokens":0}}}}"#,
+            r#"{"type":"result","is_error":false,"result":"ok","usage":{"input_tokens":2,"cache_creation_input_tokens":936,"cache_read_input_tokens":142670,"output_tokens":5}}"#,
+        ]);
+        assert_eq!(wrote_1h.ttl_secs, Some(3_600));
+        assert_eq!(wrote_1h.read_tokens, 142_670);
+        assert_eq!(wrote_1h.write_tokens, 936);
+        assert_eq!(wrote_1h.input_tokens, 2);
+        assert!(wrote_1h.touched_at.is_some());
+
+        let read_only = finish(&[
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m3","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":143000,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}}}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"t2","message":{"id":"m4","role":"assistant","content":[{"type":"text","text":"sub"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":50,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":50,"ephemeral_1h_input_tokens":0}}}}"#,
+            r#"{"type":"result","is_error":false,"result":"ok","usage":{"input_tokens":5,"cache_creation_input_tokens":50,"cache_read_input_tokens":143000,"output_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":50,"ephemeral_1h_input_tokens":0}}}"#,
+        ]);
+        assert_eq!(
+            read_only.ttl_secs,
+            Some(3_600),
+            "a subagent's 5-minute write must not shorten the main conversation's cache"
+        );
+
+        let wrote_5m = finish(&[
+            r#"{"type":"result","is_error":false,"result":"ok","usage":{"input_tokens":2,"cache_creation_input_tokens":10,"cache_read_input_tokens":5,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":0}}}"#,
+        ]);
+        assert_eq!(wrote_5m.ttl_secs, Some(300));
+
+        let row = store.get_mission(&op, &mission.id).expect("mission");
+        sup.clear_context(&op, &row, None).expect("clear context");
+        let row = store.get_mission(&op, &mission.id).expect("mission");
+        let (state, _) = sup.get_mission_run_states(&row, &[]);
+        assert_eq!(state.cache_ttl_secs, None);
+        assert_eq!(state.cache_touched_at, None);
+        assert_eq!(state.last_turn_cache_read_tokens, 0);
+    }
+
+    #[test]
+    fn codex_turn_usage_is_the_growth_of_the_thread_totals() {
+        let total = |input, cached| StreamUsageDelta {
+            input_tokens: input,
+            cache_read_tokens: cached,
+            ..StreamUsageDelta::default()
+        };
+        let prev = TokenUsage {
+            input_tokens: 1_000,
+            cache_read_tokens: 50_000,
+            ..TokenUsage::default()
+        };
+        assert_eq!(
+            cumulative_turn_delta(total(1_200, 59_800), &prev),
+            total(200, 9_800)
+        );
+        assert_eq!(
+            cumulative_turn_delta(total(700, 0), &prev),
+            total(700, 0),
+            "smaller totals mean a new thread"
+        );
+    }
+
+    #[test]
+    fn system_prompt_shows_the_configured_crew_default_and_pin_add() {
+        let (_tmp, store, sup) = setup_live_supervisor();
+        let op = Principal::operator(WorkspaceId::default_workspace(), "operator");
+        let mission = store
+            .create_mission(&op, "Cap", "Defaults", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let worker = store
+            .spawn_worker(&op, &mission.id, "Scout", "Look", ProviderPlan::Claude)
+            .expect("worker");
+        for allow_agent_override in [true, false] {
+            store
+                .set_worker_defaults(
+                    &op,
+                    &helmroom_core::contract::UpdateWorkerDefaultsRequest {
+                        default_provider: ProviderPlan::Codex,
+                        default_model: "gpt-5.4".to_string(),
+                        default_reasoning: ReasoningEffort::High,
+                        allow_agent_override,
+                        max_concurrent_workers: None,
+                    },
+                )
+                .expect("set defaults");
+            let captain = sup.render_node_system_prompt(&mission, None, None, None);
+            let crew = sup.render_node_system_prompt(&mission, Some(&worker), None, None);
+            let expected = format!(
+                "Configured Crew Default: {} / gpt-5.4 (high). Always omit --provider, --model, and --reasoning",
+                ProviderPlan::Codex.display_name()
+            );
+            for prompt in [&captain, &crew] {
+                assert!(prompt.contains(&expected));
+                assert_eq!(
+                    prompt.contains("UNLESS `helmroom usage --json` shows"),
+                    allow_agent_override
+                );
+            }
+            assert!(captain.contains("helmroom pin add|list|show|edit|delete"));
+            assert!(!captain.contains("helmroom pin create"));
+        }
     }
 }

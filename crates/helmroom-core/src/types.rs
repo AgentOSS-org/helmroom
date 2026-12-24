@@ -182,6 +182,16 @@ pub struct TokenUsage {
     pub estimated_cost_micros: u64,
 }
 
+/// The last turn's prompt cache activity, as stored on a Captain or crewmate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PromptCacheTelemetry {
+    pub ttl_secs: Option<u32>,
+    pub touched_at: Option<i64>,
+    pub read_tokens: u64,
+    pub write_tokens: u64,
+    pub input_tokens: u64,
+}
+
 pub const UNLIMITED_CONCURRENT_WORKERS: u32 = 0;
 pub const DEFAULT_MAX_CONCURRENT_WORKERS: u32 = UNLIMITED_CONCURRENT_WORKERS;
 pub const MAX_CONCURRENT_WORKERS_LIMIT: u32 = 256;
@@ -316,9 +326,34 @@ pub struct Mission {
     pub briefing_version: i64,
     #[serde(default)]
     pub sort_order: i64,
+    /// Prompt cache lifetime the provider reported; `None` when it publishes no fixed lifetime.
+    #[serde(default)]
+    pub cache_ttl_secs: Option<u32>,
+    /// When the last turn that sent input to the provider finished.
+    #[serde(default)]
+    pub cache_touched_at: Option<i64>,
+    #[serde(default)]
+    pub last_turn_cache_read_tokens: u64,
+    #[serde(default)]
+    pub last_turn_cache_write_tokens: u64,
+    #[serde(default)]
+    pub last_turn_input_tokens: u64,
     pub status: MissionStatus,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+impl Mission {
+    #[must_use]
+    pub const fn cache_telemetry(&self) -> PromptCacheTelemetry {
+        PromptCacheTelemetry {
+            ttl_secs: self.cache_ttl_secs,
+            touched_at: self.cache_touched_at,
+            read_tokens: self.last_turn_cache_read_tokens,
+            write_tokens: self.last_turn_cache_write_tokens,
+            input_tokens: self.last_turn_input_tokens,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +377,18 @@ pub struct Worker {
     pub session_id: Option<String>,
     #[serde(default)]
     pub briefing_version: i64,
+    /// Prompt cache lifetime the provider reported; `None` when it publishes no fixed lifetime.
+    #[serde(default)]
+    pub cache_ttl_secs: Option<u32>,
+    /// When the last turn that sent input to the provider finished.
+    #[serde(default)]
+    pub cache_touched_at: Option<i64>,
+    #[serde(default)]
+    pub last_turn_cache_read_tokens: u64,
+    #[serde(default)]
+    pub last_turn_cache_write_tokens: u64,
+    #[serde(default)]
+    pub last_turn_input_tokens: u64,
     pub state: WorkerState,
     pub files_changed: u32,
     pub lines_added: u32,
@@ -351,6 +398,19 @@ pub struct Worker {
     pub last_summary: String,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+impl Worker {
+    #[must_use]
+    pub const fn cache_telemetry(&self) -> PromptCacheTelemetry {
+        PromptCacheTelemetry {
+            ttl_secs: self.cache_ttl_secs,
+            touched_at: self.cache_touched_at,
+            read_tokens: self.last_turn_cache_read_tokens,
+            write_tokens: self.last_turn_cache_write_tokens,
+            input_tokens: self.last_turn_input_tokens,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -629,6 +689,18 @@ pub struct AgentRunStatus {
     pub last_output_preview: Option<String>,
     #[serde(default)]
     pub pid_alive: Option<bool>,
+    /// Prompt cache lifetime the provider reported; `None` when it publishes no fixed lifetime.
+    #[serde(default)]
+    pub cache_ttl_secs: Option<u32>,
+    /// When the last turn that sent input to the provider finished.
+    #[serde(default)]
+    pub cache_touched_at: Option<i64>,
+    #[serde(default)]
+    pub last_turn_cache_read_tokens: u64,
+    #[serde(default)]
+    pub last_turn_cache_write_tokens: u64,
+    #[serde(default)]
+    pub last_turn_input_tokens: u64,
 }
 
 impl AgentRunStatus {
@@ -660,7 +732,21 @@ impl AgentRunStatus {
             waiting_on_background: false,
             last_output_preview: None,
             pid_alive: None,
+            cache_ttl_secs: None,
+            cache_touched_at: None,
+            last_turn_cache_read_tokens: 0,
+            last_turn_cache_write_tokens: 0,
+            last_turn_input_tokens: 0,
         }
+    }
+
+    /// Copies the stored prompt cache telemetry onto this status.
+    pub fn set_cache_telemetry(&mut self, cache: PromptCacheTelemetry) {
+        self.cache_ttl_secs = cache.ttl_secs;
+        self.cache_touched_at = cache.touched_at;
+        self.last_turn_cache_read_tokens = cache.read_tokens;
+        self.last_turn_cache_write_tokens = cache.write_tokens;
+        self.last_turn_input_tokens = cache.input_tokens;
     }
 
     #[must_use]

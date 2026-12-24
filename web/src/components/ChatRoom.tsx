@@ -54,11 +54,11 @@ import {
   REASONING_LABELS,
   allModelSpecs,
   findModelSpec,
+  formatCacheCountdown,
   formatContextWindow,
-  formatCountdownMmSs,
   formatElapsedSecs,
+  formatShortDuration,
   formatTokens,
-  providerCacheTtlSecs,
   providerLabel,
   resolveAccountBuckets,
   resolvePlanHeadline,
@@ -815,90 +815,140 @@ const LiveModelStatePill = memo(function LiveModelStatePill({
   );
 });
 
+type CacheTone = "warming" | "warm" | "warning" | "urgent" | "cold" | "managed" | "primed" | "miss";
+
 interface LiveCacheBadgeProps {
   readonly effectiveBusy: boolean;
-  readonly lastCacheTouchSecs: number;
-  readonly cacheTtlSecs: number;
+  readonly provider: ProviderPlan;
+  readonly touchedAtSecs: number;
+  /** Lifetime reported by the provider, or null when it publishes none. */
+  readonly ttlSecs: number | null;
+  readonly readTokens: number;
+  readonly writeTokens: number;
+  readonly inputTokens: number;
+  /** False when the token counts are session totals from before per-turn counts were stored. */
+  readonly isLastTurn: boolean;
+}
+
+function cacheCountdownTone(remainingSecs: number, ttlSecs: number): CacheTone {
+  if (remainingSecs <= 0) {
+    return "cold";
+  }
+  const [warnAt, urgentAt] = ttlSecs >= 1800 ? [300, 60] : [90, 30];
+  if (remainingSecs > warnAt) {
+    return "warm";
+  }
+  return remainingSecs > urgentAt ? "warning" : "urgent";
 }
 
 const LiveCacheBadge = memo(function LiveCacheBadge({
   effectiveBusy,
-  lastCacheTouchSecs,
-  cacheTtlSecs,
+  provider,
+  touchedAtSecs,
+  ttlSecs,
+  readTokens,
+  writeTokens,
+  inputTokens,
+  isLastTurn,
 }: LiveCacheBadgeProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const cacheRemainingSecs = Math.max(
-    0,
-    cacheTtlSecs - Math.max(0, Math.floor(nowMs / 1000) - lastCacheTouchSecs),
-  );
-  const shouldTick = !effectiveBusy && cacheRemainingSecs > 0;
+  const nowSecs = Math.floor(nowMs / 1000);
+  const remainingSecs =
+    ttlSecs === null ? null : Math.max(0, ttlSecs - Math.max(0, nowSecs - touchedAtSecs));
+  const tickMs =
+    effectiveBusy || remainingSecs === 0
+      ? 0
+      : remainingSecs === null
+        ? 30_000
+        : remainingSecs > 600
+          ? 15_000
+          : 1000;
 
   useEffect(() => {
-    if (!shouldTick) {
+    setNowMs(Date.now());
+    if (tickMs === 0) {
       return;
     }
-    setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const id = window.setInterval(() => setNowMs(Date.now()), tickMs);
     return () => window.clearInterval(id);
-  }, [shouldTick, lastCacheTouchSecs, cacheTtlSecs]);
+  }, [tickMs, touchedAtSecs, ttlSecs]);
 
-  const pctLeft = effectiveBusy
-    ? 100
-    : Math.round((cacheRemainingSecs / Math.max(1, cacheTtlSecs)) * 100);
-  const cacheTone = effectiveBusy
-    ? "warming"
-    : cacheRemainingSecs > 90
-      ? "warm"
-      : cacheRemainingSecs > 30
-        ? "warning"
-        : cacheRemainingSecs > 0
-          ? "urgent"
-          : "cold";
+  const totalTokens = readTokens + writeTokens + inputTokens;
+  // why: round down so a turn that missed part of the cache never reads as 100%
+  const hitPct = totalTokens > 0 ? Math.floor((readTokens / totalTokens) * 100) : 0;
+  const age = formatIdleDuration(touchedAtSecs, nowSecs);
+  const breakdown = [
+    `${formatTokens(readTokens)} cached`,
+    ...(writeTokens > 0 ? [`${formatTokens(writeTokens)} written`] : []),
+    `${formatTokens(inputTokens)} uncached`,
+  ].join(", ");
+  const usageNote = `${isLastTurn ? "Last turn" : "Session so far"}: ${hitPct}% cache hit (${breakdown})`;
+
+  let tone: CacheTone;
+  let text: string;
+  let title: string;
+  if (effectiveBusy) {
+    tone = "warming";
+    text = "live";
+    title = "A turn is running. Cache results update when it finishes.";
+  } else if (ttlSecs !== null && remainingSecs !== null) {
+    const ttlLabel = ttlSecs % 3600 === 0 ? `${ttlSecs / 3600}h` : `${Math.round(ttlSecs / 60)}m`;
+    tone = cacheCountdownTone(remainingSecs, ttlSecs);
+    if (remainingSecs > 0) {
+      text = formatCacheCountdown(remainingSecs);
+      title = `Verified ${ttlLabel} ${providerLabel(provider)} prompt cache · ${formatShortDuration(remainingSecs)} remaining · ${usageNote}. Send before 0:00 to avoid a cache miss.`;
+    } else {
+      text = "cold";
+      title = `Verified ${ttlLabel} ${providerLabel(provider)} prompt cache has expired. ${usageNote} · ${age} ago. The next turn writes the cache again.`;
+    }
+  } else {
+    if (readTokens > 0) {
+      tone = isLastTurn ? "managed" : "primed";
+      text = `${hitPct}% · ${age}`;
+    } else if (writeTokens > 0) {
+      tone = "primed";
+      text = `primed · ${age}`;
+    } else {
+      tone = "miss";
+      text = `miss · ${age}`;
+    }
+    const ttlNote =
+      provider === "claude"
+        ? "Claude has not reported a cache lifetime for this session yet, so no countdown is shown."
+        : `${providerLabel(provider)} manages prompt cache TTL dynamically (no fixed countdown published by provider).`;
+    title = `${usageNote} · ${age} ago. ${ttlNote}`;
+  }
+
+  const showRing = !effectiveBusy && ttlSecs !== null && remainingSecs !== null;
   const gaugeR = 5;
   const gaugeC = 2 * Math.PI * gaugeR;
-  const gaugeOffset = gaugeC * (1 - pctLeft / 100);
+  const gaugeOffset = showRing ? gaugeC * (1 - Math.min(1, remainingSecs / ttlSecs)) : 0;
 
   return (
     <span
-      className={`cache-ttl-pill cache-ttl-${cacheTone}`}
-      data-cache-ttl-gauge={cacheTone}
-      title={
-        effectiveBusy
-          ? "Prompt cache will refresh on this turn (~5m sliding window)"
-          : cacheRemainingSecs > 0
-            ? `Estimated prompt cache TTL (~${Math.round(cacheTtlSecs / 60)}m sliding window from last turn). Send before 0:00 to reuse cached prefix tokens.`
-            : "Prompt cache window likely expired (>5m since last turn). Next turn will re-warm the prefix cache."
-      }
+      className={`cache-ttl-pill cache-ttl-${tone}`}
+      data-cache-ttl-gauge={tone}
+      title={title}
     >
-      <svg className="cache-ttl-ring" width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
-        <circle cx="7" cy="7" r={gaugeR} className="cache-ttl-track" />
-        <circle
-          cx="7"
-          cy="7"
-          r={gaugeR}
-          className="cache-ttl-fill"
-          strokeDasharray={gaugeC}
-          strokeDashoffset={gaugeOffset}
-          transform="rotate(-90 7 7)"
-        />
-      </svg>
+      {showRing ? (
+        <svg className="cache-ttl-ring" width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
+          <circle cx="7" cy="7" r={gaugeR} className="cache-ttl-track" />
+          <circle
+            cx="7"
+            cy="7"
+            r={gaugeR}
+            className="cache-ttl-fill"
+            strokeDasharray={gaugeC}
+            strokeDashoffset={gaugeOffset}
+            transform="rotate(-90 7 7)"
+          />
+        </svg>
+      ) : (
+        <span className="cache-ttl-dot" aria-hidden="true" />
+      )}
       <span className="mono cache-ttl-text">
-        {effectiveBusy ? (
-          <>
-            <span className="cache-ttl-prefix">Cache </span>
-            <span>live</span>
-          </>
-        ) : cacheRemainingSecs > 0 ? (
-          <>
-            <span className="cache-ttl-prefix">Cache </span>
-            <span>{formatCountdownMmSs(cacheRemainingSecs)}</span>
-          </>
-        ) : (
-          <>
-            <span className="cache-ttl-prefix">Cache </span>
-            <span>cold</span>
-          </>
-        )}
+        <span className="cache-ttl-prefix">Cache </span>
+        <span>{text}</span>
       </span>
     </span>
   );
@@ -2468,20 +2518,37 @@ export const ChatRoom = memo(function ChatRoom({
     }
     return 0;
   }, [directMessages]);
-  const lastCacheTouchSecs =
-    lastReplyCreatedAt > 0
+  // why: run status arrives over SSE as soon as a turn ends, while the row waits for the next refetch; older daemons send neither
+  const activeCacheRow = activeWorker ?? mission;
+  const activeCacheModel = activeWorker ? activeWorker.model : mission?.captain_model;
+  const cacheTelemetry =
+    runStatus?.cache_touched_at !== undefined &&
+    runStatus.provider === activeCacheProvider &&
+    runStatus.model === activeCacheModel
+      ? runStatus
+      : activeCacheRow;
+  const lastTurnRead = cacheTelemetry?.last_turn_cache_read_tokens ?? 0;
+  const lastTurnWrite = cacheTelemetry?.last_turn_cache_write_tokens ?? 0;
+  const lastTurnInput = cacheTelemetry?.last_turn_input_tokens ?? 0;
+  const hasLastTurnCache = lastTurnRead + lastTurnWrite + lastTurnInput > 0;
+  const badgeReadTokens = hasLastTurnCache ? lastTurnRead : activeCacheUsage?.cache_read_tokens ?? 0;
+  const badgeWriteTokens = hasLastTurnCache
+    ? lastTurnWrite
+    : activeCacheUsage?.cache_write_tokens ?? 0;
+  const badgeInputTokens = hasLastTurnCache ? lastTurnInput : activeCacheUsage?.input_tokens ?? 0;
+  const cacheTouchedAtSecs =
+    cacheTelemetry?.cache_touched_at ??
+    (lastReplyCreatedAt > 0
       ? lastReplyCreatedAt
-      : activeCacheSession && runStatus?.phase === "idle" && runStatus.updated_at > 0
+      : runStatus?.phase === "idle" && runStatus.updated_at > 0
         ? runStatus.updated_at
-        : 0;
+        : 0);
+  const reportedTtlSecs = cacheTelemetry?.cache_touched_at ? cacheTelemetry.cache_ttl_secs : null;
+  const cacheTtlSecs = reportedTtlSecs && reportedTtlSecs > 0 ? reportedTtlSecs : null;
   const hasCacheHistory =
     activeCacheSession &&
-    lastCacheTouchSecs > 0 &&
-    activeCacheUsage !== null &&
-    (activeCacheUsage.cache_read_tokens > 0 ||
-      activeCacheUsage.cache_write_tokens > 0 ||
-      activeCacheUsage.input_tokens > 0);
-  const cacheTtlSecs = providerCacheTtlSecs(activeCacheProvider);
+    cacheTouchedAtSecs > 0 &&
+    badgeReadTokens + badgeWriteTokens + badgeInputTokens > 0;
 
   if (!mission) {
     return (
@@ -2923,8 +2990,13 @@ export const ChatRoom = memo(function ChatRoom({
               {hasCacheHistory && (
                 <LiveCacheBadge
                   effectiveBusy={effectiveBusy}
-                  lastCacheTouchSecs={lastCacheTouchSecs}
-                  cacheTtlSecs={cacheTtlSecs}
+                  provider={activeCacheProvider}
+                  touchedAtSecs={cacheTouchedAtSecs}
+                  ttlSecs={cacheTtlSecs}
+                  readTokens={badgeReadTokens}
+                  writeTokens={badgeWriteTokens}
+                  inputTokens={badgeInputTokens}
+                  isLastTurn={hasLastTurnCache}
                 />
               )}
             </div>
