@@ -47,6 +47,13 @@ import {
 } from "./ChatAttachments";
 import { MarkdownBody } from "./MarkdownBody";
 import { WorkspaceFilePane, fileExtTag } from "./WorkspaceFilePane";
+import {
+  classifyWorkerActivity,
+  formatIdleDuration,
+  isCaptainInactive,
+  useActivityClockSecs,
+  useInactiveThresholdMins,
+} from "../utils/workerActivity";
 
 interface Props {
   readonly topology: TopologyResponse | null;
@@ -227,6 +234,8 @@ function resolveNodeStatus(
   node: PositionedNode,
   topology: TopologyResponse,
   connectedPlans: ReadonlySet<ProviderPlan>,
+  nowSecs: number,
+  thresholdMins: number,
 ): NodeStatusView {
   if (node.worker) {
     const w = node.worker;
@@ -249,6 +258,10 @@ function resolveNodeStatus(
     }
     if (run?.phase === "error") {
       return { tone: "error", label: run.detail || "Error", phase: "error" };
+    }
+    if (classifyWorkerActivity(w, run, nowSecs, thresholdMins) === "inactive") {
+      const idleDur = formatIdleDuration(w.updated_at, nowSecs);
+      return { tone: "muted", label: `Inactive · ${idleDur}` };
     }
     switch (w.state) {
       case "needs_human":
@@ -298,6 +311,21 @@ function resolveNodeStatus(
   }
   if (!connectedPlans.has(m.captain_provider)) {
     return { tone: "muted", label: "No plan" };
+  }
+  const mCrew = topology.workers.filter((w) => w.mission_id === m.id);
+  if (
+    isCaptainInactive(
+      m,
+      mCrew,
+      run,
+      openInbox,
+      nowSecs,
+      thresholdMins,
+      topology.worker_run_states,
+    )
+  ) {
+    const idleDur = formatIdleDuration(m.updated_at, nowSecs);
+    return { tone: "muted", label: `Inactive · ${idleDur}` };
   }
   if (m.captain_session_id || run?.session_active) {
     return { tone: "live", label: "Session active" };
@@ -464,6 +492,8 @@ export function FleetPlane({
   });
   const [collapsedBranches, setCollapsedBranches] = useState<ReadonlySet<string>>(() => new Set());
   const [showPastCrew, setShowPastCrew] = useState(false);
+  const inactiveThresholdMins = useInactiveThresholdMins();
+  const activityNowSecs = useActivityClockSecs();
   const [zoom, setZoom] = useState(0.92);
   const [pan, setPan] = useState({ x: 24, y: 20 });
   const [dragging, setDragging] = useState(false);
@@ -834,9 +864,18 @@ export function FleetPlane({
     const compactZones = new Set<string>();
 
     for (const mission of topology.missions) {
-      const mWorkers = topology.workers.filter(
-        (w) => w.mission_id === mission.id && (showPastCrew || !isTerminalState(w.state)),
-      );
+      const mWorkers = topology.workers.filter((w) => {
+        if (w.mission_id !== mission.id) {
+          return false;
+        }
+        const activity = classifyWorkerActivity(
+          w,
+          topology.worker_run_states[w.id] ?? null,
+          activityNowSecs,
+          inactiveThresholdMins,
+        );
+        return showPastCrew || activity === "live";
+      });
       const visibleIds = new Set(mWorkers.map((w) => w.id));
       const allChildrenByParent = new Map<string, Worker[]>();
       const rootChildren: Worker[] = [];
@@ -1413,7 +1452,15 @@ export function FleetPlane({
     const canvasW = Math.max(960, cursorX - FLEET_GAP + CANVAS_PAD);
     const canvasH = Math.max(600, maxZoneBottom + CANVAS_PAD);
     return { nodes, nodeMap, zones, edges, canvasW, canvasH };
-  }, [topology, showPastCrew, layoutMode, collapsedBranches, zoom < SEMANTIC_ZOOM_THRESHOLD]);
+  }, [
+    topology,
+    showPastCrew,
+    layoutMode,
+    collapsedBranches,
+    zoom < SEMANTIC_ZOOM_THRESHOLD,
+    activityNowSecs,
+    inactiveThresholdMins,
+  ]);
 
   const fireSignalPulse = (sig: TopologySignal) => {
     const srcMid = sig.from_mission_id ?? sig.mission_id;
@@ -1528,7 +1575,13 @@ export function FleetPlane({
     let thinking = 0;
     let queued = 0;
     for (const node of layout.nodes) {
-      const st = resolveNodeStatus(node, topology, connectedPlans);
+      const st = resolveNodeStatus(
+        node,
+        topology,
+        connectedPlans,
+        activityNowSecs,
+        inactiveThresholdMins,
+      );
       if (st.tone === "busy") {
         thinking += 1;
       } else if (st.tone === "queued") {
@@ -1536,7 +1589,7 @@ export function FleetPlane({
       }
     }
     return { thinking, queued };
-  }, [layout.nodes, topology, connectedPlans]);
+  }, [layout.nodes, topology, connectedPlans, activityNowSecs, inactiveThresholdMins]);
 
   const poppedPositioned = poppedNode ? layout.nodeMap.get(poppedNode.key) ?? null : null;
   const poppedMission = poppedPositioned?.mission ?? null;
@@ -1545,9 +1598,15 @@ export function FleetPlane({
   const poppedStatus = useMemo(
     () =>
       poppedPositioned && topology
-        ? resolveNodeStatus(poppedPositioned, topology, connectedPlans)
+        ? resolveNodeStatus(
+            poppedPositioned,
+            topology,
+            connectedPlans,
+            activityNowSecs,
+            inactiveThresholdMins,
+          )
         : null,
-    [poppedPositioned, topology, connectedPlans],
+    [poppedPositioned, topology, connectedPlans, activityNowSecs, inactiveThresholdMins],
   );
   const popMessagesReady = poppedNode !== null && popMessagesKey === poppedNode.key;
   const popAgentReplyCount = useMemo(
@@ -2215,7 +2274,18 @@ export function FleetPlane({
             <span className="plane-toolbar-meta mono">
               {topology.missions.length}{" "}
               {topology.missions.length === 1 ? "captain" : "captains"} ·{" "}
-              {topology.workers.filter((w) => !isTerminalState(w.state)).length} active crew
+              {
+                topology.workers.filter(
+                  (w) =>
+                    classifyWorkerActivity(
+                      w,
+                      topology.worker_run_states[w.id] ?? null,
+                      activityNowSecs,
+                      inactiveThresholdMins,
+                    ) === "live",
+                ).length
+              }{" "}
+              active crew
             </span>
           )}
           {liveCounts.thinking > 0 && (
@@ -2312,7 +2382,7 @@ export function FleetPlane({
             data-action="toggle-plane-past"
             onClick={() => setShowPastCrew((v) => !v)}
           >
-            Past crew
+            Show inactive &amp; past
           </button>
           <div className="plane-zoom-group" role="group" aria-label="Zoom controls">
             <button
@@ -2611,14 +2681,29 @@ export function FleetPlane({
             )}
 
             {layout.nodes.map((node) => {
-              const status = resolveNodeStatus(node, topology, connectedPlans);
+              const status = resolveNodeStatus(
+                node,
+                topology,
+                connectedPlans,
+                activityNowSecs,
+                inactiveThresholdMins,
+              );
               const name = node.worker ? node.worker.name : node.mission.captain_name;
               const avatar = node.worker ? node.worker.avatar : node.mission.captain_avatar;
               const provider = node.worker ? node.worker.provider : node.mission.captain_provider;
               const modelId = node.worker ? node.worker.model : node.mission.captain_model;
               const modelLabel = findModelSpec(provider, modelId, liveModels).label;
               const isSelected = poppedNode?.key === node.key;
-              const isPast = node.worker !== null && isTerminalState(node.worker.state);
+              const workerActivity = node.worker
+                ? classifyWorkerActivity(
+                    node.worker,
+                    topology.worker_run_states[node.worker.id] ?? null,
+                    activityNowSecs,
+                    inactiveThresholdMins,
+                  )
+                : null;
+              const isPast = workerActivity === "past";
+              const isInactive = workerActivity === "inactive";
               const fileCanSee =
                 inspectedFile !== null && inspectedFile.zone.mission.id === node.mission.id;
               const fileNoAccess =
@@ -2663,7 +2748,8 @@ export function FleetPlane({
                     data-plane-depth={String(node.depth)}
                     data-plane-orb={isOrb ? "true" : "false"}
                     data-plane-status={status.tone}
-                    className={`plane-node plane-node-${node.kind} ${node.depth >= 2 ? "plane-node-subcrew" : ""} ${isOrb ? "plane-node-orb" : ""} ${isNodeThinking ? "plane-node-thinking" : ""} ${isNodeQueued ? "plane-node-queued" : ""} ${isSelected ? "plane-node-selected" : ""} ${isPast ? "plane-node-past" : ""} ${fileCanSee ? "plane-node-can-see" : ""} ${fileNoAccess ? "plane-node-no-access" : ""}`}
+                    data-plane-inactive={isInactive ? "true" : undefined}
+                    className={`plane-node plane-node-${node.kind} ${node.depth >= 2 ? "plane-node-subcrew" : ""} ${isOrb ? "plane-node-orb" : ""} ${isNodeThinking ? "plane-node-thinking" : ""} ${isNodeQueued ? "plane-node-queued" : ""} ${isSelected ? "plane-node-selected" : ""} ${isPast ? "plane-node-past" : ""} ${isInactive ? "plane-node-inactive" : ""} ${fileCanSee ? "plane-node-can-see" : ""} ${fileNoAccess ? "plane-node-no-access" : ""}`}
                     onMouseEnter={() => setHoveredNodeKey(node.key)}
                     onMouseLeave={() => setHoveredNodeKey((prev) => (prev === node.key ? null : prev))}
                     onClick={() => {

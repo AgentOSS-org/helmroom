@@ -2923,6 +2923,7 @@ export function App() {
                 missions={missions}
                 workersByMission={workersByMission}
                 captainRunStates={captainRunStatesByMission}
+                workerRunStates={workerRunStates}
                 openInboxCounts={openInboxCounts}
                 planUsage={planUsage}
                 selectedMissionId={selectedMissionId}
@@ -3406,6 +3407,7 @@ export function App() {
           projects={projects}
           workersByMission={workersByMission}
           captainRunStates={captainRunStatesByMission}
+          workerRunStates={workerRunStates}
           selectedProjectId={selectedMission?.project_id ?? null}
           onClose={() => setBroadcastOpen(false)}
           onBroadcast={async (payload) => {
