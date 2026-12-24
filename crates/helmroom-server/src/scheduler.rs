@@ -39,12 +39,35 @@ pub struct ListScheduleRunsQuery {
     pub limit: Option<usize>,
 }
 
+const PURGE_SWEEP_INTERVAL_SECS: i64 = 60;
+
+fn run_expired_schedule_purge(store: &CaptainStore, now_unix: i64) -> usize {
+    match store.purge_expired_schedules(now_unix) {
+        Ok(purged) => {
+            if purged > 0 {
+                tracing::info!(
+                    purged,
+                    "purged expired completed/past one-shot schedules older than 24h"
+                );
+            }
+            purged
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed purging expired schedules");
+            0
+        }
+    }
+}
+
 pub fn start_scheduler_loop(
     store: Arc<CaptainStore>,
     supervisor: Arc<Supervisor>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
+        let mut last_purge_unix = store.now().unix_secs();
+        let _ = run_expired_schedule_purge(&store, last_purge_unix);
+
         let mut ticker = interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -57,6 +80,13 @@ pub fn start_scheduler_loop(
                 }
                 _ = ticker.tick() => {
                     let _ = run_scheduler_tick(&store, &supervisor).await;
+                    let now_unix = store.now().unix_secs();
+                    if now_unix < last_purge_unix
+                        || now_unix.saturating_sub(last_purge_unix) >= PURGE_SWEEP_INTERVAL_SECS
+                    {
+                        last_purge_unix = now_unix;
+                        let _ = run_expired_schedule_purge(&store, now_unix);
+                    }
                 }
             }
         }

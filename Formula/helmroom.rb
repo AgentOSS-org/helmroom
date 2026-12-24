@@ -1,7 +1,7 @@
 class Helmroom < Formula
   desc "Local multi-agent command room for Captains and nested crewmates"
   homepage "https://helmroom.dev"
-  url "https://github.com/AgentOSS-org/helmroom/archive/refs/tags/v1.0.3.tar.gz"
+  url "https://github.com/AgentOSS-org/helmroom/archive/refs/tags/v1.0.6.tar.gz"
   license "Apache-2.0"
 
   depends_on "rust" => :build

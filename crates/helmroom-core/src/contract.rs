@@ -47,6 +47,27 @@ pub fn validate_protocol_header(raw: Option<&str>) -> Result<(), CaptainError> {
 
 pub const AVATAR_MAX_CHARS: usize = 32;
 pub const AVATAR_MAX_BYTES: usize = 64;
+pub const PROJECT_NAME_MAX_CHARS: usize = 80;
+pub const PROJECT_NAME_MAX_BYTES: usize = 240;
+
+pub fn validate_project_name(raw: &str) -> Result<String, CaptainError> {
+    let clean = sanitize_user_text("name", raw, PROJECT_NAME_MAX_BYTES)?;
+    if clean.chars().count() > PROJECT_NAME_MAX_CHARS {
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("Project name exceeds {PROJECT_NAME_MAX_CHARS} character limit."),
+            format!("Shorten the project name to {PROJECT_NAME_MAX_CHARS} characters or fewer."),
+        ));
+    }
+    if clean.chars().any(char::is_control) {
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            "Project name cannot contain control characters.",
+            "Remove newline, tab, or other control characters from the project name.",
+        ));
+    }
+    Ok(clean)
+}
 
 pub fn validate_avatar_value(raw: &str) -> Result<String, CaptainError> {
     let clean = sanitize_user_text("captain_avatar", raw, AVATAR_MAX_BYTES)?;
@@ -101,6 +122,18 @@ pub struct UpdateMissionRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReorderMissionsRequest {
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    pub mission_ids: Vec<MissionId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReorderMissionsResponse {
+    pub missions: Vec<Mission>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateMissionRequest {
     #[serde(default)]
     pub title: String,
@@ -127,6 +160,34 @@ pub struct CreateProjectRequest {
     pub description: String,
     #[serde(default)]
     pub workspace_dir: String,
+    #[serde(default)]
+    pub parent_project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateProjectRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub parent_project_id: Option<Option<ProjectId>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReorderProjectsRequest {
+    #[serde(default)]
+    pub parent_project_id: Option<ProjectId>,
+    pub project_ids: Vec<ProjectId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReorderProjectsResponse {
+    pub projects: Vec<Project>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,6 +324,40 @@ pub struct SendChatRequest {
     pub body: String,
     #[serde(default)]
     pub attachments: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BroadcastChatRequest {
+    pub body: String,
+    #[serde(default)]
+    pub mission_ids: Option<Vec<MissionId>>,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub include_crewmates: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastDeliveryResult {
+    pub mission_id: MissionId,
+    pub captain_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<WorkerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_name: Option<String>,
+    pub delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastChatResponse {
+    pub total_targeted: usize,
+    pub delivered_count: usize,
+    pub failed_count: usize,
+    pub results: Vec<BroadcastDeliveryResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -666,6 +761,64 @@ mod tests {
         assert!(validate_avatar_value("nova\nnext").is_err());
         assert!(validate_avatar_value("nova\u{202E}").is_err());
         assert!(validate_avatar_value(&"a".repeat(33)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn broadcast_chat_contract_roundtrips_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+        let minimal: BroadcastChatRequest = serde_json::from_str(r#"{"body":"Hello fleet"}"#)?;
+        assert_eq!(minimal.body, "Hello fleet");
+        assert!(minimal.mission_ids.is_none());
+        assert!(minimal.project_id.is_none());
+        assert!(!minimal.include_crewmates);
+
+        let with_crew: BroadcastChatRequest =
+            serde_json::from_str(r#"{"body":"Hello everyone","include_crewmates":true}"#)?;
+        assert!(with_crew.include_crewmates);
+
+        let resp = BroadcastChatResponse {
+            total_targeted: 3,
+            delivered_count: 2,
+            failed_count: 1,
+            results: vec![
+                BroadcastDeliveryResult {
+                    mission_id: MissionId::parse("m-1")?,
+                    captain_name: "Alpha".to_string(),
+                    worker_id: None,
+                    worker_name: None,
+                    delivered: true,
+                    message_id: Some("chat-abc".to_string()),
+                    error: None,
+                },
+                BroadcastDeliveryResult {
+                    mission_id: MissionId::parse("m-1")?,
+                    captain_name: "Alpha".to_string(),
+                    worker_id: Some(WorkerId::parse("w-1")?),
+                    worker_name: Some("Scout".to_string()),
+                    delivered: true,
+                    message_id: Some("chat-def".to_string()),
+                    error: None,
+                },
+                BroadcastDeliveryResult {
+                    mission_id: MissionId::parse("m-2")?,
+                    captain_name: "Bravo".to_string(),
+                    worker_id: None,
+                    worker_name: None,
+                    delivered: false,
+                    message_id: None,
+                    error: Some("No Codex plan is connected yet.".to_string()),
+                },
+            ],
+        };
+        let encoded = serde_json::to_string(&resp)?;
+        assert!(!encoded.contains("\"error\":null"));
+        assert!(!encoded.contains("\"message_id\":null"));
+        assert!(!encoded.contains("\"worker_id\":null"));
+        assert!(!encoded.contains("\"worker_name\":null"));
+        assert!(encoded.contains("\"worker_id\":\"w-1\""));
+        assert!(encoded.contains("\"worker_name\":\"Scout\""));
+        let decoded: BroadcastChatResponse = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, resp);
         Ok(())
     }
 }

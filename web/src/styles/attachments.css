@@ -312,6 +312,16 @@
   background: var(--danger-subtle);
 }
 
+.attach-badge-sheet {
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.38);
+  background: rgba(16, 185, 129, 0.14);
+}
+
+:root[data-theme="light"] .attach-badge-sheet {
+  color: #047857;
+}
+
 .attach-badge-image {
   color: var(--ok);
   border-color: rgba(52, 211, 153, 0.35);

@@ -212,6 +212,8 @@ pub struct WorkerDefaults {
     pub max_concurrent_workers: u32,
 }
 
+pub const MAX_PROJECT_NESTING_DEPTH: usize = 4;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: ProjectId,
@@ -220,6 +222,10 @@ pub struct Project {
     pub slug: String,
     pub description: String,
     pub workspace_dir: String,
+    #[serde(default)]
+    pub parent_project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub sort_order: i64,
     #[serde(default)]
     pub worker_defaults: Option<WorkerDefaults>,
     pub created_at: Timestamp,
@@ -308,6 +314,8 @@ pub struct Mission {
     pub captain_session_id: Option<String>,
     #[serde(default)]
     pub briefing_version: i64,
+    #[serde(default)]
+    pub sort_order: i64,
     pub status: MissionStatus,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,

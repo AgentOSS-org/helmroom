@@ -5,6 +5,11 @@ on:
     tags:
       - "v*.*.*"
   workflow_dispatch:
+    inputs:
+      allow_private:
+        description: "Build in a private repository, where Mac and Windows minutes cost money"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,6 +25,8 @@ env:
 jobs:
   build-desktop:
     name: Build ${{ matrix.artifact }}
+    # why: Mac and Windows runners are free in public repositories only
+    if: ${{ !github.event.repository.private || inputs.allow_private }}
     strategy:
       fail-fast: false
       matrix:
@@ -112,6 +119,31 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
           if-no-files-found: error
+
+  test-windows:
+    name: Tests on Windows
+    if: ${{ github.event_name == 'workflow_dispatch' && (!github.event.repository.private || inputs.allow_private) }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep LF line endings, as the fixtures expect
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build embedded web console bundle
+        working-directory: web
+        run: npm ci && npm run build
+      - name: Test the shipped packages
+        run: |
+          cargo build --locked --bin helmroom
+          cargo test --locked --no-fail-fast -p helmroom-core -p helmroom-store -p helmroom -p helmroom-server
 
   publish-desktop-draft:
     name: Upload Desktop Artifacts to Draft Release

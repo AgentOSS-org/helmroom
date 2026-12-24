@@ -1,8 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use helmroom_core::clock::{Clock, SystemClock, Timestamp};
@@ -12,10 +14,11 @@ use helmroom_core::provider::{
     LiveModelInfo, ProviderPlan, ReasoningEffort, StreamUsageDelta, catalog_live_models,
     catalog_models, estimate_cost_micros, harness_allowed_efforts, supported_efforts_for,
 };
-use helmroom_core::types::{AccountId, ProviderAccount, UsageBucket, WorkspaceId};
+use helmroom_core::types::{AccountId, Event, ProviderAccount, UsageBucket, WorkspaceId};
 use helmroom_store::{AccountProbeUpdate, CaptainStore};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use tokio::sync::{broadcast, watch};
 
 use crate::auth_flows::{
     CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_TOKEN_URL, encode_form_urlencoded, write_secure_json_file,
@@ -70,6 +73,14 @@ fn expand_home(raw: &str) -> PathBuf {
         return PathBuf::from(home);
     }
     PathBuf::from(trimmed)
+}
+
+fn offline_mode_enabled() -> bool {
+    std::env::var("HELMROOM_OFFLINE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("CAPTAIN_OFFLINE").ok())
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 fn unix_now_secs() -> u64 {
@@ -163,6 +174,34 @@ fn format_reset_hint(raw: &str) -> String {
         return format_reset_in_secs(ts.saturating_sub(now));
     }
     trimmed.chars().take(24).collect()
+}
+
+#[derive(Debug)]
+struct LocalProbe {
+    update: AccountProbeUpdate,
+    observed_at: Option<Timestamp>,
+}
+
+fn has_quota_numbers(acc: &ProviderAccount) -> bool {
+    acc.five_hour_left_pct.is_some()
+        || acc.weekly_left_pct.is_some()
+        || acc.usage_buckets.iter().any(|b| b.left_pct.is_some())
+}
+
+fn carry_over_update(acc: &ProviderAccount) -> AccountProbeUpdate {
+    AccountProbeUpdate {
+        five_hour_left_pct: acc.five_hour_left_pct,
+        five_hour_resets_at: acc.five_hour_resets_at.clone(),
+        weekly_left_pct: acc.weekly_left_pct,
+        weekly_resets_at: acc.weekly_resets_at.clone(),
+        credit_balance_micros: acc.credit_balance_micros,
+        local_tokens_5h: acc.local_tokens_5h,
+        local_tokens_7d: acc.local_tokens_7d,
+        cache_hit_pct: acc.cache_hit_pct,
+        estimated_cost_micros: acc.estimated_cost_micros,
+        status_note: acc.status_note.clone(),
+        usage_buckets: acc.usage_buckets.clone(),
+    }
 }
 
 fn probe_claude_local(acc: &ProviderAccount, secret: &str) -> AccountProbeUpdate {
@@ -300,24 +339,235 @@ fn probe_claude_local(acc: &ProviderAccount, secret: &str) -> AccountProbeUpdate
     }
 }
 
-fn probe_codex_local(acc: &ProviderAccount) -> AccountProbeUpdate {
+const CODEX_WEEKLY_WINDOW_MIN_SECS: u64 = 86_400;
+const CODEX_ROLLOUT_TAIL_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodexWindow {
+    left_pct: u8,
+    resets_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CodexWindows {
+    five_hour: Option<CodexWindow>,
+    weekly: Option<CodexWindow>,
+}
+
+impl CodexWindows {
+    fn is_empty(&self) -> bool {
+        self.five_hour.is_none() && self.weekly.is_none()
+    }
+
+    fn insert(&mut self, is_weekly: bool, window: CodexWindow) {
+        let slot = if is_weekly {
+            &mut self.weekly
+        } else {
+            &mut self.five_hour
+        };
+        if slot
+            .as_ref()
+            .is_none_or(|cur| window.left_pct < cur.left_pct)
+        {
+            *slot = Some(window);
+        }
+    }
+
+    fn buckets(&self) -> Vec<UsageBucket> {
+        [
+            (&self.five_hour, "codex-5h", "5-hour window"),
+            (&self.weekly, "codex-weekly", "Weekly window"),
+        ]
+        .into_iter()
+        .filter_map(|(slot, id, label)| {
+            slot.as_ref().map(|w| UsageBucket {
+                id: id.to_string(),
+                label: label.to_string(),
+                left_pct: Some(w.left_pct),
+                resets_at: w.resets_at.clone(),
+                detail: String::new(),
+            })
+        })
+        .collect()
+    }
+
+    fn apply(&self, upd: &mut AccountProbeUpdate) {
+        let split = |slot: &Option<CodexWindow>| {
+            slot.as_ref().map_or((None, String::new()), |w| {
+                (Some(w.left_pct), w.resets_at.clone())
+            })
+        };
+        (upd.five_hour_left_pct, upd.five_hour_resets_at) = split(&self.five_hour);
+        (upd.weekly_left_pct, upd.weekly_resets_at) = split(&self.weekly);
+        upd.usage_buckets = self.buckets();
+    }
+}
+
+// why: Codex plans reorder windows (Pro sends the 7-day window as primary with secondary null), so the declared duration decides the bucket and the slot position is only a fallback when no duration is present
+fn parse_codex_windows(primary: Option<&Value>, secondary: Option<&Value>) -> CodexWindows {
+    let mut out = CodexWindows::default();
+    for (slot, weekly_by_position) in [(primary, false), (secondary, true)] {
+        let Some(win) = slot else {
+            continue;
+        };
+        let Some(used) = win.get("used_percent").and_then(Value::as_f64) else {
+            continue;
+        };
+        let duration_secs = win
+            .get("limit_window_seconds")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                win.get("window_minutes")
+                    .and_then(Value::as_u64)
+                    .map(|m| m.saturating_mul(60))
+            })
+            .filter(|&secs| secs > 0);
+        let resets_at = win
+            .get("resets_at")
+            .or_else(|| win.get("reset_at"))
+            .filter(|v| !v.is_null())
+            .map(|v| format_reset_hint(v.to_string().trim_matches('"')))
+            .unwrap_or_default();
+        out.insert(
+            duration_secs.map_or(weekly_by_position, |secs| {
+                secs >= CODEX_WEEKLY_WINDOW_MIN_SECS
+            }),
+            CodexWindow {
+                left_pct: 100u8.saturating_sub(pct_from_f64(used)),
+                resets_at,
+            },
+        );
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodexRateSnapshot {
+    windows: CodexWindows,
+    observed_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CodexRolloutScan {
+    main_limit: Option<CodexRateSnapshot>,
+    auxiliary_limit: Option<CodexRateSnapshot>,
+    tokens: Option<StreamUsageDelta>,
+}
+
+impl CodexRolloutScan {
+    fn absorb_line(&mut self, line: &str, mtime: i64) {
+        if !line.contains("token_count") && !line.contains("rate_limits") {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let payload = v.get("payload").unwrap_or(&v);
+        if let Some(rl) = payload.get("rate_limits") {
+            let windows = parse_codex_windows(rl.get("primary"), rl.get("secondary"));
+            if !windows.is_empty() {
+                // why: later non-quota lines keep bumping mtime, so the event timestamp bounds how fresh this quota reading really is
+                let observed_at = v
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(Timestamp::parse_rfc3339_unix_secs)
+                    .map_or(mtime, |ts| ts.min(mtime));
+                let is_main = rl
+                    .get("limit_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|id| id.is_empty() || id.eq_ignore_ascii_case("codex"));
+                let slot = if is_main {
+                    &mut self.main_limit
+                } else {
+                    &mut self.auxiliary_limit
+                };
+                *slot = Some(CodexRateSnapshot {
+                    windows,
+                    observed_at,
+                });
+            }
+        }
+        if let Some(u) = payload.pointer("/info/total_token_usage") {
+            let read = |key: &str| u.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let candidate = StreamUsageDelta {
+                input_tokens: read("input_tokens"),
+                output_tokens: read("output_tokens"),
+                reasoning_tokens: read("reasoning_output_tokens"),
+                cache_read_tokens: read("cached_input_tokens"),
+                cache_write_tokens: 0,
+            };
+            // why: Codex input_tokens already includes cached_input_tokens and output_tokens already includes reasoning_output_tokens
+            let total = |d: &StreamUsageDelta| d.input_tokens.saturating_add(d.output_tokens);
+            if self
+                .tokens
+                .as_ref()
+                .is_none_or(|cur| total(&candidate) >= total(cur))
+            {
+                self.tokens = Some(candidate);
+            }
+        }
+    }
+}
+
+fn scan_codex_rollout_from(path: &Path, offset: u64, mtime: i64) -> Option<CodexRolloutScan> {
+    let mut file = fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut scan = CodexRolloutScan::default();
+    let mut raw = Vec::new();
+    let mut skip_partial = offset > 0;
+    loop {
+        raw.clear();
+        if reader.read_until(b'\n', &mut raw).ok()? == 0 {
+            break;
+        }
+        if std::mem::take(&mut skip_partial) {
+            continue;
+        }
+        scan.absorb_line(&String::from_utf8_lossy(&raw), mtime);
+    }
+    Some(scan)
+}
+
+// why: totals are cumulative and the newest quota event wins, so the file tail normally answers both without rereading multi-megabyte rollouts on every refresh
+fn scan_codex_rollout(path: &Path, tail_bytes: u64) -> Option<CodexRolloutScan> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0);
+    let offset = meta.len().saturating_sub(tail_bytes);
+    let tail = scan_codex_rollout_from(path, offset, mtime)?;
+    if offset == 0 || (tail.main_limit.is_some() && tail.tokens.is_some()) {
+        return Some(tail);
+    }
+    scan_codex_rollout_from(path, 0, mtime)
+}
+
+fn probe_codex_local(acc: &ProviderAccount) -> LocalProbe {
     let base = expand_home(&acc.config_dir);
     let has_auth = base.join("auth.json").is_file() || base.join("config.toml").is_file();
-    let sessions_dir = base.join("sessions");
-    let files = collect_recent_jsonl_files(&sessions_dir, 7 * 86_400, 60);
-    let now = unix_now_secs();
-    let cutoff_5h = now.saturating_sub(5 * 3600);
+    let files = collect_recent_jsonl_files(&base.join("sessions"), 7 * 86_400, 60);
+    let cutoff_5h = unix_now_secs().saturating_sub(5 * 3600);
 
-    let mut five_h_left = acc.five_hour_left_pct;
-    let mut five_h_reset = acc.five_hour_resets_at.clone();
-    let mut weekly_left = acc.weekly_left_pct;
-    let mut weekly_reset = acc.weekly_resets_at.clone();
     let mut tok_5h = 0u64;
     let mut tok_7d = 0u64;
     let mut prompt_total = 0u64;
     let mut cache_read_total = 0u64;
     let mut cost_micros = 0u64;
-    let mut found_rate_limits = false;
+    let mut main_limit: Option<CodexRateSnapshot> = None;
+    let mut auxiliary_limit: Option<CodexRateSnapshot> = None;
+    let keep_newest = |slot: &mut Option<CodexRateSnapshot>, found: Option<CodexRateSnapshot>| {
+        if let Some(f) = found
+            && slot
+                .as_ref()
+                .is_none_or(|cur| f.observed_at > cur.observed_at)
+        {
+            *slot = Some(f);
+        }
+    };
 
     for path in files {
         let mtime = fs::metadata(&path)
@@ -325,85 +575,30 @@ fn probe_codex_local(acc: &ProviderAccount) -> AccountProbeUpdate {
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
-        let Ok(file) = fs::File::open(&path) else {
+        let Some(scan) = scan_codex_rollout(&path, CODEX_ROLLOUT_TAIL_BYTES) else {
             continue;
         };
-        let reader = BufReader::new(file);
-        let mut last_file_tokens = 0u64;
-        let mut last_file_in = 0u64;
-        let mut last_file_cr = 0u64;
-        let mut last_file_out = 0u64;
-        let mut last_file_reas = 0u64;
-
-        for line in reader.lines().take(2500).flatten() {
-            if !line.contains("token_count") && !line.contains("rate_limits") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            let payload = v.get("payload").unwrap_or(&v);
-            if !found_rate_limits && let Some(rl) = payload.get("rate_limits") {
-                if let Some(p_used) = rl.pointer("/primary/used_percent").and_then(Value::as_f64) {
-                    let used = pct_from_f64(p_used);
-                    five_h_left = Some(100u8.saturating_sub(used));
-                    if let Some(res) = rl.pointer("/primary/resets_at") {
-                        five_h_reset = format_reset_hint(res.to_string().trim_matches('"'));
-                    }
-                    found_rate_limits = true;
-                }
-                if let Some(s_used) = rl
-                    .pointer("/secondary/used_percent")
-                    .and_then(Value::as_f64)
-                {
-                    let used = pct_from_f64(s_used);
-                    weekly_left = Some(100u8.saturating_sub(used));
-                    if let Some(res) = rl.pointer("/secondary/resets_at") {
-                        weekly_reset = format_reset_hint(res.to_string().trim_matches('"'));
-                    }
-                    found_rate_limits = true;
-                }
-            }
-            if let Some(u) = payload.pointer("/info/total_token_usage") {
-                let inp = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let cr = u
-                    .get("cached_input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let reas = u
-                    .get("reasoning_output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                // why: Codex input_tokens already includes cached_input_tokens and output_tokens already includes reasoning_output_tokens
-                let tot = inp.saturating_add(out);
-                if tot >= last_file_tokens {
-                    last_file_tokens = tot;
-                    last_file_in = inp;
-                    last_file_cr = cr;
-                    last_file_out = out;
-                    last_file_reas = reas;
-                }
-            }
+        keep_newest(&mut main_limit, scan.main_limit);
+        keep_newest(&mut auxiliary_limit, scan.auxiliary_limit);
+        let Some(tokens) = scan.tokens else {
+            continue;
+        };
+        let total = tokens.input_tokens.saturating_add(tokens.output_tokens);
+        tok_7d = tok_7d.saturating_add(total);
+        if mtime >= cutoff_5h {
+            tok_5h = tok_5h.saturating_add(total);
         }
-        if last_file_tokens > 0 {
-            tok_7d = tok_7d.saturating_add(last_file_tokens);
-            if mtime >= cutoff_5h {
-                tok_5h = tok_5h.saturating_add(last_file_tokens);
-            }
-            prompt_total = prompt_total.saturating_add(last_file_in);
-            cache_read_total = cache_read_total.saturating_add(last_file_cr);
-            let uncached_in = last_file_in.saturating_sub(last_file_cr);
-            cost_micros = cost_micros.saturating_add(estimate_cost_micros(
-                ProviderPlan::Codex,
-                "gpt-5.4",
-                uncached_in,
-                last_file_out,
-                last_file_reas,
-                last_file_cr,
-                0,
-            ));
-        }
+        prompt_total = prompt_total.saturating_add(tokens.input_tokens);
+        cache_read_total = cache_read_total.saturating_add(tokens.cache_read_tokens);
+        cost_micros = cost_micros.saturating_add(estimate_cost_micros(
+            ProviderPlan::Codex,
+            "gpt-5.4",
+            tokens.input_tokens.saturating_sub(tokens.cache_read_tokens),
+            tokens.output_tokens,
+            tokens.reasoning_tokens,
+            tokens.cache_read_tokens,
+            0,
+        ));
     }
 
     let cache_hit_pct = cache_read_total
@@ -411,47 +606,42 @@ fn probe_codex_local(acc: &ProviderAccount) -> AccountProbeUpdate {
         .checked_div(prompt_total)
         .map_or(0, |p| u8::try_from(p.min(100)).unwrap_or(100));
 
-    let status_note = if found_rate_limits {
-        "Live Codex rate limits read from local sessions".to_string()
-    } else if has_auth {
-        "Signed in - click Refresh Live or start a Codex session".to_string()
-    } else {
-        "Not signed in locally".to_string()
-    };
+    let has_quota = has_quota_numbers(acc);
+    // why: an auxiliary model-specific limit is only a last resort and must never replace the account's main quota
+    let candidate = main_limit.or(if has_quota { None } else { auxiliary_limit });
+    let applied = candidate.filter(|snap| {
+        !has_quota
+            || acc
+                .last_probed_at
+                .is_none_or(|probed| snap.observed_at > probed.unix_secs())
+    });
 
-    let usage_buckets = if found_rate_limits {
-        vec![
-            UsageBucket {
-                id: "codex-5h".to_string(),
-                label: "5-hour window".to_string(),
-                left_pct: five_h_left,
-                resets_at: five_h_reset.clone(),
-                detail: String::new(),
-            },
-            UsageBucket {
-                id: "codex-weekly".to_string(),
-                label: "Weekly window".to_string(),
-                left_pct: weekly_left,
-                resets_at: weekly_reset.clone(),
-                detail: String::new(),
-            },
-        ]
-    } else {
-        acc.usage_buckets.clone()
-    };
-
-    AccountProbeUpdate {
-        five_hour_left_pct: five_h_left,
-        five_hour_resets_at: five_h_reset,
-        weekly_left_pct: weekly_left,
-        weekly_resets_at: weekly_reset,
-        credit_balance_micros: acc.credit_balance_micros,
+    let mut update = AccountProbeUpdate {
         local_tokens_5h: tok_5h,
         local_tokens_7d: tok_7d,
         cache_hit_pct,
         estimated_cost_micros: cost_micros,
-        status_note,
-        usage_buckets,
+        ..carry_over_update(acc)
+    };
+    if let Some(snap) = &applied {
+        let code_review = acc
+            .usage_buckets
+            .iter()
+            .find(|b| b.id == "codex-code-review")
+            .cloned();
+        snap.windows.apply(&mut update);
+        update.usage_buckets.extend(code_review);
+        update.status_note = "Live Codex rate limits read from local sessions".to_string();
+    } else if !has_quota {
+        update.status_note = if has_auth {
+            "Signed in - click Refresh Live or start a Codex session".to_string()
+        } else {
+            "Not signed in locally".to_string()
+        };
+    }
+    LocalProbe {
+        update,
+        observed_at: applied.map(|snap| Timestamp::from_unix_secs(snap.observed_at)),
     }
 }
 
@@ -681,21 +871,35 @@ fn probe_grok_local(acc: &ProviderAccount) -> AccountProbeUpdate {
     }
 }
 
+fn probe_account_local(acc: &ProviderAccount, secret: &str) -> LocalProbe {
+    let update = match acc.provider {
+        ProviderPlan::Claude => probe_claude_local(acc, secret),
+        ProviderPlan::Codex => return probe_codex_local(acc),
+        ProviderPlan::Grok => probe_grok_local(acc),
+        ProviderPlan::Gemini
+        | ProviderPlan::OpenCode
+        | ProviderPlan::OpenCodeGo
+        | ProviderPlan::OpenRouter => probe_generic_local(acc, secret),
+    };
+    LocalProbe {
+        update,
+        observed_at: None,
+    }
+}
+
 pub fn probe_accounts_local(store: &CaptainStore, workspace_id: &WorkspaceId) {
     let Ok(rows) = store.list_account_secrets_internal(workspace_id) else {
         return;
     };
     for (acc, secret) in rows {
-        let upd = match acc.provider {
-            ProviderPlan::Claude => probe_claude_local(&acc, &secret),
-            ProviderPlan::Codex => probe_codex_local(&acc),
-            ProviderPlan::Grok => probe_grok_local(&acc),
-            ProviderPlan::Gemini
-            | ProviderPlan::OpenCode
-            | ProviderPlan::OpenCodeGo
-            | ProviderPlan::OpenRouter => probe_generic_local(&acc, &secret),
-        };
-        let _ = store.update_account_probe_snapshot(workspace_id, &acc.id, &upd);
+        let probe = probe_account_local(&acc, &secret);
+        let _ = store.update_account_local_snapshot(
+            workspace_id,
+            &acc.id,
+            &probe.update,
+            acc.last_probed_at,
+            probe.observed_at,
+        );
     }
 }
 
@@ -853,7 +1057,7 @@ async fn probe_claude_unified_headers(
     messages_url: &str,
     token: &str,
     upd: &mut AccountProbeUpdate,
-) {
+) -> bool {
     let models = ["claude-haiku-4-5-20251001", "claude-3-5-haiku-20241022"];
     let mut last_status: Option<u16> = None;
     for model in models {
@@ -871,7 +1075,7 @@ async fn probe_claude_unified_headers(
             .await;
         let Ok(r) = resp else {
             upd.status_note = "Could not reach Anthropic API - check internet access".to_string();
-            return;
+            return false;
         };
         let code = r.status().as_u16();
         last_status = Some(code);
@@ -926,10 +1130,148 @@ async fn probe_claude_unified_headers(
         } else {
             upd.status_note = format!("Claude usage probe returned HTTP {code}");
         }
-        return;
+        return left_5h.is_some() || left_7d.is_some();
     }
     if let Some(code) = last_status {
         upd.status_note = format!("Claude usage probe returned HTTP {code}");
+    }
+    false
+}
+
+const CLAUDE_USAGE_WINDOWS: [(&str, &str, &str); 4] = [
+    ("five_hour", "claude-5h", "5-hour session"),
+    ("seven_day", "claude-weekly", "7-day weekly"),
+    ("seven_day_sonnet", "claude-weekly-sonnet", "7-day Sonnet"),
+    ("seven_day_opus", "claude-weekly-opus", "7-day Opus"),
+];
+
+fn parse_claude_oauth_usage_json(val: &Value, upd: &mut AccountProbeUpdate) -> bool {
+    let readings: Vec<(&str, &str, &str, f64)> = CLAUDE_USAGE_WINDOWS
+        .into_iter()
+        .filter_map(|(key, id, label)| {
+            val.pointer(&format!("/{key}/utilization"))
+                .and_then(Value::as_f64)
+                .map(|used| (key, id, label, used))
+        })
+        .collect();
+    if readings.is_empty() {
+        return false;
+    }
+    // why: this endpoint reports 0..100 percentages where 1.0 means 1% used, so the payload is read as 0..1 fractions only when every window fits that range and at least one is a true fraction
+    let is_fraction = readings.iter().all(|r| (0.0..=1.0).contains(&r.3))
+        && readings.iter().any(|r| r.3.fract() > 0.0);
+    let scale = if is_fraction { 100.0 } else { 1.0 };
+
+    upd.five_hour_left_pct = None;
+    upd.five_hour_resets_at = String::new();
+    upd.weekly_left_pct = None;
+    upd.weekly_resets_at = String::new();
+    upd.usage_buckets = readings
+        .into_iter()
+        .map(|(key, id, label, used)| {
+            let left = 100u8.saturating_sub(pct_from_f64(used * scale));
+            let resets_at = val
+                .pointer(&format!("/{key}/resets_at"))
+                .and_then(Value::as_str)
+                .map(format_reset_hint)
+                .unwrap_or_default();
+            match key {
+                "five_hour" => {
+                    upd.five_hour_left_pct = Some(left);
+                    upd.five_hour_resets_at = resets_at.clone();
+                }
+                "seven_day" => {
+                    upd.weekly_left_pct = Some(left);
+                    upd.weekly_resets_at = resets_at.clone();
+                }
+                _ => {}
+            }
+            UsageBucket {
+                id: id.to_string(),
+                label: label.to_string(),
+                left_pct: Some(left),
+                resets_at,
+                detail: String::new(),
+            }
+        })
+        .collect();
+    true
+}
+
+const CLAUDE_RETRY_AFTER_MAX: Duration = Duration::from_secs(3);
+const CLAUDE_RETRY_AFTER_DEFAULT: Duration = Duration::from_millis(1200);
+
+fn claude_retry_delay(headers: &reqwest::header::HeaderMap) -> Duration {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(CLAUDE_RETRY_AFTER_DEFAULT, |secs| {
+            Duration::from_secs(secs).min(CLAUDE_RETRY_AFTER_MAX)
+        })
+}
+
+async fn probe_claude_live(
+    http: &reqwest::Client,
+    endpoints: &LiveProbeEndpoints,
+    token: &str,
+    allow_message_fallback: bool,
+    upd: &mut AccountProbeUpdate,
+) -> bool {
+    let send = || {
+        http.get(&endpoints.anthropic_usage_url)
+            .bearer_auth(token)
+            .header("anthropic-beta", "oauth-2025-04-20")
+            .send()
+    };
+    let mut resp = send().await;
+    if let Ok(first) = &resp
+        && first.status().as_u16() == 429
+    {
+        tokio::time::sleep(claude_retry_delay(first.headers())).await;
+        resp = send().await;
+    }
+    let Ok(resp) = resp else {
+        upd.status_note = "Could not reach Claude usage API - check internet access".to_string();
+        return false;
+    };
+    match resp.status().as_u16() {
+        200..=299 => {
+            let fresh = resp
+                .json::<Value>()
+                .await
+                .is_ok_and(|val| parse_claude_oauth_usage_json(&val, upd));
+            upd.status_note = if fresh {
+                "Live Claude usage refreshed".to_string()
+            } else {
+                "Claude usage response had no quota windows - showing last known quota".to_string()
+            };
+            fresh
+        }
+        code @ (403 | 429) => {
+            // why: idle background polls must not send 1-token /v1/messages probes that open a 5-hour Claude session window while no turn is running
+            if allow_message_fallback {
+                probe_claude_unified_headers(http, &endpoints.anthropic_messages_url, token, upd)
+                    .await
+            } else {
+                if code == 429 {
+                    upd.status_note =
+                        "Claude usage endpoint rate-limited - click Refresh Live or run a turn"
+                            .to_string();
+                }
+                false
+            }
+        }
+        401 => {
+            upd.status_note =
+                "Claude token invalid or expired - reconnect with a fresh setup token".to_string();
+            false
+        }
+        code => {
+            upd.status_note =
+                format!("Claude usage check returned HTTP {code} - verify setup token");
+            false
+        }
     }
 }
 
@@ -1478,7 +1820,7 @@ async fn run_agy_probe_args(bin: &Path, args: &[&str]) -> Option<(String, String
     ))
 }
 
-async fn probe_agy_cli_usage(override_bin: Option<&Path>, upd: &mut AccountProbeUpdate) {
+async fn probe_agy_cli_usage(override_bin: Option<&Path>, upd: &mut AccountProbeUpdate) -> bool {
     let Some(bin) = override_bin
         .map(Path::to_path_buf)
         .or_else(|| resolve_cli_binary_for_plan(ProviderPlan::Gemini))
@@ -1487,7 +1829,7 @@ async fn probe_agy_cli_usage(override_bin: Option<&Path>, upd: &mut AccountProbe
             "Antigravity CLI (agy) not found - install with `{}`",
             ProviderPlan::Gemini.install_hint()
         );
-        return;
+        return false;
     };
 
     let mut last_combined = String::new();
@@ -1496,11 +1838,21 @@ async fn probe_agy_cli_usage(override_bin: Option<&Path>, upd: &mut AccountProbe
         &["-p", "/usage", "--output-format", "json"][..],
     ] {
         if let Some((stdout_str, stderr_str)) = run_agy_probe_args(&bin, args).await {
+            // why: the window parser keeps the lowest value it sees, so it must start from empty quota or a pre-reset low reading would stick forever
+            let mut parsed = AccountProbeUpdate {
+                five_hour_left_pct: None,
+                five_hour_resets_at: String::new(),
+                weekly_left_pct: None,
+                weekly_resets_at: String::new(),
+                usage_buckets: Vec::new(),
+                ..upd.clone()
+            };
             if let Some(val) = extract_json_value_from_stdout(&stdout_str)
-                && parse_agy_usage_json(&val, upd)
+                && parse_agy_usage_json(&val, &mut parsed)
             {
+                *upd = parsed;
                 upd.status_note = "Live Antigravity (agy) quota refreshed".to_string();
-                return;
+                return true;
             }
             last_combined = format!("{stdout_str}\n{stderr_str}").to_ascii_lowercase();
         }
@@ -1517,6 +1869,7 @@ async fn probe_agy_cli_usage(override_bin: Option<&Path>, upd: &mut AccountProbe
         upd.status_note =
             "Connected via Antigravity CLI (agy) - click Refresh Live to check quota".to_string();
     }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1573,12 +1926,19 @@ pub fn parse_grok_usage_json(val: &Value, upd: &mut AccountProbeUpdate) -> bool 
         .and_then(Value::as_str)
         .map(format_reset_hint)
         .unwrap_or_default();
-    let plan = val
-        .get("plan")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
+    let detail = [
+        val.get("plan")
+            .and_then(Value::as_str)
+            .map(|p| p.trim().to_string()),
+        val.get("payAsYouGo")
+            .or_else(|| val.get("pay_as_you_go"))
+            .and_then(format_grok_pay_as_you_go),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ");
     upd.weekly_left_pct = Some(left);
     upd.weekly_resets_at = resets_at.clone();
     upd.usage_buckets = vec![UsageBucket {
@@ -1586,16 +1946,58 @@ pub fn parse_grok_usage_json(val: &Value, upd: &mut AccountProbeUpdate) -> bool 
         label: "7-day weekly".to_string(),
         left_pct: Some(left),
         resets_at,
-        detail: plan,
+        detail,
     }];
     true
+}
+
+fn format_grok_pay_as_you_go(payg: &Value) -> Option<String> {
+    let used_cents = payg
+        .get("usedCents")
+        .or_else(|| payg.get("used_cents"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    if used_cents > 0.0 {
+        return Some(format!("${:.2} overage", used_cents / 100.0));
+    }
+    let mode = payg.get("mode").and_then(Value::as_str)?.trim();
+    let is_off = ["", "off", "none", "disabled"]
+        .iter()
+        .any(|off| mode.eq_ignore_ascii_case(off));
+    (!is_off).then(|| format!("Pay-as-you-go {mode}"))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GrokProbeTiming {
+    timeout: Duration,
+    retry_backoff: Duration,
+}
+
+const GROK_USAGE_TIMING: GrokProbeTiming = GrokProbeTiming {
+    timeout: Duration::from_secs(15),
+    retry_backoff: Duration::from_millis(1500),
+};
+const GROK_QUICK_TIMEOUT: Duration = Duration::from_secs(7);
+
+#[derive(Debug)]
+enum GrokCliFailure {
+    TimedOut,
+    Spawn(String),
+}
+
+#[derive(Debug)]
+struct GrokCliOutput {
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
 }
 
 async fn run_grok_cli_args(
     bin: &Path,
     grok_home: Option<&Path>,
     args: &[&str],
-) -> Option<(bool, String, String)> {
+    timeout: Duration,
+) -> Result<GrokCliOutput, GrokCliFailure> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -1607,15 +2009,48 @@ async fn run_grok_cli_args(
     } else {
         cmd.env_remove("GROK_HOME");
     }
-    let output = tokio::time::timeout(Duration::from_secs(7), cmd.output())
+    let output = tokio::time::timeout(timeout, cmd.output())
         .await
-        .ok()?
-        .ok()?;
-    Some((
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).to_string(),
-        String::from_utf8_lossy(&output.stderr).to_string(),
-    ))
+        .map_err(|_| GrokCliFailure::TimedOut)?
+        .map_err(|err| GrokCliFailure::Spawn(err.to_string()))?;
+    Ok(GrokCliOutput {
+        exit_code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+    })
+}
+
+fn grok_output_is_signed_out(out: &GrokCliOutput) -> bool {
+    let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
+    ["not signed in", "not logged in", "unauthenticated"]
+        .iter()
+        .any(|needle| combined.contains(needle))
+}
+
+fn describe_grok_output_failure(out: &GrokCliOutput) -> String {
+    let status = out
+        .exit_code
+        .map_or_else(|| "killed by signal".to_string(), |c| format!("exit {c}"));
+    let reason: String = extract_json_value_from_stdout(&out.stdout)
+        .as_ref()
+        .and_then(|v| {
+            ["error", "message", "partialFailure"]
+                .iter()
+                .find_map(|k| v.get(k).and_then(Value::as_str).map(ToOwned::to_owned))
+        })
+        .or_else(|| {
+            out.stderr
+                .lines()
+                .chain(out.stdout.lines())
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "no usage data returned".to_string())
+        .chars()
+        .take(160)
+        .collect();
+    format!("{status}: {reason}")
 }
 
 pub async fn probe_grok_whoami(
@@ -1635,10 +2070,15 @@ pub async fn probe_grok_whoami(
             ),
         ));
     };
-    if let Some((_ok, stdout_str, stderr_str)) =
-        run_grok_cli_args(&bin, grok_home, &["whoami", "--format", "json"]).await
+    if let Ok(out) = run_grok_cli_args(
+        &bin,
+        grok_home,
+        &["whoami", "--format", "json"],
+        GROK_QUICK_TIMEOUT,
+    )
+    .await
     {
-        if let Some(val) = extract_json_value_from_stdout(&stdout_str) {
+        if let Some(val) = extract_json_value_from_stdout(&out.stdout) {
             if let Some(info) = parse_grok_whoami_json(&val) {
                 return Ok(info);
             }
@@ -1648,11 +2088,7 @@ pub async fn probe_grok_whoami(
                 "Run `grok login` (or use Browser OAuth / Device Auth in Settings -> Plans & Usage) to authenticate.",
             ));
         }
-        let combined = format!("{stdout_str}\n{stderr_str}").to_ascii_lowercase();
-        if combined.contains("not signed in")
-            || combined.contains("not logged in")
-            || combined.contains("unauthenticated")
-        {
+        if grok_output_is_signed_out(&out) {
             return Err(CaptainError::new(
                 ErrorCode::ProviderUnavailable,
                 "Grok Build CLI is not signed in yet.",
@@ -1683,10 +2119,16 @@ pub async fn detect_local_grok_candidate(
     let default_dir = expand_home("~/.grok");
     let has_auth_file = default_dir.join("auth.json").is_file();
     let whoami = if let Some(bin) = resolve_cli_binary_for_plan(ProviderPlan::Grok) {
-        run_grok_cli_args(&bin, None, &["whoami", "--format", "json"])
-            .await
-            .and_then(|(_, stdout_str, _)| extract_json_value_from_stdout(&stdout_str))
-            .and_then(|val| parse_grok_whoami_json(&val))
+        run_grok_cli_args(
+            &bin,
+            None,
+            &["whoami", "--format", "json"],
+            GROK_QUICK_TIMEOUT,
+        )
+        .await
+        .ok()
+        .and_then(|out| extract_json_value_from_stdout(&out.stdout))
+        .and_then(|val| parse_grok_whoami_json(&val))
     } else {
         None
     };
@@ -1720,8 +2162,9 @@ pub async fn detect_local_grok_candidate(
 async fn probe_grok_cli_usage(
     acc: &ProviderAccount,
     override_bin: Option<&Path>,
+    timing: GrokProbeTiming,
     upd: &mut AccountProbeUpdate,
-) {
+) -> bool {
     let custom_cmd = acc.cli_command.trim();
     let bin = override_bin
         .map(Path::to_path_buf)
@@ -1736,179 +2179,153 @@ async fn probe_grok_cli_usage(
             "Grok Build CLI (grok) not found - install with `{}`",
             ProviderPlan::Grok.install_hint()
         );
-        return;
+        return false;
     };
     let grok_home = (!acc.config_dir.trim().is_empty()).then(|| expand_home(&acc.config_dir));
-    if let Some((_ok, stdout_str, stderr_str)) =
-        run_grok_cli_args(&bin, grok_home.as_deref(), &["usage", "--json"]).await
-    {
-        if let Some(val) = extract_json_value_from_stdout(&stdout_str)
-            && parse_grok_usage_json(&val, upd)
-        {
-            upd.status_note = "Live Grok Build quota refreshed".to_string();
-            return;
+    let mut failure = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(timing.retry_backoff).await;
         }
-        let combined = format!("{stdout_str}\n{stderr_str}").to_ascii_lowercase();
-        if combined.contains("not signed in")
-            || combined.contains("not logged in")
-            || combined.contains("unauthenticated")
+        match run_grok_cli_args(
+            &bin,
+            grok_home.as_deref(),
+            &["usage", "--json"],
+            timing.timeout,
+        )
+        .await
         {
-            upd.status_note =
-                "Grok Build CLI not signed in - run `grok login` to authenticate".to_string();
-            return;
+            Ok(out) => {
+                let val = extract_json_value_from_stdout(&out.stdout);
+                if val.as_ref().is_some_and(|v| parse_grok_usage_json(v, upd)) {
+                    upd.status_note = "Live Grok Build quota refreshed".to_string();
+                    return true;
+                }
+                if grok_output_is_signed_out(&out) {
+                    upd.status_note =
+                        "Grok Build CLI not signed in - run `grok login` to authenticate"
+                            .to_string();
+                    return false;
+                }
+                failure = format!("failed ({})", describe_grok_output_failure(&out));
+                if val.is_some() {
+                    break;
+                }
+            }
+            Err(GrokCliFailure::TimedOut) => {
+                failure = format!("timed out after {}s", timing.timeout.as_secs());
+            }
+            Err(GrokCliFailure::Spawn(err)) => {
+                failure = format!("could not start ({err})");
+                break;
+            }
         }
     }
-    upd.status_note =
-        "Connected via Grok Build CLI - click Refresh Live to check weekly quota".to_string();
+    let suffix = if has_quota_numbers(acc) {
+        " - showing last known quota"
+    } else {
+        ""
+    };
+    upd.status_note = format!("`grok usage --json` {failure}{suffix}");
+    false
 }
 
-#[allow(clippy::too_many_lines)]
+#[derive(Debug)]
+struct LiveProbeOutcome {
+    account_id: AccountId,
+    seen_last_probed_at: Option<Timestamp>,
+    update: AccountProbeUpdate,
+    local_observed_at: Option<Timestamp>,
+    remote_fresh: bool,
+}
+
+fn parse_codex_wham_usage_json(val: &Value, upd: &mut AccountProbeUpdate) -> bool {
+    let windows = parse_codex_windows(
+        val.pointer("/rate_limit/primary_window"),
+        val.pointer("/rate_limit/secondary_window"),
+    );
+    if windows.is_empty() {
+        return false;
+    }
+    windows.apply(upd);
+    if let Some(review) = val.pointer("/code_review_rate_limit/primary_window")
+        && let Some(used) = review.get("used_percent").and_then(Value::as_f64)
+    {
+        upd.usage_buckets.push(UsageBucket {
+            id: "codex-code-review".to_string(),
+            label: "Code review".to_string(),
+            left_pct: Some(100u8.saturating_sub(pct_from_f64(used))),
+            resets_at: extract_reset_from_obj(review),
+            detail: String::new(),
+        });
+    }
+    true
+}
+
 async fn probe_single_account_live(
     acc: ProviderAccount,
     secret: String,
     http: reqwest::Client,
     endpoints: LiveProbeEndpoints,
-) -> (AccountId, AccountProbeUpdate) {
-    let acc_id = acc.id.clone();
+    allow_claude_message_fallback: bool,
+) -> LiveProbeOutcome {
     let acc_for_local = acc.clone();
     let secret_for_local = secret.clone();
-    let mut upd = tokio::task::spawn_blocking(move || match acc_for_local.provider {
-        ProviderPlan::Claude => probe_claude_local(&acc_for_local, &secret_for_local),
-        ProviderPlan::Codex => probe_codex_local(&acc_for_local),
-        ProviderPlan::Grok => probe_grok_local(&acc_for_local),
-        ProviderPlan::Gemini
-        | ProviderPlan::OpenCode
-        | ProviderPlan::OpenCodeGo
-        | ProviderPlan::OpenRouter => probe_generic_local(&acc_for_local, &secret_for_local),
-    })
-    .await
-    .unwrap_or_else(|_| probe_generic_local(&acc, &secret));
+    let local =
+        tokio::task::spawn_blocking(move || probe_account_local(&acc_for_local, &secret_for_local))
+            .await
+            .unwrap_or_else(|_| LocalProbe {
+                update: carry_over_update(&acc),
+                observed_at: None,
+            });
+    let mut out = LiveProbeOutcome {
+        account_id: acc.id.clone(),
+        seen_last_probed_at: acc.last_probed_at,
+        update: local.update,
+        local_observed_at: local.observed_at,
+        remote_fresh: false,
+    };
+    out.remote_fresh = probe_account_remote(
+        &acc,
+        &secret,
+        &http,
+        &endpoints,
+        allow_claude_message_fallback,
+        &mut out.update,
+    )
+    .await;
+    out
+}
 
+#[allow(clippy::too_many_lines)]
+async fn probe_account_remote(
+    acc: &ProviderAccount,
+    secret: &str,
+    http: &reqwest::Client,
+    endpoints: &LiveProbeEndpoints,
+    allow_claude_message_fallback: bool,
+    upd: &mut AccountProbeUpdate,
+) -> bool {
     if !acc.enabled {
-        return (acc_id, upd);
+        return false;
     }
 
     match acc.provider {
         ProviderPlan::Claude => {
-            let Some(token) = read_claude_oauth_token(&acc, &secret) else {
+            let Some(token) = read_claude_oauth_token(acc, secret) else {
                 upd.status_note =
                     "No Claude setup token found in this seat - reconnect with a setup token"
                         .to_string();
-                return (acc_id, upd);
+                return false;
             };
-            match http
-                .get(&endpoints.anthropic_usage_url)
-                .bearer_auth(&token)
-                .header("anthropic-beta", "oauth-2025-04-20")
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(val) = resp.json::<Value>().await {
-                        let mut buckets = Vec::new();
-                        if let Some(u5) = val
-                            .pointer("/five_hour/utilization")
-                            .and_then(Value::as_f64)
-                        {
-                            let used = pct_from_f64(u5);
-                            let left = 100u8.saturating_sub(used);
-                            upd.five_hour_left_pct = Some(left);
-                            upd.five_hour_resets_at = val
-                                .pointer("/five_hour/resets_at")
-                                .and_then(Value::as_str)
-                                .map(format_reset_hint)
-                                .unwrap_or_default();
-                            buckets.push(UsageBucket {
-                                id: "claude-5h".to_string(),
-                                label: "5-hour session".to_string(),
-                                left_pct: Some(left),
-                                resets_at: upd.five_hour_resets_at.clone(),
-                                detail: String::new(),
-                            });
-                        }
-                        if let Some(u7) = val
-                            .pointer("/seven_day/utilization")
-                            .and_then(Value::as_f64)
-                        {
-                            let used = pct_from_f64(u7);
-                            let left = 100u8.saturating_sub(used);
-                            upd.weekly_left_pct = Some(left);
-                            upd.weekly_resets_at = val
-                                .pointer("/seven_day/resets_at")
-                                .and_then(Value::as_str)
-                                .map(format_reset_hint)
-                                .unwrap_or_default();
-                            buckets.push(UsageBucket {
-                                id: "claude-weekly".to_string(),
-                                label: "7-day weekly".to_string(),
-                                left_pct: Some(left),
-                                resets_at: upd.weekly_resets_at.clone(),
-                                detail: String::new(),
-                            });
-                        }
-                        for (ptr_key, bid, blabel) in [
-                            ("seven_day_sonnet", "claude-weekly-sonnet", "7-day Sonnet"),
-                            ("seven_day_opus", "claude-weekly-opus", "7-day Opus"),
-                        ] {
-                            if let Some(u_mod) = val
-                                .pointer(&format!("/{ptr_key}/utilization"))
-                                .and_then(Value::as_f64)
-                            {
-                                let left = 100u8.saturating_sub(pct_from_f64(u_mod));
-                                let resets = val
-                                    .pointer(&format!("/{ptr_key}/resets_at"))
-                                    .and_then(Value::as_str)
-                                    .map(format_reset_hint)
-                                    .unwrap_or_default();
-                                buckets.push(UsageBucket {
-                                    id: bid.to_string(),
-                                    label: blabel.to_string(),
-                                    left_pct: Some(left),
-                                    resets_at: resets,
-                                    detail: String::new(),
-                                });
-                            }
-                        }
-                        if !buckets.is_empty() {
-                            upd.usage_buckets = buckets;
-                        }
-                        upd.status_note = "Live Claude usage refreshed".to_string();
-                    }
-                }
-                Ok(resp) if resp.status().as_u16() == 403 => {
-                    probe_claude_unified_headers(
-                        &http,
-                        &endpoints.anthropic_messages_url,
-                        &token,
-                        &mut upd,
-                    )
-                    .await;
-                }
-                Ok(resp) => {
-                    let code = resp.status().as_u16();
-                    upd.status_note = match code {
-                        401 => {
-                            "Claude token invalid or expired - reconnect with a fresh setup token"
-                                .to_string()
-                        }
-                        429 => "Claude usage endpoint rate-limited - retry in a moment".to_string(),
-                        _ => {
-                            format!("Claude usage check returned HTTP {code} - verify setup token")
-                        }
-                    };
-                }
-                Err(_) => {
-                    upd.status_note =
-                        "Could not reach Claude usage API - check internet access".to_string();
-                }
-            }
+            probe_claude_live(http, endpoints, &token, allow_claude_message_fallback, upd).await
         }
         ProviderPlan::Codex => {
             let Some(bundle) = read_codex_auth_bundle(&acc.config_dir) else {
                 upd.status_note =
                     "No Codex auth.json found for this seat - reconnect via Device Code"
                         .to_string();
-                return (acc_id, upd);
+                return false;
             };
             let mut token = bundle.access_token.clone();
             let mut account_id = bundle.account_id.clone();
@@ -1924,7 +2341,7 @@ async fn probe_single_account_live(
             if let Ok(ref r) = resp
                 && r.status().as_u16() == 401
                 && let Some((fresh_tok, fresh_aid)) =
-                    refresh_codex_access_token(&http, &endpoints.codex_token_url, &bundle).await
+                    refresh_codex_access_token(http, &endpoints.codex_token_url, &bundle).await
             {
                 token = fresh_tok;
                 account_id = fresh_aid;
@@ -1937,69 +2354,17 @@ async fn probe_single_account_live(
 
             match resp {
                 Ok(r) if r.status().is_success() => {
-                    if let Ok(val) = r.json::<Value>().await {
-                        let mut buckets = Vec::new();
-                        if let Some(u5) = val
-                            .pointer("/rate_limit/primary_window/used_percent")
-                            .and_then(Value::as_f64)
-                        {
-                            let used = pct_from_f64(u5);
-                            let left = 100u8.saturating_sub(used);
-                            upd.five_hour_left_pct = Some(left);
-                            if let Some(res) = val.pointer("/rate_limit/primary_window/reset_at") {
-                                upd.five_hour_resets_at =
-                                    format_reset_hint(res.to_string().trim_matches('"'));
-                            }
-                            buckets.push(UsageBucket {
-                                id: "codex-5h".to_string(),
-                                label: "5-hour window".to_string(),
-                                left_pct: Some(left),
-                                resets_at: upd.five_hour_resets_at.clone(),
-                                detail: String::new(),
-                            });
-                        }
-                        if let Some(u7) = val
-                            .pointer("/rate_limit/secondary_window/used_percent")
-                            .and_then(Value::as_f64)
-                        {
-                            let used = pct_from_f64(u7);
-                            let left = 100u8.saturating_sub(used);
-                            upd.weekly_left_pct = Some(left);
-                            if let Some(res) = val.pointer("/rate_limit/secondary_window/reset_at")
-                            {
-                                upd.weekly_resets_at =
-                                    format_reset_hint(res.to_string().trim_matches('"'));
-                            }
-                            buckets.push(UsageBucket {
-                                id: "codex-weekly".to_string(),
-                                label: "Weekly window".to_string(),
-                                left_pct: Some(left),
-                                resets_at: upd.weekly_resets_at.clone(),
-                                detail: String::new(),
-                            });
-                        }
-                        if let Some(cr_used) = val
-                            .pointer("/code_review_rate_limit/primary_window/used_percent")
-                            .and_then(Value::as_f64)
-                        {
-                            let left = 100u8.saturating_sub(pct_from_f64(cr_used));
-                            let resets = val
-                                .pointer("/code_review_rate_limit/primary_window/reset_at")
-                                .map(|r| format_reset_hint(r.to_string().trim_matches('"')))
-                                .unwrap_or_default();
-                            buckets.push(UsageBucket {
-                                id: "codex-code-review".to_string(),
-                                label: "Code review".to_string(),
-                                left_pct: Some(left),
-                                resets_at: resets,
-                                detail: String::new(),
-                            });
-                        }
-                        if !buckets.is_empty() {
-                            upd.usage_buckets = buckets;
-                        }
-                        upd.status_note = "Live Codex usage refreshed".to_string();
-                    }
+                    let fresh = r
+                        .json::<Value>()
+                        .await
+                        .is_ok_and(|val| parse_codex_wham_usage_json(&val, upd));
+                    upd.status_note = if fresh {
+                        "Live Codex usage refreshed".to_string()
+                    } else {
+                        "Codex usage response had no rate-limit windows - showing last known quota"
+                            .to_string()
+                    };
+                    fresh
                 }
                 Ok(r) => {
                     let code = r.status().as_u16();
@@ -2009,24 +2374,34 @@ async fn probe_single_account_live(
                     } else if code == 429 {
                         upd.status_note =
                             "Codex usage endpoint rate-limited - retry shortly".to_string();
+                    } else {
+                        upd.status_note = format!("Codex usage check returned HTTP {code}");
                     }
+                    false
                 }
                 Err(_) => {
                     upd.status_note =
                         "Could not reach ChatGPT usage API - check internet access".to_string();
+                    false
                 }
             }
         }
         ProviderPlan::Gemini => {
-            probe_agy_cli_usage(endpoints.agy_binary_override.as_deref(), &mut upd).await;
+            probe_agy_cli_usage(endpoints.agy_binary_override.as_deref(), upd).await
         }
         ProviderPlan::Grok => {
-            probe_grok_cli_usage(&acc, endpoints.grok_binary_override.as_deref(), &mut upd).await;
+            probe_grok_cli_usage(
+                acc,
+                endpoints.grok_binary_override.as_deref(),
+                GROK_USAGE_TIMING,
+                upd,
+            )
+            .await
         }
         ProviderPlan::OpenCode => {
             let key = secret.trim();
             if key.is_empty() {
-                return (acc_id, upd);
+                return false;
             }
             match http
                 .get(&endpoints.opencode_models_url)
@@ -2054,18 +2429,20 @@ async fn probe_single_account_live(
                         detail: format!("Pay-as-you-go · {note}"),
                     }];
                     upd.status_note = note;
+                    true
                 }
                 Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => {
                     upd.status_note =
                         "OpenCode key rejected - check API key at opencode.ai/console".to_string();
+                    false
                 }
-                _ => {}
+                _ => false,
             }
         }
         ProviderPlan::OpenCodeGo => {
             let key = secret.trim();
             if key.is_empty() {
-                return (acc_id, upd);
+                return false;
             }
             let mut got_go_usage = false;
             let usage_resp = match http
@@ -2087,7 +2464,7 @@ async fn probe_single_account_live(
             };
             if let Some(r) = usage_resp
                 && let Ok(val) = r.json::<Value>().await
-                && parse_opencode_go_usage_json(&val, &mut upd)
+                && parse_opencode_go_usage_json(&val, upd)
             {
                 got_go_usage = true;
             }
@@ -2129,12 +2506,14 @@ async fn probe_single_account_live(
                 }
                 _ => {}
             }
+            got_go_usage
         }
         ProviderPlan::OpenRouter => {
-            let Some(key) = resolve_openrouter_key(&acc, &secret) else {
-                return (acc_id, upd);
+            let Some(key) = resolve_openrouter_key(acc, secret) else {
+                return false;
             };
             let mut updated_any = false;
+            let mut key_limit_pct = false;
             let mut auth_rejected = false;
             let mut used_usd_opt: Option<f64> = None;
             let key_resp = match http
@@ -2172,6 +2551,7 @@ async fn probe_single_account_live(
                     && lim > 0.0
                 {
                     upd.weekly_left_pct = Some(pct_from_f64((rem / lim) * 100.0));
+                    key_limit_pct = true;
                 }
                 updated_any = true;
             }
@@ -2197,7 +2577,7 @@ async fn probe_single_account_live(
                 if upd.credit_balance_micros.is_none() || total_credits > 0.0 {
                     upd.credit_balance_micros = Some(micros_i64_from_usd(net_rem));
                 }
-                if upd.weekly_left_pct.is_none() && total_credits > 0.0 {
+                if !key_limit_pct && total_credits > 0.0 {
                     upd.weekly_left_pct = Some(pct_from_f64((net_rem / total_credits) * 100.0));
                 }
                 updated_any = true;
@@ -2227,19 +2607,30 @@ async fn probe_single_account_live(
                 upd.status_note =
                     "OpenRouter API key rejected - reconnect with a valid key".to_string();
             }
+            updated_any
         }
     }
-
-    (acc_id, upd)
 }
+
+const SAME_PROVIDER_STAGGER: Duration = Duration::from_millis(350);
 
 pub async fn refresh_accounts_live_api_with_endpoints(
     store: &CaptainStore,
     workspace_id: &WorkspaceId,
     endpoints: &LiveProbeEndpoints,
 ) {
+    refresh_providers_live_api(store, workspace_id, endpoints, &ProviderPlan::ALL, true).await;
+}
+
+async fn refresh_providers_live_api(
+    store: &CaptainStore,
+    workspace_id: &WorkspaceId,
+    endpoints: &LiveProbeEndpoints,
+    providers: &[ProviderPlan],
+    allow_claude_message_fallback: bool,
+) -> usize {
     let Ok(rows) = store.list_account_secrets_internal(workspace_id) else {
-        return;
+        return 0;
     };
     let Ok(http) = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(3))
@@ -2247,22 +2638,306 @@ pub async fn refresh_accounts_live_api_with_endpoints(
         .user_agent("helmroom-daemon/0.1")
         .build()
     else {
-        return;
+        return 0;
     };
 
-    let mut set = tokio::task::JoinSet::new();
+    let mut by_provider: BTreeMap<ProviderPlan, Vec<(ProviderAccount, String)>> = BTreeMap::new();
     for (acc, secret) in rows {
-        set.spawn(probe_single_account_live(
-            acc,
-            secret,
-            http.clone(),
-            endpoints.clone(),
-        ));
-    }
-    while let Some(res) = set.join_next().await {
-        if let Ok((acc_id, upd)) = res {
-            let _ = store.update_account_probe_snapshot(workspace_id, &acc_id, &upd);
+        if providers.contains(&acc.provider) {
+            by_provider
+                .entry(acc.provider)
+                .or_default()
+                .push((acc, secret));
         }
+    }
+
+    // why: seats of one provider share an upstream rate limiter, so they run one after another while different providers still refresh in parallel
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut set = tokio::task::JoinSet::new();
+    for seats in by_provider.into_values() {
+        let http = http.clone();
+        let endpoints = endpoints.clone();
+        let tx = tx.clone();
+        set.spawn(async move {
+            let mut probed_remote = false;
+            for (acc, secret) in seats {
+                if acc.enabled && std::mem::replace(&mut probed_remote, true) {
+                    tokio::time::sleep(SAME_PROVIDER_STAGGER).await;
+                }
+                let outcome = probe_single_account_live(
+                    acc,
+                    secret,
+                    http.clone(),
+                    endpoints.clone(),
+                    allow_claude_message_fallback,
+                )
+                .await;
+                if tx.send(outcome).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    drop(tx);
+
+    let mut updated = 0usize;
+    while let Some(out) = rx.recv().await {
+        let written = if out.remote_fresh {
+            store
+                .update_account_probe_snapshot(workspace_id, &out.account_id, &out.update)
+                .is_ok()
+        } else {
+            store
+                .update_account_local_snapshot(
+                    workspace_id,
+                    &out.account_id,
+                    &out.update,
+                    out.seen_last_probed_at,
+                    out.local_observed_at,
+                )
+                .unwrap_or(false)
+        };
+        updated += usize::from(written);
+    }
+    updated
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LiveUsageTiming {
+    pub interval: Duration,
+    pub min_cooldown: Duration,
+    pub post_turn_cooldown: Duration,
+    pub post_turn_debounce: Duration,
+}
+
+impl Default for LiveUsageTiming {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(90),
+            min_cooldown: Duration::from_secs(45),
+            post_turn_cooldown: Duration::from_secs(20),
+            post_turn_debounce: Duration::from_secs(2),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct RefreshSlot {
+    flight: tokio::sync::Mutex<()>,
+    completed: Mutex<(u64, Option<Instant>)>,
+    post_turn_pending: AtomicBool,
+}
+
+impl RefreshSlot {
+    fn flights_completed(&self) -> u64 {
+        self.completed.lock().0
+    }
+
+    fn cooldown_remaining(&self, cooldown: Duration) -> Duration {
+        self.completed
+            .lock()
+            .1
+            .map_or(Duration::ZERO, |at| cooldown.saturating_sub(at.elapsed()))
+    }
+
+    fn mark_completed(&self) {
+        let mut guard = self.completed.lock();
+        *guard = (guard.0.wrapping_add(1), Some(Instant::now()));
+    }
+}
+
+#[derive(Debug)]
+pub struct LiveUsageRefresher {
+    store: Arc<CaptainStore>,
+    events_tx: broadcast::Sender<Event>,
+    endpoints: Mutex<LiveProbeEndpoints>,
+    timing: Mutex<LiveUsageTiming>,
+    automatic: AtomicBool,
+    slots: Mutex<HashMap<(WorkspaceId, ProviderPlan), Arc<RefreshSlot>>>,
+}
+
+impl LiveUsageRefresher {
+    #[must_use]
+    pub fn new(store: Arc<CaptainStore>, events_tx: broadcast::Sender<Event>) -> Self {
+        Self {
+            store,
+            events_tx,
+            endpoints: Mutex::new(LiveProbeEndpoints::production()),
+            timing: Mutex::new(LiveUsageTiming::default()),
+            automatic: AtomicBool::new(false),
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn set_endpoints(&self, endpoints: LiveProbeEndpoints) {
+        *self.endpoints.lock() = endpoints;
+    }
+
+    pub fn set_timing(&self, timing: LiveUsageTiming) {
+        *self.timing.lock() = timing;
+    }
+
+    pub fn set_automatic(&self, enabled: bool) {
+        self.automatic.store(enabled, Ordering::Release);
+    }
+
+    fn slot(&self, workspace_id: &WorkspaceId, provider: ProviderPlan) -> Arc<RefreshSlot> {
+        Arc::clone(
+            self.slots
+                .lock()
+                .entry((workspace_id.clone(), provider))
+                .or_default(),
+        )
+    }
+
+    async fn run_flight(
+        &self,
+        workspace_id: &WorkspaceId,
+        provider: ProviderPlan,
+        slot: &RefreshSlot,
+        allow_claude_message_fallback: bool,
+    ) -> bool {
+        let endpoints = self.endpoints.lock().clone();
+        let updated = refresh_providers_live_api(
+            &self.store,
+            workspace_id,
+            &endpoints,
+            &[provider],
+            allow_claude_message_fallback,
+        )
+        .await;
+        slot.mark_completed();
+        if updated == 0 {
+            return false;
+        }
+        // why: this notice is never persisted, so seq 0 keeps it from advancing any consumer's event cursor
+        let _ = self.events_tx.send(Event {
+            seq: 0,
+            workspace_id: workspace_id.clone(),
+            mission_id: None,
+            worker_id: None,
+            actor_type: "system".to_string(),
+            actor_id: "system:live-usage".to_string(),
+            kind: "usage.updated".to_string(),
+            summary: provider.display_name().to_string(),
+            created_at: SystemClock.now(),
+        });
+        true
+    }
+
+    async fn refresh_provider_if_due(
+        &self,
+        workspace_id: &WorkspaceId,
+        provider: ProviderPlan,
+        cooldown: Duration,
+    ) -> bool {
+        let slot = self.slot(workspace_id, provider);
+        let Ok(_flight) = slot.flight.try_lock() else {
+            return false;
+        };
+        slot.cooldown_remaining(cooldown).is_zero()
+            && self.run_flight(workspace_id, provider, &slot, false).await
+    }
+
+    async fn refresh_provider_now(&self, workspace_id: &WorkspaceId, provider: ProviderPlan) {
+        let slot = self.slot(workspace_id, provider);
+        let seen = slot.flights_completed();
+        let _flight = slot.flight.lock().await;
+        // why: a refresh that was already in flight answers this request too, so concurrent clicks collapse into one upstream call
+        if slot.flights_completed() == seen {
+            self.run_flight(workspace_id, provider, &slot, true).await;
+        }
+    }
+
+    pub async fn refresh_due(self: &Arc<Self>, workspace_id: &WorkspaceId) -> usize {
+        let cooldown = self.timing.lock().min_cooldown;
+        let mut set = tokio::task::JoinSet::new();
+        for provider in ProviderPlan::ALL {
+            let this = Arc::clone(self);
+            let ws = workspace_id.clone();
+            set.spawn(async move { this.refresh_provider_if_due(&ws, provider, cooldown).await });
+        }
+        let mut ran = 0usize;
+        while let Some(res) = set.join_next().await {
+            ran += usize::from(res.unwrap_or(false));
+        }
+        ran
+    }
+
+    pub async fn refresh_now(self: &Arc<Self>, workspace_id: &WorkspaceId) {
+        // why: detached tasks let a rotated Codex token finish persisting even when the requesting HTTP client disconnects
+        let tasks: Vec<_> = ProviderPlan::ALL
+            .into_iter()
+            .map(|provider| {
+                let this = Arc::clone(self);
+                let ws = workspace_id.clone();
+                tokio::spawn(async move { this.refresh_provider_now(&ws, provider).await })
+            })
+            .collect();
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    pub fn schedule_post_turn(
+        self: &Arc<Self>,
+        workspace_id: &WorkspaceId,
+        provider: ProviderPlan,
+    ) {
+        if !self.automatic.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let slot = self.slot(workspace_id, provider);
+        if slot.post_turn_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let this = Arc::clone(self);
+        let ws = workspace_id.clone();
+        runtime.spawn(async move {
+            let timing = *this.timing.lock();
+            tokio::time::sleep(timing.post_turn_debounce).await;
+            loop {
+                let flight = slot.flight.lock().await;
+                let wait = slot.cooldown_remaining(timing.post_turn_cooldown);
+                if wait.is_zero() {
+                    slot.post_turn_pending.store(false, Ordering::Release);
+                    this.run_flight(&ws, provider, &slot, true).await;
+                    return;
+                }
+                drop(flight);
+                tokio::time::sleep(wait).await;
+            }
+        });
+    }
+
+    pub async fn run_background_loop(
+        self: Arc<Self>,
+        workspace_id: WorkspaceId,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let store = Arc::clone(&self.store);
+        let ws = workspace_id.clone();
+        let _ = tokio::task::spawn_blocking(move || probe_accounts_local(&store, &ws)).await;
+        if offline_mode_enabled() {
+            return;
+        }
+        self.set_automatic(true);
+        while !*shutdown_rx.borrow() {
+            self.refresh_due(&workspace_id).await;
+            let interval = self.timing.lock().interval;
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                () = tokio::time::sleep(interval) => {}
+            }
+        }
+        self.set_automatic(false);
     }
 }
 
@@ -2759,13 +3434,13 @@ async fn fetch_grok_cli_models(grok_home: Option<&Path>) -> Vec<LiveModelInfo> {
     let Some(bin) = resolve_cli_binary_for_plan(ProviderPlan::Grok) else {
         return Vec::new();
     };
-    let Some((ok, stdout_str, _)) = run_grok_cli_args(&bin, grok_home, &["models"]).await else {
+    let Ok(out) = run_grok_cli_args(&bin, grok_home, &["models"], GROK_QUICK_TIMEOUT).await else {
         return Vec::new();
     };
-    if !ok {
+    if out.exit_code != Some(0) {
         return Vec::new();
     }
-    parse_grok_models_cli_output(&stdout_str, "cli")
+    parse_grok_models_cli_output(&out.stdout, "cli")
 }
 
 fn discover_local_config_models(
@@ -3458,13 +4133,7 @@ pub async fn discover_live_models_with_remote(
         grok_dirs.first().cloned()
     };
 
-    let offline_mode = std::env::var("HELMROOM_OFFLINE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var("CAPTAIN_OFFLINE").ok())
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-
-    if offline_mode {
+    if offline_mode_enabled() {
         if connected.contains(&ProviderPlan::Gemini) {
             for m in fetch_agy_live_models().await {
                 if seen.insert((m.provider, m.id.clone())) {
@@ -3828,4 +4497,306 @@ pub fn resolve_account_envs_for_execution(
     preferred_account_id: Option<&helmroom_core::types::AccountId>,
 ) -> Vec<(String, String)> {
     resolve_account_execution(store, workspace_id, provider, preferred_account_id).envs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helmroom_core::auth::Principal;
+    use helmroom_core::contract::CreateAccountRequest;
+
+    fn test_account(provider: ProviderPlan, config_dir: &Path) -> ProviderAccount {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = CaptainStore::open(tmp.path().join("t.db")).expect("store");
+        store
+            .create_provider_account(
+                &Principal::operator(WorkspaceId::default_workspace(), "qa"),
+                &CreateAccountRequest {
+                    provider,
+                    label: "Seat".to_string(),
+                    auth_method: "device_oauth".to_string(),
+                    workspace_ref: String::new(),
+                    cli_command: String::new(),
+                    config_dir: config_dir.display().to_string(),
+                    env_var_name: String::new(),
+                    secret_value: String::new(),
+                    is_default: true,
+                },
+            )
+            .expect("account")
+    }
+
+    fn rate_line(limit_id: &str, used: f64, minutes: u64, at: i64) -> String {
+        json!({
+            "timestamp": Timestamp::from_unix_secs(at).to_rfc3339(),
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": { "total_token_usage": {
+                    "input_tokens": 1000, "cached_input_tokens": 400,
+                    "output_tokens": 50, "reasoning_output_tokens": 10
+                } },
+                "rate_limits": {
+                    "limit_id": limit_id,
+                    "primary": { "used_percent": used, "window_minutes": minutes, "resets_at": at + 300_000 },
+                    "secondary": null
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn write_rollout(home: &Path, name: &str, lines: &[String], mtime: i64) -> PathBuf {
+        let dir = home.join("sessions/2026/12/23");
+        fs::create_dir_all(&dir).expect("mkdir sessions");
+        let path = dir.join(name);
+        fs::write(&path, lines.join("\n") + "\n").expect("write rollout");
+        let secs = u64::try_from(mtime).expect("positive mtime");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open rollout")
+            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .expect("set mtime");
+        path
+    }
+
+    fn now() -> i64 {
+        i64::try_from(unix_now_secs()).expect("clock")
+    }
+
+    #[test]
+    fn codex_local_reads_latest_event_past_line_2500_as_weekly_window() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let at = now() - 100;
+        let mut lines = vec![rate_line("codex", 71.0, 10_080, at - 5000)];
+        lines.extend((0..2600).map(|_| rate_line("codex", 80.0, 10_080, at - 1000)));
+        lines.push(rate_line("codex", 100.0, 10_080, at));
+        write_rollout(home.path(), "rollout-a.jsonl", &lines, at);
+
+        let probe = probe_codex_local(&test_account(ProviderPlan::Codex, home.path()));
+        assert_eq!(probe.update.weekly_left_pct, Some(0));
+        assert_eq!(probe.update.five_hour_left_pct, None);
+        assert!(probe.update.five_hour_resets_at.is_empty());
+        assert!(probe.update.weekly_resets_at.starts_with("in 3d"));
+        assert_eq!(probe.observed_at, Some(Timestamp::from_unix_secs(at)));
+        let ids: Vec<&str> = probe
+            .update
+            .usage_buckets
+            .iter()
+            .map(|b| b.id.as_str())
+            .collect();
+        assert_eq!(ids, ["codex-weekly"]);
+        assert_eq!(probe.update.local_tokens_7d, 1050);
+    }
+
+    #[test]
+    fn codex_rollout_tail_scan_falls_back_to_full_file_and_prefers_main_limit() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let at = now() - 100;
+        let mut lines = vec![rate_line("codex", 40.0, 10_080, at - 50)];
+        lines.extend((0..50).map(|_| rate_line("codex_spark", 5.0, 300, at)));
+        let path = write_rollout(home.path(), "rollout-b.jsonl", &lines, at);
+
+        let scan = scan_codex_rollout(&path, 2048).expect("scan");
+        let main = scan.main_limit.expect("main limit found by full reread");
+        assert_eq!(main.windows.weekly.expect("weekly").left_pct, 60);
+
+        let probe = probe_codex_local(&test_account(ProviderPlan::Codex, home.path()));
+        assert_eq!(probe.update.weekly_left_pct, Some(60));
+        assert_eq!(probe.update.five_hour_left_pct, None);
+    }
+
+    #[test]
+    fn codex_local_never_replaces_fresher_remote_quota() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let probed = now() - 1000;
+        let mut acc = test_account(ProviderPlan::Codex, home.path());
+        acc.weekly_left_pct = Some(0);
+        acc.status_note = "Live Codex usage refreshed".to_string();
+        acc.last_probed_at = Some(Timestamp::from_unix_secs(probed));
+
+        let stale = [rate_line("codex", 71.0, 10_080, probed - 10)];
+        write_rollout(home.path(), "rollout-c.jsonl", &stale, probed);
+        assert_eq!(probe_codex_local(&acc).update.weekly_left_pct, Some(0));
+
+        write_rollout(home.path(), "rollout-c.jsonl", &stale, probed + 500);
+        let kept = probe_codex_local(&acc);
+        assert_eq!(
+            kept.update.weekly_left_pct,
+            Some(0),
+            "a bumped mtime must not promote an older quota event"
+        );
+        assert_eq!(kept.observed_at, None);
+        assert_eq!(kept.update.status_note, "Live Codex usage refreshed");
+
+        let newer = [rate_line("codex", 25.0, 10_080, probed + 400)];
+        write_rollout(home.path(), "rollout-d.jsonl", &newer, probed + 500);
+        let applied = probe_codex_local(&acc);
+        assert_eq!(applied.update.weekly_left_pct, Some(75));
+        assert_eq!(
+            applied.observed_at,
+            Some(Timestamp::from_unix_secs(probed + 400))
+        );
+    }
+
+    #[test]
+    fn codex_remote_windows_are_classified_by_duration() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let mut acc = test_account(ProviderPlan::Codex, home.path());
+        acc.five_hour_left_pct = Some(29);
+        acc.five_hour_resets_at = "in 3d 3h".to_string();
+        let mut upd = carry_over_update(&acc);
+        assert!(parse_codex_wham_usage_json(
+            &json!({
+                "rate_limit": {
+                    "primary_window": { "used_percent": 100, "limit_window_seconds": 604_800, "reset_at": now() + 270_100 },
+                    "secondary_window": null
+                },
+                "code_review_rate_limit": { "primary_window": { "used_percent": 10, "limit_window_seconds": 604_800 } }
+            }),
+            &mut upd
+        ));
+        assert_eq!(upd.weekly_left_pct, Some(0));
+        assert_eq!(upd.five_hour_left_pct, None);
+        assert!(upd.five_hour_resets_at.is_empty());
+        let buckets: Vec<(&str, Option<u8>)> = upd
+            .usage_buckets
+            .iter()
+            .map(|b| (b.label.as_str(), b.left_pct))
+            .collect();
+        assert_eq!(
+            buckets,
+            [("Weekly window", Some(0)), ("Code review", Some(90))]
+        );
+
+        assert!(parse_codex_wham_usage_json(
+            &json!({ "rate_limit": {
+                "primary_window": { "used_percent": 3, "limit_window_seconds": 18_000 },
+                "secondary_window": { "used_percent": 40, "limit_window_seconds": 604_800 }
+            } }),
+            &mut upd
+        ));
+        assert_eq!(upd.five_hour_left_pct, Some(97));
+        assert_eq!(upd.weekly_left_pct, Some(60));
+        assert!(!parse_codex_wham_usage_json(&json!({}), &mut upd));
+    }
+
+    #[test]
+    fn grok_exhausted_weekly_and_pay_as_you_go_details() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let mut upd = carry_over_update(&test_account(ProviderPlan::Grok, home.path()));
+        for (payg, detail) in [
+            (
+                json!({ "mode": "unlimited", "usedCents": 0 }),
+                "Premium · Pay-as-you-go unlimited",
+            ),
+            (
+                json!({ "mode": "unlimited", "usedCents": 1234 }),
+                "Premium · $12.34 overage",
+            ),
+            (json!({ "mode": "disabled", "usedCents": 0 }), "Premium"),
+            (Value::Null, "Premium"),
+        ] {
+            assert!(parse_grok_usage_json(
+                &json!({ "status": "ok", "plan": "Premium", "usedPercent": 100.0, "payAsYouGo": payg }),
+                &mut upd
+            ));
+            assert_eq!(upd.weekly_left_pct, Some(0));
+            assert_eq!(upd.usage_buckets[0].detail, detail);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_usage_retries_cold_start_and_reports_real_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shim = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            let staged = dir.path().join(format!("{name}.tmp"));
+            fs::write(&staged, format!("#!/bin/sh\n{body}\n")).expect("write shim");
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).expect("chmod");
+            fs::rename(&staged, &path).expect("publish shim");
+            path
+        };
+        let mut acc = test_account(ProviderPlan::Grok, dir.path());
+        acc.weekly_left_pct = Some(100);
+        let timing = GrokProbeTiming {
+            timeout: Duration::from_secs(5),
+            retry_backoff: Duration::from_millis(10),
+        };
+
+        let marker = dir.path().join("warm");
+        let cold = shim(
+            "cold",
+            &format!(
+                "if [ ! -e '{0}' ]; then : > '{0}'; echo 'starting leader'; exit 0; fi\necho '{{\"usedPercent\":100.0,\"plan\":\"Premium\"}}'",
+                marker.display()
+            ),
+        );
+        let mut upd = carry_over_update(&acc);
+        assert!(probe_grok_cli_usage(&acc, Some(&cold), timing, &mut upd).await);
+        assert_eq!(upd.weekly_left_pct, Some(0));
+
+        let broken = shim("broken", "echo 'leader socket refused' >&2; exit 7");
+        let mut upd = carry_over_update(&acc);
+        assert!(!probe_grok_cli_usage(&acc, Some(&broken), timing, &mut upd).await);
+        assert_eq!(
+            upd.status_note,
+            "`grok usage --json` failed (exit 7: leader socket refused) - showing last known quota"
+        );
+
+        let hung = shim("hung", "exec sleep 30");
+        let quick = GrokProbeTiming {
+            timeout: Duration::from_secs(1),
+            ..timing
+        };
+        let mut upd = carry_over_update(&acc);
+        assert!(!probe_grok_cli_usage(&acc, Some(&hung), quick, &mut upd).await);
+        assert_eq!(
+            upd.status_note,
+            "`grok usage --json` timed out after 1s - showing last known quota"
+        );
+    }
+
+    #[test]
+    fn claude_utilization_scale_and_retry_after_clamp() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let mut upd = carry_over_update(&test_account(ProviderPlan::Claude, home.path()));
+        for (five, week, left_five, left_week) in [
+            (37.0, 1.0, 63, 99),
+            (1.0, 0.0, 99, 100),
+            (0.42, 1.0, 58, 0),
+            (0.5, 12.0, 99, 88),
+        ] {
+            assert!(parse_claude_oauth_usage_json(
+                &json!({ "five_hour": { "utilization": five }, "seven_day": { "utilization": week } }),
+                &mut upd
+            ));
+            assert_eq!(
+                (upd.five_hour_left_pct, upd.weekly_left_pct),
+                (Some(left_five), Some(left_week)),
+                "five={five} week={week}"
+            );
+        }
+        assert!(parse_claude_oauth_usage_json(
+            &json!({ "five_hour": null, "seven_day": { "utilization": 20.0 } }),
+            &mut upd
+        ));
+        assert_eq!(upd.five_hour_left_pct, None);
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(claude_retry_delay(&headers), CLAUDE_RETRY_AFTER_DEFAULT);
+        headers.insert(
+            "retry-after",
+            reqwest::header::HeaderValue::from_static("1"),
+        );
+        assert_eq!(claude_retry_delay(&headers), Duration::from_secs(1));
+        headers.insert(
+            "retry-after",
+            reqwest::header::HeaderValue::from_static("600"),
+        );
+        assert_eq!(claude_retry_delay(&headers), Duration::from_secs(3));
+    }
 }
