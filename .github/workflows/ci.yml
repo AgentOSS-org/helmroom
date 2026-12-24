@@ -19,16 +19,69 @@ jobs:
   rust-ci:
     uses: AgentOSS-org/.github/.github/workflows/rust-ci-reusable.yml@d9758a2f9c9b66e0dbefd68a3e58bcdc74f184f0
 
+  checks:
+    name: Check ${{ matrix.check }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [web, desktop, formal, deploy-ttfv]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/cache@v4
+        if: matrix.check != 'web'
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            desktop/src-tauri/target/
+          key: check-${{ matrix.check }}-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            check-${{ matrix.check }}-${{ runner.os }}-
+      - name: Install the desktop libraries
+        if: matrix.check == 'desktop'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+      - name: Install SHA-256 verified everystate 0.4.4
+        if: matrix.check == 'formal'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/everystate.tar.gz" https://github.com/mattzcarey/everystate/releases/download/v0.4.4/everystate-linux-x64.tar.gz
+          echo "ab35d68842a6a3886d3885227080ecd54101d225e561c01891c6e4b2d6ba5fa0  $RUNNER_TEMP/everystate.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/everystate.tar.gz" -C "$RUNNER_TEMP/bin" everystate
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Download the Rust packages
+        if: matrix.check != 'web'
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Run the check
+        env:
+          REQUIRE_GATE_DEPS: "1"
+        run: bash tests/gates.sh ${{ matrix.check }}
+
   ci:
     name: ci
     # Without always(), a failure above would skip this job, and GitHub counts a skipped required check as passed.
     if: always()
-    needs: [rust-ci]
+    needs: [rust-ci, checks]
     runs-on: ubuntu-latest
     steps:
-      - name: Require every Rust CI job to have passed
+      - name: Require every job to have passed
         env:
-          RESULT: ${{ needs.rust-ci.result }}
+          RUST: ${{ needs.rust-ci.result }}
+          CHECKS: ${{ needs.checks.result }}
         run: |
-          echo "rust-ci: ${RESULT}"
-          [ "$RESULT" = "success" ]
+          echo "rust-ci: ${RUST}, checks: ${CHECKS}"
+          [ "$RUST" = "success" ] && [ "$CHECKS" = "success" ]
