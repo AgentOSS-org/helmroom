@@ -14,6 +14,7 @@ use helmroom_core::contract::{
     StartProviderAuthRequest,
 };
 use helmroom_core::error::{CaptainError, ErrorCode};
+use helmroom_core::platform::user_home_dir;
 use helmroom_core::provider::ProviderPlan;
 use helmroom_core::types::{ProviderAccount, UsageBucket, WorkspaceId};
 use helmroom_store::{AccountProbeUpdate, CaptainStore, extract_workspace_ref};
@@ -24,7 +25,8 @@ use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
 
 use crate::live_probe;
 use crate::supervisor::{
-    RuntimeMode, is_legacy_regex_grok_binary, resolve_cli_binary_for_plan, resolve_cli_command,
+    RuntimeMode, is_legacy_regex_grok_binary, provider_command, resolve_cli_binary_for_plan,
+    resolve_cli_command,
 };
 
 const FLOW_TTL_SECS: u64 = 900;
@@ -497,7 +499,7 @@ impl AuthFlowManager {
                 } else {
                     "--oauth"
                 };
-                let mut cmd = tokio::process::Command::new(&bin);
+                let mut cmd = provider_command(&bin);
                 cmd.args(["login", login_flag])
                     .env("GROK_HOME", &config_dir)
                     .env("BROWSER", "true")
@@ -1526,8 +1528,8 @@ fn resolve_gemini_oauth_client_local() -> Option<(String, String)> {
         PathBuf::from("/usr/lib/node_modules"),
         PathBuf::from("/opt/homebrew/lib/node_modules"),
     ];
-    if let Ok(home) = std::env::var("HOME") {
-        let h = PathBuf::from(home);
+    if let Some(h) = user_home_dir() {
+        node_roots.push(h.join("AppData/Roaming/npm/node_modules"));
         node_roots.push(h.join(".npm-global/lib/node_modules"));
         node_roots.push(h.join(".local/lib/node_modules"));
         node_roots.push(h.join(".bun/install/global/node_modules"));
@@ -1621,6 +1623,8 @@ fn collect_gemini_oauth_candidates_from_bin(bin: &Path, out: &mut Vec<PathBuf>) 
                 dir.join("node_modules/@google/gemini-cli-core/dist/src/code_assist/oauth2.js"),
             );
             push_gemini_files_under_node_modules(&dir.join("lib/node_modules"), out);
+            // why: npm on Windows keeps global packages next to the shim, with no lib directory
+            push_gemini_files_under_node_modules(&dir.join("node_modules"), out);
             cur = dir.parent();
         }
     }

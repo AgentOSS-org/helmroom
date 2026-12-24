@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use helmroom_core::error::{CaptainError, ErrorCode};
+use helmroom_core::platform::tar_program;
 use helmroom_core::security::is_explicit_loopback_host;
 use helmroom_core::update::{
     DEFAULT_UPDATE_BASE_URL, MAX_UPDATE_ARCHIVE_BYTES, MAX_UPDATE_METADATA_BYTES, ReleasesManifest,
@@ -125,19 +126,6 @@ pub fn check_dir_writable(dir: &Path) -> Result<(), String> {
             "Install directory '{}' is not writable by the current user: {err}",
             dir.display()
         )),
-    }
-}
-
-pub fn cleanup_stale_windows_old_binaries(install_dir: &Path) {
-    for name in [
-        "helmroom.exe.old",
-        "helmroomd.exe.old",
-        "helmroom-desktop.exe.old",
-    ] {
-        let candidate = install_dir.join(name);
-        if candidate.exists() {
-            let _ = fs::remove_file(candidate);
-        }
     }
 }
 
@@ -744,7 +732,7 @@ fn inspect_and_extract_archive(
                 "Check temporary directory permissions.",
             )
         })?;
-        let out = Command::new("tar")
+        let out = Command::new(tar_program())
             .args(["-xzf"])
             .arg(archive_path)
             .arg("-C")
@@ -868,7 +856,7 @@ fn inspect_and_extract_archive(
 
 #[cfg(unix)]
 fn inspect_tar_gz_unix(archive_path: &Path, expected_bins: &[&str]) -> Result<(), CaptainError> {
-    let verbose = Command::new("tar")
+    let verbose = Command::new(tar_program())
         .args(["-tvzf"])
         .arg(archive_path)
         .stdin(Stdio::null())
@@ -921,7 +909,7 @@ fn inspect_tar_gz_unix(archive_path: &Path, expected_bins: &[&str]) -> Result<()
         }
     }
 
-    let names = Command::new("tar")
+    let names = Command::new(tar_program())
         .args(["-tzf"])
         .arg(archive_path)
         .stdin(Stdio::null())
@@ -962,7 +950,7 @@ fn inspect_and_extract_zip_windows(
     unpack_dir: &Path,
     expected_bins: &[&str],
 ) -> Result<(), CaptainError> {
-    let list_out = Command::new("tar")
+    let list_out = Command::new(tar_program())
         .args(["-tf"])
         .arg(archive_path)
         .stdin(Stdio::null())
@@ -1000,7 +988,7 @@ fn inspect_and_extract_zip_windows(
             "Check temporary directory permissions.",
         )
     })?;
-    let extract_out = Command::new("tar")
+    let extract_out = Command::new(tar_program())
         .args(["-xf"])
         .arg(archive_path)
         .arg("-C")
@@ -1269,17 +1257,14 @@ fn atomic_swap_binaries(
 
     #[cfg(windows)]
     {
-        let mut prepared: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(staged_bins.len());
+        let mut prepared: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged_bins.len());
         for staged in staged_bins {
             let bin_name = &staged.name;
-            let staged_src = &staged.path;
             let new_dest = install_dir.join(format!("{bin_name}.new"));
-            let old_dest = install_dir.join(format!("{bin_name}.old"));
-            let final_dest = install_dir.join(bin_name);
-            let _ = fs::remove_file(&new_dest);
-            if let Err(err) = fs::copy(staged_src, &new_dest) {
-                let _ = fs::remove_file(&new_dest);
-                for (prev_new, _, _) in &prepared {
+            let copied = fs::copy(&staged.path, &new_dest);
+            prepared.push((new_dest, install_dir.join(bin_name)));
+            if let Err(err) = copied {
+                for (prev_new, _) in &prepared {
                     let _ = fs::remove_file(prev_new);
                 }
                 return Err(CaptainError::new(
@@ -1288,29 +1273,13 @@ fn atomic_swap_binaries(
                     "Check write permissions and disk space in the install directory.",
                 ));
             }
-            prepared.push((new_dest, old_dest, final_dest));
         }
-        for (new_dest, old_dest, final_dest) in prepared {
-            if old_dest.exists() {
-                let _ = fs::remove_file(&old_dest);
-            }
-            if final_dest.exists() {
-                fs::rename(&final_dest, &old_dest).map_err(|err| {
-                    CaptainError::new(
-                        ErrorCode::Internal,
-                        format!("Failed moving '{}' to .old: {err}", final_dest.display()),
-                        "Close any locking process and retry.",
-                    )
-                })?;
-            }
-            fs::rename(&new_dest, &final_dest).map_err(|err| {
-                CaptainError::new(
-                    ErrorCode::Internal,
-                    format!("Failed moving '{}' into place: {err}", new_dest.display()),
-                    "Restore from the .old binary if needed and retry.",
-                )
-            })?;
-        }
-        Ok(())
+        helmroom_core::platform::swap_files_with_rollback(&prepared).map_err(|reason| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed installing the update: {reason}"),
+                "The previous version was restored. Close any program using these files and retry.",
+            )
+        })
     }
 }

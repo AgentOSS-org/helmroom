@@ -438,6 +438,63 @@ impl Drop for TestDaemon {
     }
 }
 
+#[tokio::test]
+async fn signed_upgrade_installs_real_binaries_on_every_platform() -> Result<(), TestErr> {
+    let signer = EphemeralSigner::generate()?;
+    let mirror = MockReleaseMirror::start().await?;
+    let target = current_target_triple()?;
+    let archive_name = archive_name_for_target(target)?;
+    let version = env!("CARGO_PKG_VERSION");
+    let tag = format!("v{version}");
+    let exe = std::env::consts::EXE_SUFFIX;
+    let names = [format!("helmroom{exe}"), format!("helmroomd{exe}")];
+
+    let stage = tempfile::tempdir()?;
+    for name in &names {
+        fs::copy(env!("CARGO_BIN_EXE_helmroomd"), stage.path().join(name))?;
+    }
+    let archive_path = stage.path().join(&archive_name);
+    let out = Command::new(helmroom_core::platform::tar_program())
+        .arg(if cfg!(windows) { "-acf" } else { "-czf" })
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(stage.path())
+        .args(&names)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    mirror.publish_signed_release(
+        &signer,
+        &tag,
+        &[(&tag, &archive_name, fs::read(&archive_path)?)],
+    )?;
+
+    let daemon = TestDaemon::spawn(&mirror.base_url, &signer.allowed_signers, "0.0.1").await?;
+    for name in &names {
+        fs::write(daemon.install_dir.path().join(name), b"previous version")?;
+    }
+    let resp = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .post(format!("{}/v1/system/update/apply", daemon.url))
+        .json(&json!({ "restart": false }))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    assert!(status.is_success(), "{status}: {body}");
+    for name in &names {
+        let out = Command::new(daemon.install_dir.path().join(name))
+            .arg("--version")
+            .output()?;
+        assert!(String::from_utf8_lossy(&out.stdout).contains(version));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn valid_signed_upgrade_verifies_and_atomically_swaps_both_binaries() -> Result<(), TestErr> {
@@ -1141,7 +1198,7 @@ async fn optional_helmroom_desktop_binary_swaps_when_present_and_skips_when_abse
         ] {
             fs::write(dir.path().join(stale), b"stale")?;
         }
-        helmroom_server::updater::cleanup_stale_windows_old_binaries(dir.path());
+        helmroom_core::platform::remove_stale_old_binaries(dir.path());
         for stale in [
             "helmroom.exe.old",
             "helmroomd.exe.old",

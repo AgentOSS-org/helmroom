@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use helmroom_core::contract::DEFAULT_APP_PORT;
 use helmroom_core::error::{CaptainError, ErrorCode};
+use helmroom_core::platform::user_home_dir;
 use helmroom_core::security::validate_cli_url;
 use serde::{Deserialize, Serialize};
 
@@ -53,13 +54,8 @@ pub fn config_path() -> PathBuf {
     {
         return PathBuf::from(xdg).join("helmroom").join("config.toml");
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("helmroom")
-            .join("config.toml");
+    if let Some(home) = user_home_dir() {
+        return home.join(".config").join("helmroom").join("config.toml");
     }
     PathBuf::from(".helmroom-config.toml")
 }
@@ -70,13 +66,8 @@ fn legacy_config_path() -> PathBuf {
     {
         return PathBuf::from(xdg).join("captain").join("config.toml");
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("captain")
-            .join("config.toml");
+    if let Some(home) = user_home_dir() {
+        return home.join(".config").join("captain").join("config.toml");
     }
     PathBuf::from(".captain-config.toml")
 }
