@@ -1905,6 +1905,19 @@ impl CaptainStore {
                 "Run `helmroom mission list` to see active missions.",
             ));
         }
+        // why: an archived Captain can no longer be messaged, so leaving its crew running or its questions open strands them
+        tx.execute(
+            "UPDATE workers SET state = 'aborted', session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, updated_at = ?1 WHERE workspace_id = ?2 AND mission_id = ?3 AND state NOT IN ('merged', 'aborted', 'failed')",
+            params![now.unix_secs(), principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        recompute_overlaps_tx(&tx, &principal.workspace_id, mission_id)?;
+        dismiss_open_inbox_items_tx(&tx, &principal.workspace_id, mission_id, None, now)?;
+        tx.execute(
+            "UPDATE auth_tokens SET revoked_at = ?1 WHERE workspace_id = ?2 AND mission_scope = ?3 AND revoked_at IS NULL",
+            params![now.unix_secs(), principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
         insert_audit_tx(
             &tx,
             &principal.workspace_id,
@@ -1917,7 +1930,9 @@ impl CaptainStore {
         )?;
         tx.commit().map_err(map_sql_err)?;
         drop(conn);
-        self.get_mission(principal, mission_id)
+        // why: a Captain that archives itself has just had its own token revoked
+        let sys = Principal::operator(principal.workspace_id.clone(), "system:archive");
+        self.get_mission(&sys, mission_id)
     }
 
     pub fn delete_mission(
@@ -1986,6 +2001,16 @@ impl CaptainStore {
         .map_err(map_sql_err)?;
         tx.execute(
             "DELETE FROM mission_messages WHERE workspace_id = ?1 AND (to_mission_id = ?2 OR from_mission_id = ?2)",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM pins WHERE workspace_id = ?1 AND scope IN ('mission', 'worker') AND mission_id = ?2",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM skill_attachments WHERE workspace_id = ?1 AND ((scope = 'mission' AND target_id = ?2) OR (scope = 'worker' AND target_id IN (SELECT id FROM workers WHERE workspace_id = ?1 AND mission_id = ?2)))",
             params![principal.workspace_id.as_str(), mission_id.as_str()],
         )
         .map_err(map_sql_err)?;
@@ -4918,7 +4943,15 @@ impl CaptainStore {
                 )?;
                 stopped_ids.push(node.id.clone());
             }
+            dismiss_open_inbox_items_tx(
+                &tx,
+                &principal.workspace_id,
+                &target.mission_id,
+                Some(&node.id),
+                now,
+            )?;
         }
+        recompute_overlaps_tx(&tx, &principal.workspace_id, &target.mission_id)?;
         insert_audit_tx(
             &tx,
             &principal.workspace_id,
@@ -4963,11 +4996,22 @@ impl CaptainStore {
             )
             .map_err(map_sql_err)?;
             tx.execute(
+                "DELETE FROM pins WHERE workspace_id = ?1 AND scope = 'worker' AND worker_id = ?2",
+                params![principal.workspace_id.as_str(), wid.as_str()],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "DELETE FROM skill_attachments WHERE workspace_id = ?1 AND scope = 'worker' AND target_id = ?2",
+                params![principal.workspace_id.as_str(), wid.as_str()],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
                 "DELETE FROM workers WHERE workspace_id = ?1 AND id = ?2",
                 params![principal.workspace_id.as_str(), wid.as_str()],
             )
             .map_err(map_sql_err)?;
         }
+        recompute_overlaps_tx(&tx, &principal.workspace_id, &target.mission_id)?;
         insert_event_tx(
             &tx,
             &principal.workspace_id,
@@ -6046,8 +6090,9 @@ impl CaptainStore {
     ) -> Result<(), CaptainError> {
         let now = self.clock.now().unix_secs();
         let conn = self.conn.lock();
+        // why: a stop can land between creating the run and starting its process, and it must win
         conn.execute(
-            "UPDATE agent_runs SET status = 'running', pid = ?1, stdout_path = ?2, stderr_path = ?3, exit_path = ?4, started_at = COALESCE(started_at, ?5), updated_at = ?5 WHERE id = ?6",
+            "UPDATE agent_runs SET status = 'running', pid = ?1, stdout_path = ?2, stderr_path = ?3, exit_path = ?4, started_at = COALESCE(started_at, ?5), updated_at = ?5 WHERE id = ?6 AND status <> 'cancelled'",
             params![
                 i64::from(pid),
                 stdout_path,
@@ -6065,7 +6110,7 @@ impl CaptainStore {
         let now = self.clock.now().unix_secs();
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE agent_runs SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            "UPDATE agent_runs SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status <> 'cancelled'",
             params![status, now, run_id],
         )
         .map_err(map_sql_err)?;
@@ -6664,6 +6709,7 @@ impl CaptainStore {
                     "Create a Captain before creating workspace folders.",
                 ));
             }
+            ensure_path_stays_in_workspace(&self.shared_workspace_dir(mission_id), &rel)?;
             insert_event_tx(
                 &tx,
                 &principal.workspace_id,
@@ -7145,7 +7191,26 @@ impl CaptainStore {
         let now = self.clock.now();
         let size_bytes = u64::try_from(content.len()).unwrap_or(0);
 
+        {
+            let conn = self.conn.lock();
+            verify_principal_alive_tx(&conn, principal, now.unix_secs())?;
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                    params![principal.workspace_id.as_str(), mission_id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            if exists == 0 {
+                return Err(CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Captain '{}' not found.", mission_id.as_str()),
+                    "Create a Captain before writing shared workspace files.",
+                ));
+            }
+        }
         let disk_root = self.shared_workspace_dir(mission_id);
+        ensure_path_stays_in_workspace(&disk_root, &rel)?;
         let disk_path = disk_root.join(&rel);
         if let Some(parent) = disk_path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
@@ -8619,6 +8684,61 @@ pub(crate) fn verify_principal_alive_tx(
     } else {
         Ok(())
     }
+}
+
+/// Closes questions nobody can answer any more: those of one crewmate, or of a whole mission.
+fn dismiss_open_inbox_items_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    mission_id: &MissionId,
+    worker_id: Option<&WorkerId>,
+    now: Timestamp,
+) -> Result<(), CaptainError> {
+    tx.execute(
+        "UPDATE inbox_items SET status = 'dismissed', answered_at = ?1 WHERE workspace_id = ?2 AND mission_id = ?3 AND (?4 IS NULL OR worker_id = ?4) AND status = 'open'",
+        params![
+            now.unix_secs(),
+            workspace_id.as_str(),
+            mission_id.as_str(),
+            worker_id.map(WorkerId::as_str)
+        ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+/// Refuses a workspace path that passes through a symlink leading outside the workspace.
+// why: agents write to this directory freely, so a link they made must not turn a workspace write into a write anywhere on disk
+fn ensure_path_stays_in_workspace(disk_root: &Path, rel: &str) -> Result<(), CaptainError> {
+    let internal = |err: std::io::Error| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed resolving shared workspace path '{rel}': {err}"),
+            "Verify permissions on --data-dir.",
+        )
+    };
+    fs::create_dir_all(disk_root).map_err(internal)?;
+    let canon_root = fs::canonicalize(disk_root).map_err(internal)?;
+    let mut current = disk_root.to_path_buf();
+    for part in Path::new(rel).components() {
+        current.push(part);
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(internal(err)),
+        };
+        // why: a link whose target is missing cannot be resolved, yet writing through it would create that target
+        if meta.file_type().is_symlink()
+            && !fs::canonicalize(&current).is_ok_and(|real| real.starts_with(&canon_root))
+        {
+            return Err(CaptainError::new(
+                ErrorCode::WorktreeEscape,
+                format!("Shared path '{rel}' leaves the shared workspace through a symlink."),
+                "Write to a regular file or folder inside the shared workspace.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn recompute_overlaps_tx(
@@ -11431,5 +11551,264 @@ mod read_path_tests {
         let (files, _, total, lazy) = store.list_shared_workspace_adaptive(&op, &mission.id, 30)?;
         assert_eq!((files.len(), total, lazy), (30, 30, false));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use helmroom_core::contract::{CreateScheduleRequest, UpdateScheduleRequest};
+    use helmroom_core::schedules::ScheduleKind;
+
+    fn setup() -> (tempfile::TempDir, CaptainStore, Principal, Mission) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = CaptainStore::open(tmp.path().join("captain.db")).expect("open");
+        let op = Principal::operator(WorkspaceId::default_workspace(), "operator");
+        let mission = store
+            .create_mission(&op, "Cap", "Goal", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        (tmp, store, op, mission)
+    }
+
+    fn running_worker(store: &CaptainStore, op: &Principal, mission: &Mission) -> Worker {
+        let w = store
+            .spawn_worker(op, &mission.id, "Scout", "Look", ProviderPlan::Claude)
+            .expect("worker");
+        store
+            .transition_worker(op, &w.id, WorkerTransition::Start, None)
+            .expect("start")
+    }
+
+    fn open_questions(store: &CaptainStore, op: &Principal) -> usize {
+        store
+            .list_inbox(op, None, true)
+            .expect("inbox")
+            .iter()
+            .filter(|i| i.status == InboxStatus::Open)
+            .count()
+    }
+
+    #[test]
+    fn archiving_a_captain_stops_its_crew_and_closes_its_questions() {
+        let (_tmp, store, op, mission) = setup();
+        let worker = running_worker(&store, &op, &mission);
+        for wid in [None, Some(&worker.id)] {
+            store
+                .ask_inbox(&op, &mission.id, wid, InboxKind::Question, "Which one?")
+                .expect("ask");
+        }
+        assert_eq!(open_questions(&store, &op), 2);
+        let archived = store.archive_mission(&op, &mission.id).expect("archive");
+        assert_eq!(archived.status, MissionStatus::Archived);
+        assert_eq!(
+            store.get_worker(&op, &worker.id).expect("worker").state,
+            WorkerState::Aborted
+        );
+        assert_eq!(open_questions(&store, &op), 0);
+    }
+
+    #[test]
+    fn stopping_a_crewmate_closes_only_its_own_questions() {
+        let (_tmp, store, op, mission) = setup();
+        let worker = running_worker(&store, &op, &mission);
+        for wid in [None, Some(&worker.id)] {
+            store
+                .ask_inbox(&op, &mission.id, wid, InboxKind::Question, "Which one?")
+                .expect("ask");
+        }
+        store
+            .abort_worker_subtree(&op, &worker.id, "stop")
+            .expect("abort");
+        assert_eq!(open_questions(&store, &op), 1);
+    }
+
+    #[test]
+    fn a_cancelled_run_never_becomes_running_or_finished() {
+        let (_tmp, store, _op, mission) = setup();
+        let run = store
+            .create_agent_run(&NewAgentRun {
+                workspace_id: mission.workspace_id.clone(),
+                mission_id: mission.id.clone(),
+                worker_id: None,
+                actor_name: "Cap".to_string(),
+                provider: ProviderPlan::Claude,
+                model: "m".to_string(),
+                program: "claude".to_string(),
+                workdir: String::new(),
+                reply_dest_json: "\"Human\"".to_string(),
+                had_session: false,
+                steer_message: None,
+            })
+            .expect("run");
+        store
+            .cancel_agent_runs_for_captain(&mission.id)
+            .expect("cancel");
+        store
+            .mark_agent_run_running(&run.id, 4242, "", "", "")
+            .expect("mark");
+        assert!(store.is_agent_run_cancelled(&run.id));
+        store
+            .finish_agent_run(&run.id, "completed")
+            .expect("finish");
+        assert!(store.is_agent_run_cancelled(&run.id));
+        assert!(store.list_unfinished_agent_runs().expect("list").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_writes_never_follow_symlinks_out_of_the_workspace() {
+        let (tmp, store, op, mission) = setup();
+        let root = store.shared_workspace_dir(&mission.id);
+        fs::create_dir_all(root.join("real")).expect("dirs");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("secret.md"), "keep").expect("secret");
+        let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+        link(outside.clone(), root.join("dir")).expect("dir link");
+        link(outside.join("secret.md"), root.join("file.md")).expect("file link");
+        link(outside.join("new.md"), root.join("dangling.md")).expect("dangling link");
+        link(root.join("real"), root.join("inner")).expect("inner link");
+
+        for path in ["dir/a.md", "file.md", "dangling.md"] {
+            let err = store
+                .write_shared_file(&op, &mission.id, path, "x")
+                .expect_err(path);
+            assert_eq!(err.code, ErrorCode::WorktreeEscape, "{path}");
+        }
+        let err = store
+            .create_shared_folder(&op, &mission.id, "dir/sub")
+            .expect_err("folder");
+        assert_eq!(err.code, ErrorCode::WorktreeEscape);
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.md")).expect("read"),
+            "keep"
+        );
+        assert_eq!(fs::read_dir(&outside).expect("ls").count(), 1);
+
+        store
+            .write_shared_file(&op, &mission.id, "inner/ok.md", "x")
+            .expect("links inside the workspace stay usable");
+    }
+
+    #[test]
+    fn writing_to_an_unknown_captain_leaves_nothing_on_disk() {
+        let (_tmp, store, op, _mission) = setup();
+        let ghost = MissionId::parse("m-ghost").expect("id");
+        assert!(store.write_shared_file(&op, &ghost, "a.md", "x").is_err());
+        assert!(!store.shared_workspace_dir(&ghost).exists());
+    }
+
+    #[test]
+    fn renaming_a_timer_keeps_its_next_run_and_orphans_are_purged_later() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = 1_760_000_000;
+        let clock = Arc::new(helmroom_core::clock::FixedClock::new(base));
+        let store = CaptainStore::open_with_clock(
+            tmp.path().join("captain.db"),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .expect("open");
+        let op = Principal::operator(WorkspaceId::default_workspace(), "operator");
+        let mission = store
+            .create_mission(&op, "Cap", "Goal", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let sched = store
+            .create_schedule(
+                &op,
+                &CreateScheduleRequest {
+                    mission_id: mission.id.clone(),
+                    worker_id: None,
+                    name: "Hourly".to_string(),
+                    prompt: "Check".to_string(),
+                    kind: ScheduleKind::Interval,
+                    interval_secs: Some(3_600),
+                    cron_expr: None,
+                    tz_offset_mins: Some(0),
+                    tz_label: None,
+                    run_at: None,
+                    overlap_policy: None,
+                },
+            )
+            .expect("schedule");
+        clock.set(base + 3_000);
+        let edit = |name: &str, secs: i64| UpdateScheduleRequest {
+            name: Some(name.to_string()),
+            interval_secs: Some(secs),
+            ..UpdateScheduleRequest::default()
+        };
+        let renamed = store
+            .update_schedule(&op, &sched.id, &edit("Pulse", 3_600))
+            .expect("rename");
+        assert_eq!(renamed.next_run_at, sched.next_run_at);
+        let retimed = store
+            .update_schedule(&op, &sched.id, &edit("Pulse", 7_200))
+            .expect("retime");
+        assert_eq!(
+            retimed.next_run_at.map(Timestamp::unix_secs),
+            Some(base + 3_000 + 7_200)
+        );
+
+        store.delete_mission(&op, &mission.id).expect("delete");
+        assert_eq!(
+            store.purge_expired_schedules(base + 3_001).expect("purge"),
+            0
+        );
+        assert_eq!(
+            store
+                .purge_expired_schedules(base + 100_000)
+                .expect("purge"),
+            1,
+            "a timer whose Captain is gone must not stay forever"
+        );
+    }
+
+    #[test]
+    fn pins_go_with_their_captain_or_crewmate_and_shared_pins_stay() {
+        use helmroom_core::pins::{CreatePinRequest, PinFilter, PinScope};
+        let (_tmp, store, op, mission) = setup();
+        let other = store
+            .create_mission(&op, "Other", "Goal", "", "main", ProviderPlan::Claude)
+            .expect("other");
+        let worker = running_worker(&store, &op, &mission);
+        let pin = |title: &str, scope, mid: Option<&Mission>, wid: Option<&WorkerId>| {
+            store
+                .create_pin(
+                    &op,
+                    &CreatePinRequest {
+                        scope,
+                        mission_id: mid.map(|m| m.id.clone()),
+                        worker_id: wid.cloned(),
+                        title: title.to_string(),
+                        body: Some("note".to_string()),
+                        ..CreatePinRequest::default()
+                    },
+                )
+                .expect(title);
+        };
+        pin("global", PinScope::Global, None, None);
+        pin("other", PinScope::Mission, Some(&other), None);
+        pin("captain", PinScope::Mission, Some(&mission), None);
+        pin(
+            "crewmate",
+            PinScope::Worker,
+            Some(&mission),
+            Some(&worker.id),
+        );
+        let titles = || {
+            let mut t: Vec<String> = store
+                .list_pins(&op, &PinFilter::default())
+                .expect("pins")
+                .into_iter()
+                .map(|p| p.title)
+                .collect();
+            t.sort();
+            t
+        };
+        store
+            .destroy_worker_subtree(&op, &worker.id)
+            .expect("destroy");
+        assert_eq!(titles(), ["captain", "global", "other"]);
+        store.delete_mission(&op, &mission.id).expect("delete");
+        assert_eq!(titles(), ["global", "other"]);
     }
 }

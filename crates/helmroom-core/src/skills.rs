@@ -1241,7 +1241,7 @@ pub fn detect_pulled_skill_slugs_from_tool_frame(
     let mut matched = BTreeSet::new();
 
     for raw in &tool_strings {
-        let norm_hay = raw.replace('\\', "/");
+        let norm_hay = normalize_path_separators(raw);
         for skill in attached_skills {
             if matched.contains(&skill.slug) {
                 continue;
@@ -1275,7 +1275,7 @@ fn extract_tool_invocation_strings(v: &serde_json::Value, out: &mut Vec<String>)
         }
     }
 
-    if event_type == Some("tool_use") {
+    if matches!(event_type, Some("tool_use" | "tool_execution_start")) {
         for key in ["parameters", "input", "arguments", "args"] {
             if let Some(sub) = v.get(key) {
                 collect_json_strings(sub, out, 0);
@@ -1364,11 +1364,53 @@ fn collect_json_strings(val: &serde_json::Value, out: &mut Vec<String>, depth: u
     }
 }
 
+/// Turns backslashes into `/` and collapses repeats, so escaped Windows paths compare equal to plain ones.
+fn normalize_path_separators(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let ch = if ch == '\\' { '/' } else { ch };
+        if ch != '/' || !out.ends_with('/') {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn normalize_skill_path(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
+    normalize_path_separators(raw.trim())
         .trim_end_matches('/')
         .to_string()
+}
+
+const SKILLS_DIR_REFS: [&str; 10] = [
+    "$HELMROOM_SKILLS_DIR",
+    "${HELMROOM_SKILLS_DIR}",
+    "$env:HELMROOM_SKILLS_DIR",
+    "${env:HELMROOM_SKILLS_DIR}",
+    "%HELMROOM_SKILLS_DIR%",
+    "$CAPTAIN_SKILLS_DIR",
+    "${CAPTAIN_SKILLS_DIR}",
+    "$env:CAPTAIN_SKILLS_DIR",
+    "${env:CAPTAIN_SKILLS_DIR}",
+    "%CAPTAIN_SKILLS_DIR%",
+];
+
+fn contains_skill_dir_path(norm_hay: &str, dir: &str) -> bool {
+    if contains_exact_path_prefix(norm_hay, dir) {
+        return true;
+    }
+    let mut head = dir.chars();
+    let (Some(drive), Some(':')) = (head.next(), head.next()) else {
+        return false;
+    };
+    if !drive.is_ascii_alphabetic() {
+        return false;
+    }
+    // why: Windows paths ignore case, and Git Bash writes `C:/x` as `/c/x`
+    let hay = norm_hay.to_ascii_lowercase();
+    let dir = dir.to_ascii_lowercase();
+    contains_exact_path_prefix(&hay, &dir)
+        || contains_exact_path_prefix(&hay, &format!("/{}{}", &dir[..1], &dir[2..]))
 }
 
 fn matches_skill_in_tool_string(
@@ -1377,21 +1419,20 @@ fn matches_skill_in_tool_string(
     skill: &AttachedSkillRef,
 ) -> bool {
     let disk_path = normalize_skill_path(&skill.disk_path);
-    if !disk_path.is_empty() && contains_exact_path_prefix(norm_hay, &disk_path) {
+    if !disk_path.is_empty() && contains_skill_dir_path(norm_hay, &disk_path) {
         return true;
     }
     if !norm_skills_dir.is_empty() {
         let joined = format!("{norm_skills_dir}/{}", skill.slug);
-        if joined != disk_path && contains_exact_path_prefix(norm_hay, &joined) {
+        if joined != disk_path && contains_skill_dir_path(norm_hay, &joined) {
             return true;
         }
     }
-    let env_plain = format!("$HELMROOM_SKILLS_DIR/{}", skill.slug);
-    if contains_exact_path_prefix(norm_hay, &env_plain) {
-        return true;
-    }
-    let env_braced = format!("${{HELMROOM_SKILLS_DIR}}/{}", skill.slug);
-    if contains_exact_path_prefix(norm_hay, &env_braced) {
+    if norm_hay.contains("_SKILLS_DIR")
+        && SKILLS_DIR_REFS
+            .iter()
+            .any(|var| contains_exact_path_prefix(norm_hay, &format!("{var}/{}", skill.slug)))
+    {
         return true;
     }
     matches_helmroom_skill_cli(norm_hay, skill)
@@ -1497,6 +1538,10 @@ fn is_helmroom_cli_token(token: &str) -> bool {
             | "${HELMROOM_BIN}"
             | "$CAPTAIN_BIN"
             | "${CAPTAIN_BIN}"
+            | "$env:HELMROOM_BIN"
+            | "%HELMROOM_BIN%"
+            | "$env:CAPTAIN_BIN"
+            | "%CAPTAIN_BIN%"
     )
 }
 
@@ -1943,6 +1988,66 @@ mod tests {
                 detect_pulled_skill_slugs_from_tool_frame(non_tool_frame, skills_dir, &attached)
                     .is_empty(),
                 "false positive on frame: {non_tool_frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn detect_pulled_skills_matches_windows_and_pi_forms() {
+        let skill = |slug: &str| AttachedSkillRef {
+            id: SkillId::parse("skl-11111111").expect("id"),
+            slug: slug.to_string(),
+            name: slug.to_string(),
+            description: String::new(),
+            disk_path: format!(r"C:\Users\Dub\skills\{slug}"),
+            skill_md_path: format!(r"C:\Users\Dub\skills\{slug}\SKILL.md"),
+        };
+        let attached = [skill("ops"), skill("ops-deploy")];
+        let pulled = |frame: serde_json::Value| {
+            detect_pulled_skill_slugs_from_tool_frame(
+                &frame.to_string(),
+                r"C:\Users\Dub\skills",
+                &attached,
+            )
+        };
+        for command in [
+            r"type C:\Users\Dub\skills\ops\SKILL.md",
+            r"type C:\\Users\\Dub\\skills\\ops\\SKILL.md",
+            r"type c:\users\dub\skills\ops\SKILL.md",
+            r"cat /c/Users/Dub/skills/ops/SKILL.md",
+            r#"Get-Content "$env:HELMROOM_SKILLS_DIR\ops\SKILL.md""#,
+            r"Get-Content ${env:HELMROOM_SKILLS_DIR}\ops\SKILL.md",
+            r"type %HELMROOM_SKILLS_DIR%\ops\SKILL.md",
+            r"cat $CAPTAIN_SKILLS_DIR/ops/SKILL.md",
+            r#"& "$env:HELMROOM_BIN" skill show ops"#,
+        ] {
+            assert_eq!(
+                pulled(serde_json::json!({
+                    "type": "tool_use", "name": "shell", "input": { "command": command }
+                })),
+                vec!["ops"],
+                "{command}"
+            );
+            assert_eq!(
+                pulled(serde_json::json!({
+                    "type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash",
+                    "args": { "command": command }
+                })),
+                vec!["ops"],
+                "pi: {command}"
+            );
+        }
+        for command in [
+            r"type C:\Users\Dub\skills\opsx\SKILL.md",
+            r"type D:\Users\Dub\skills\ops\SKILL.md",
+            r"type %OTHER_SKILLS_DIR%\ops\SKILL.md",
+        ] {
+            assert!(
+                pulled(serde_json::json!({
+                    "type": "tool_use", "name": "shell", "input": { "command": command }
+                }))
+                .is_empty(),
+                "{command}"
             );
         }
     }

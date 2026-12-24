@@ -3927,11 +3927,17 @@ async fn fetch_openrouter_live_models(
     out
 }
 
+const MODELS_DEV_URL: &str = "https://models.dev/api.json";
+// why: this list only fills gaps and the built-in catalog covers for it, so a slow site must not hold up the request
+const MODELS_DEV_TIMEOUT: Duration = Duration::from_secs(4);
+
 async fn fetch_models_dev_registry(
     http: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
 ) -> BTreeMap<ProviderPlan, Vec<LiveModelInfo>> {
     let mut map: BTreeMap<ProviderPlan, Vec<LiveModelInfo>> = BTreeMap::new();
-    let Ok(resp) = http.get("https://models.dev/api.json").send().await else {
+    let Ok(resp) = http.get(url).timeout(timeout).send().await else {
         return map;
     };
     if !resp.status().is_success() {
@@ -4258,7 +4264,8 @@ pub async fn discover_live_models_with_remote(
                     }
                 }
             }
-            let registry = fetch_models_dev_registry(&http).await;
+            let registry =
+                fetch_models_dev_registry(&http, MODELS_DEV_URL, MODELS_DEV_TIMEOUT).await;
             for plan in missing_direct {
                 if let Some(reg_models) = registry.get(&plan) {
                     for m in reg_models {
@@ -4322,18 +4329,15 @@ pub fn resolve_account_execution(
             cli_command: String::new(),
         };
     }
-    let Some(chosen) = (if let Some(pid) = preferred_account_id {
-        matching
-            .iter()
-            .find(|(a, _)| &a.id == pid)
-            .or_else(|| matching.first())
-    } else {
-        matching.iter().max_by_key(|(a, _)| {
-            (
-                a.weekly_left_pct.unwrap_or(100),
-                a.five_hour_left_pct.unwrap_or(100),
-                u8::from(a.is_default),
-            )
+    let pinned = preferred_account_id.and_then(|pid| matching.iter().find(|(a, _)| &a.id == pid));
+    // why: `max_by_key` keeps the last of equal seats, and the list starts with the default and oldest ones
+    let Some(chosen) = pinned.or_else(|| {
+        matching.iter().rev().max_by_key(|(a, _)| {
+            let weekly = a.weekly_left_pct.unwrap_or(100);
+            let five_hour = a.five_hour_left_pct.unwrap_or(100);
+            // why: a seat with either window used up cannot run a turn, however much the other has left
+            let usable = weekly > 0 && five_hour > 0;
+            (usable, weekly, five_hour, a.is_default)
         })
     }) else {
         return ResolvedAccountExecution {
@@ -4789,5 +4793,86 @@ mod tests {
             reqwest::header::HeaderValue::from_static("600"),
         );
         assert_eq!(claude_retry_delay(&headers), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn auto_routing_avoids_used_up_and_disabled_seats() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = CaptainStore::open(tmp.path().join("t.db")).expect("store");
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws.clone(), "qa");
+        let seat = |label: &str, left: Option<(u8, u8)>, is_default: bool| {
+            let acc = store
+                .create_provider_account(
+                    &op,
+                    &CreateAccountRequest {
+                        provider: ProviderPlan::Codex,
+                        label: label.to_string(),
+                        auth_method: "device_oauth".to_string(),
+                        workspace_ref: String::new(),
+                        cli_command: String::new(),
+                        config_dir: tmp.path().join(label).display().to_string(),
+                        env_var_name: String::new(),
+                        secret_value: String::new(),
+                        is_default,
+                    },
+                )
+                .expect("account");
+            if let Some((weekly, five_hour)) = left {
+                store
+                    .update_account_probe_snapshot(
+                        &ws,
+                        &acc.id,
+                        &AccountProbeUpdate {
+                            weekly_left_pct: Some(weekly),
+                            five_hour_left_pct: Some(five_hour),
+                            ..carry_over_update(&acc)
+                        },
+                    )
+                    .expect("snapshot");
+            }
+            acc.id
+        };
+        let used_up = seat("used-up", Some((90, 0)), true);
+        let low = seat("low", Some((40, 100)), false);
+        let best = seat("best", Some((80, 60)), false);
+        let pick = |preferred: Option<&helmroom_core::types::AccountId>| {
+            resolve_account_execution(&store, &ws, ProviderPlan::Codex, preferred).account_id
+        };
+        assert_eq!(pick(None), Some(best.clone()));
+        assert_eq!(pick(Some(&low)), Some(low.clone()), "a pinned seat wins");
+        let disable = |id: &helmroom_core::types::AccountId| {
+            store
+                .update_provider_account(
+                    &op,
+                    id,
+                    &helmroom_core::contract::UpdateAccountRequest {
+                        label: None,
+                        cli_command: None,
+                        config_dir: None,
+                        enabled: Some(false),
+                        is_default: None,
+                    },
+                )
+                .expect("disable");
+        };
+        disable(&low);
+        assert_eq!(pick(Some(&low)), Some(best.clone()));
+        disable(&best);
+        assert_eq!(pick(None), Some(used_up), "the last seat is still tried");
+    }
+
+    #[tokio::test]
+    async fn a_silent_model_registry_gives_up_after_its_own_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/api.json", listener.local_addr().expect("addr"));
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .build()
+            .expect("client");
+        let started = Instant::now();
+        let found = fetch_models_dev_registry(&http, &url, Duration::from_millis(200)).await;
+        assert!(found.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

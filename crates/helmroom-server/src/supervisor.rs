@@ -145,6 +145,8 @@ pub struct CoalescedBatch {
     pub prompt: String,
     pub reply_dest: WorkerReplyDestination,
     pub allow_silent: bool,
+    /// The agent's stop count when this batch left the queue.
+    stop_epoch: u64,
 }
 
 struct InboxDrainerGuard {
@@ -194,6 +196,8 @@ pub struct Supervisor {
     peer_wake_streaks: Mutex<HashMap<(MissionId, MissionId), u32>>,
     worker_explicit_reported: Mutex<HashSet<WorkerId>>,
     agent_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// Counts stops per agent, so a turn that was already taken off the queue can tell it was stopped before it started.
+    stop_epochs: Mutex<HashMap<String, u64>>,
     last_skills_fingerprints: Mutex<HashMap<String, String>>,
     active_worker_slots: Arc<Mutex<usize>>,
     slot_notify: Arc<Notify>,
@@ -256,6 +260,7 @@ impl Supervisor {
             peer_wake_streaks: Mutex::new(HashMap::new()),
             worker_explicit_reported: Mutex::new(HashSet::new()),
             agent_locks: Mutex::new(HashMap::new()),
+            stop_epochs: Mutex::new(HashMap::new()),
             last_skills_fingerprints: Mutex::new(HashMap::new()),
             active_worker_slots: Arc::new(Mutex::new(0)),
             slot_notify: Arc::new(Notify::new()),
@@ -383,13 +388,12 @@ impl Supervisor {
                 }
                 continue;
             }
-            let reply_dest: WorkerReplyDestination =
-                serde_json::from_str(&run.reply_dest_json).unwrap_or(WorkerReplyDestination::Human);
+            let (reply_dest, allow_silent) = decode_run_reply_dest(&run.reply_dest_json);
             let has_exit = !run.exit_path.is_empty() && Path::new(&run.exit_path).is_file();
             let pid_alive = run.pid.is_some_and(is_os_pid_or_group_alive);
             if has_exit || pid_alive {
                 adopted_agents.insert(agent_key, run.pid.unwrap_or(0));
-                self.spawn_reattached_run_task(run, reply_dest);
+                self.spawn_reattached_run_task(run, reply_dest, allow_silent);
             } else {
                 let _ = self.store.finish_agent_run(&run.id, "interrupted");
                 cleanup_run_files(
@@ -398,7 +402,7 @@ impl Supervisor {
                     Path::new(&run.exit_path),
                 );
                 if interrupted_agents.insert(agent_key) {
-                    self.spawn_interrupted_recovery_task(run, reply_dest);
+                    self.spawn_interrupted_recovery_task(run, reply_dest, allow_silent);
                 }
             }
             recovered += 1;
@@ -419,12 +423,14 @@ impl Supervisor {
                 continue;
             }
             let agent_key = run_state_key(&run.mission_id, run.worker_id.as_ref());
-            let reply_dest: WorkerReplyDestination =
-                serde_json::from_str(&run.reply_dest_json).unwrap_or(WorkerReplyDestination::Human);
+            let (reply_dest, allow_silent) = decode_run_reply_dest(&run.reply_dest_json);
             if adopted_agents.contains_key(&agent_key) {
                 // why: queue pending steer messages behind the adopted live turn's held turn_lock without clobbering active_worker_tasks or spawning a duplicate start
                 if let Some(msg) = run.steer_message {
                     let kind = match reply_dest {
+                        WorkerReplyDestination::Human if allow_silent => {
+                            QueuedTurnKind::PeerMessage
+                        }
                         WorkerReplyDestination::Human => QueuedTurnKind::Human,
                         WorkerReplyDestination::Agent { .. } => QueuedTurnKind::PeerMessage,
                         WorkerReplyDestination::Internal => QueuedTurnKind::CrewReport,
@@ -458,7 +464,7 @@ impl Supervisor {
             if interrupted_agents.contains(&agent_key) && run.steer_message.is_none() {
                 continue;
             }
-            self.spawn_queued_redispatch_task(run, reply_dest);
+            self.spawn_queued_redispatch_task(run, reply_dest, allow_silent);
             recovered += 1;
         }
 
@@ -470,6 +476,7 @@ impl Supervisor {
         self: &Arc<Self>,
         run: PersistentAgentRun,
         reply_dest: WorkerReplyDestination,
+        allow_silent: bool,
     ) {
         let now = SystemClock.now();
         let started_ts = run.started_at.unwrap_or(now);
@@ -612,7 +619,7 @@ impl Supervisor {
                             &run.program,
                             run.had_session,
                             &reply_dest,
-                            false,
+                            allow_silent,
                             &outcome,
                             &run.id,
                         );
@@ -623,7 +630,7 @@ impl Supervisor {
                     drop(_turn_guard);
                     drop(_task_guard);
                     drop(_slot_guard);
-                    sup.spawn_interrupted_recovery_task(run, reply_dest);
+                    sup.spawn_interrupted_recovery_task(run, reply_dest, allow_silent);
                 }
             }
         });
@@ -633,6 +640,7 @@ impl Supervisor {
         self: &Arc<Self>,
         run: PersistentAgentRun,
         reply_dest: WorkerReplyDestination,
+        allow_silent: bool,
     ) {
         let now = SystemClock.now();
         if let Some(ref wid) = run.worker_id {
@@ -729,7 +737,7 @@ impl Supervisor {
                     .is_ok()
             {
                 let _ = sup
-                    .reply_to_captain_routed(&sys, &mission, msg, reply_dest)
+                    .reply_to_captain_routed(&sys, &mission, msg, reply_dest, allow_silent)
                     .await;
             }
         });
@@ -739,6 +747,7 @@ impl Supervisor {
         self: &Arc<Self>,
         run: PersistentAgentRun,
         reply_dest: WorkerReplyDestination,
+        allow_silent: bool,
     ) {
         let now = SystemClock.now();
         if let Some(ref wid) = run.worker_id {
@@ -791,7 +800,7 @@ impl Supervisor {
                 }
             } else if let Some(ref msg) = run.steer_message {
                 let _ = sup
-                    .reply_to_captain_routed(&sys, &mission, msg, reply_dest)
+                    .reply_to_captain_routed(&sys, &mission, msg, reply_dest, allow_silent)
                     .await;
             }
         });
@@ -867,7 +876,7 @@ impl Supervisor {
         Ok(())
     }
 
-    pub fn reconcile_orphaned_workers(&self, on_startup: bool) -> usize {
+    pub fn reconcile_orphaned_workers(self: &Arc<Self>, on_startup: bool) -> usize {
         if self.mode != RuntimeMode::Live {
             return 0;
         }
@@ -943,6 +952,16 @@ impl Supervisor {
                         last_turn_input_tokens: 0,
                     },
                 );
+                // why: after a restart this would start a model turn in every Captain that had a crewmate running
+                if transition == WorkerTransition::Fail && !on_startup {
+                    self.report_worker_failure(
+                        &w.workspace_id,
+                        &w.mission_id,
+                        &w.id,
+                        &w.name,
+                        reason,
+                    );
+                }
                 touched_workspaces.insert(w.workspace_id, ());
                 recovered += 1;
             }
@@ -967,6 +986,7 @@ impl Supervisor {
                     .unwrap_or(1200);
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                sup.stop_unowned_runs().await;
                 let _ = sup.reconcile_orphaned_workers(false);
                 let now_secs = SystemClock.now().unix_secs();
                 let snapshot: Vec<(WorkerId, ActiveWorkerTask)> = {
@@ -994,6 +1014,13 @@ impl Supervisor {
                             WorkerTransition::Fail,
                             Some("Subprocess exited unexpectedly"),
                         ) {
+                            sup.report_worker_failure(
+                                &updated.workspace_id,
+                                &updated.mission_id,
+                                &updated.id,
+                                &updated.name,
+                                "Subprocess exited unexpectedly",
+                            );
                             sup.set_run_state(
                                 &updated.workspace_id,
                                 &updated.mission_id,
@@ -1047,6 +1074,13 @@ impl Supervisor {
                             WorkerTransition::Fail,
                             Some(&reason),
                         ) {
+                            sup.report_worker_failure(
+                                &updated.workspace_id,
+                                &updated.mission_id,
+                                &updated.id,
+                                &updated.name,
+                                &reason,
+                            );
                             sup.set_run_state(
                                 &updated.workspace_id,
                                 &updated.mission_id,
@@ -1081,6 +1115,211 @@ impl Supervisor {
                 }
             }
         });
+    }
+
+    fn stop_epoch(&self, key: &str) -> u64 {
+        self.stop_epochs.lock().get(key).copied().unwrap_or(0)
+    }
+
+    fn bump_stop_epoch(&self, key: &str) {
+        *self.stop_epochs.lock().entry(key.to_string()).or_insert(0) += 1;
+    }
+
+    /// Records the process of a run, or kills it when the run was stopped while the process was starting.
+    async fn track_run_process(&self, run_id: &str, handle: &DetachedRunnerHandle) {
+        let _ = self.store.mark_agent_run_running(
+            run_id,
+            handle.pid,
+            &handle.stdout_path.display().to_string(),
+            &handle.stderr_path.display().to_string(),
+            &handle.exit_path.display().to_string(),
+        );
+        if self.store.is_agent_run_cancelled(run_id) {
+            kill_process_tree(handle.pid, true).await;
+        }
+    }
+
+    /// Tells the parent crewmate, or the Captain, that a crewmate failed.
+    fn report_worker_failure(
+        self: &Arc<Self>,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker_id: &WorkerId,
+        worker_name: &str,
+        message: &str,
+    ) {
+        let sys = Principal::operator(workspace_id.clone(), "system:supervisor");
+        let parent = self
+            .store
+            .get_worker(&sys, worker_id)
+            .ok()
+            .and_then(|w| w.parent_worker_id);
+        let _ = self.store.post_crewmate_failure_to_parent(
+            workspace_id,
+            mission_id,
+            parent.as_ref(),
+            worker_id,
+            worker_name,
+            message,
+        );
+        if parent.is_none() {
+            self.queue_captain_crew_report(
+                workspace_id.clone(),
+                mission_id.clone(),
+                worker_id.as_str().to_string(),
+                worker_name.to_string(),
+                CrewReportKind::Failed,
+                message.to_string(),
+            );
+        }
+    }
+
+    /// Answers messages that were taken off the queue but cannot be delivered.
+    // why: the sender would otherwise see their message vanish and the agent stay "starting" forever
+    fn report_undeliverable_batch(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker: Option<&Worker>,
+        captain: &Mission,
+        err: &CaptainError,
+    ) {
+        let (provider, model, session_active, name, role) = match worker {
+            Some(w) => (
+                w.provider,
+                &w.model,
+                w.session_id.is_some(),
+                &w.name,
+                "worker",
+            ),
+            None => (
+                captain.captain_provider,
+                &captain.captain_model,
+                captain.captain_session_id.is_some(),
+                &captain.captain_name,
+                "captain",
+            ),
+        };
+        let worker_id = worker.map(|w| &w.id);
+        let msg = format!("Message not delivered: {} {}", err.message, err.hint);
+        let mut status = AgentRunStatus::idle(provider, model, session_active, SystemClock.now());
+        status.phase = "error".to_string();
+        status.detail = truncate_preview(&msg, 72);
+        self.set_run_state(workspace_id, mission_id, worker_id, status);
+        let _ = self
+            .store
+            .append_chat_reply(workspace_id, mission_id, worker_id, name, role, &msg);
+        let sys = Principal::operator(workspace_id.clone(), "system:supervisor");
+        self.publish_latest_events(&sys, 0);
+    }
+
+    /// Whether the context this turn ran in was replaced meanwhile, by clearing it or by switching provider or account.
+    fn turn_context_replaced(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker_id: Option<&WorkerId>,
+        provider: ProviderPlan,
+        had_session: bool,
+    ) -> bool {
+        self.node_session(workspace_id, mission_id, worker_id)
+            .is_some_and(|(now_on, _, session)| {
+                now_on != provider || (had_session && session.is_none())
+            })
+    }
+
+    fn node_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker_id: Option<&WorkerId>,
+    ) -> Option<(ProviderPlan, String, Option<String>)> {
+        let sys = Principal::operator(workspace_id.clone(), "system:supervisor");
+        if let Some(wid) = worker_id {
+            let w = self.store.get_worker(&sys, wid).ok()?;
+            Some((w.provider, w.model, w.session_id))
+        } else {
+            let m = self.store.get_mission(&sys, mission_id).ok()?;
+            Some((m.captain_provider, m.captain_model, m.captain_session_id))
+        }
+    }
+
+    /// Kills processes whose agent was stopped, archived or removed without going through the supervisor.
+    async fn stop_unowned_runs(&self) {
+        for run in self.store.list_unfinished_agent_runs().unwrap_or_default() {
+            let sys = Principal::operator(run.workspace_id.clone(), "system:supervisor");
+            let owned = self
+                .store
+                .get_mission(&sys, &run.mission_id)
+                .is_ok_and(|m| m.status == helmroom_core::types::MissionStatus::Active)
+                && run.worker_id.as_ref().is_none_or(|wid| {
+                    self.store
+                        .get_worker(&sys, wid)
+                        .is_ok_and(|w| !w.state.is_terminal())
+                });
+            if owned {
+                continue;
+            }
+            match run.worker_id {
+                Some(wid) => {
+                    self.terminate_worker_pids(&run.mission_id, &[wid], true)
+                        .await;
+                }
+                None => self.terminate_captain(&run.mission_id).await,
+            }
+        }
+    }
+
+    async fn terminate_captain(&self, mission_id: &MissionId) {
+        self.pending_crew_reports.lock().remove(mission_id);
+        let key = run_state_key(mission_id, None);
+        {
+            let mut inboxes = self.agent_inboxes.lock();
+            self.bump_stop_epoch(&key);
+            inboxes.remove(&key);
+        }
+        self.clear_run_state(mission_id, None);
+        let mut pids: Vec<u32> = self
+            .captain_pids
+            .lock()
+            .remove(mission_id)
+            .filter(|pid| *pid > 0)
+            .into_iter()
+            .collect();
+        for pid in self
+            .store
+            .cancel_agent_runs_for_captain(mission_id)
+            .unwrap_or_default()
+        {
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+        for pid in pids {
+            kill_process_tree(pid, true).await;
+        }
+    }
+
+    /// Archives a Captain and stops everything that still runs under it.
+    pub async fn archive_mission_execution(
+        self: &Arc<Self>,
+        principal: &Principal,
+        mission_id: &MissionId,
+    ) -> Result<Mission, CaptainError> {
+        let archived = self.store.archive_mission(principal, mission_id)?;
+        let sys = Principal::operator(archived.workspace_id.clone(), "system:supervisor");
+        let worker_ids: Vec<WorkerId> = self
+            .store
+            .list_workers(&sys, Some(mission_id))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+        self.terminate_worker_pids(mission_id, &worker_ids, true)
+            .await;
+        self.terminate_captain(mission_id).await;
+        self.publish_latest_events(&sys, 0);
+        Ok(archived)
     }
 
     pub fn notify_worker_slot_available(&self) {
@@ -1129,6 +1368,7 @@ impl Supervisor {
         (norm > 0).then_some(norm as usize)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn acquire_worker_slot(
         &self,
         workspace_id: &WorkspaceId,
@@ -1137,11 +1377,15 @@ impl Supervisor {
         provider: ProviderPlan,
         model: &str,
         had_session: bool,
+        stopped: &(dyn Fn() -> bool + Send + Sync),
     ) -> Option<WorkerSlotGuard> {
         let sys = Principal::operator(workspace_id.clone(), "system:supervisor");
         let queued_at = SystemClock.now();
         let mut last_detail = String::new();
         loop {
+            if stopped() {
+                return None;
+            }
             match self.store.get_worker(&sys, worker_id) {
                 Ok(w) if w.state.is_terminal() => return None,
                 Err(_) => return None,
@@ -1488,34 +1732,27 @@ impl Supervisor {
         let should_spawn = {
             let mut inboxes = self.agent_inboxes.lock();
             let inbox = inboxes.entry(key).or_default();
-            let existing_idx =
-                item.dedupe_key
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .and_then(|dk| {
-                        inbox.items.iter().position(|e| {
-                            e.kind == item.kind && e.dedupe_key.as_deref() == Some(dk)
-                        })
-                    });
-            if let Some(idx) = existing_idx {
-                let existing = &mut inbox.items[idx];
-                let replace = match (existing.report_kind, item.report_kind) {
-                    (_, Some(CrewReportKind::Failed)) => true,
-                    (Some(CrewReportKind::Failed), _) => false,
-                    (
-                        Some(CrewReportKind::ExplicitMessage),
-                        Some(CrewReportKind::TurnCompleted),
-                    ) => false,
-                    _ => true,
-                };
-                if replace {
+            let same_key: Vec<(usize, Option<CrewReportKind>)> = inbox
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.kind == item.kind
+                        && e.dedupe_key == item.dedupe_key
+                        && item.dedupe_key.as_deref().is_some_and(|dk| !dk.is_empty())
+                })
+                .map(|(idx, e)| (idx, e.report_kind))
+                .collect();
+            match merge_crew_report(&same_key, item.report_kind) {
+                CrewReportMerge::Drop => {}
+                CrewReportMerge::Append => inbox.items.push(item),
+                CrewReportMerge::Replace(idx) => {
+                    let existing = &mut inbox.items[idx];
                     existing.sender = item.sender;
                     existing.body = item.body;
                     existing.queued_at = item.queued_at;
                     existing.report_kind = item.report_kind;
                 }
-            } else {
-                inbox.items.push(item);
             }
             if inbox.draining {
                 false
@@ -1536,7 +1773,7 @@ impl Supervisor {
         remaining_active_crew: usize,
     ) -> Option<CoalescedBatch> {
         let key = run_state_key(mission_id, worker_id);
-        let popped: Vec<QueuedInboxItem> = {
+        let (popped, stop_epoch): (Vec<QueuedInboxItem>, u64) = {
             let mut inboxes = self.agent_inboxes.lock();
             let inbox = inboxes.get_mut(&key)?;
             if inbox.items.is_empty() {
@@ -1548,7 +1785,7 @@ impl Supervisor {
                 .items
                 .iter()
                 .any(|i| !matches!(i.reply_dest, WorkerReplyDestination::Agent { .. }));
-            if has_non_agent {
+            let items = if has_non_agent {
                 let mut take = Vec::new();
                 let mut keep = Vec::new();
                 for item in inbox.items.drain(..) {
@@ -1563,14 +1800,15 @@ impl Supervisor {
             } else {
                 let first = inbox.items.remove(0);
                 vec![first]
-            }
+            };
+            // why: read under the inbox lock, which stops also hold, so a stop counts either before or after this batch
+            (items, self.stop_epoch(&key))
         };
         self.refresh_run_state_queue_fields(workspace_id, mission_id, worker_id);
-        Some(compose_coalesced_batch(
-            &popped,
-            worker_id.is_none(),
-            remaining_active_crew,
-        ))
+        let mut batch =
+            compose_coalesced_batch(&popped, worker_id.is_none(), remaining_active_crew);
+        batch.stop_epoch = stop_epoch;
+        Some(batch)
     }
 
     fn enrich_run_status(
@@ -3568,6 +3806,12 @@ impl Supervisor {
         worker_ids: &[WorkerId],
         hard: bool,
     ) {
+        for wid in worker_ids {
+            let key = run_state_key(mission_id, Some(wid));
+            let mut inboxes = self.agent_inboxes.lock();
+            self.bump_stop_epoch(&key);
+            inboxes.remove(&key);
+        }
         let mut pids = Vec::new();
         {
             let mut guard = self.running_pids.lock();
@@ -3585,8 +3829,6 @@ impl Supervisor {
             }
         }
         for wid in worker_ids {
-            let key = run_state_key(mission_id, Some(wid));
-            self.agent_inboxes.lock().remove(&key);
             self.clear_worker_explicit_reported(wid);
             self.clear_run_state(mission_id, Some(wid));
         }
@@ -3608,9 +3850,12 @@ impl Supervisor {
         let subtree_ids: Vec<WorkerId> = subtree.iter().map(|w| w.id.clone()).collect();
         self.terminate_worker_pids(&mission.id, &subtree_ids, true)
             .await;
-        let (stopped, _) = self
-            .store
-            .abort_worker_subtree(principal, &worker.id, "hard killed")?;
+        let (stopped, aborted_ids) =
+            self.store
+                .abort_worker_subtree(principal, &worker.id, "hard killed")?;
+        // why: a crewmate spawned while the others were being killed is only known after the abort
+        self.terminate_worker_pids(&mission.id, &aborted_ids, true)
+            .await;
         self.publish_latest_events(principal, 0);
         Ok(stopped)
     }
@@ -3648,6 +3893,7 @@ impl Supervisor {
             CancelTurnMode::StopAll => {
                 self.pending_crew_reports.lock().remove(&mission.id);
                 let mut inboxes = self.agent_inboxes.lock();
+                self.bump_stop_epoch(&key);
                 if let Some(inbox) = inboxes.get_mut(&key) {
                     inbox.items.clear();
                     if !inbox.draining {
@@ -3658,6 +3904,7 @@ impl Supervisor {
             CancelTurnMode::DeliverHumanOnly => {
                 self.pending_crew_reports.lock().remove(&mission.id);
                 let mut inboxes = self.agent_inboxes.lock();
+                self.bump_stop_epoch(&key);
                 if let Some(inbox) = inboxes.get_mut(&key) {
                     inbox.items.retain(|i| {
                         matches!(
@@ -3669,6 +3916,8 @@ impl Supervisor {
             }
             CancelTurnMode::DeliverQueued => {
                 self.fold_pending_crew_reports_into_inbox(&mission.workspace_id, &mission.id);
+                let _inboxes = self.agent_inboxes.lock();
+                self.bump_stop_epoch(&key);
             }
             CancelTurnMode::ClearAutoBacklog => unreachable!(),
         }
@@ -3798,6 +4047,7 @@ impl Supervisor {
         match mode {
             CancelTurnMode::StopAll => {
                 let mut inboxes = self.agent_inboxes.lock();
+                self.bump_stop_epoch(&key);
                 if let Some(inbox) = inboxes.get_mut(&key) {
                     inbox.items.clear();
                     if !inbox.draining {
@@ -3807,6 +4057,7 @@ impl Supervisor {
             }
             CancelTurnMode::DeliverHumanOnly => {
                 let mut inboxes = self.agent_inboxes.lock();
+                self.bump_stop_epoch(&key);
                 if let Some(inbox) = inboxes.get_mut(&key) {
                     inbox.items.retain(|i| {
                         matches!(
@@ -3816,7 +4067,10 @@ impl Supervisor {
                     });
                 }
             }
-            CancelTurnMode::DeliverQueued => {}
+            CancelTurnMode::DeliverQueued => {
+                let _inboxes = self.agent_inboxes.lock();
+                self.bump_stop_epoch(&key);
+            }
             CancelTurnMode::ClearAutoBacklog => unreachable!(),
         }
 
@@ -3955,27 +4209,7 @@ impl Supervisor {
             self.terminate_worker_pids(&mission.id, &worker_ids, true)
                 .await;
         }
-        self.pending_crew_reports.lock().remove(&mission.id);
-        let cap_key = run_state_key(&mission.id, None);
-        self.agent_inboxes.lock().remove(&cap_key);
-        self.clear_run_state(&mission.id, None);
-
-        let mut cap_pids = Vec::new();
-        if let Some(pid) = self.captain_pids.lock().remove(&mission.id)
-            && pid > 0
-        {
-            cap_pids.push(pid);
-        }
-        if let Ok(db_pids) = self.store.cancel_agent_runs_for_captain(&mission.id) {
-            for pid in db_pids {
-                if !cap_pids.contains(&pid) {
-                    cap_pids.push(pid);
-                }
-            }
-        }
-        for pid in &cap_pids {
-            kill_process_tree(*pid, true).await;
-        }
+        self.terminate_captain(&mission.id).await;
 
         let deleted = self.store.delete_mission(principal, &mission.id)?;
         self.slot_notify.notify_waiters();
@@ -4061,6 +4295,15 @@ impl Supervisor {
         let shared_dir = self.store.shared_workspace_dir(&mission.id);
         let _ = std::fs::create_dir_all(&shared_dir);
         let system_principal = Principal::operator(ws.clone(), "system:supervisor");
+        // why: messages still queued for these crewmates would start new turns next to the handoff
+        for node in &active_nodes {
+            let key = run_state_key(&mission.id, Some(&node.id));
+            let mut inboxes = self.agent_inboxes.lock();
+            self.bump_stop_epoch(&key);
+            if let Some(inbox) = inboxes.get_mut(&key) {
+                inbox.items.clear();
+            }
+        }
         for node in &active_nodes {
             let mut kill_pids = Vec::new();
             if let Some(pid_val) = self.running_pids.lock().remove(&node.id) {
@@ -4081,11 +4324,11 @@ impl Supervisor {
             }
             let prompt_note = match reason_clean {
                 Some(why) => format!(
-                    "You are being spun down cleanly by {} (reason: {why}). Produce a concise handoff note (under 160 words) covering: (1) what you completed, (2) files created or updated in $CAPTAIN_SHARED_DIR, (3) anything unfinished or next steps for your parent. Output concise bullet points only.",
+                    "You are being spun down cleanly by {} (reason: {why}). Produce a concise handoff note (under 160 words) covering: (1) what you completed, (2) files created or updated in $HELMROOM_SHARED_DIR, (3) anything unfinished or next steps for your parent. Output concise bullet points only.",
                     principal.actor_id
                 ),
                 None => format!(
-                    "You are being spun down cleanly by {}. Produce a concise handoff note (under 160 words) covering: (1) what you completed, (2) files created or updated in $CAPTAIN_SHARED_DIR, (3) anything unfinished or next steps for your parent. Output concise bullet points only.",
+                    "You are being spun down cleanly by {}. Produce a concise handoff note (under 160 words) covering: (1) what you completed, (2) files created or updated in $HELMROOM_SHARED_DIR, (3) anything unfinished or next steps for your parent. Output concise bullet points only.",
                     principal.actor_id
                 ),
             };
@@ -4127,25 +4370,20 @@ impl Supervisor {
                     .binary
                     .unwrap_or_else(|| PathBuf::from(cmd_spec.program));
                 let account_envs = account_exec.envs;
-                let base_envs = vec![
-                    ("CAPTAIN_URL".to_string(), self.daemon_url.clone()),
-                    (
-                        "CAPTAIN_MISSION_ID".to_string(),
-                        mission.id.as_str().to_string(),
-                    ),
-                    (
-                        "CAPTAIN_CREWMATE_ID".to_string(),
-                        node.id.as_str().to_string(),
-                    ),
-                    (
-                        "CAPTAIN_SHARED_DIR".to_string(),
-                        shared_dir.display().to_string(),
-                    ),
-                    (
-                        "CAPTAIN_SKILLS_DIR".to_string(),
-                        self.store.skills_dir().display().to_string(),
-                    ),
-                ];
+                let base_envs: Vec<(String, String)> = build_agent_base_envs(
+                    "",
+                    &self.daemon_url,
+                    mission.id.as_str(),
+                    Some(node.id.as_str()),
+                    &shared_dir,
+                    &self.store.skills_dir(),
+                    None,
+                    None,
+                )
+                .into_iter()
+                // why: a handoff only writes a note, so it gets no token to act with
+                .filter(|(_, value)| !value.is_empty())
+                .collect();
                 let handoff_started = self.store.now();
                 let mut state_target = RunStateTarget {
                     sup: self,
@@ -4267,6 +4505,8 @@ impl Supervisor {
         let (stopped_worker, stopped_ids) =
             self.store
                 .abort_worker_subtree(principal, &worker.id, "friendly spin-down")?;
+        self.terminate_worker_pids(&mission.id, &stopped_ids, true)
+            .await;
         self.publish_latest_events(principal, 0);
         Ok(SpindownWorkerResponse {
             worker: stopped_worker,
@@ -4287,6 +4527,8 @@ impl Supervisor {
         self.terminate_worker_pids(&worker.mission_id, &subtree_ids, true)
             .await;
         let (_, deleted_ids) = self.store.destroy_worker_subtree(principal, &worker.id)?;
+        self.terminate_worker_pids(&worker.mission_id, &deleted_ids, true)
+            .await;
         self.publish_latest_events(principal, 0);
         Ok(DestroyWorkerResponse {
             count: deleted_ids.len(),
@@ -4390,6 +4632,16 @@ impl Supervisor {
         }
 
         self.preflight_live_chat(ws, provider)?;
+        // why: two processes on one provider session corrupt it, so compaction takes its turn like any message
+        let turn_lock = self.agent_turn_lock(&mission.id, wid);
+        let Ok(_turn_guard) = tokio::time::timeout(Duration::from_secs(2), turn_lock.lock()).await
+        else {
+            return Err(CaptainError::new(
+                ErrorCode::Conflict,
+                "Cannot compact while a turn is running.",
+                "Wait for the turn to finish, or stop it first.",
+            ));
+        };
         let shared_dir = self.store.shared_workspace_dir(&mission.id);
         let _ = std::fs::create_dir_all(&shared_dir);
         let compact_instruction = "Compact our conversation so far into a concise handoff summary (under 250 words) for a brand-new session. Cover: (1) current goal, (2) key decisions and facts established, (3) shared workspace files and active crewmates, (4) open tasks or constraints. Output ONLY clean bullet points with no preamble.";
@@ -4798,10 +5050,12 @@ impl Supervisor {
         let Ok(mission) = self.store.get_mission(&sys, mission_id) else {
             return;
         };
-        if self
-            .preflight_live_chat(workspace_id, mission.captain_provider)
-            .is_err()
-        {
+        if mission.status != helmroom_core::types::MissionStatus::Active {
+            self.clear_run_state(mission_id, None);
+            return;
+        }
+        if let Err(err) = self.preflight_live_chat(workspace_id, mission.captain_provider) {
+            self.report_undeliverable_batch(workspace_id, mission_id, None, &mission, &err);
             return;
         }
         let shared_dir = self.store.shared_workspace_dir(mission_id);
@@ -4883,8 +5137,7 @@ impl Supervisor {
         } else {
             account_exec.cli_command.clone()
         };
-        let reply_dest_json =
-            serde_json::to_string(&batch.reply_dest).unwrap_or_else(|_| "\"Human\"".to_string());
+        let reply_dest_json = encode_run_reply_dest(&batch.reply_dest, batch.allow_silent);
         let run_id = self
             .store
             .create_agent_run(&NewAgentRun {
@@ -4902,6 +5155,13 @@ impl Supervisor {
             })
             .map(|r| r.id)
             .unwrap_or_else(|_| format!("run-ephem-{}", mission_id.as_str()));
+
+        // why: a stop pressed after the message left the queue found no run to cancel, so honor it here
+        if self.stop_epoch(&run_state_key(mission_id, None)) != batch.stop_epoch {
+            let _ = self.store.finish_agent_run(&run_id, "cancelled");
+            self.clear_run_state(mission_id, None);
+            return;
+        }
 
         let run_started = SystemClock.now();
         self.set_run_state(
@@ -5023,13 +5283,7 @@ impl Supervisor {
         self.captain_pids
             .lock()
             .insert(mission_id.clone(), handle.pid);
-        let _ = self.store.mark_agent_run_running(
-            &run_id,
-            handle.pid,
-            &handle.stdout_path.display().to_string(),
-            &handle.stderr_path.display().to_string(),
-            &handle.exit_path.display().to_string(),
-        );
+        self.track_run_process(&run_id, &handle).await;
         let first_tail = tail_detached_harness(
             &run_id,
             handle.child,
@@ -5072,6 +5326,9 @@ impl Supervisor {
             // why: wait briefly and retry the exact resume command if a dying previous Codex process had not yet flushed its thread-store writer lock
             state_target.set("retrying", "Waiting for Codex thread lock...");
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            if self.store.is_agent_run_cancelled(&run_id) {
+                return;
+            }
             let (lock_retry_pre, _) = helmroom_store::scan_shared_workspace_disk(&shared_dir);
             if let Ok(lock_retry_handle) = spawn_detached_harness(
                 &runs_dir,
@@ -5087,13 +5344,7 @@ impl Supervisor {
                 self.captain_pids
                     .lock()
                     .insert(mission_id.clone(), lock_retry_handle.pid);
-                let _ = self.store.mark_agent_run_running(
-                    &run_id,
-                    lock_retry_handle.pid,
-                    &lock_retry_handle.stdout_path.display().to_string(),
-                    &lock_retry_handle.stderr_path.display().to_string(),
-                    &lock_retry_handle.exit_path.display().to_string(),
-                );
+                self.track_run_process(&run_id, &lock_retry_handle).await;
                 let lock_retry_tail = tail_detached_harness(
                     &run_id,
                     lock_retry_handle.child,
@@ -5119,6 +5370,9 @@ impl Supervisor {
                 }
             }
         }
+        if self.store.is_agent_run_cancelled(&run_id) {
+            return;
+        }
         if let Some(fresh_args) = fallback_start_args
             && should_retry_without_session(&outcome)
         {
@@ -5141,13 +5395,7 @@ impl Supervisor {
                 self.captain_pids
                     .lock()
                     .insert(mission_id.clone(), retry_handle.pid);
-                let _ = self.store.mark_agent_run_running(
-                    &run_id,
-                    retry_handle.pid,
-                    &retry_handle.stdout_path.display().to_string(),
-                    &retry_handle.stderr_path.display().to_string(),
-                    &retry_handle.exit_path.display().to_string(),
-                );
+                self.track_run_process(&run_id, &retry_handle).await;
                 let retry_tail = tail_detached_harness(
                     &run_id,
                     retry_handle.child,
@@ -5292,6 +5540,7 @@ impl Supervisor {
         worker_id: &WorkerId,
         batch: CoalescedBatch,
     ) {
+        let agent_key = run_state_key(mission_id, Some(worker_id));
         self.clear_worker_explicit_reported(worker_id);
         let sys = Principal::operator(workspace_id.clone(), "system:supervisor");
         let Ok(worker) = self.store.get_worker(&sys, worker_id) else {
@@ -5301,10 +5550,24 @@ impl Supervisor {
             self.clear_run_state(mission_id, Some(worker_id));
             return;
         }
-        if self
-            .preflight_live_chat(workspace_id, worker.provider)
-            .is_err()
-        {
+        if let Err(err) = self.preflight_live_chat(workspace_id, worker.provider) {
+            if let Ok(mission) = self.store.get_mission(&sys, mission_id) {
+                self.report_undeliverable_batch(
+                    workspace_id,
+                    mission_id,
+                    Some(&worker),
+                    &mission,
+                    &err,
+                );
+            }
+            if worker.state == WorkerState::Running {
+                let _ = self.store.transition_worker(
+                    &sys,
+                    worker_id,
+                    WorkerTransition::FinishWork,
+                    Some("Message not delivered"),
+                );
+            }
             return;
         }
         if matches!(
@@ -5344,6 +5607,7 @@ impl Supervisor {
                 worker.provider,
                 &worker.model,
                 worker.session_id.is_some(),
+                &|| self.stop_epoch(&agent_key) != batch.stop_epoch,
             )
             .await
         else {
@@ -5468,6 +5732,13 @@ impl Supervisor {
             .map(|r| r.id)
             .unwrap_or_else(|_| format!("run-ephem-{}", worker_id.as_str()));
 
+        // why: a stop pressed after the message left the queue found no run to cancel, so honor it here
+        if self.stop_epoch(&agent_key) != batch.stop_epoch {
+            let _ = self.store.finish_agent_run(&run_id, "cancelled");
+            self.clear_run_state(mission_id, Some(worker_id));
+            return;
+        }
+
         let run_started = SystemClock.now();
         activity_atom.store(run_started.unix_secs(), Ordering::Release);
         self.set_run_state(
@@ -5587,17 +5858,12 @@ impl Supervisor {
                     WorkerTransition::Fail,
                     Some(&msg),
                 );
+                self.report_worker_failure(workspace_id, mission_id, worker_id, &worker_name, &msg);
                 self.publish_latest_events(&sys, 0);
                 return;
             }
         };
-        let _ = self.store.mark_agent_run_running(
-            &run_id,
-            handle.pid,
-            &handle.stdout_path.display().to_string(),
-            &handle.stderr_path.display().to_string(),
-            &handle.exit_path.display().to_string(),
-        );
+        self.track_run_process(&run_id, &handle).await;
         let first_tail = tail_detached_harness(
             &run_id,
             handle.child,
@@ -5645,6 +5911,9 @@ impl Supervisor {
         {
             state_target.set("retrying", "Waiting for Codex thread lock...");
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            if self.store.is_agent_run_cancelled(&run_id) {
+                return;
+            }
             let (lock_retry_pre, _) = helmroom_store::scan_shared_workspace_disk(&shared_dir);
             if let Ok(lock_retry_handle) = spawn_detached_harness(
                 &runs_dir,
@@ -5657,13 +5926,7 @@ impl Supervisor {
                 &base_envs,
                 &account_envs,
             ) {
-                let _ = self.store.mark_agent_run_running(
-                    &run_id,
-                    lock_retry_handle.pid,
-                    &lock_retry_handle.stdout_path.display().to_string(),
-                    &lock_retry_handle.stderr_path.display().to_string(),
-                    &lock_retry_handle.exit_path.display().to_string(),
-                );
+                self.track_run_process(&run_id, &lock_retry_handle).await;
                 let lock_retry_tail = tail_detached_harness(
                     &run_id,
                     lock_retry_handle.child,
@@ -5688,6 +5951,9 @@ impl Supervisor {
                 }
             }
         }
+        if self.store.is_agent_run_cancelled(&run_id) {
+            return;
+        }
         if let Some(fresh_args) = fallback_start_args
             && should_retry_without_session(&outcome)
         {
@@ -5707,13 +5973,7 @@ impl Supervisor {
                 &base_envs,
                 &account_envs,
             ) {
-                let _ = self.store.mark_agent_run_running(
-                    &run_id,
-                    retry_handle.pid,
-                    &retry_handle.stdout_path.display().to_string(),
-                    &retry_handle.stderr_path.display().to_string(),
-                    &retry_handle.exit_path.display().to_string(),
-                );
+                self.track_run_process(&run_id, &retry_handle).await;
                 let retry_tail = tail_detached_harness(
                     &run_id,
                     retry_handle.child,
@@ -5949,7 +6209,17 @@ impl Supervisor {
         };
         let _ = self.store.finish_agent_run(run_id, final_status);
         self.refresh_usage_after_turn(&workspace_id, provider);
-        if outcome.succeeded_cleanly() {
+        // why: the old session and its usage must not come back after the user cleared the context or moved the agent
+        let replaced = self.turn_context_replaced(
+            &workspace_id,
+            mission_id,
+            None,
+            provider,
+            active_session || outcome.session_persisted,
+        );
+        if replaced {
+            active_session = false;
+        } else if outcome.succeeded_cleanly() {
             if let Some(ref sid) = outcome.observed_session_id {
                 let _ = self
                     .store
@@ -5976,14 +6246,20 @@ impl Supervisor {
             &outcome.raw_error_json,
             outcome.exit_code,
         );
-        self.record_harness_outcome_usage(
-            &workspace_id,
-            mission_id,
-            None,
-            provider,
-            &model,
-            outcome,
-        );
+        if !replaced {
+            self.record_harness_outcome_usage(
+                &workspace_id,
+                mission_id,
+                None,
+                provider,
+                &model,
+                outcome,
+            );
+        }
+        let (provider, model) = self
+            .node_session(&workspace_id, mission_id, None)
+            .filter(|_| replaced)
+            .map_or((provider, model), |(p, m, _)| (p, m));
         let raw_reply_empty = outcome.succeeded_cleanly()
             && outcome.final_reply.trim().is_empty()
             && outcome.delta_buf.trim().is_empty()
@@ -6198,6 +6474,7 @@ impl Supervisor {
                     provider,
                     &model,
                     had_session,
+                    &|| sup.store.is_agent_run_cancelled(&run_id),
                 )
                 .await
             else {
@@ -6361,40 +6638,18 @@ impl Supervisor {
                         WorkerTransition::Fail,
                         Some(&msg),
                     );
-                    let parent_wid = sup
-                        .store
-                        .get_worker(&sys, &worker_id)
-                        .ok()
-                        .and_then(|w| w.parent_worker_id);
-                    let _ = sup.store.post_crewmate_failure_to_parent(
+                    sup.report_worker_failure(
                         &workspace_id,
                         &mission_id,
-                        parent_wid.as_ref(),
                         &worker_id,
                         &worker_name,
                         &msg,
                     );
-                    if parent_wid.is_none() {
-                        sup.queue_captain_crew_report(
-                            workspace_id.clone(),
-                            mission_id.clone(),
-                            worker_id.as_str().to_string(),
-                            worker_name.clone(),
-                            CrewReportKind::Failed,
-                            msg,
-                        );
-                    }
                     sup.publish_latest_events(&sys, 0);
                     return;
                 }
             };
-            let _ = sup.store.mark_agent_run_running(
-                &run_id,
-                handle.pid,
-                &handle.stdout_path.display().to_string(),
-                &handle.stderr_path.display().to_string(),
-                &handle.exit_path.display().to_string(),
-            );
+            sup.track_run_process(&run_id, &handle).await;
             let first_tail = tail_detached_harness(
                 &run_id,
                 handle.child,
@@ -6455,6 +6710,9 @@ impl Supervisor {
             {
                 state_target.set("retrying", "Waiting for Codex thread lock...");
                 tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                if sup.store.is_agent_run_cancelled(&run_id) {
+                    return;
+                }
                 let (lock_retry_pre, _) = helmroom_store::scan_shared_workspace_disk(&workdir);
                 if let Ok(lock_retry_handle) = spawn_detached_harness(
                     &runs_dir,
@@ -6467,13 +6725,7 @@ impl Supervisor {
                     &base_envs,
                     &account_envs,
                 ) {
-                    let _ = sup.store.mark_agent_run_running(
-                        &run_id,
-                        lock_retry_handle.pid,
-                        &lock_retry_handle.stdout_path.display().to_string(),
-                        &lock_retry_handle.stderr_path.display().to_string(),
-                        &lock_retry_handle.exit_path.display().to_string(),
-                    );
+                    sup.track_run_process(&run_id, &lock_retry_handle).await;
                     let lock_retry_tail = tail_detached_harness(
                         &run_id,
                         lock_retry_handle.child,
@@ -6498,6 +6750,9 @@ impl Supervisor {
                     }
                 }
             }
+            if sup.store.is_agent_run_cancelled(&run_id) {
+                return;
+            }
             if let Some(fresh_args) = fallback_start_args
                 && should_retry_without_session(&outcome)
             {
@@ -6517,13 +6772,7 @@ impl Supervisor {
                     &base_envs,
                     &account_envs,
                 ) {
-                    let _ = sup.store.mark_agent_run_running(
-                        &run_id,
-                        retry_handle.pid,
-                        &retry_handle.stdout_path.display().to_string(),
-                        &retry_handle.stderr_path.display().to_string(),
-                        &retry_handle.exit_path.display().to_string(),
-                    );
+                    sup.track_run_process(&run_id, &retry_handle).await;
                     let retry_tail = tail_detached_harness(
                         &run_id,
                         retry_handle.child,
@@ -6590,6 +6839,13 @@ impl Supervisor {
         };
         let _ = self.store.finish_agent_run(run_id, final_status);
         self.refresh_usage_after_turn(&workspace_id, provider);
+        let replaced = self.turn_context_replaced(
+            &workspace_id,
+            &mission_id,
+            Some(worker_id),
+            provider,
+            active_session || outcome.session_persisted,
+        );
         let reply_text = resolve_harness_reply(
             provider,
             program,
@@ -6601,7 +6857,10 @@ impl Supervisor {
             &outcome.raw_error_json,
             outcome.exit_code,
         );
-        let session_to_save = if outcome.succeeded_cleanly() {
+        let session_to_save = if replaced {
+            active_session = false;
+            None
+        } else if outcome.succeeded_cleanly() {
             if outcome.observed_session_id.is_some() {
                 active_session = true;
             }
@@ -6620,19 +6879,25 @@ impl Supervisor {
             Some(&reply_text),
             Some(&reply_text),
         );
-        if outcome.succeeded_cleanly() {
+        if outcome.succeeded_cleanly() && !replaced {
             let _ =
                 self.store
                     .mark_worker_briefed(&workspace_id, worker_id, CURRENT_BRIEFING_VERSION);
         }
-        self.record_harness_outcome_usage(
-            &workspace_id,
-            &mission_id,
-            Some(worker_id),
-            provider,
-            &model,
-            outcome,
-        );
+        if !replaced {
+            self.record_harness_outcome_usage(
+                &workspace_id,
+                &mission_id,
+                Some(worker_id),
+                provider,
+                &model,
+                outcome,
+            );
+        }
+        let (provider, model) = self
+            .node_session(&workspace_id, &mission_id, Some(worker_id))
+            .filter(|_| replaced)
+            .map_or((provider, model), |(p, m, _)| (p, m));
         match reply_dest {
             WorkerReplyDestination::Human => {
                 let _ = self.store.append_chat_reply(
@@ -7094,31 +7359,24 @@ impl Supervisor {
             let mut map = self.pending_crew_reports.lock();
             if let Some(wake) = map.get_mut(&mission_id) {
                 wake.last_updated_at = now;
-                if let Some(existing) = wake
+                let same_worker: Vec<(usize, Option<CrewReportKind>)> = wake
                     .entries
-                    .iter_mut()
-                    .find(|e| e.worker_id == worker_id && !worker_id.is_empty())
-                {
-                    let replace = match (existing.kind, kind) {
-                        (_, CrewReportKind::Failed) => true,
-                        (CrewReportKind::Failed, _) => false,
-                        (CrewReportKind::ExplicitMessage, CrewReportKind::TurnCompleted) => false,
-                        _ => true,
-                    };
-                    if replace {
-                        existing.kind = kind;
-                        existing.detail = detail;
-                        existing.worker_name = worker_name;
-                        existing.queued_at = queued_at;
-                    }
-                } else {
-                    wake.entries.push(PendingCrewReport {
-                        worker_id,
-                        worker_name,
-                        kind,
-                        detail,
-                        queued_at,
-                    });
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.worker_id == worker_id && !worker_id.is_empty())
+                    .map(|(idx, e)| (idx, Some(e.kind)))
+                    .collect();
+                let entry = PendingCrewReport {
+                    worker_id,
+                    worker_name,
+                    kind,
+                    detail,
+                    queued_at,
+                };
+                match merge_crew_report(&same_worker, Some(kind)) {
+                    CrewReportMerge::Drop => {}
+                    CrewReportMerge::Append => wake.entries.push(entry),
+                    CrewReportMerge::Replace(idx) => wake.entries[idx] = entry,
                 }
                 false
             } else {
@@ -7388,7 +7646,7 @@ impl Supervisor {
                     relation: rel,
                 };
                 if self
-                    .reply_to_captain_routed(&sys, &mission, &prompt_msg, reply_dest)
+                    .reply_to_captain_routed(&sys, &mission, &prompt_msg, reply_dest, false)
                     .await
                     .is_ok()
                 {
@@ -7409,10 +7667,14 @@ impl Supervisor {
         mission: &Mission,
         prompt_msg: &str,
         reply_dest: WorkerReplyDestination,
+        allow_silent: bool,
     ) -> Result<(), CaptainError> {
         let ws = &mission.workspace_id;
         self.preflight_live_chat(ws, mission.captain_provider)?;
         let (kind, sender) = match &reply_dest {
+            WorkerReplyDestination::Human if allow_silent => {
+                (QueuedTurnKind::PeerMessage, "Queued".to_string())
+            }
             WorkerReplyDestination::Human => (QueuedTurnKind::Human, "You".to_string()),
             WorkerReplyDestination::Internal => (QueuedTurnKind::PeerMessage, "Peer".to_string()),
             WorkerReplyDestination::Agent { .. } => {
@@ -7431,6 +7693,69 @@ impl Supervisor {
         );
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrewReportMerge {
+    Drop,
+    Append,
+    Replace(usize),
+}
+
+/// Decides what a new report does to the ones already waiting from the same crewmate.
+// why: messages a crewmate sent on purpose are never merged away; only automatic completion notes and repeated failures are
+fn merge_crew_report(
+    waiting: &[(usize, Option<CrewReportKind>)],
+    new: Option<CrewReportKind>,
+) -> CrewReportMerge {
+    let find = |kind: CrewReportKind| {
+        waiting
+            .iter()
+            .find(|(_, k)| *k == Some(kind))
+            .map(|(idx, _)| CrewReportMerge::Replace(*idx))
+    };
+    let completed = find(CrewReportKind::TurnCompleted);
+    match new {
+        Some(CrewReportKind::TurnCompleted) if completed.is_none() && !waiting.is_empty() => {
+            CrewReportMerge::Drop
+        }
+        Some(CrewReportKind::TurnCompleted | CrewReportKind::ExplicitMessage) => {
+            completed.unwrap_or(CrewReportMerge::Append)
+        }
+        Some(CrewReportKind::Failed) => find(CrewReportKind::Failed)
+            .or(completed)
+            .unwrap_or(CrewReportMerge::Append),
+        None => waiting.first().map_or(CrewReportMerge::Append, |(idx, _)| {
+            CrewReportMerge::Replace(*idx)
+        }),
+    }
+}
+
+/// How a persisted run remembers where its reply goes and whether it may stay silent.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SilentReplyDest {
+    allow_silent: bool,
+    dest: WorkerReplyDestination,
+}
+
+fn encode_run_reply_dest(dest: &WorkerReplyDestination, allow_silent: bool) -> String {
+    if allow_silent {
+        serde_json::to_string(&SilentReplyDest {
+            allow_silent,
+            dest: dest.clone(),
+        })
+    } else {
+        serde_json::to_string(dest)
+    }
+    .unwrap_or_else(|_| "\"Human\"".to_string())
+}
+
+fn decode_run_reply_dest(raw: &str) -> (WorkerReplyDestination, bool) {
+    if let Ok(silent) = serde_json::from_str::<SilentReplyDest>(raw) {
+        return (silent.dest, silent.allow_silent);
+    }
+    let dest = serde_json::from_str(raw).unwrap_or(WorkerReplyDestination::Human);
+    (dest, false)
 }
 
 #[must_use]
@@ -7492,6 +7817,7 @@ pub fn compose_coalesced_batch(
                 prompt: only.body.clone(),
                 reply_dest,
                 allow_silent,
+                stop_epoch: 0,
             };
         }
     }
@@ -7640,6 +7966,7 @@ pub fn compose_coalesced_batch(
         prompt: sections.join("\n\n"),
         reply_dest,
         allow_silent,
+        stop_epoch: 0,
     }
 }
 
@@ -8104,6 +8431,8 @@ const DETACHED_SH_WRAPPER: &str = "exec 1>\"$HELMROOM_RUN_STDOUT\" 2>\"$HELMROOM
 #[derive(Debug, Default)]
 struct HarnessRunOutcome {
     observed_session_id: Option<String>,
+    /// This turn already stored its session id, so finding none later means someone cleared it.
+    session_persisted: bool,
     final_reply: String,
     failure_reason: String,
     delta_buf: String,
@@ -8267,6 +8596,29 @@ fn resolve_attached_skills_for_target(state_target: &RunStateTarget<'_>) -> Vec<
         .unwrap_or_default()
 }
 
+/// Stores the session id a turn just opened, unless the agent moved to another provider meanwhile.
+fn persist_observed_session(target: &RunStateTarget<'_>, session_id: &str) -> bool {
+    let (ws, mid, wid) = (target.workspace_id, target.mission_id, target.worker_id);
+    if target
+        .sup
+        .turn_context_replaced(ws, mid, wid, target.provider, false)
+    {
+        return false;
+    }
+    match wid {
+        Some(wid) => target
+            .sup
+            .store
+            .update_worker_session_and_log(ws, wid, Some(session_id), None, None)
+            .is_ok(),
+        None => target
+            .sup
+            .store
+            .set_captain_session(ws, mid, session_id)
+            .is_ok(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_harness_line(
     line: &str,
@@ -8326,21 +8678,7 @@ fn process_harness_line(
         && !matches!(parsed.event, Some(StreamEvent::SessionStarted { .. }))
     {
         if !state_target.session_active {
-            if let Some(wid) = state_target.worker_id {
-                let _ = state_target.sup.store.update_worker_session_and_log(
-                    state_target.workspace_id,
-                    wid,
-                    Some(sid),
-                    None,
-                    None,
-                );
-            } else {
-                let _ = state_target.sup.store.set_captain_session(
-                    state_target.workspace_id,
-                    state_target.mission_id,
-                    sid,
-                );
-            }
+            out.session_persisted |= persist_observed_session(state_target, sid);
         }
         out.observed_session_id = Some(sid.clone());
         state_target.session_active = true;
@@ -8350,7 +8688,7 @@ fn process_harness_line(
         out.turn_ended_seen = true;
     } else if parsed.turn_ended {
         out.turn_ended_seen = true;
-    } else if matches!(parsed.event, Some(StreamEvent::ToolUse { .. })) {
+    } else if parsed.starts_tool {
         out.turn_result_seen = false;
         out.turn_ended_seen = false;
         out.tool_calls_seen = out.tool_calls_seen.saturating_add(1);
@@ -8380,21 +8718,7 @@ fn process_harness_line(
             StreamEvent::SessionStarted { session_id } => {
                 if !state_target.session_active {
                     // why: persist new session_id immediately so crash or reboot recovery resumes the exact conversation thread
-                    if let Some(wid) = state_target.worker_id {
-                        let _ = state_target.sup.store.update_worker_session_and_log(
-                            state_target.workspace_id,
-                            wid,
-                            Some(&session_id),
-                            None,
-                            None,
-                        );
-                    } else {
-                        let _ = state_target.sup.store.set_captain_session(
-                            state_target.workspace_id,
-                            state_target.mission_id,
-                            &session_id,
-                        );
-                    }
+                    out.session_persisted |= persist_observed_session(state_target, &session_id);
                 }
                 out.observed_session_id = Some(session_id);
                 state_target.session_active = true;
@@ -8426,6 +8750,11 @@ fn process_harness_line(
                 if parsed.is_delta {
                     out.delta_buf.push_str(&text);
                 } else {
+                    if provider == ProviderPlan::OpenRouter {
+                        // why: pi retries a failed request by itself, so an answer after an error means it recovered
+                        out.had_error_frame = false;
+                        out.failure_reason.clear();
+                    }
                     out.final_reply = text;
                 }
             }
@@ -9140,6 +9469,19 @@ async fn tail_detached_harness(
     }
 }
 
+/// Kills a process tree unless it was disarmed first.
+struct KillOnDrop(Option<u32>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(kill_process_tree(pid, true));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_harness_once(
     resolved: &Path,
@@ -9186,6 +9528,8 @@ async fn run_harness_once(
     }
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
+    // why: callers put a timeout on this future or drop it when the client goes away, and the process must not outlive it
+    let mut kill_guard = KillOnDrop(child_pid);
     state_target.set_pid(child_pid);
     if let (Some((pids, wid)), Some(pid)) = (pid_slot, child_pid) {
         pids.lock().insert(wid.clone(), pid);
@@ -9222,6 +9566,7 @@ async fn run_harness_once(
     }
 
     out.exit_code = child.wait().await.ok().and_then(|s| s.code());
+    kill_guard.0 = None;
     state_target.set_pid(None);
     if let Some((pids, wid)) = pid_slot {
         pids.lock().remove(wid);
@@ -10954,5 +11299,446 @@ mod tests {
             assert!(captain.contains("helmroom pin add|list|show|edit|delete"));
             assert!(!captain.contains("helmroom pin create"));
         }
+    }
+
+    fn new_run(store: &CaptainStore, mission: &Mission, worker: Option<&WorkerId>) -> String {
+        store
+            .create_agent_run(&NewAgentRun {
+                workspace_id: mission.workspace_id.clone(),
+                mission_id: mission.id.clone(),
+                worker_id: worker.cloned(),
+                actor_name: "Agent".to_string(),
+                provider: ProviderPlan::Claude,
+                model: "m".to_string(),
+                program: "claude".to_string(),
+                workdir: String::new(),
+                reply_dest_json: "\"Human\"".to_string(),
+                had_session: false,
+                steer_message: None,
+            })
+            .expect("run")
+            .id
+    }
+
+    fn mission_and_worker(store: &CaptainStore) -> (Principal, Mission, Worker) {
+        let op = Principal::operator(WorkspaceId::default_workspace(), "operator");
+        let mission = store
+            .create_mission(&op, "Cap", "Goal", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let worker = store
+            .spawn_worker(&op, &mission.id, "Scout", "Look", ProviderPlan::Claude)
+            .expect("worker");
+        let worker = store
+            .transition_worker(&op, &worker.id, WorkerTransition::Start, None)
+            .expect("start");
+        (op, mission, worker)
+    }
+
+    #[cfg(unix)]
+    fn sleeping_harness(dir: &Path, run_id: &str) -> DetachedRunnerHandle {
+        spawn_detached_harness(
+            &dir.join("runs"),
+            run_id,
+            0,
+            ProviderPlan::Claude,
+            Path::new("/bin/sleep"),
+            &["20".to_string()],
+            dir,
+            &[],
+            &[],
+        )
+        .expect("spawn")
+    }
+
+    #[test]
+    fn every_explicit_crew_message_survives_until_the_captain_reads_it() {
+        let (_tmp, _store, sup) = setup_live_supervisor();
+        let ws = WorkspaceId::default_workspace();
+        let mid = MissionId::parse("m-merge").expect("mid");
+        for (n, (body, kind)) in [
+            ("auto note one", CrewReportKind::TurnCompleted),
+            ("found bug A", CrewReportKind::ExplicitMessage),
+            ("found bug B", CrewReportKind::ExplicitMessage),
+            ("crashed once", CrewReportKind::Failed),
+            ("found bug C", CrewReportKind::ExplicitMessage),
+            ("crashed twice", CrewReportKind::Failed),
+            ("auto note two", CrewReportKind::TurnCompleted),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let item = make_inbox_item(
+                &format!("q-{n}"),
+                QueuedTurnKind::CrewReport,
+                "Scout",
+                body,
+                100,
+                Some("w-1"),
+                Some(kind),
+            );
+            sup.upsert_inbox_item(&ws, &mid, None, item);
+        }
+        let batch = sup.pop_coalesced_batch(&ws, &mid, None, 0).expect("batch");
+        for kept in ["found bug A", "found bug B", "found bug C", "crashed twice"] {
+            assert!(batch.prompt.contains(kept), "lost {kept}: {}", batch.prompt);
+        }
+        for merged in ["auto note", "crashed once"] {
+            assert!(!batch.prompt.contains(merged), "kept {merged}");
+        }
+        assert!(!batch.allow_silent);
+    }
+
+    #[test]
+    fn persisted_runs_remember_whether_they_may_stay_silent() {
+        let agent = WorkerReplyDestination::Agent {
+            mission_id: MissionId::parse("m-1").expect("mid"),
+            worker_id: None,
+            name: "Peer".to_string(),
+            relation: ChatRelation::PeerCaptain,
+        };
+        for dest in [
+            WorkerReplyDestination::Human,
+            WorkerReplyDestination::Internal,
+            agent,
+        ] {
+            for silent in [true, false] {
+                let raw = encode_run_reply_dest(&dest, silent);
+                let (back, back_silent) = decode_run_reply_dest(&raw);
+                assert_eq!(back_silent, silent);
+                assert_eq!(
+                    serde_json::to_string(&back).expect("json"),
+                    serde_json::to_string(&dest).expect("json")
+                );
+            }
+        }
+        let (dest, silent) = decode_run_reply_dest("\"Human\"");
+        assert!(matches!(dest, WorkerReplyDestination::Human) && !silent);
+    }
+
+    #[test]
+    fn a_finishing_turn_never_restores_a_context_that_was_replaced() {
+        let (_tmp, store, sup) = setup_live_supervisor();
+        let (op, mission, worker) = mission_and_worker(&store);
+        let ws = mission.workspace_id.clone();
+        store
+            .set_captain_session(&ws, &mission.id, "old")
+            .expect("session");
+        let outcome = || HarnessRunOutcome {
+            observed_session_id: Some("old".to_string()),
+            final_reply: "answer".to_string(),
+            summary_usage: Some(StreamUsageDelta {
+                input_tokens: 500,
+                output_tokens: 5,
+                ..StreamUsageDelta::default()
+            }),
+            exit_code: Some(0),
+            ..HarnessRunOutcome::default()
+        };
+        sup.clear_context(&op, &mission, None).expect("clear");
+        sup.finalize_captain_turn(
+            ws.clone(),
+            &mission.id,
+            "Cap",
+            ProviderPlan::Claude,
+            mission.captain_model.clone(),
+            "claude",
+            true,
+            &WorkerReplyDestination::Human,
+            false,
+            &outcome(),
+            "run-cleared",
+        );
+        let row = store.get_mission(&op, &mission.id).expect("mission");
+        assert_eq!(row.captain_session_id, None);
+        assert_eq!(row.usage.input_tokens, 0);
+        assert!(
+            store
+                .list_chat_messages(&op, &mission.id, None)
+                .expect("chat")
+                .iter()
+                .any(|m| m.body == "answer"),
+            "the answer itself is still delivered"
+        );
+
+        store
+            .update_worker_profile(
+                &op,
+                &worker.id,
+                ProviderPlan::Codex,
+                "gpt-5.4",
+                ReasoningEffort::High,
+                None,
+            )
+            .expect("switch");
+        sup.finalize_worker_turn(
+            ws,
+            mission.id.clone(),
+            &worker.id,
+            worker.name.clone(),
+            ProviderPlan::Claude,
+            worker.model.clone(),
+            "claude",
+            false,
+            &WorkerReplyDestination::Human,
+            &outcome(),
+            "run-switched",
+        );
+        let row = store.get_worker(&op, &worker.id).expect("worker");
+        assert_eq!(row.session_id, None, "a Claude session is useless to Codex");
+        assert_eq!(row.state, WorkerState::ReadyForReview);
+        let (_, states) = sup.get_mission_run_states(&mission, std::slice::from_ref(&row));
+        assert_eq!(states[worker.id.as_str()].provider, ProviderPlan::Codex);
+    }
+
+    #[test]
+    fn pi_recovers_from_a_retried_error_and_claude_text_with_a_tool_keeps_the_turn_open() {
+        let (_tmp, store, sup) = setup_live_supervisor();
+        let (_op, mission, _worker) = mission_and_worker(&store);
+        let error = r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"overloaded"}}"#;
+        let tool = r#"{"type":"tool_execution_start","toolName":"bash","args":{}}"#;
+        let answer = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}}"#;
+        let pi =
+            |lines: &[&str]| outcome_from_lines(&sup, &mission, ProviderPlan::OpenRouter, lines);
+        let failed = pi(&[error]);
+        assert!(!failed.succeeded_cleanly());
+        assert_eq!(failed.failure_reason, "overloaded");
+        let recovered = pi(&[error, tool, answer]);
+        assert!(recovered.succeeded_cleanly());
+        assert_eq!(recovered.tool_calls_seen, 1);
+
+        let ended = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"a"}],"stop_reason":"end_turn"}}"#;
+        let mixed = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"b"},{"type":"tool_use","id":"t","name":"Bash","input":{}}],"stop_reason":"tool_use"}}"#;
+        let claude = outcome_from_lines(&sup, &mission, ProviderPlan::Claude, &[ended, mixed]);
+        assert!(!claude.turn_ended_seen);
+        assert_eq!(claude.tool_calls_seen, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_process_started_for_a_stopped_run_is_killed() {
+        let (tmp, store, sup) = setup_live_supervisor();
+        let (_op, mission, _worker) = mission_and_worker(&store);
+        let run_id = new_run(&store, &mission, None);
+        store
+            .cancel_agent_runs_for_captain(&mission.id)
+            .expect("stop");
+        let mut handle = sleeping_harness(tmp.path(), &run_id);
+        sup.track_run_process(&run_id, &handle).await;
+        let status = handle.child.as_mut().expect("child").wait().expect("wait");
+        assert!(!status.success());
+        assert!(store.is_agent_run_cancelled(&run_id));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn archiving_kills_what_still_runs_under_the_captain() {
+        for through_supervisor in [true, false] {
+            let (tmp, store, sup) = setup_live_supervisor();
+            let (op, mission, worker) = mission_and_worker(&store);
+            let mut handles = Vec::new();
+            for wid in [None, Some(&worker.id)] {
+                let run_id = new_run(&store, &mission, wid);
+                let handle = sleeping_harness(tmp.path(), &run_id);
+                sup.track_run_process(&run_id, &handle).await;
+                handles.push(handle);
+            }
+            sup.stop_unowned_runs().await;
+            for handle in &mut handles {
+                let child = handle.child.as_mut().expect("child");
+                assert!(matches!(child.try_wait(), Ok(None)), "still owned");
+            }
+            if through_supervisor {
+                sup.archive_mission_execution(&op, &mission.id)
+                    .await
+                    .expect("archive");
+            } else {
+                store.archive_mission(&op, &mission.id).expect("archive");
+                sup.stop_unowned_runs().await;
+            }
+            for handle in &mut handles {
+                let status = handle.child.as_mut().expect("child").wait().expect("wait");
+                assert!(!status.success());
+            }
+            assert!(store.list_unfinished_agent_runs().expect("runs").is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abandoned_one_off_process_does_not_outlive_its_caller() {
+        let (tmp, store, sup) = setup_live_supervisor();
+        let (_op, mission, _worker) = mission_and_worker(&store);
+        let pid = Arc::new(AtomicU32::new(0));
+        let mut target = RunStateTarget {
+            sup: &sup,
+            workspace_id: &mission.workspace_id,
+            mission_id: &mission.id,
+            worker_id: None,
+            provider: ProviderPlan::Claude,
+            model: "m",
+            session_active: true,
+            started_at: SystemClock.now(),
+            pid_atom: Arc::clone(&pid),
+            last_activity_at: Arc::new(AtomicI64::new(0)),
+        };
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(300),
+            run_harness_once(
+                Path::new("/bin/sleep"),
+                &["60".to_string()],
+                &tmp.path().to_path_buf(),
+                ProviderPlan::Claude,
+                &[],
+                &[],
+                None,
+                &mut target,
+            ),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        let pid = pid.load(Ordering::Acquire);
+        assert!(pid > 0);
+        for _ in 0..100 {
+            if !is_os_pid_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("process {pid} is still running");
+    }
+
+    #[tokio::test]
+    async fn a_message_that_cannot_be_delivered_is_answered_instead_of_dropped() {
+        let (_tmp, store, sup) = setup_live_supervisor();
+        let (op, mission, worker) = mission_and_worker(&store);
+        let ws = mission.workspace_id.clone();
+        for wid in [None, Some(&worker.id)] {
+            let item = make_inbox_item("q", QueuedTurnKind::Human, "You", "hi", 1, None, None);
+            sup.upsert_inbox_item(&ws, &mission.id, wid, item);
+            let batch = sup
+                .pop_coalesced_batch(&ws, &mission.id, wid, 0)
+                .expect("batch");
+            match wid {
+                Some(wid) => {
+                    sup.run_single_worker_batch(&ws, &mission.id, wid, batch)
+                        .await;
+                }
+                None => sup.run_single_captain_batch(&ws, &mission.id, batch).await,
+            }
+            let chat = store
+                .list_chat_messages(&op, &mission.id, wid)
+                .expect("chat");
+            assert!(
+                chat.iter()
+                    .any(|m| m.body.starts_with("Message not delivered: No ")),
+                "{chat:?}"
+            );
+            let states = sup.run_states.lock();
+            assert_eq!(states[&run_state_key(&mission.id, wid)].phase, "error");
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_a_crewmate_that_waits_for_a_slot_drops_its_message() {
+        let (tmp, store, sup) = setup_live_supervisor();
+        let (op, mission, worker) = mission_and_worker(&store);
+        let ws = mission.workspace_id.clone();
+        store
+            .create_provider_account(
+                &op,
+                &helmroom_core::contract::CreateAccountRequest {
+                    provider: ProviderPlan::Claude,
+                    label: "Seat".to_string(),
+                    auth_method: "setup_token".to_string(),
+                    workspace_ref: String::new(),
+                    cli_command: std::env::current_exe().expect("exe").display().to_string(),
+                    config_dir: tmp.path().join("cfg").display().to_string(),
+                    env_var_name: String::new(),
+                    secret_value: "sk-ant-oat01-test".to_string(),
+                    is_default: true,
+                },
+            )
+            .expect("account");
+        sup.preflight_live_chat(&ws, ProviderPlan::Claude)
+            .expect("the test needs a deliverable message");
+        store
+            .set_worker_defaults(
+                &op,
+                &helmroom_core::contract::UpdateWorkerDefaultsRequest {
+                    default_provider: ProviderPlan::Claude,
+                    default_model: String::new(),
+                    default_reasoning: ReasoningEffort::High,
+                    allow_agent_override: true,
+                    max_concurrent_workers: Some(1),
+                },
+            )
+            .expect("one slot");
+        *sup.active_worker_slots.lock() = 1;
+        sup.enqueue_worker_turn(
+            ws,
+            mission.id.clone(),
+            worker.id.clone(),
+            QueuedTurnKind::Human,
+            "You".to_string(),
+            "do it".to_string(),
+            WorkerReplyDestination::Human,
+        );
+        let waiting = || {
+            sup.active_worker_tasks.lock().contains_key(&worker.id)
+                && !sup.has_queued_inbox(&mission.id, Some(&worker.id))
+        };
+        for _ in 0..200 {
+            if waiting() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(waiting(), "the message left the queue and waits for a slot");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(store.list_unfinished_agent_runs().expect("runs").is_empty());
+        sup.cancel_worker_turn(&op, &mission, &worker, CancelTurnMode::StopAll)
+            .await
+            .expect("stop");
+        *sup.active_worker_slots.lock() = 0;
+        sup.slot_notify.notify_waiters();
+        for _ in 0..300 {
+            if !sup.is_mission_or_worker_busy(&mission.id, Some(&worker.id)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!sup.is_mission_or_worker_busy(&mission.id, Some(&worker.id)));
+        assert!(store.list_unfinished_agent_runs().expect("runs").is_empty());
+        assert!(
+            store
+                .list_chat_messages(&op, &mission.id, Some(&worker.id))
+                .expect("chat")
+                .is_empty(),
+            "a stopped message must not run"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_crewmate_lost_in_a_crash_is_reported_to_its_captain() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let long_ago = Arc::new(helmroom_core::clock::FixedClock::new(1_760_000_000));
+        let store = Arc::new(
+            CaptainStore::open_with_clock(tmp.path().join("captain.db"), long_ago).expect("store"),
+        );
+        let sup = Arc::new(Supervisor::new(
+            Arc::clone(&store),
+            RuntimeMode::Live,
+            "http://127.0.0.1:0".to_string(),
+        ));
+        let (op, mission, worker) = mission_and_worker(&store);
+        assert_eq!(sup.reconcile_orphaned_workers(false), 1);
+        assert_eq!(
+            store.get_worker(&op, &worker.id).expect("worker").state,
+            WorkerState::Failed
+        );
+        let pending = sup.pending_crew_reports.lock();
+        let entries = &pending[&mission.id].entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, CrewReportKind::Failed);
     }
 }

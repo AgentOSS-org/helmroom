@@ -1492,3 +1492,92 @@ fn cache_ttl_comes_only_from_claude_cache_creation() {
     let no_breakdown = r#"{"type":"result","result":"ok","usage":{"input_tokens":2,"cache_creation_input_tokens":936}}"#;
     assert_eq!(ttl(ProviderPlan::Claude, no_breakdown), None);
 }
+
+#[test]
+fn messages_that_look_like_cli_syntax_reach_every_provider_as_text() {
+    let effort = ReasoningEffort::High;
+    for plan in ProviderPlan::ALL {
+        for msg in [
+            "- first\n- second",
+            "--help",
+            "-",
+            "@alice look",
+            "review",
+            "plain",
+        ] {
+            for cmd in [
+                build_start_command_with_profile(plan, "m", effort, msg),
+                build_resume_command_with_profile(plan, "m", effort, "sess-1", msg),
+            ] {
+                let at = cmd
+                    .args
+                    .iter()
+                    .rposition(|a| a.trim_start_matches('\n') == msg)
+                    .unwrap_or_else(|| panic!("{plan:?} lost {msg:?}: {:?}", cmd.args));
+                let sent = &cmd.args[at];
+                let after_separator = at > 0 && cmd.args[at - 1] == "--";
+                if matches!(
+                    plan,
+                    ProviderPlan::Codex | ProviderPlan::Grok | ProviderPlan::OpenRouter
+                ) {
+                    assert!(
+                        after_separator || !sent.starts_with('-'),
+                        "{plan:?}: {sent:?}"
+                    );
+                }
+                if plan == ProviderPlan::OpenRouter {
+                    assert!(!sent.starts_with('@'), "pi would attach a file: {sent:?}");
+                }
+                if plan == ProviderPlan::Codex {
+                    assert_ne!(sent, "review", "codex would run its review subcommand");
+                }
+                if msg == "plain" {
+                    assert_eq!(sent, msg);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn claude_subagent_frames_never_end_or_overwrite_the_main_turn() {
+    let sub = |stop: &str, content: &str| {
+        format!(
+            r#"{{"type":"assistant","parent_tool_use_id":"toolu_1","message":{{"id":"s","role":"assistant","stop_reason":"{stop}","content":[{content}]}}}}"#
+        )
+    };
+    let text = r#"{"type":"text","text":"sub done"}"#;
+    let tool = r#"{"type":"tool_use","id":"t","name":"Bash","input":{}}"#;
+
+    let done = parse_stream_frame(ProviderPlan::Claude, &sub("end_turn", text));
+    assert!(!done.turn_ended);
+    assert_eq!(done.event, None);
+
+    let working = parse_stream_frame(ProviderPlan::Claude, &sub("tool_use", tool));
+    assert!(working.starts_tool);
+
+    let main = format!(
+        r#"{{"type":"assistant","message":{{"id":"m","role":"assistant","stop_reason":"tool_use","content":[{text},{tool}]}}}}"#
+    );
+    let mixed = parse_stream_frame(ProviderPlan::Claude, &main);
+    assert!(mixed.starts_tool && !mixed.turn_ended);
+    assert!(matches!(mixed.event, Some(StreamEvent::Progress { .. })));
+}
+
+#[test]
+fn pi_reports_tool_calls_and_model_errors() {
+    let tool = r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"ls"}}"#;
+    assert_eq!(
+        parse_stream_line(ProviderPlan::OpenRouter, tool),
+        Some(StreamEvent::ToolUse {
+            tool_name: "bash".to_string()
+        })
+    );
+    let failed = r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"402 credits"}}"#;
+    assert_eq!(
+        parse_stream_line(ProviderPlan::OpenRouter, failed),
+        Some(StreamEvent::Failed {
+            reason: "402 credits".to_string()
+        })
+    );
+}
