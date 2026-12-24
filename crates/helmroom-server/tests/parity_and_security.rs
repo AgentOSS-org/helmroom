@@ -778,6 +778,8 @@ async fn three_surface_parity_and_blue_team_controls() {
             name: "alpha-project".to_string(),
             description: "Multi-captain workspace".to_string(),
             workspace_dir: String::new(),
+
+            parent_project_id: None,
         })
         .send()
         .await
@@ -1564,6 +1566,8 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
             name: "Project A".to_string(),
             description: "Alpha".to_string(),
             workspace_dir: String::new(),
+
+            parent_project_id: None,
         })
         .send()
         .await
@@ -1580,6 +1584,8 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
             name: "Project B".to_string(),
             description: "Beta".to_string(),
             workspace_dir: String::new(),
+
+            parent_project_id: None,
         })
         .send()
         .await

@@ -6,8 +6,9 @@ use std::sync::Arc;
 use helmroom_core::auth::{ActorType, Principal, Scope};
 use helmroom_core::clock::{Clock, SystemClock, Timestamp};
 use helmroom_core::contract::{
-    CreateAccountRequest, CreateProjectRequest, UpdateAccountRequest, UpdateWorkerDefaultsRequest,
-    validate_avatar_value,
+    CreateAccountRequest, CreateProjectRequest, ReorderMissionsRequest, ReorderProjectsRequest,
+    UpdateAccountRequest, UpdateProjectRequest, UpdateWorkerDefaultsRequest, validate_avatar_value,
+    validate_project_name,
 };
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::provider::{
@@ -25,9 +26,9 @@ use helmroom_core::state::{
 };
 use helmroom_core::types::{
     AccountId, AuditEntry, ChatAttachment, ChatMessage, ChatRelation, Event, InboxId, InboxItem,
-    InboxKind, InboxStatus, Mission, MissionId, MissionMessage, MissionStatus, PlanUsageSummary,
-    Project, ProjectId, ProviderAccount, SharedFile, SharedFileMeta, TokenUsage, UsageBucket,
-    Worker, WorkerDefaults, WorkerId, WorkspaceId,
+    InboxKind, InboxStatus, MAX_PROJECT_NESTING_DEPTH, Mission, MissionId, MissionMessage,
+    MissionStatus, PlanUsageSummary, Project, ProjectId, ProviderAccount, SharedFile,
+    SharedFileMeta, TokenUsage, UsageBucket, Worker, WorkerDefaults, WorkerId, WorkspaceId,
 };
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -103,11 +104,12 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (21, include_str!("../migrations/021_skills.sql")),
     (22, include_str!("../migrations/022_chat_attachments.sql")),
     (23, include_str!("../migrations/023_skill_proposals.sql")),
+    (24, include_str!("../migrations/024_sidebar_sort_order.sql")),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
 
-const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens";
+const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order";
 
 const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens";
 
@@ -305,10 +307,53 @@ impl CaptainStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
-            let skip_sql =
-                target_version == 22 && table_has_column(&tx, "chat_messages", "attachments_json")?;
-            if !skip_sql {
-                tx.execute_batch(sql).map_err(map_sql_err)?;
+            if target_version == 24 {
+                let has_m_sort = table_has_column(&tx, "missions", "sort_order")?;
+                let has_p_sort = table_has_column(&tx, "projects", "sort_order")?;
+                let has_p_parent = table_has_column(&tx, "projects", "parent_project_id")?;
+                if !has_m_sort && !has_p_sort && !has_p_parent {
+                    tx.execute_batch(sql).map_err(map_sql_err)?;
+                } else {
+                    if !has_m_sort {
+                        tx.execute_batch(
+                            "ALTER TABLE missions ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+                             UPDATE missions SET sort_order = (
+                                 SELECT COUNT(*) FROM missions AS m2
+                                 WHERE m2.workspace_id = missions.workspace_id
+                                   AND (m2.created_at < missions.created_at OR (m2.created_at = missions.created_at AND m2.rowid < missions.rowid))
+                             );",
+                        )
+                        .map_err(map_sql_err)?;
+                    }
+                    if !has_p_sort {
+                        tx.execute_batch(
+                            "ALTER TABLE projects ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+                             UPDATE projects SET sort_order = (
+                                 SELECT COUNT(*) FROM projects AS p2
+                                 WHERE p2.workspace_id = projects.workspace_id
+                                   AND (p2.created_at < projects.created_at OR (p2.created_at = projects.created_at AND p2.rowid < projects.rowid))
+                             );",
+                        )
+                        .map_err(map_sql_err)?;
+                    }
+                    if !has_p_parent {
+                        tx.execute_batch(
+                            "ALTER TABLE projects ADD COLUMN parent_project_id TEXT REFERENCES projects(id) ON DELETE SET NULL;",
+                        )
+                        .map_err(map_sql_err)?;
+                    }
+                    tx.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS idx_missions_workspace_sort ON missions (workspace_id, sort_order ASC, created_at ASC);
+                         CREATE INDEX IF NOT EXISTS idx_projects_workspace_parent_sort ON projects (workspace_id, parent_project_id, sort_order ASC, created_at ASC);",
+                    )
+                    .map_err(map_sql_err)?;
+                }
+            } else {
+                let skip_sql = target_version == 22
+                    && table_has_column(&tx, "chat_messages", "attachments_json")?;
+                if !skip_sql {
+                    tx.execute_batch(sql).map_err(map_sql_err)?;
+                }
             }
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
@@ -1129,8 +1174,15 @@ impl CaptainStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
         verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        let next_sort_order: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM missions WHERE workspace_id = ?1",
+                params![principal.workspace_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
         tx.execute(
-            "INSERT INTO missions (id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'active', ?14, ?14)",
+            "INSERT INTO missions (id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, status, created_at, updated_at, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'active', ?14, ?14, ?15)",
             params![
                 id.as_str(),
                 principal.workspace_id.as_str(),
@@ -1146,6 +1198,7 @@ impl CaptainStore {
                 eff_model,
                 eff_reasoning.as_str(),
                 now.unix_secs(),
+                next_sort_order,
             ],
         )
         .map_err(map_sql_err)?;
@@ -1197,6 +1250,7 @@ impl CaptainStore {
             },
             captain_session_id: None,
             briefing_version: 0,
+            sort_order: next_sort_order,
             status: MissionStatus::Active,
             created_at: now,
             updated_at: now,
@@ -1207,7 +1261,7 @@ impl CaptainStore {
         principal.require_scope(Scope::MissionRead)?;
         let conn = self.conn.lock();
         let sql = format!(
-            "SELECT {MISSION_SELECT_COLS} FROM missions WHERE workspace_id = ?1 ORDER BY created_at ASC, rowid ASC LIMIT 200"
+            "SELECT {MISSION_SELECT_COLS} FROM missions WHERE workspace_id = ?1 ORDER BY sort_order ASC, created_at ASC, rowid ASC LIMIT 200"
         );
         let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
         let rows = stmt
@@ -1423,29 +1477,54 @@ impl CaptainStore {
             }
         }
         let next_project_id: Option<String> = match &clean_project_id {
-            None => prev_project_id,
+            None => prev_project_id.clone(),
             Some(None) => None,
             Some(Some(pid)) => Some(pid.as_str().to_string()),
         };
+        let project_changed = next_project_id != prev_project_id;
         let next_title = match &clean_name {
             Some(new_name) if prev_title == prev_captain_name => new_name.clone(),
             _ => prev_title,
         };
         let next_captain_name = clean_name.unwrap_or(prev_captain_name);
         let next_captain_avatar = clean_avatar.unwrap_or(prev_captain_avatar);
-        tx.execute(
-            "UPDATE missions SET project_id = ?1, captain_name = ?2, title = ?3, captain_avatar = ?4, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
-            params![
-                next_project_id.as_deref(),
-                &next_captain_name,
-                &next_title,
-                &next_captain_avatar,
-                now.unix_secs(),
-                principal.workspace_id.as_str(),
-                mission_id.as_str(),
-            ],
-        )
-        .map_err(map_sql_err)?;
+        if project_changed {
+            let next_sort_order: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM missions WHERE workspace_id = ?1",
+                    params![principal.workspace_id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE missions SET project_id = ?1, captain_name = ?2, title = ?3, captain_avatar = ?4, sort_order = ?5, updated_at = ?6 WHERE workspace_id = ?7 AND id = ?8",
+                params![
+                    next_project_id.as_deref(),
+                    &next_captain_name,
+                    &next_title,
+                    &next_captain_avatar,
+                    next_sort_order,
+                    now.unix_secs(),
+                    principal.workspace_id.as_str(),
+                    mission_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        } else {
+            tx.execute(
+                "UPDATE missions SET project_id = ?1, captain_name = ?2, title = ?3, captain_avatar = ?4, updated_at = ?5 WHERE workspace_id = ?6 AND id = ?7",
+                params![
+                    next_project_id.as_deref(),
+                    &next_captain_name,
+                    &next_title,
+                    &next_captain_avatar,
+                    now.unix_secs(),
+                    principal.workspace_id.as_str(),
+                    mission_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
         let project_label = next_project_id.as_deref().unwrap_or("unassigned");
         let detail = format!(
             "updated captain '{}' (project={}, avatar={})",
@@ -1475,6 +1554,176 @@ impl CaptainStore {
         tx.commit().map_err(map_sql_err)?;
         drop(conn);
         self.get_mission(principal, mission_id)
+    }
+
+    pub fn reorder_missions(
+        &self,
+        principal: &Principal,
+        req: &ReorderMissionsRequest,
+    ) -> Result<Vec<Mission>, CaptainError> {
+        if principal.actor_type != ActorType::System {
+            principal.require_scope(Scope::MissionCreate)?;
+        }
+        if req.mission_ids.is_empty() {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "mission_ids must not be empty.",
+                "Provide one or more Captain mission IDs in the desired order.",
+            ));
+        }
+        let clean_project_id = match &req.project_id {
+            Some(pid) => Some(ProjectId::parse(pid.as_str())?),
+            None => None,
+        };
+        let mut clean_mission_ids = Vec::with_capacity(req.mission_ids.len());
+        let mut seen = BTreeSet::new();
+        for raw_mid in &req.mission_ids {
+            let mid = MissionId::parse(raw_mid.as_str())?;
+            if principal.actor_type != ActorType::System {
+                principal.require_mission_access(&mid)?;
+            }
+            if !seen.insert(mid.as_str().to_string()) {
+                return Err(CaptainError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "Duplicate mission_id '{}' in reorder request.",
+                        mid.as_str()
+                    ),
+                    "List each Captain mission ID at most once.",
+                ));
+            }
+            clean_mission_ids.push(mid);
+        }
+
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+
+        if let Some(ref pid) = clean_project_id {
+            let project_exists: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM projects WHERE workspace_id = ?1 AND id = ?2",
+                    params![principal.workspace_id.as_str(), pid.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            if project_exists.is_none() {
+                return Err(CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Project '{}' not found.", pid.as_str()),
+                    "Create the project first or pick an existing project.",
+                ));
+            }
+        }
+
+        for mid in &clean_mission_ids {
+            let exists: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                    params![principal.workspace_id.as_str(), mid.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            if exists.is_none() {
+                return Err(CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Captain '{}' not found.", mid.as_str()),
+                    "Run `helmroom mission list` to see available Captains.",
+                ));
+            }
+        }
+
+        let existing_in_target: Vec<String> = match &clean_project_id {
+            Some(pid) => {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id FROM missions WHERE workspace_id = ?1 AND project_id = ?2 ORDER BY sort_order ASC, created_at ASC, rowid ASC",
+                    )
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(
+                        params![principal.workspace_id.as_str(), pid.as_str()],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .map_err(map_sql_err)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_err)?
+            }
+            None => {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id FROM missions WHERE workspace_id = ?1 AND project_id IS NULL ORDER BY sort_order ASC, created_at ASC, rowid ASC",
+                    )
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(params![principal.workspace_id.as_str()], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .map_err(map_sql_err)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_err)?
+            }
+        };
+
+        let mut ordered_ids: Vec<String> = clean_mission_ids
+            .iter()
+            .map(|m| m.as_str().to_string())
+            .collect();
+        for existing_id in existing_in_target {
+            if !seen.contains(&existing_id) {
+                ordered_ids.push(existing_id);
+            }
+        }
+
+        let target_proj_str = clean_project_id.as_ref().map(ProjectId::as_str);
+        for (idx, mid_str) in ordered_ids.iter().enumerate() {
+            let sort_order = i64::try_from(idx).unwrap_or(i64::MAX);
+            tx.execute(
+                "UPDATE missions SET project_id = ?1, sort_order = ?2, updated_at = ?3 WHERE workspace_id = ?4 AND id = ?5",
+                params![
+                    target_proj_str,
+                    sort_order,
+                    now.unix_secs(),
+                    principal.workspace_id.as_str(),
+                    mid_str,
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        let project_label = target_proj_str.unwrap_or("unassigned");
+        let detail = format!(
+            "reordered {} captain(s) in project={}",
+            clean_mission_ids.len(),
+            project_label
+        );
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            clean_mission_ids.first(),
+            None,
+            principal.actor_type,
+            &principal.actor_id,
+            "missions.reordered",
+            &detail,
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "missions.reorder",
+            project_label,
+            &detail,
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        drop(conn);
+        self.list_missions(principal)
     }
 
     pub fn set_captain_session(
@@ -2214,22 +2463,43 @@ impl CaptainStore {
         })
     }
 
+    const MAX_WORKERS_LIST: usize = 10_000;
+
     pub fn list_workers(
         &self,
         principal: &Principal,
         mission_id: Option<&MissionId>,
     ) -> Result<Vec<Worker>, CaptainError> {
+        self.list_workers_with_limit(principal, mission_id, Self::MAX_WORKERS_LIST)
+    }
+
+    fn list_workers_with_limit(
+        &self,
+        principal: &Principal,
+        mission_id: Option<&MissionId>,
+        limit: usize,
+    ) -> Result<Vec<Worker>, CaptainError> {
         principal.require_scope(Scope::WorkerRead)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.conn.lock();
         let mut out = Vec::new();
         if let Some(mid) = mission_id {
             let sql = format!(
-                "SELECT {WORKER_SELECT_COLS} FROM workers WHERE workspace_id = ?1 AND mission_id = ?2 ORDER BY depth ASC, created_at ASC, id ASC LIMIT 500"
+                "SELECT {WORKER_SELECT_COLS} FROM ( \
+                    SELECT {WORKER_SELECT_COLS} FROM workers \
+                    WHERE workspace_id = ?1 AND mission_id = ?2 \
+                    ORDER BY \
+                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN 1 ELSE 0 END ASC, \
+                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN -updated_at ELSE depth END ASC, \
+                        created_at ASC, \
+                        id ASC \
+                    LIMIT ?3 \
+                ) ORDER BY depth ASC, created_at ASC, id ASC"
             );
             let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
             let rows = stmt
                 .query_map(
-                    params![principal.workspace_id.as_str(), mid.as_str()],
+                    params![principal.workspace_id.as_str(), mid.as_str(), limit_i64],
                     map_worker_row,
                 )
                 .map_err(map_sql_err)?;
@@ -2238,11 +2508,23 @@ impl CaptainStore {
             }
         } else {
             let sql = format!(
-                "SELECT {WORKER_SELECT_COLS} FROM workers WHERE workspace_id = ?1 ORDER BY depth ASC, created_at ASC, id ASC LIMIT 500"
+                "SELECT {WORKER_SELECT_COLS} FROM ( \
+                    SELECT {WORKER_SELECT_COLS} FROM workers \
+                    WHERE workspace_id = ?1 \
+                    ORDER BY \
+                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN 1 ELSE 0 END ASC, \
+                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN -updated_at ELSE depth END ASC, \
+                        created_at ASC, \
+                        id ASC \
+                    LIMIT ?2 \
+                ) ORDER BY depth ASC, created_at ASC, id ASC"
             );
             let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
             let rows = stmt
-                .query_map(params![principal.workspace_id.as_str()], map_worker_row)
+                .query_map(
+                    params![principal.workspace_id.as_str(), limit_i64],
+                    map_worker_row,
+                )
                 .map_err(map_sql_err)?;
             for r in rows {
                 out.push(r.map_err(map_sql_err)??);
@@ -2846,7 +3128,7 @@ impl CaptainStore {
         req: &CreateProjectRequest,
     ) -> Result<Project, CaptainError> {
         principal.require_scope(Scope::MissionCreate)?;
-        let clean_name = sanitize_user_text("name", &req.name, 80)?;
+        let clean_name = validate_project_name(&req.name)?;
         let clean_desc = if req.description.trim().is_empty() {
             String::new()
         } else {
@@ -2865,6 +3147,10 @@ impl CaptainStore {
             }
             d
         };
+        let clean_parent_id = match &req.parent_project_id {
+            Some(pid) => Some(ProjectId::parse(pid.as_str())?),
+            None => None,
+        };
         let slug = slugify_name(&clean_name);
         let id = ProjectId::parse(&format!("p-{}", &Uuid::new_v4().simple().to_string()[..8]))?;
         let now = self.clock.now();
@@ -2873,8 +3159,27 @@ impl CaptainStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
         verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        if let Some(ref pid) = clean_parent_id {
+            let mut parent_map = load_project_parent_map_tx(&tx, &principal.workspace_id)?;
+            if !parent_map.contains_key(pid.as_str()) {
+                return Err(CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Parent project '{}' not found.", pid.as_str()),
+                    "Pick an existing parent project or create a top-level project.",
+                ));
+            }
+            parent_map.insert(id.as_str().to_string(), Some(pid.as_str().to_string()));
+            validate_project_tree_invariants(&parent_map)?;
+        }
+        let next_sort_order: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM projects WHERE workspace_id = ?1",
+                params![principal.workspace_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
         tx.execute(
-            "INSERT INTO projects (id, workspace_id, name, slug, description, workspace_dir, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            "INSERT INTO projects (id, workspace_id, name, slug, description, workspace_dir, parent_project_id, sort_order, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
             params![
                 id.as_str(),
                 principal.workspace_id.as_str(),
@@ -2882,10 +3187,23 @@ impl CaptainStore {
                 slug,
                 clean_desc,
                 clean_dir,
+                clean_parent_id.as_ref().map(ProjectId::as_str),
+                next_sort_order,
                 now.unix_secs(),
             ],
         )
         .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            None,
+            None,
+            principal.actor_type,
+            &principal.actor_id,
+            "project.created",
+            &format!("created project '{}'", clean_name),
+            now,
+        )?;
         insert_audit_tx(
             &tx,
             &principal.workspace_id,
@@ -2904,6 +3222,8 @@ impl CaptainStore {
             slug,
             description: clean_desc,
             workspace_dir: clean_dir,
+            parent_project_id: clean_parent_id,
+            sort_order: next_sort_order,
             worker_defaults: None,
             created_at: now,
             updated_at: now,
@@ -2919,7 +3239,7 @@ impl CaptainStore {
         let global = load_worker_defaults_tx(&tx, &principal.workspace_id)?;
         let mut stmt = tx
             .prepare(
-                "SELECT id, workspace_id, name, slug, description, workspace_dir, default_provider, default_model, default_reasoning, allow_agent_override, max_concurrent_workers, created_at, updated_at FROM projects WHERE workspace_id = ?1 ORDER BY created_at ASC LIMIT 200",
+                "SELECT id, workspace_id, name, slug, description, workspace_dir, default_provider, default_model, default_reasoning, allow_agent_override, max_concurrent_workers, created_at, updated_at, parent_project_id, sort_order FROM projects WHERE workspace_id = ?1 ORDER BY sort_order ASC, created_at ASC, rowid ASC LIMIT 200",
             )
             .map_err(map_sql_err)?;
         let rows = stmt
@@ -2938,6 +3258,8 @@ impl CaptainStore {
                     r.get::<_, Option<i64>>(10)?,
                     r.get::<_, i64>(11)?,
                     r.get::<_, i64>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                    r.get::<_, i64>(14).unwrap_or(0),
                 ))
             })
             .map_err(map_sql_err)?;
@@ -2957,6 +3279,8 @@ impl CaptainStore {
                 max_c_i,
                 created,
                 updated,
+                parent_s,
+                sort_order,
             ) = row.map_err(map_sql_err)?;
             let workspace_id = WorkspaceId::parse(&ws_s)?;
             let worker_defaults = parse_project_worker_defaults(
@@ -2975,12 +3299,310 @@ impl CaptainStore {
                 slug,
                 description,
                 workspace_dir,
+                parent_project_id: parent_s.as_deref().map(ProjectId::parse).transpose()?,
+                sort_order,
                 worker_defaults,
                 created_at: Timestamp::from_unix_secs(created),
                 updated_at: Timestamp::from_unix_secs(updated),
             });
         }
         Ok(out)
+    }
+
+    pub fn update_project(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        req: &UpdateProjectRequest,
+    ) -> Result<Project, CaptainError> {
+        if principal.actor_type != ActorType::System {
+            principal.require_scope(Scope::MissionCreate)?;
+        }
+        let clean_name = match &req.name {
+            Some(raw) => Some(validate_project_name(raw)?),
+            None => None,
+        };
+        let clean_desc = match &req.description {
+            Some(raw) if raw.trim().is_empty() => Some(String::new()),
+            Some(raw) => Some(sanitize_user_text("description", raw, 512)?),
+            None => None,
+        };
+        let clean_parent = match &req.parent_project_id {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(pid)) => Some(Some(ProjectId::parse(pid.as_str())?)),
+        };
+
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+
+        let existing: Option<(String, String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT name, slug, description, parent_project_id FROM projects WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), project_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some((prev_name, prev_slug, prev_desc, prev_parent_id)) = existing else {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Project '{}' not found.", project_id.as_str()),
+                "Create the project first or check its ID.",
+            ));
+        };
+
+        let next_parent_id: Option<String> = match &clean_parent {
+            None => prev_parent_id.clone(),
+            Some(None) => None,
+            Some(Some(pid)) => Some(pid.as_str().to_string()),
+        };
+        let parent_changed = next_parent_id != prev_parent_id;
+        if parent_changed {
+            let mut parent_map = load_project_parent_map_tx(&tx, &principal.workspace_id)?;
+            if let Some(ref pid) = next_parent_id
+                && !parent_map.contains_key(pid.as_str())
+            {
+                return Err(CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Parent project '{pid}' not found."),
+                    "Pick an existing parent project or move this project to top-level.",
+                ));
+            }
+            parent_map.insert(project_id.as_str().to_string(), next_parent_id.clone());
+            validate_project_tree_invariants(&parent_map)?;
+        }
+
+        let (next_name, next_slug) = match clean_name {
+            Some(n) => {
+                let s = slugify_name(&n);
+                (n, s)
+            }
+            None => (prev_name, prev_slug),
+        };
+        let next_desc = clean_desc.unwrap_or(prev_desc);
+
+        if parent_changed {
+            let next_sort_order: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM projects WHERE workspace_id = ?1",
+                    params![principal.workspace_id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE projects SET name = ?1, slug = ?2, description = ?3, parent_project_id = ?4, sort_order = ?5, updated_at = ?6 WHERE workspace_id = ?7 AND id = ?8",
+                params![
+                    &next_name,
+                    &next_slug,
+                    &next_desc,
+                    next_parent_id.as_deref(),
+                    next_sort_order,
+                    now.unix_secs(),
+                    principal.workspace_id.as_str(),
+                    project_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        } else {
+            tx.execute(
+                "UPDATE projects SET name = ?1, slug = ?2, description = ?3, updated_at = ?4 WHERE workspace_id = ?5 AND id = ?6",
+                params![
+                    &next_name,
+                    &next_slug,
+                    &next_desc,
+                    now.unix_secs(),
+                    principal.workspace_id.as_str(),
+                    project_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        let parent_label = next_parent_id.as_deref().unwrap_or("top-level");
+        let detail = format!("updated project '{}' (parent={})", next_name, parent_label);
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            None,
+            None,
+            principal.actor_type,
+            &principal.actor_id,
+            "project.updated",
+            &detail,
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "project.update",
+            project_id.as_str(),
+            &detail,
+            now,
+        )?;
+        let project = load_project_by_id_tx(&tx, &principal.workspace_id, project_id)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(project)
+    }
+
+    pub fn reorder_projects(
+        &self,
+        principal: &Principal,
+        req: &ReorderProjectsRequest,
+    ) -> Result<Vec<Project>, CaptainError> {
+        if principal.actor_type != ActorType::System {
+            principal.require_scope(Scope::MissionCreate)?;
+        }
+        if req.project_ids.is_empty() {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "project_ids must not be empty.",
+                "Provide one or more project IDs in the desired order.",
+            ));
+        }
+        let clean_parent_id = match &req.parent_project_id {
+            Some(pid) => Some(ProjectId::parse(pid.as_str())?),
+            None => None,
+        };
+        let mut clean_project_ids = Vec::with_capacity(req.project_ids.len());
+        let mut seen = BTreeSet::new();
+        for raw_pid in &req.project_ids {
+            let pid = ProjectId::parse(raw_pid.as_str())?;
+            if !seen.insert(pid.as_str().to_string()) {
+                return Err(CaptainError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "Duplicate project_id '{}' in reorder request.",
+                        pid.as_str()
+                    ),
+                    "List each project ID at most once.",
+                ));
+            }
+            clean_project_ids.push(pid);
+        }
+
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+
+        let mut parent_map = load_project_parent_map_tx(&tx, &principal.workspace_id)?;
+        if let Some(ref parent_pid) = clean_parent_id
+            && !parent_map.contains_key(parent_pid.as_str())
+        {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                format!("Parent project '{}' not found.", parent_pid.as_str()),
+                "Pick an existing parent project or reorder at top-level.",
+            ));
+        }
+        let target_parent_opt = clean_parent_id.as_ref().map(|p| p.as_str().to_string());
+        for pid in &clean_project_ids {
+            if !parent_map.contains_key(pid.as_str()) {
+                return Err(CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Project '{}' not found.", pid.as_str()),
+                    "Run `helmroom project list` to see available projects.",
+                ));
+            }
+            parent_map.insert(pid.as_str().to_string(), target_parent_opt.clone());
+        }
+        validate_project_tree_invariants(&parent_map)?;
+
+        let existing_siblings: Vec<String> = match &clean_parent_id {
+            Some(parent_pid) => {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id FROM projects WHERE workspace_id = ?1 AND parent_project_id = ?2 ORDER BY sort_order ASC, created_at ASC, rowid ASC",
+                    )
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(
+                        params![principal.workspace_id.as_str(), parent_pid.as_str()],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .map_err(map_sql_err)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_err)?
+            }
+            None => {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id FROM projects WHERE workspace_id = ?1 AND parent_project_id IS NULL ORDER BY sort_order ASC, created_at ASC, rowid ASC",
+                    )
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(params![principal.workspace_id.as_str()], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .map_err(map_sql_err)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_err)?
+            }
+        };
+
+        let mut ordered_ids: Vec<String> = clean_project_ids
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect();
+        for existing_id in existing_siblings {
+            if !seen.contains(&existing_id) {
+                ordered_ids.push(existing_id);
+            }
+        }
+
+        let target_parent_str = clean_parent_id.as_ref().map(ProjectId::as_str);
+        for (idx, pid_str) in ordered_ids.iter().enumerate() {
+            let sort_order = i64::try_from(idx).unwrap_or(i64::MAX);
+            tx.execute(
+                "UPDATE projects SET parent_project_id = ?1, sort_order = ?2, updated_at = ?3 WHERE workspace_id = ?4 AND id = ?5",
+                params![
+                    target_parent_str,
+                    sort_order,
+                    now.unix_secs(),
+                    principal.workspace_id.as_str(),
+                    pid_str,
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        let parent_label = target_parent_str.unwrap_or("top-level");
+        let detail = format!(
+            "reordered {} project(s) under parent={}",
+            clean_project_ids.len(),
+            parent_label
+        );
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            None,
+            None,
+            principal.actor_type,
+            &principal.actor_id,
+            "projects.reordered",
+            &detail,
+            now,
+        )?;
+        insert_audit_tx(
+            &tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "projects.reorder",
+            parent_label,
+            &detail,
+            now,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        drop(conn);
+        self.list_projects(principal)
     }
 
     pub fn set_project_worker_defaults(
@@ -3114,6 +3736,25 @@ impl CaptainStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
         verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        let deleted_parent_id: Option<Option<String>> = tx
+            .query_row(
+                "SELECT parent_project_id FROM projects WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), project_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let promote_parent = deleted_parent_id.flatten();
+        tx.execute(
+            "UPDATE projects SET parent_project_id = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND parent_project_id = ?4",
+            params![
+                promote_parent.as_deref(),
+                now.unix_secs(),
+                principal.workspace_id.as_str(),
+                project_id.as_str(),
+            ],
+        )
+        .map_err(map_sql_err)?;
         tx.execute(
             "UPDATE missions SET project_id = NULL WHERE workspace_id = ?1 AND project_id = ?2",
             params![principal.workspace_id.as_str(), project_id.as_str()],
@@ -3124,6 +3765,17 @@ impl CaptainStore {
             params![principal.workspace_id.as_str(), project_id.as_str()],
         )
         .map_err(map_sql_err)?;
+        insert_event_tx(
+            &tx,
+            &principal.workspace_id,
+            None,
+            None,
+            principal.actor_type,
+            &principal.actor_id,
+            "project.deleted",
+            &format!("deleted project '{}'", project_id.as_str()),
+            now,
+        )?;
         insert_audit_tx(
             &tx,
             &principal.workspace_id,
@@ -3683,6 +4335,45 @@ impl CaptainStore {
         Ok(())
     }
 
+    // why: a snapshot without fresh remote quota must not advance last_probed_at, and the compare on the previously seen value drops it when a remote refresh landed in between
+    pub fn update_account_local_snapshot(
+        &self,
+        workspace_id: &WorkspaceId,
+        account_id: &AccountId,
+        upd: &AccountProbeUpdate,
+        seen_last_probed_at: Option<Timestamp>,
+        observed_at: Option<Timestamp>,
+    ) -> Result<bool, CaptainError> {
+        let now = self.clock.now().unix_secs();
+        let buckets_json =
+            serde_json::to_string(&upd.usage_buckets).unwrap_or_else(|_| "[]".to_string());
+        let conn = self.conn.lock();
+        let changed = conn
+            .execute(
+                "UPDATE provider_accounts SET five_hour_left_pct = ?1, five_hour_resets_at = ?2, weekly_left_pct = ?3, weekly_resets_at = ?4, credit_balance_micros = ?5, local_tokens_5h = ?6, local_tokens_7d = ?7, cache_hit_pct = ?8, estimated_cost_micros = ?9, status_note = ?10, usage_buckets_json = ?11, last_probed_at = COALESCE(?12, last_probed_at), updated_at = ?13 WHERE workspace_id = ?14 AND id = ?15 AND last_probed_at IS ?16",
+                params![
+                    upd.five_hour_left_pct.map(i64::from),
+                    upd.five_hour_resets_at,
+                    upd.weekly_left_pct.map(i64::from),
+                    upd.weekly_resets_at,
+                    upd.credit_balance_micros,
+                    i64::try_from(upd.local_tokens_5h).unwrap_or(i64::MAX),
+                    i64::try_from(upd.local_tokens_7d).unwrap_or(i64::MAX),
+                    i64::from(upd.cache_hit_pct),
+                    i64::try_from(upd.estimated_cost_micros).unwrap_or(i64::MAX),
+                    upd.status_note,
+                    buckets_json,
+                    observed_at.map(Timestamp::unix_secs),
+                    now,
+                    workspace_id.as_str(),
+                    account_id.as_str(),
+                    seen_last_probed_at.map(Timestamp::unix_secs),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        Ok(changed > 0)
+    }
+
     pub fn compute_plan_usage(
         &self,
         workspace_id: &WorkspaceId,
@@ -3904,10 +4595,19 @@ impl CaptainStore {
                     }
                 });
 
-            let utilization_pct = pooled_five_hour_left_pct
-                .or(pooled_weekly_left_pct)
-                .or_else(|| pooled_buckets.iter().filter_map(|b| b.left_pct).min())
-                .map_or(0, |left| 100u8.saturating_sub(left));
+            // why: a plan is only as usable as its tightest primary coding window, ignoring optional code-review side quotas
+            let constrained_left_pct = pooled_five_hour_left_pct
+                .into_iter()
+                .chain(pooled_weekly_left_pct)
+                .chain(
+                    pooled_buckets
+                        .iter()
+                        .filter(|b| b.id != "codex-code-review")
+                        .filter_map(|b| b.left_pct),
+                )
+                .min()
+                .or_else(|| pooled_buckets.iter().filter_map(|b| b.left_pct).min());
+            let utilization_pct = constrained_left_pct.map_or(0, |left| 100u8.saturating_sub(left));
 
             let window_label = match plan {
                 ProviderPlan::Claude => "5h & weekly",
@@ -3921,10 +4621,7 @@ impl CaptainStore {
 
             let headroom_note = if accounts.is_empty() {
                 "Not connected".to_string()
-            } else if let Some(left) = pooled_weekly_left_pct
-                .or(pooled_five_hour_left_pct)
-                .or_else(|| pooled_buckets.iter().filter_map(|b| b.left_pct).min())
-            {
+            } else if let Some(left) = constrained_left_pct {
                 if left <= 15 {
                     "Low remaining quota - prefer another plan or seat".to_string()
                 } else if left <= 45 {
@@ -8098,6 +8795,58 @@ fn parse_project_worker_defaults(
     })
 }
 
+fn load_project_parent_map_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+) -> Result<BTreeMap<String, Option<String>>, CaptainError> {
+    let mut stmt = tx
+        .prepare("SELECT id, parent_project_id FROM projects WHERE workspace_id = ?1")
+        .map_err(map_sql_err)?;
+    let rows = stmt
+        .query_map(params![workspace_id.as_str()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+        .map_err(map_sql_err)?;
+    let mut map = BTreeMap::new();
+    for row in rows {
+        let (id, parent) = row.map_err(map_sql_err)?;
+        map.insert(id, parent);
+    }
+    Ok(map)
+}
+
+fn validate_project_tree_invariants(
+    parent_map: &BTreeMap<String, Option<String>>,
+) -> Result<(), CaptainError> {
+    for node_id in parent_map.keys() {
+        let mut visited = BTreeSet::new();
+        visited.insert(node_id.as_str());
+        let mut depth: usize = 1;
+        let mut cur = node_id.as_str();
+        while let Some(Some(parent_id)) = parent_map.get(cur) {
+            if !visited.insert(parent_id.as_str()) {
+                return Err(CaptainError::new(
+                    ErrorCode::InvalidInput,
+                    "Cannot nest a project inside itself or one of its own sub-projects.",
+                    "Choose a different parent project or move the project to top-level.",
+                ));
+            }
+            depth += 1;
+            if depth > MAX_PROJECT_NESTING_DEPTH {
+                return Err(CaptainError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "Projects can be nested at most {MAX_PROJECT_NESTING_DEPTH} levels deep."
+                    ),
+                    "Move the project or its sub-projects higher in the hierarchy first.",
+                ));
+            }
+            cur = parent_id.as_str();
+        }
+    }
+    Ok(())
+}
+
 fn load_project_by_id_tx(
     tx: &rusqlite::Transaction<'_>,
     workspace_id: &WorkspaceId,
@@ -8106,7 +8855,7 @@ fn load_project_by_id_tx(
     let global = load_worker_defaults_tx(tx, workspace_id)?;
     let row = tx
         .query_row(
-            "SELECT id, workspace_id, name, slug, description, workspace_dir, default_provider, default_model, default_reasoning, allow_agent_override, max_concurrent_workers, created_at, updated_at FROM projects WHERE workspace_id = ?1 AND id = ?2",
+            "SELECT id, workspace_id, name, slug, description, workspace_dir, default_provider, default_model, default_reasoning, allow_agent_override, max_concurrent_workers, created_at, updated_at, parent_project_id, sort_order FROM projects WHERE workspace_id = ?1 AND id = ?2",
             params![workspace_id.as_str(), project_id.as_str()],
             |r| {
                 Ok((
@@ -8123,6 +8872,8 @@ fn load_project_by_id_tx(
                     r.get::<_, Option<i64>>(10)?,
                     r.get::<_, i64>(11)?,
                     r.get::<_, i64>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                    r.get::<_, i64>(14).unwrap_or(0),
                 ))
             },
         )
@@ -8142,6 +8893,8 @@ fn load_project_by_id_tx(
         max_c_i,
         created,
         updated,
+        parent_s,
+        sort_order,
     )) = row
     else {
         return Err(CaptainError::new(
@@ -8167,6 +8920,8 @@ fn load_project_by_id_tx(
         slug,
         description,
         workspace_dir,
+        parent_project_id: parent_s.as_deref().map(ProjectId::parse).transpose()?,
+        sort_order,
         worker_defaults,
         created_at: Timestamp::from_unix_secs(created),
         updated_at: Timestamp::from_unix_secs(updated),
@@ -8632,6 +9387,7 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
     let updated: i64 = r.get(22)?;
     let briefing_version: i64 = r.get(23).unwrap_or(0);
     let context_tokens: i64 = r.get(24).unwrap_or(0);
+    let sort_order: i64 = r.get(25).unwrap_or(0);
     Ok((|| {
         let captain_provider = ProviderPlan::parse(&prov_s)?;
         let captain_model = if raw_model.trim().is_empty() {
@@ -8668,6 +9424,7 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
             },
             captain_session_id: session_id,
             briefing_version,
+            sort_order,
             status: MissionStatus::parse(&status_s)?,
             created_at: Timestamp::from_unix_secs(created),
             updated_at: Timestamp::from_unix_secs(updated),
@@ -9359,6 +10116,18 @@ fn infer_shared_file_mime(rel_path: &str) -> &'static str {
         "text/plain; charset=utf-8"
     } else if lower.ends_with(".csv") {
         "text/csv; charset=utf-8"
+    } else if lower.ends_with(".tsv") {
+        "text/tab-separated-values; charset=utf-8"
+    } else if lower.ends_with(".xlsx") {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    } else if lower.ends_with(".xls") {
+        "application/vnd.ms-excel"
+    } else if lower.ends_with(".ods") {
+        "application/vnd.oasis.opendocument.spreadsheet"
+    } else if lower.ends_with(".docx") {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    } else if lower.ends_with(".zip") {
+        "application/zip"
     } else if lower.ends_with(".xml") {
         "application/xml; charset=utf-8"
     } else if lower.ends_with(".pdf") {
@@ -9473,6 +10242,11 @@ fn is_binary_shared_extension(rel_path: &str) -> bool {
         || lower.ends_with(".flac")
         || lower.ends_with(".opus")
         || lower.ends_with(".pdf")
+        || lower.ends_with(".xlsx")
+        || lower.ends_with(".xls")
+        || lower.ends_with(".ods")
+        || lower.ends_with(".docx")
+        || lower.ends_with(".zip")
 }
 
 fn is_ignored_workspace_dir(name: &str) -> bool {
@@ -9648,6 +10422,8 @@ mod mission_update_tests {
                 name: "Alpha".to_string(),
                 description: String::new(),
                 workspace_dir: String::new(),
+
+                parent_project_id: None,
             },
         )?;
         let proj_b = store.create_project(
@@ -9656,6 +10432,8 @@ mod mission_update_tests {
                 name: "Beta".to_string(),
                 description: String::new(),
                 workspace_dir: String::new(),
+
+                parent_project_id: None,
             },
         )?;
 
@@ -9712,6 +10490,554 @@ mod mission_update_tests {
             cap_err,
             Err(err) if err.code == ErrorCode::Forbidden
         ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn reorder_missions_persists_across_reopen_appends_unlisted_and_validates_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("captain.db");
+        let store = CaptainStore::open(&db_path)?;
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws.clone(), "operator");
+        let other_ws = WorkspaceId::parse("ws-isolated")?;
+        let other_op = Principal::operator(other_ws, "other-op");
+
+        let proj_a = store.create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "Alpha".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+
+                parent_project_id: None,
+            },
+        )?;
+        let proj_b = store.create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "Beta".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+
+                parent_project_id: None,
+            },
+        )?;
+
+        let m1 = store.create_mission_full(
+            &op,
+            Some(&proj_a.id),
+            None,
+            Some("One"),
+            Some("nova"),
+            "",
+            "",
+            "",
+            "",
+            ProviderPlan::Claude,
+            None,
+            None,
+        )?;
+        let m2 = store.create_mission_full(
+            &op,
+            Some(&proj_a.id),
+            None,
+            Some("Two"),
+            Some("atlas"),
+            "",
+            "",
+            "",
+            "",
+            ProviderPlan::Claude,
+            None,
+            None,
+        )?;
+        let m3 = store.create_mission_full(
+            &op,
+            Some(&proj_a.id),
+            None,
+            Some("Three"),
+            Some("orbit"),
+            "",
+            "",
+            "",
+            "",
+            ProviderPlan::Claude,
+            None,
+            None,
+        )?;
+        let b1 = store.create_mission_full(
+            &op,
+            Some(&proj_b.id),
+            None,
+            Some("BetaOne"),
+            Some("beacon"),
+            "",
+            "",
+            "",
+            "",
+            ProviderPlan::Claude,
+            None,
+            None,
+        )?;
+        let foreign = store.create_mission_full(
+            &other_op,
+            None,
+            None,
+            Some("Foreign"),
+            Some("nova"),
+            "",
+            "",
+            "",
+            "",
+            ProviderPlan::Claude,
+            None,
+            None,
+        )?;
+        assert_eq!(m1.sort_order, 0);
+        assert_eq!(m2.sort_order, 1);
+        assert_eq!(m3.sort_order, 2);
+        assert_eq!(b1.sort_order, 3);
+
+        store.set_captain_session(&ws, &m2.id, "sess-keep-reorder")?;
+
+        let after_partial = store.reorder_missions(
+            &op,
+            &ReorderMissionsRequest {
+                project_id: Some(proj_a.id.clone()),
+                mission_ids: vec![m3.id.clone()],
+            },
+        )?;
+        let proj_a_ids: Vec<&str> = after_partial
+            .iter()
+            .filter(|m| m.project_id.as_ref() == Some(&proj_a.id))
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(
+            proj_a_ids,
+            vec![m3.id.as_str(), m1.id.as_str(), m2.id.as_str()]
+        );
+
+        let after_cross = store.reorder_missions(
+            &op,
+            &ReorderMissionsRequest {
+                project_id: Some(proj_b.id.clone()),
+                mission_ids: vec![m2.id.clone(), b1.id.clone()],
+            },
+        )?;
+        let proj_b_missions: Vec<&Mission> = after_cross
+            .iter()
+            .filter(|m| m.project_id.as_ref() == Some(&proj_b.id))
+            .collect();
+        assert_eq!(
+            proj_b_missions
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![m2.id.as_str(), b1.id.as_str()]
+        );
+        assert_eq!(
+            proj_b_missions[0].captain_session_id.as_deref(),
+            Some("sess-keep-reorder")
+        );
+
+        let empty_err = store.reorder_missions(
+            &op,
+            &ReorderMissionsRequest {
+                project_id: Some(proj_a.id.clone()),
+                mission_ids: vec![],
+            },
+        );
+        assert!(matches!(empty_err, Err(e) if e.code == ErrorCode::InvalidInput));
+
+        let dup_err = store.reorder_missions(
+            &op,
+            &ReorderMissionsRequest {
+                project_id: Some(proj_a.id.clone()),
+                mission_ids: vec![m1.id.clone(), m1.id.clone()],
+            },
+        );
+        assert!(matches!(dup_err, Err(e) if e.code == ErrorCode::InvalidInput));
+
+        let missing_mid_err = store.reorder_missions(
+            &op,
+            &ReorderMissionsRequest {
+                project_id: None,
+                mission_ids: vec![MissionId::parse("m-missing999")?],
+            },
+        );
+        assert!(matches!(missing_mid_err, Err(e) if e.code == ErrorCode::NotFound));
+
+        let missing_pid_err = store.reorder_missions(
+            &op,
+            &ReorderMissionsRequest {
+                project_id: Some(ProjectId::parse("p-missing999")?),
+                mission_ids: vec![m1.id.clone()],
+            },
+        );
+        assert!(matches!(missing_pid_err, Err(e) if e.code == ErrorCode::NotFound));
+
+        let foreign_err = store.reorder_missions(
+            &op,
+            &ReorderMissionsRequest {
+                project_id: Some(proj_a.id.clone()),
+                mission_ids: vec![foreign.id],
+            },
+        );
+        assert!(matches!(foreign_err, Err(e) if e.code == ErrorCode::NotFound));
+
+        let cap = Principal::captain(ws, "tok-cap", m1.id.clone());
+        let cap_err = store.reorder_missions(
+            &cap,
+            &ReorderMissionsRequest {
+                project_id: Some(proj_a.id.clone()),
+                mission_ids: vec![m1.id.clone()],
+            },
+        );
+        assert!(matches!(cap_err, Err(e) if e.code == ErrorCode::Forbidden));
+
+        drop(store);
+        let reopened = CaptainStore::open(&db_path)?;
+        let listed = reopened.list_missions(&op)?;
+        let proj_a_after: Vec<&str> = listed
+            .iter()
+            .filter(|m| m.project_id.as_ref() == Some(&proj_a.id))
+            .map(|m| m.id.as_str())
+            .collect();
+        let proj_b_after: Vec<&str> = listed
+            .iter()
+            .filter(|m| m.project_id.as_ref() == Some(&proj_b.id))
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(proj_a_after, vec![m3.id.as_str(), m1.id.as_str()]);
+        assert_eq!(proj_b_after, vec![m2.id.as_str(), b1.id.as_str()]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn projects_rename_reorder_nesting_invariants_and_delete_promotion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("captain.db");
+        let store = CaptainStore::open(&db_path)?;
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws, "operator");
+
+        let p1 = store.create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "Root A".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+                parent_project_id: None,
+            },
+        )?;
+        let p2 = store.create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "Root B".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+                parent_project_id: None,
+            },
+        )?;
+        let c1 = store.create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "Level 2".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+                parent_project_id: Some(p1.id.clone()),
+            },
+        )?;
+        let c2 = store.create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "Level 3".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+                parent_project_id: Some(c1.id.clone()),
+            },
+        )?;
+        let c3 = store.create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "Level 4".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+                parent_project_id: Some(c2.id.clone()),
+            },
+        )?;
+
+        let depth5_err = store.create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "Level 5 Rejected".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+                parent_project_id: Some(c3.id),
+            },
+        );
+        assert!(matches!(depth5_err, Err(e) if e.code == ErrorCode::InvalidInput));
+
+        let self_cycle = store.update_project(
+            &op,
+            &p1.id,
+            &UpdateProjectRequest {
+                name: None,
+                description: None,
+                parent_project_id: Some(Some(p1.id.clone())),
+            },
+        );
+        assert!(matches!(self_cycle, Err(e) if e.code == ErrorCode::InvalidInput));
+
+        let desc_cycle = store.update_project(
+            &op,
+            &p1.id,
+            &UpdateProjectRequest {
+                name: None,
+                description: None,
+                parent_project_id: Some(Some(c2.id.clone())),
+            },
+        );
+        assert!(matches!(desc_cycle, Err(e) if e.code == ErrorCode::InvalidInput));
+
+        let subtree_too_deep = store.reorder_projects(
+            &op,
+            &ReorderProjectsRequest {
+                parent_project_id: Some(p2.id.clone()),
+                project_ids: vec![p1.id.clone()],
+            },
+        );
+        assert!(matches!(subtree_too_deep, Err(e) if e.code == ErrorCode::InvalidInput));
+
+        let ctrl_name_err = store.update_project(
+            &op,
+            &p1.id,
+            &UpdateProjectRequest {
+                name: Some("Bad\nName".to_string()),
+                description: None,
+                parent_project_id: None,
+            },
+        );
+        assert!(matches!(ctrl_name_err, Err(e) if e.code == ErrorCode::InvalidInput));
+
+        let renamed = store.update_project(
+            &op,
+            &p1.id,
+            &UpdateProjectRequest {
+                name: Some("Root Alpha Renamed".to_string()),
+                description: Some("Updated desc".to_string()),
+                parent_project_id: None,
+            },
+        )?;
+        assert_eq!(renamed.name, "Root Alpha Renamed");
+        assert_eq!(renamed.slug, "root-alpha-renamed");
+        assert_eq!(renamed.description, "Updated desc");
+
+        store.delete_project(&op, &c1.id)?;
+        let after_del = store.list_projects(&op)?;
+        let c2_after = after_del
+            .iter()
+            .find(|p| p.id == c2.id)
+            .ok_or("c2 should survive parent deletion")?;
+        assert_eq!(c2_after.parent_project_id.as_ref(), Some(&p1.id));
+
+        store.delete_project(&op, &p1.id)?;
+        let after_root_del = store.list_projects(&op)?;
+        let c2_promoted = after_root_del
+            .iter()
+            .find(|p| p.id == c2.id)
+            .ok_or("c2 should be promoted to top-level")?;
+        assert_eq!(c2_promoted.parent_project_id, None);
+
+        let reordered = store.reorder_projects(
+            &op,
+            &ReorderProjectsRequest {
+                parent_project_id: None,
+                project_ids: vec![c2.id.clone(), p2.id.clone()],
+            },
+        )?;
+        let top_ids: Vec<&str> = reordered
+            .iter()
+            .filter(|p| p.parent_project_id.is_none())
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(top_ids, vec![c2.id.as_str(), p2.id.as_str()]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn list_workers_global_does_not_truncate_multi_depth_fleets_above_500()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("captain.db");
+        let store = CaptainStore::open(&db_path)?;
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws.clone(), "operator");
+
+        let proj = store.create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "Fleet".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+                parent_project_id: None,
+            },
+        )?;
+        let m_a = store.create_mission_full(
+            &op,
+            Some(&proj.id),
+            None,
+            Some("Swarm"),
+            Some("nova"),
+            "",
+            "",
+            "",
+            "",
+            ProviderPlan::Claude,
+            None,
+            None,
+        )?;
+        let m_b = store.create_mission_full(
+            &op,
+            Some(&proj.id),
+            None,
+            Some("Remnant"),
+            Some("atlas"),
+            "",
+            "",
+            "",
+            "",
+            ProviderPlan::Claude,
+            None,
+            None,
+        )?;
+
+        {
+            let conn = store.conn.lock();
+            for i in 0..450 {
+                let wid = format!("w-a{i:04}");
+                conn.execute(
+                    "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, NULL, 1, ?4, 'orb', ?4, 'task', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'ready_for_review', ?5, ?5)",
+                    params![wid, ws.as_str(), m_a.id.as_str(), format!("A-{i}"), 1_700_000_000_i64 + i64::from(i)],
+                )?;
+            }
+            for i in 0..30 {
+                let wid = format!("w-b1-{i:02}");
+                conn.execute(
+                    "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, NULL, 1, ?4, 'orb', ?4, 'task', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'ready_for_review', ?5, ?5)",
+                    params![wid, ws.as_str(), m_b.id.as_str(), format!("B1-{i}"), 1_700_001_000_i64 + i64::from(i)],
+                )?;
+            }
+            for i in 0..40 {
+                let wid = format!("w-b2-{i:02}");
+                conn.execute(
+                    "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, 'w-b1-00', 2, ?4, 'orb', ?4, 'task', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'running', ?5, ?5)",
+                    params![wid, ws.as_str(), m_b.id.as_str(), format!("B2-{i}"), 1_700_002_000_i64 + i64::from(i)],
+                )?;
+            }
+            for i in 0..20 {
+                let wid = format!("w-b3-{i:02}");
+                conn.execute(
+                    "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, 'w-b2-00', 3, ?4, 'orb', ?4, 'task', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'ready_for_review', ?5, ?5)",
+                    params![wid, ws.as_str(), m_b.id.as_str(), format!("B3-{i}"), 1_700_003_000_i64 + i64::from(i)],
+                )?;
+            }
+        }
+
+        let all_workers = store.list_workers(&op, None)?;
+        let m_b_workers = store.list_workers(&op, Some(&m_b.id))?;
+        let m_b_from_global: Vec<&Worker> = all_workers
+            .iter()
+            .filter(|w| w.mission_id == m_b.id)
+            .collect();
+
+        assert_eq!(all_workers.len(), 540);
+        assert_eq!(m_b_workers.len(), 90);
+        assert_eq!(m_b_from_global.len(), m_b_workers.len());
+        assert_eq!(
+            m_b_from_global.iter().filter(|w| w.depth == 3).count(),
+            20,
+            "all depth-3 crewmates must appear in global /v1/workers"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn list_workers_prioritizes_active_over_terminal_when_capped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("captain.db");
+        let store = CaptainStore::open(&db_path)?;
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws.clone(), "operator");
+
+        let proj = store.create_project(
+            &op,
+            &CreateProjectRequest {
+                name: "CapTest".to_string(),
+                description: String::new(),
+                workspace_dir: String::new(),
+                parent_project_id: None,
+            },
+        )?;
+        let mission = store.create_mission_full(
+            &op,
+            Some(&proj.id),
+            None,
+            Some("Cap"),
+            Some("nova"),
+            "",
+            "",
+            "",
+            "",
+            ProviderPlan::Claude,
+            None,
+            None,
+        )?;
+
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                 VALUES ('w-term-old', ?1, ?2, NULL, 1, 'TermOld', 'orb', 't', 'p', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'aborted', 100, 100)",
+                params![ws.as_str(), mission.id.as_str()],
+            )?;
+            conn.execute(
+                "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                 VALUES ('w-term-new', ?1, ?2, NULL, 1, 'TermNew', 'orb', 't', 'p', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'failed', 101, 900)",
+                params![ws.as_str(), mission.id.as_str()],
+            )?;
+            conn.execute(
+                "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                 VALUES ('w-act-1', ?1, ?2, NULL, 1, 'Act1', 'orb', 't', 'p', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'running', 200, 200)",
+                params![ws.as_str(), mission.id.as_str()],
+            )?;
+            conn.execute(
+                "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                 VALUES ('w-act-2', ?1, ?2, 'w-act-1', 2, 'Act2', 'orb', 't', 'p', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'ready_for_review', 201, 201)",
+                params![ws.as_str(), mission.id.as_str()],
+            )?;
+            conn.execute(
+                "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, created_at, updated_at) \
+                 VALUES ('w-act-3', ?1, ?2, 'w-act-2', 3, 'Act3', 'orb', 't', 'p', 'claude', 'claude-sonnet-4-6', 'medium', 'b', 'wt', 'queued', 202, 202)",
+                params![ws.as_str(), mission.id.as_str()],
+            )?;
+        }
+
+        let capped = store.list_workers_with_limit(&op, None, 4)?;
+        let ids: Vec<&str> = capped.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, vec!["w-term-new", "w-act-1", "w-act-2", "w-act-3"]);
 
         Ok(())
     }

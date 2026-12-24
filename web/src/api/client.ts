@@ -6,6 +6,8 @@ import type {
   ApproveSkillProposalResponse,
   AuthFlowStatus,
   AuthStatus,
+  BroadcastChatRequest,
+  BroadcastChatResponse,
   ChatAttachment,
   ChatMessage,
   CreatePinPayload,
@@ -16,6 +18,7 @@ import type {
   DeleteSkillResponse,
   DestroyWorkerResponse,
   DiscoverSkillsResponse,
+  DownloadWorkspaceFileResult,
   DoctorReport,
   HealthResponse,
   ListPinsResponse,
@@ -36,6 +39,8 @@ import type {
   ProviderPlan,
   ProviderStatus,
   ReasoningEffort,
+  ReorderMissionsResponse,
+  ReorderProjectsResponse,
   RestartDaemonResponse,
   RunNowScheduleResponse,
   ScheduleKind,
@@ -57,8 +62,10 @@ import type {
   TopologyResponse,
   UpdateMissionRequest,
   UpdatePinPayload,
+  UpdateProjectRequest,
   Worker,
   WorkerDefaults,
+  WorkspacePdfInfo,
 } from "./types";
 
 const PROTOCOL_VERSION = "1";
@@ -261,12 +268,50 @@ export class CaptainClient {
     readonly name: string;
     readonly description?: string;
     readonly workspace_dir?: string;
+    readonly parent_project_id?: string | null;
   }): Promise<Project> {
     return this.request("POST", "/v1/projects", {
       name: payload.name,
       description: payload.description ?? "",
       workspace_dir: payload.workspace_dir ?? "",
+      parent_project_id: payload.parent_project_id ?? null,
     });
+  }
+
+  async updateProject(projectId: string, payload: UpdateProjectRequest): Promise<Project> {
+    try {
+      return await this.request(
+        "PATCH",
+        `/v1/projects/${encodeURIComponent(projectId)}`,
+        payload,
+      );
+    } catch (err) {
+      if (err instanceof CaptainApiError && (err.status === 404 || err.status === 405)) {
+        throw new Error(
+          "Your running helmroomd daemon is from an older build that doesn't support renaming or reparenting projects yet. Restart helmroomd to pick up the updated binary.",
+        );
+      }
+      throw err;
+    }
+  }
+
+  async reorderProjects(
+    parentProjectId: string | null,
+    projectIds: readonly string[],
+  ): Promise<ReorderProjectsResponse> {
+    try {
+      return await this.request("POST", "/v1/projects/reorder", {
+        parent_project_id: parentProjectId,
+        project_ids: projectIds,
+      });
+    } catch (err) {
+      if (err instanceof CaptainApiError && (err.status === 404 || err.status === 405)) {
+        throw new Error(
+          "Your running helmroomd daemon is from an older build that doesn't support reordering projects yet. Restart helmroomd to pick up the updated binary.",
+        );
+      }
+      throw err;
+    }
   }
 
   deleteProject(projectId: string): Promise<unknown> {
@@ -483,6 +528,25 @@ export class CaptainClient {
     }
   }
 
+  async reorderMissions(
+    projectId: string | null,
+    missionIds: readonly string[],
+  ): Promise<ReorderMissionsResponse> {
+    try {
+      return await this.request("POST", "/v1/missions/reorder", {
+        project_id: projectId,
+        mission_ids: missionIds,
+      });
+    } catch (err) {
+      if (err instanceof CaptainApiError && (err.status === 404 || err.status === 405)) {
+        throw new Error(
+          "Your running helmroomd daemon is from an older build that doesn't support reordering Captains yet. Restart helmroomd to pick up the updated binary.",
+        );
+      }
+      throw err;
+    }
+  }
+
   updateMissionProfile(
     missionId: string,
     payload: {
@@ -661,6 +725,19 @@ export class CaptainClient {
     return this.request("POST", "/v1/chat", payload);
   }
 
+  async broadcastChat(payload: BroadcastChatRequest): Promise<BroadcastChatResponse> {
+    try {
+      return await this.request("POST", "/v1/chat/broadcast", payload, 45_000);
+    } catch (err) {
+      if (err instanceof CaptainApiError && (err.status === 404 || err.status === 405)) {
+        throw new Error(
+          "Your running helmroomd daemon is from an older build that doesn't support broadcasting to all Captains yet. Restart helmroomd to pick up the updated binary.",
+        );
+      }
+      throw err;
+    }
+  }
+
   async uploadWorkspaceAttachment(missionId: string, file: File): Promise<ChatAttachment> {
     const headers: Record<string, string> = {
       "X-Helmroom-Protocol": PROTOCOL_VERSION,
@@ -791,6 +868,177 @@ export class CaptainClient {
       qs.set("v", String(rev));
     }
     return `${this.baseUrl}/v1/missions/${encodeURIComponent(missionId)}/workspace/raw?${qs.toString()}`;
+  }
+
+  workspaceFileDownloadUrl(missionId: string, path: string, rev?: string | number): string {
+    const qs = new URLSearchParams({ path, download: "1" });
+    if (rev !== undefined) {
+      qs.set("v", String(rev));
+    }
+    return `${this.baseUrl}/v1/missions/${encodeURIComponent(missionId)}/workspace/raw?${qs.toString()}`;
+  }
+
+  workspacePdfInfo(missionId: string, path: string): Promise<WorkspacePdfInfo> {
+    const qs = new URLSearchParams({ path });
+    return this.request(
+      "GET",
+      `/v1/missions/${encodeURIComponent(missionId)}/workspace/pdf-info?${qs.toString()}`,
+    );
+  }
+
+  workspacePdfPageUrl(
+    missionId: string,
+    path: string,
+    page: number,
+    dpi = 144,
+    rev?: string | number,
+  ): string {
+    const qs = new URLSearchParams({
+      path,
+      page: String(page),
+      dpi: String(dpi),
+    });
+    if (rev !== undefined) {
+      qs.set("v", String(rev));
+    }
+    return `${this.baseUrl}/v1/missions/${encodeURIComponent(missionId)}/workspace/pdf-page?${qs.toString()}`;
+  }
+
+  hasBearerToken(): boolean {
+    return this.bearerToken.length > 0;
+  }
+
+  async fetchWorkspaceRawBytes(
+    missionId: string,
+    path: string,
+    opts?: { readonly download?: boolean; readonly signal?: AbortSignal },
+  ): Promise<{ readonly bytes: Uint8Array; readonly contentType: string }> {
+    const url = opts?.download
+      ? this.workspaceFileDownloadUrl(missionId, path)
+      : this.workspaceFileRawUrl(missionId, path);
+    const headers: Record<string, string> = {};
+    if (this.bearerToken.length > 0) {
+      headers.Authorization = `Bearer ${this.bearerToken}`;
+    }
+    const init: RequestInit = {
+      method: "GET",
+      headers,
+      credentials: this.baseUrl === "" ? "same-origin" : "include",
+    };
+    if (opts?.signal) {
+      init.signal = opts.signal;
+    }
+    const res = await fetch(url, init);
+    if (!res.ok) {
+      let msg = `Failed fetching file (HTTP ${res.status})`;
+      try {
+        const parsed = (await res.json()) as { error?: { message?: string } };
+        if (parsed?.error?.message) {
+          msg = parsed.error.message;
+        }
+      } catch {
+        msg = `Failed fetching file (HTTP ${res.status})`;
+      }
+      throw new CaptainApiError("E_INTERNAL", msg, "Verify file access and daemon connectivity.", res.status);
+    }
+    const buf = await res.arrayBuffer();
+    return {
+      bytes: new Uint8Array(buf),
+      contentType: res.headers.get("content-type") ?? "application/octet-stream",
+    };
+  }
+
+  async fetchWorkspacePdfPageBlob(
+    missionId: string,
+    path: string,
+    page: number,
+    dpi = 144,
+    signal?: AbortSignal,
+  ): Promise<Blob> {
+    const url = this.workspacePdfPageUrl(missionId, path, page, dpi);
+    const headers: Record<string, string> = {};
+    if (this.bearerToken.length > 0) {
+      headers.Authorization = `Bearer ${this.bearerToken}`;
+    }
+    const init: RequestInit = {
+      method: "GET",
+      headers,
+      credentials: this.baseUrl === "" ? "same-origin" : "include",
+    };
+    if (signal) {
+      init.signal = signal;
+    }
+    const res = await fetch(url, init);
+    if (!res.ok) {
+      throw new CaptainApiError(
+        "E_INTERNAL",
+        `Failed rendering PDF page ${page} (HTTP ${res.status})`,
+        "Verify the PDF is valid or download it locally.",
+        res.status,
+      );
+    }
+    return res.blob();
+  }
+
+  async downloadWorkspaceFile(
+    missionId: string,
+    path: string,
+    filename?: string,
+  ): Promise<DownloadWorkspaceFileResult> {
+    const rawBase = (filename ?? path.split("/").pop() ?? "download").trim();
+    const finalName = rawBase.length > 0 ? rawBase : "download";
+    const { bytes, contentType } = await this.fetchWorkspaceRawBytes(missionId, path, {
+      download: true,
+    });
+
+    const tauriInvoke =
+      typeof window !== "undefined"
+        ? (
+            window as Window & {
+              readonly __TAURI_INTERNALS__?: {
+                readonly invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+              };
+            }
+          ).__TAURI_INTERNALS__?.invoke
+        : undefined;
+
+    if (typeof tauriInvoke === "function") {
+      // why: chunk uint8-to-binary-string conversion so large files never overflow call stack limits before base64 encoding
+      const chunkSize = 0x8000;
+      const parts: string[] = [];
+      for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+        const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+        parts.push(String.fromCharCode(...slice));
+      }
+      const bytesBase64 = btoa(parts.join(""));
+      const saved = await tauriInvoke("save_download_to_downloads", {
+        filename: finalName,
+        bytesBase64,
+      });
+      return {
+        filename: finalName,
+        savedPath: typeof saved === "string" ? saved : null,
+        bytes: bytes.byteLength,
+      };
+    }
+
+    const blob = new Blob([bytes.slice()], {
+      type: contentType || "application/octet-stream",
+    });
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = finalName;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+    return {
+      filename: finalName,
+      savedPath: null,
+      bytes: bytes.byteLength,
+    };
   }
 
   workspaceFileAssetUrl(missionId: string, path: string, rev?: string | number): string {

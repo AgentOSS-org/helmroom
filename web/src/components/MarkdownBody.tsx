@@ -247,6 +247,14 @@ function FileLinkChip({
   );
 }
 
+function inlineBrowserLacksH264(): boolean {
+  if (typeof document === "undefined") {
+    return false;
+  }
+  const v = document.createElement("video");
+  return v.canPlayType('video/mp4; codecs="avc1.42E01E"') === "";
+}
+
 function InlineMediaCard({
   kind,
   src,
@@ -260,10 +268,17 @@ function InlineMediaCard({
   readonly workspaceRelPath?: string | null;
   readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
 }) {
-  const [failed, setFailed] = useState(false);
-  const [transcoded, setTranscoded] = useState(false);
-
   const canTranscode = src.includes("/workspace/raw");
+  const lowerHint = (workspaceRelPath ?? src).toLowerCase();
+  const preferTranscode =
+    canTranscode &&
+    kind === "video" &&
+    (lowerHint.endsWith(".mp4") || lowerHint.endsWith(".m4v") || lowerHint.endsWith(".mov")) &&
+    inlineBrowserLacksH264();
+  const [failed, setFailed] = useState(false);
+  const [transcoded, setTranscoded] = useState(preferTranscode);
+  const [converting, setConverting] = useState(preferTranscode);
+
   const effectiveSrc =
     transcoded && canTranscode
       ? `${src}${src.includes("?") ? "&" : "?"}transcode=${kind === "video" ? "webm" : "ogg"}`
@@ -279,6 +294,11 @@ function InlineMediaCard({
 
   return (
     <span className="md-media-card" data-inline-media={kind}>
+      {converting && (
+        <span className="file-pane-transcode-pill" role="status">
+          Converting video for playback...
+        </span>
+      )}
       {kind === "video" ? (
         <video
           key={effectiveSrc}
@@ -287,11 +307,23 @@ function InlineMediaCard({
           playsInline
           preload="metadata"
           src={effectiveSrc}
+          onLoadedMetadata={(e) => {
+            if (!transcoded && canTranscode && e.currentTarget.videoWidth === 0) {
+              setTranscoded(true);
+              setConverting(true);
+              return;
+            }
+            setConverting(false);
+          }}
+          onLoadedData={() => setConverting(false)}
+          onCanPlay={() => setConverting(false)}
           onError={() => {
             if (!transcoded && canTranscode) {
               setTranscoded(true);
+              setConverting(true);
               return;
             }
+            setConverting(false);
             setFailed(true);
           }}
         />

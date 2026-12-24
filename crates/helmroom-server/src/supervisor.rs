@@ -32,6 +32,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 
+use crate::live_probe::LiveUsageRefresher;
+
 const CURRENT_BRIEFING_VERSION: i64 = 12;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +172,7 @@ pub struct Supervisor {
     mode: RuntimeMode,
     daemon_url: String,
     events_tx: broadcast::Sender<Event>,
+    usage_refresher: Arc<LiveUsageRefresher>,
     running_pids: Mutex<HashMap<WorkerId, u32>>,
     captain_pids: Mutex<HashMap<MissionId, u32>>,
     active_worker_tasks: Arc<Mutex<HashMap<WorkerId, ActiveWorkerTask>>>,
@@ -221,11 +224,16 @@ impl Supervisor {
         let initial_seq = store
             .max_event_seq(&WorkspaceId::default_workspace())
             .unwrap_or(0);
+        let usage_refresher = Arc::new(LiveUsageRefresher::new(
+            Arc::clone(&store),
+            events_tx.clone(),
+        ));
         Self {
             store,
             mode,
             daemon_url,
             events_tx,
+            usage_refresher,
             running_pids: Mutex::new(HashMap::new()),
             captain_pids: Mutex::new(HashMap::new()),
             active_worker_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -1805,6 +1813,18 @@ impl Supervisor {
         self.events_tx.subscribe()
     }
 
+    #[must_use]
+    pub fn usage_refresher(&self) -> &Arc<LiveUsageRefresher> {
+        &self.usage_refresher
+    }
+
+    fn refresh_usage_after_turn(&self, workspace_id: &WorkspaceId, provider: ProviderPlan) {
+        if self.mode == RuntimeMode::Live {
+            self.usage_refresher
+                .schedule_post_turn(workspace_id, provider);
+        }
+    }
+
     fn append_context_pins_to_prompt(
         &self,
         mission: &Mission,
@@ -1997,6 +2017,8 @@ impl Supervisor {
                 name: "canon-surf".to_string(),
                 description: "Launch API, session architecture, and release polish".to_string(),
                 workspace_dir: String::new(),
+
+                parent_project_id: None,
             },
         )?;
         let proj_docs = self.store.create_project(
@@ -2005,6 +2027,8 @@ impl Supervisor {
                 name: "docs-hub".to_string(),
                 description: "Customer guides, onboarding copy, and quickstarts".to_string(),
                 workspace_dir: String::new(),
+
+                parent_project_id: None,
             },
         )?;
 
@@ -5747,6 +5771,7 @@ impl Supervisor {
             "failed"
         };
         let _ = self.store.finish_agent_run(run_id, final_status);
+        self.refresh_usage_after_turn(&workspace_id, provider);
         if outcome.succeeded_cleanly() {
             if let Some(ref sid) = outcome.observed_session_id {
                 let _ = self
@@ -6364,6 +6389,7 @@ impl Supervisor {
             "failed"
         };
         let _ = self.store.finish_agent_run(run_id, final_status);
+        self.refresh_usage_after_turn(&workspace_id, provider);
         let reply_text = resolve_harness_reply(
             provider,
             program,
@@ -9840,6 +9866,67 @@ mod tests {
         assert!(batch.prompt.contains("Crash from two"));
         assert!(batch.prompt.contains("Newer report from three"));
         assert!(batch.prompt.contains("Human priority ping"));
+    }
+
+    #[tokio::test]
+    async fn finished_turn_triggers_debounced_usage_refresh_for_its_provider() {
+        let (tmp, store, sup) = setup_live_supervisor();
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws.clone(), "operator");
+        store
+            .create_provider_account(
+                &op,
+                &helmroom_core::contract::CreateAccountRequest {
+                    provider: ProviderPlan::Codex,
+                    label: "Codex".to_string(),
+                    auth_method: "device_oauth".to_string(),
+                    workspace_ref: String::new(),
+                    cli_command: String::new(),
+                    config_dir: tmp.path().join("codex-home").display().to_string(),
+                    env_var_name: "CODEX_HOME".to_string(),
+                    secret_value: String::new(),
+                    is_default: true,
+                },
+            )
+            .expect("codex account");
+        let mission = store
+            .create_mission(&op, "Cap", "Coordinate", "", "main", ProviderPlan::Codex)
+            .expect("mission");
+        sup.usage_refresher()
+            .set_timing(crate::live_probe::LiveUsageTiming {
+                post_turn_debounce: std::time::Duration::from_millis(20),
+                ..Default::default()
+            });
+        sup.usage_refresher().set_automatic(true);
+        let mut events = sup.subscribe_events();
+        sup.finalize_captain_turn(
+            ws,
+            &mission.id,
+            "Cap",
+            ProviderPlan::Codex,
+            "gpt-5.4".to_string(),
+            "codex",
+            false,
+            &WorkerReplyDestination::Internal,
+            true,
+            &HarnessRunOutcome {
+                final_reply: "done".to_string(),
+                exit_code: Some(0),
+                ..HarnessRunOutcome::default()
+            },
+            "run-usage-hook",
+        );
+        let updated = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.expect("event stream open");
+                if ev.kind == "usage.updated" {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("usage refresh after the turn");
+        assert_eq!(updated.summary, ProviderPlan::Codex.display_name());
     }
 
     #[test]

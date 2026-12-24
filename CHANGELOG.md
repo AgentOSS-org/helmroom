@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-23
+
+### Added
+- **Broadcast to All Captains (and Optional Active Crewmates):**
+  - Added human-operator-only `POST /v1/chat/broadcast` (fail-closed `403 Forbidden` for Captain and Crewmate tokens) targeting all active Captains by default, with optional `project_id`, deduplicated `mission_ids`, and `include_crewmates` (delivers to every non-terminal crewmate under targeted Captains while skipping spun-down/failed/merged crewmates), partial-failure resilience, and `chat.broadcast` audit logging.
+  - Added CLI parity via `helmroom chat broadcast <message> [--project <id>] [--mission <id>...] [--include-crewmates|--all-agents] [--json]`.
+  - Added a balanced 2x2 sidebar tools bar (`Pins | Timers / Skills | Broadcast`, `Alt+B` shortcut) opening a centered **Broadcast** modal over the active chatroom with `All Captains`, `By Project`, and `Pick Captains` targeting, an unchecked-by-default `Also include active crewmates (+N)` toggle, `sessionStorage` draft persistence, `Ctrl+Enter` submit, and a clickable per-Captain/Crewmate delivery receipt.
+
+### Changed
+- Updated `CONTRIBUTING.md`, `CLA.md`, `NOTICE`, and PR template to reflect closed external contributions while keeping the DCO workflow intact.
+
+## [1.0.5] - 2026-12-23
+
+### Added
+- **Chatbox Modals for Timers & Skills:** Clicking `Timers` or `Skills` in the chat header strip now opens a centered modal right over the active chatroom (matching `Pins`, with backdrop/`Esc` dismiss and a `Full view` toggle) while keeping sidebar navigation full-page.
+- **Timers Full-Width Redesign, 24h Audit Console & Permanent Auto-Purge:** Redesigned the Timers workspace to span full width with a 3-tile summary strip, filtered the default `Scheduled` tab to active/paused recurring or future timers only, moved completed and past-due one-shot timers into a monospace `Audit (24h)` console with `Clear all`, and added automatic permanent deletion after 24 hours in `helmroomd` (`purge_expired_schedules`).
+- **Native Clipboard Image Paste (`Ctrl+V`) Across Browser & Desktop:** Added Tauri `read_clipboard_image` IPC (`wl-paste`/`xclip` on Linux, plus macOS/Windows), `navigator.clipboard.read()` fallback, and fixed `extractClipboardFiles` so pasting screenshots with `Ctrl+V` works reliably in both browsers and Linux WebKitGTK desktop.
+
+### Fixed
+- **Crew Count Jumping Above 500 Workspace Workers:** Raised `list_workers` limit from `500` to `10,000` (prioritizing active crewmates over terminal history in canonical tree order) and guarded global refreshes in `App.tsx` so slower workspace syncs never overwrite fresher per-mission crew lists.
+- **Draft Message & Attachment Persistence Across Tabs:** Lifted per-room drafts (`sessionStorage`-backed) and pending attachments into `App.tsx` so switching to Timers, Skills, Map, or Settings never wipes an unsent message.
+- **Skills "Proposed changes" Multi-File Layout:** Added `flex-shrink: 0` on `.proposal-file-card` so large proposals no longer squash into thin slivers, plus collapsible per-file rows with `Expand all` / `Collapse all`.
+- **Native Desktop Workspace Downloads:** Added `allow-save-download-to-downloads` to Tauri desktop capabilities so workspace file downloads save cleanly to Downloads in the native desktop window.
+- **Responsive Full-Width Layout (`<=1240px`):** Fixed `.app-columns-map` media queries so full-page Skills, Timers, and Map views never leave an empty right column on medium viewports.
+- **Security Hardening:** Sandboxed raw workspace file previews so scripts never execute on the console origin, and fail-closed MCP session generation if the OS random source fails.
+
+## [1.0.4] - 2026-12-23
+
+### Added
+- **Workspace File Downloads:** Download any workspace file straight to your Downloads folder from the file inspector header, binary fallback cards, right-hand workspace list, and 2D Fleet Map chips (`?download=1` sanitized RFC 5987 `Content-Disposition: attachment`, plus native Tauri `on_download` and `save_download_to_downloads` IPC with collision-safe naming).
+- **Inline PDF Viewer:** Render multi-page PDFs directly inside the workspace file pane with page navigation and zoom controls via a cached server-side renderer (`/workspace/pdf-info`, `/workspace/pdf-page`) that works in Linux WebKitGTK desktop as well as browsers, with automatic native PDF iframe fallback.
+- **Interactive Spreadsheet Viewer:** Zero-dependency client-side viewer for `.xlsx`, `.ods`, `.csv`, and `.tsv` files with sheet switcher tabs, sticky column/row headers, Excel date formatting, row filter search, click-to-copy cells, `Preview | Source` toggle for CSV/TSV, and a clean download card for legacy `.xls` files.
+- **Drag-to-Reorder Captains & Projects, Rename Projects, & Nested Projects (`024_sidebar_sort_order.sql`):** Drag Captains above/below one another within or across projects, rename projects inline via the sidebar pencil button (`PATCH /v1/projects/{id}`), drag projects to reorder siblings or nest up to 4 levels deep (`POST /v1/projects/reorder`), use `Alt+ArrowUp`/`Alt+ArrowDown` keyboard reordering, and manage order/nesting from the CLI (`helmroom mission reorder`, `helmroom project rename|reorder|create --parent`).
+- Added a light-mode walkthrough GIF (`docs/assets/helmroom-walkthrough-light.gif`) to `README.md`.
+
+### Fixed
+- **Live Plan Usage Accuracy & Background Auto-Refresh:**
+  - Fixed Codex usage jitter and ChatGPT Pro 7-day weekly window misclassification by reading the latest tail `rate_limits` event, classifying windows by actual duration (`window_minutes` / `limit_window_seconds`), preventing local rollout scans from overwriting fresher remote `wham/usage` values, and excluding optional `codex-code-review` quota from the main coding headline.
+  - Fixed Grok Build quota remaining stale at 100% on cold leader startup by raising the CLI probe timeout to 15s with retry and surfacing `payAsYouGo` details and real error diagnostics.
+  - Fixed Claude multi-seat HTTP 429 bursts by serializing same-provider seat probes with stagger, retrying 429s, and falling back to unified headers on manual/post-turn refreshes (never opening 5h windows on idle polls).
+  - Removed destructive local overwrites from `GET /v1/usage` and added a single-flight background `LiveUsageRefresher` (startup, 90s periodic, and debounced post-turn refresh) broadcasting live `usage.updated` SSE updates to the sidebar.
+- **MP4 Playback Fallback:** Automatically switch `.mp4`/`.m4v`/`.mov` videos to cached WebM transcode when a WebView loads the container with `videoWidth === 0` (missing H.264 decoder) in both `WorkspaceFilePane` and inline chat `MarkdownBody`, with a live conversion pill.
+
 ## [1.0.3] - 2026-12-23
 
 ### Added

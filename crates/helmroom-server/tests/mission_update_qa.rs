@@ -72,6 +72,8 @@ async fn move_captain_between_projects_and_update_emoji_icons() -> TestResult {
             name: "Project Alpha".to_string(),
             description: "First project".to_string(),
             workspace_dir: String::new(),
+
+            parent_project_id: None,
         })
         .send()
         .await?
@@ -86,6 +88,8 @@ async fn move_captain_between_projects_and_update_emoji_icons() -> TestResult {
             name: "Project Beta".to_string(),
             description: "Second project".to_string(),
             workspace_dir: String::new(),
+
+            parent_project_id: None,
         })
         .send()
         .await?

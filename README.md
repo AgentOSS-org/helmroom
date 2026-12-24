@@ -21,6 +21,12 @@ It runs on the coding agent plans you already have: Claude, Codex, Gemini, Grok,
 
 [Quickstart](#quickstart) | [Features](#why-people-use-helmroom) | [Providers](#bring-your-own-plans) | [CLI and MCP](#cli-and-mcp-quick-reference) | [Security](#security) | [Build from source](#build-from-source) | [Website](https://helmroom.dev) | [Docs](https://helmroom.dev/docs) | [Releases](https://get.helmroom.dev)
 
+<p align="center">
+  <img alt="Helmroom light-mode walkthrough: Captain chat, nested crewmate rooms, and 2D Fleet Map (Orbit and Tree views)" src="docs/assets/helmroom-walkthrough-light.gif" width="100%">
+  <br>
+  <sub><em>Clicking through a Captain chatroom, nested crewmate rooms (depths 1-3), and the 2D Fleet Map in Orbit and Tree views.</em></sub>
+</p>
+
 ## Quickstart
 
 ### 1. Install
