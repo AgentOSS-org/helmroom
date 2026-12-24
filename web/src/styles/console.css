@@ -1014,6 +1014,10 @@ textarea:focus-visible {
   background: var(--ok);
 }
 
+.status-dot-lost {
+  background: var(--danger);
+}
+
 .status-dot-remote {
   background: var(--accent);
 }
