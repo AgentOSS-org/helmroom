@@ -9926,7 +9926,7 @@ mod tests {
         let out = spill_oversized_args(args.clone(), tmp.path(), TEST_LIMITS).expect("spill");
         assert_eq!(out[0], "-p");
         assert!(out[1].starts_with("éé") && out[1].len() < 2_000);
-        let dir = tmp.path().join(".helmroom/messages");
+        let dir = tmp.path().join(".helmroom").join("messages");
         let files: Vec<PathBuf> = std::fs::read_dir(&dir)
             .expect("dir")
             .map(|e| e.expect("entry").path())
