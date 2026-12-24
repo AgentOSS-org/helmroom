@@ -313,22 +313,37 @@ fn open_launches_desktop_binary_when_available_and_skips_when_headless() -> Resu
     }
     assert!(observed, "expected mock helmroom-desktop to execute");
 
-    let headless = cli_command(home.path())
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
+    let running_line = format!("Helmroom v1.0.5 is running at {expected_url}");
+    let quiet = cli_command(home.path())
         .env("PATH", "/usr/bin:/bin")
-        .args(["open", "--browser", "--listen", &listen_arg])
+        .args(["open", "--no-browser", "--listen", &listen_arg])
         .output()?;
+    let quiet_out = String::from_utf8_lossy(&quiet.stdout);
     assert!(
-        headless.status.success(),
-        "headless open --browser must print friendly message without failing: stderr={}",
-        String::from_utf8_lossy(&headless.stderr)
+        quiet.status.success() && quiet_out.contains(&running_line),
+        "unexpected --no-browser stdout: {quiet_out}"
     );
-    let headless_out = String::from_utf8_lossy(&headless.stdout);
-    assert!(
-        headless_out.contains(&format!("Helmroom v1.0.5 is running at {expected_url}")),
-        "unexpected headless stdout: {headless_out}"
-    );
+
+    // Only Linux detects a missing display; macOS always opens the browser.
+    #[cfg(target_os = "linux")]
+    {
+        let headless = cli_command(home.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("PATH", "/usr/bin:/bin")
+            .args(["open", "--browser", "--listen", &listen_arg])
+            .output()?;
+        assert!(
+            headless.status.success(),
+            "headless open --browser must print friendly message without failing: stderr={}",
+            String::from_utf8_lossy(&headless.stderr)
+        );
+        let headless_out = String::from_utf8_lossy(&headless.stdout);
+        assert!(
+            headless_out.contains(&running_line),
+            "unexpected headless stdout: {headless_out}"
+        );
+    }
     Ok(())
 }
 

@@ -313,11 +313,44 @@ async fn archiving_reaches_a_bearer_stream_that_carries_an_old_cookie() -> TestR
         .await?;
     assert_eq!(archived.status(), StatusCode::OK);
 
+    wait_for_event(&mut stream, "Archived Captain Nova").await
+}
+
+async fn wait_for_event(stream: &mut reqwest::Response, needle: &str) -> TestResult {
     let mut seen = String::new();
-    while !seen.contains("mission.archived") {
+    while !seen.contains(needle) {
         let chunk = tokio::time::timeout(Duration::from_secs(5), stream.chunk()).await??;
         let chunk = chunk.ok_or("the stream ended early")?;
         seen.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_changes_reach_other_open_consoles() -> TestResult {
+    let server = Server::start().await?;
+    let account = json!({ "provider": "codex", "label": "Seat", "auth_method": "api_key", "secret_value": "sk-test" });
+    let created: Value = server
+        .request(Method::POST, "/v1/accounts")
+        .json(&account)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let path = format!(
+        "/v1/accounts/{}",
+        created["id"].as_str().ok_or("account id")?
+    );
+    for (method, path, body) in [
+        (Method::PATCH, path.as_str(), json!({ "label": "Renamed" })),
+        (Method::DELETE, path.as_str(), Value::Null),
+        (Method::POST, "/v1/accounts", account),
+    ] {
+        let mut stream = server.request(Method::GET, "/v1/events").send().await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let resp = server.request(method, path).json(&body).send().await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        wait_for_event(&mut stream, "event: usage.updated").await?;
     }
     Ok(())
 }

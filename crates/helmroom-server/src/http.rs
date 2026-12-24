@@ -109,6 +109,8 @@ pub struct AppState {
     pub restart_requested: Arc<AtomicBool>,
     pub lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     pub bootstrap_lock: tokio::sync::Mutex<()>,
+    /// The last sign-in announced to open consoles, so repeated polls announce it once.
+    pub announced_auth_flow: parking_lot::Mutex<String>,
     pub updater_config: UpdaterConfig,
     pub update_check_cache: Arc<parking_lot::Mutex<CachedUpdateCheck>>,
     pub requests_total: AtomicU64,
@@ -158,6 +160,7 @@ impl AppState {
             restart_requested: Arc::new(AtomicBool::new(false)),
             lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             bootstrap_lock: tokio::sync::Mutex::new(()),
+            announced_auth_flow: parking_lot::Mutex::new(String::new()),
             updater_config: UpdaterConfig::production(),
             update_check_cache: Arc::new(parking_lot::Mutex::new(None)),
             requests_total: AtomicU64::new(0),
@@ -1363,6 +1366,20 @@ async fn list_accounts(
     }
 }
 
+/// Tells every open console to reload plan usage.
+fn announce_accounts_changed(state: &AppState, principal: &Principal) {
+    let _ = state.store.append_event(
+        &principal.workspace_id,
+        None,
+        None,
+        principal.actor_type,
+        &principal.actor_id,
+        "usage.updated",
+        "Connected plans changed",
+    );
+    state.supervisor.publish_latest_events(principal, 0);
+}
+
 async fn create_account(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1616,7 +1633,7 @@ async fn create_account(
             }
             state.model_cache.invalidate();
             state.supervisor.invalidate_provider_probe_cache();
-            state.supervisor.publish_latest_events(&principal, 0);
+            announce_accounts_changed(&state, &principal);
             ok_json(account)
         }
         Err(err) => err_response(err),
@@ -1746,6 +1763,15 @@ async fn poll_account_auth(
             if status.state == "completed" {
                 state.model_cache.invalidate();
                 state.supervisor.invalidate_provider_probe_cache();
+                let first = {
+                    let mut last = state.announced_auth_flow.lock();
+                    let first = *last != id;
+                    last.clone_from(&id);
+                    first
+                };
+                if first {
+                    announce_accounts_changed(&state, &principal);
+                }
             }
             ok_json(status)
         }
@@ -1790,7 +1816,7 @@ async fn complete_account_auth(
             if status.state == "completed" {
                 state.model_cache.invalidate();
                 state.supervisor.invalidate_provider_probe_cache();
-                state.supervisor.publish_latest_events(&principal, 0);
+                announce_accounts_changed(&state, &principal);
             }
             ok_json(status)
         }
@@ -1870,6 +1896,8 @@ async fn gemini_oauth_callback(
         Ok(acc) => {
             state.model_cache.invalidate();
             state.supervisor.invalidate_provider_probe_cache();
+            let owner = Principal::operator(acc.workspace_id.clone(), "system:oauth");
+            announce_accounts_changed(&state, &owner);
             let label_safe = escape_html(&acc.label);
             callback_html_response(
                 StatusCode::OK,
@@ -1923,7 +1951,7 @@ async fn update_account(
             }
             state.model_cache.invalidate();
             state.supervisor.invalidate_provider_probe_cache();
-            state.supervisor.publish_latest_events(&principal, 0);
+            announce_accounts_changed(&state, &principal);
             ok_json(account)
         }
         Err(err) => err_response(err),
@@ -1954,7 +1982,7 @@ async fn delete_account(
         Ok(()) => {
             state.model_cache.invalidate();
             state.supervisor.invalidate_provider_probe_cache();
-            state.supervisor.publish_latest_events(&principal, 0);
+            announce_accounts_changed(&state, &principal);
             ok_json(json!({ "deleted": true, "id": id }))
         }
         Err(err) => err_response(err),
@@ -2803,7 +2831,8 @@ async fn archive_mission(
                 None,
                 principal.actor_type,
                 &principal.actor_id,
-                "mission.archived",
+                // why: the console refreshes its Captain list on this kind
+                "mission.updated",
                 &format!("Archived Captain {}", m.captain_name),
             );
             state.supervisor.publish_latest_events(&principal, 0);
