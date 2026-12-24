@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CaptainError, ErrorCode};
+use crate::security::MAX_MESSAGE_BODY_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ProviderPlan {
@@ -1231,8 +1232,9 @@ pub struct ParsedStreamFrame {
     pub usage_dedup_id: Option<String>,
 }
 
-const MAX_STREAM_LINE_BYTES: usize = 262_144;
-const MAX_STREAM_TEXT_BYTES: usize = 8_192;
+// why: a full-size reply arrives JSON-escaped inside one stream line, so the line cap must stay well above the text cap or the whole reply is dropped
+const MAX_STREAM_LINE_BYTES: usize = 4 * MAX_MESSAGE_BODY_BYTES;
+const MAX_STREAM_TEXT_BYTES: usize = MAX_MESSAGE_BODY_BYTES;
 
 fn extract_content_blocks_text(val: &serde_json::Value) -> Option<String> {
     if let Some(s) = val.as_str() {

@@ -75,7 +75,7 @@ impl CaptainStore {
             principal.require_mission_access(mid)?;
         }
         let skills_root = self.skills_dir();
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
 
         let effective_ids: Option<BTreeSet<String>> =
             if project_id.is_some() || mission_id.is_some() || worker_id.is_some() {
@@ -296,7 +296,7 @@ impl CaptainStore {
         mission_id: &MissionId,
         worker_id: Option<&WorkerId>,
     ) -> Option<String> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let res = match worker_id {
             Some(wid) => conn
                 .query_row(
@@ -324,7 +324,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         let key = sanitize_skill_lookup_key(id_or_slug)?;
         let skills_root = self.skills_dir();
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         load_skill_summary_conn(&conn, &skills_root, &principal.workspace_id, &key)
     }
 
@@ -1469,7 +1469,7 @@ impl CaptainStore {
         worker_id: Option<&WorkerId>,
     ) -> Result<Vec<AttachedSkillRef>, CaptainError> {
         let skills_root = self.skills_dir();
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         resolve_skills_for_node_conn(
             &conn,
             &skills_root,
@@ -1804,7 +1804,7 @@ impl CaptainStore {
         status_filter: Option<SkillProposalStatus>,
     ) -> Result<Vec<SkillProposalSummary>, CaptainError> {
         principal.require_scope(Scope::WorkspaceRead)?;
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut out = Vec::new();
         if let Some(status) = status_filter {
             let mut stmt = conn

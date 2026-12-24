@@ -458,6 +458,9 @@ pub struct Event {
     pub kind: String,
     pub summary: String,
     pub created_at: Timestamp,
+    /// Full run status on `agent.state` events, so clients can update without a follow-up request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_status: Option<AgentRunStatus>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -7,6 +7,8 @@ use crate::error::{CaptainError, ErrorCode};
 use crate::types::{MissionId, WorkerId};
 
 pub const DEFAULT_POW_DIFFICULTY: u8 = 16;
+/// Upper bound for one chat, broadcast, mission, or scheduled message body.
+pub const MAX_MESSAGE_BODY_BYTES: usize = 1_048_576;
 pub const MAX_ATTACHMENT_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_CHAT_ATTACHMENTS: usize = 16;
 pub const MAX_ATTACHMENT_FILENAME_LEN: usize = 120;

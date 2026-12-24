@@ -12,7 +12,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
-const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+// why: one page of chat can now carry many messages of up to 1 MiB each
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ApiClient {
@@ -95,7 +96,7 @@ impl ApiClient {
         if bytes.len() > MAX_RESPONSE_BYTES {
             return Err(CaptainError::new(
                 ErrorCode::Internal,
-                "Daemon response exceeded 4 MiB ceiling.",
+                "Daemon response exceeded 64 MiB ceiling.",
                 "Filter the query to a specific mission or worker.",
             ));
         }

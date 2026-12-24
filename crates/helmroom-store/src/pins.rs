@@ -615,7 +615,7 @@ impl CaptainStore {
     pub fn get_pin(&self, principal: &Principal, pin_id: &PinId) -> Result<PinItem, CaptainError> {
         require_pin_read_scope(principal)?;
         let now = self.clock.now();
-        let mut conn = self.conn.lock();
+        let mut conn = self.read_conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(map_sql_err)?;
@@ -643,7 +643,7 @@ impl CaptainStore {
             .map(str::to_ascii_lowercase);
 
         let now = self.clock.now();
-        let mut conn = self.conn.lock();
+        let mut conn = self.read_conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(map_sql_err)?;
@@ -935,7 +935,7 @@ impl CaptainStore {
         mission_id: &MissionId,
         worker_id: Option<&WorkerId>,
     ) -> Result<Vec<PinItem>, CaptainError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let sql = format!(
             "SELECT {PIN_SELECT_COLS} FROM pins
              WHERE workspace_id = ?1
