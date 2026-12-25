@@ -1302,25 +1302,40 @@ impl Supervisor {
         }
     }
 
-    /// Archives a Captain and stops everything that still runs under it.
+    /// Archives a Captain, tells open consoles and stops everything that still runs under it.
     pub async fn archive_mission_execution(
         self: &Arc<Self>,
         principal: &Principal,
         mission_id: &MissionId,
     ) -> Result<Mission, CaptainError> {
         let archived = self.store.archive_mission(principal, mission_id)?;
+        let _ = self.store.append_event(
+            &archived.workspace_id,
+            Some(&archived.id),
+            None,
+            principal.actor_type,
+            &principal.actor_id,
+            // why: the console refreshes its Captain list on this kind
+            "mission.updated",
+            &format!("Archived Captain {}", archived.captain_name),
+        );
         let sys = Principal::operator(archived.workspace_id.clone(), "system:supervisor");
-        let worker_ids: Vec<WorkerId> = self
-            .store
-            .list_workers(&sys, Some(mission_id))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|w| w.id)
-            .collect();
-        self.terminate_worker_pids(mission_id, &worker_ids, true)
-            .await;
-        self.terminate_captain(mission_id).await;
         self.publish_latest_events(&sys, 0);
+        let this = Arc::clone(self);
+        let mid = mission_id.clone();
+        // why: a Captain that archives itself kills its own caller, which drops this request; a detached task still stops the rest of the crew
+        let stop = tokio::spawn(async move {
+            let worker_ids: Vec<WorkerId> = this
+                .store
+                .list_workers(&sys, Some(&mid))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|w| w.id)
+                .collect();
+            this.terminate_worker_pids(&mid, &worker_ids, true).await;
+            this.terminate_captain(&mid).await;
+        });
+        let _ = stop.await;
         Ok(archived)
     }
 
