@@ -95,6 +95,9 @@ textarea:focus-visible {
   min-height: 0;
   display: grid;
   grid-template-columns: 230px minmax(0, 1fr) var(--right-rail-w, 264px);
+  /* why: a content-sized row makes the browser measure every column at its full unscrolled height on each update, which lays out all three panes twice.
+     Only the first row is sized here: some pages add an empty overlay host that wraps to a second row, which must stay as tall as its content. */
+  grid-template-rows: minmax(0, 1fr);
 }
 
 .left-rail,
@@ -1738,6 +1741,27 @@ textarea:focus-visible {
   justify-content: flex-end;
 }
 
+/* why: opening a room would otherwise lay out every loaded message, megabytes of Markdown included, before showing the last few.
+   Only where the browser keeps the reader's place when a skipped message above gets its real height. */
+@supports (overflow-anchor: auto) {
+  .chat-thread > .msg-row:not(.msg-thinking),
+  .chat-thread > .msg-route-card,
+  .chatter-drawer-list > .chatter-item {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 96px;
+    overflow-clip-margin: 6px;
+  }
+
+  /* a route card is shorter than a message; a closer guess keeps the scrollbar steadier while scrolling up */
+  .chat-thread > .msg-route-card {
+    contain-intrinsic-size: auto 62px;
+  }
+
+  .md-chunk {
+    content-visibility: auto;
+  }
+}
+
 .msg-bubble {
   max-width: 82%;
   min-width: 0;
@@ -1784,6 +1808,14 @@ textarea:focus-visible {
 }
 
 .md-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* a very long message is split into chunks, spaced like the blocks of a short one */
+.md-chunk {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -7044,13 +7076,16 @@ textarea:focus-visible {
   flex: 0 0 12px;
 }
 
+/* why: scaling runs on the compositor; animating height re-laid out the page on every frame an agent was busy */
 .live-wave-bars span {
   display: block;
   width: 2.5px;
   flex: 0 0 2.5px;
-  height: 4px;
+  height: 11px;
   border-radius: 99px;
   background: currentColor;
+  transform-origin: 50% 100%;
+  transform: scaleY(0.36);
   animation: captain-live-wave 0.9s ease-in-out infinite;
 }
 
@@ -7065,11 +7100,11 @@ textarea:focus-visible {
 @keyframes captain-live-wave {
   0%,
   100% {
-    height: 3.5px;
+    transform: scaleY(0.32);
     opacity: 0.52;
   }
   50% {
-    height: 11px;
+    transform: scaleY(1);
     opacity: 1;
   }
 }
@@ -7129,33 +7164,68 @@ textarea:focus-visible {
   display: inline-flex;
   border-radius: 99px;
   padding: 2px;
-  box-shadow: 0 0 0 2px rgba(249, 115, 22, 0.55);
-  animation: thinking-halo-pulse 1.6s ease-in-out infinite;
+  box-shadow: 0 0 0 2px rgba(249, 115, 22, 0.58);
+  position: relative;
   flex-shrink: 0;
 }
 
+/* why: the pulse is drawn by two rings that only change opacity and scale, so it never repaints the page */
+.thinking-avatar-halo::before,
+.thinking-avatar-halo::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.thinking-avatar-halo::before {
+  box-shadow: 0 0 0 2.5px rgba(249, 115, 22, 0.9);
+  animation: thinking-halo-glow 1.6s ease-in-out infinite;
+}
+
+.thinking-avatar-halo::after {
+  box-shadow: 0 0 0 3.5px rgba(249, 115, 22, 0.16);
+  animation: thinking-halo-ripple 1.6s ease-in-out infinite;
+}
+
 .thinking-avatar-queued {
-  box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.52);
-  animation-name: thinking-halo-queued;
+  box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.48);
 }
 
-@keyframes thinking-halo-pulse {
+.thinking-avatar-queued::before {
+  box-shadow: 0 0 0 2.5px rgba(139, 92, 246, 0.85);
+}
+
+.thinking-avatar-queued::after {
+  box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.14);
+}
+
+@keyframes thinking-halo-glow {
   0%,
   100% {
-    box-shadow: 0 0 0 2px rgba(249, 115, 22, 0.58), 0 0 0 0 rgba(249, 115, 22, 0.28);
+    opacity: 0;
   }
   50% {
-    box-shadow: 0 0 0 2.5px rgba(249, 115, 22, 0.9), 0 0 0 7px rgba(249, 115, 22, 0);
+    opacity: 1;
   }
 }
 
-@keyframes thinking-halo-queued {
+@keyframes thinking-halo-ripple {
   0%,
   100% {
-    box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.48), 0 0 0 0 rgba(139, 92, 246, 0.25);
+    transform: scale(1);
+    opacity: 0;
+  }
+  25%,
+  75% {
+    transform: scale(1.1);
+    opacity: 1;
   }
   50% {
-    box-shadow: 0 0 0 2.5px rgba(139, 92, 246, 0.85), 0 0 0 6px rgba(139, 92, 246, 0);
+    transform: scale(1.22);
+    opacity: 0;
   }
 }
 
@@ -8072,6 +8142,17 @@ textarea:focus-visible {
   border-color: rgba(248, 113, 113, 0.58);
   background: rgba(248, 113, 113, 0.16);
   color: var(--danger);
+  position: relative;
+}
+
+.cache-ttl-urgent::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.2);
+  opacity: 0;
   animation: cache-urgent-pulse 1.2s ease-in-out infinite;
 }
 
@@ -8121,10 +8202,10 @@ textarea:focus-visible {
 @keyframes cache-urgent-pulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 rgba(248, 113, 113, 0.25);
+    opacity: 0;
   }
   50% {
-    box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.14);
+    opacity: 1;
   }
 }
 
@@ -10231,4 +10312,19 @@ textarea:focus-visible {
   .usage-panel > * {
     flex-shrink: 0;
   }
+}
+
+/* why: Chrome tests everything painted after an animated layer for overlap with it, which cost tens of milliseconds
+   per update with a few dozen busy agents; painting these small indicators last keeps that test off the rest of the page */
+.captain-status-busy .captain-status-dot,
+.captain-status-working .captain-status-dot,
+.model-state-busy .model-state-dot,
+.model-state-queued .model-state-dot,
+.model-state-stalled .model-state-dot,
+.thinking-dots span,
+.thinking-queued-dot,
+.thinking-health-dot-stalled,
+.live-wave-bars span {
+  position: relative;
+  z-index: 1;
 }

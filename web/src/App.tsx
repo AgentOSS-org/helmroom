@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -25,7 +26,6 @@ import type {
   PlanUsageResponse,
   PlanUsageSummary,
   Project,
-  PromptCacheTelemetry,
   ProviderStatus,
   ScheduledPrompt,
   SharedFile,
@@ -42,6 +42,17 @@ import { BroadcastModal } from "./components/BroadcastModal";
 import { CaptainSidebar } from "./components/CaptainSidebar";
 import { ChatRoom } from "./components/ChatRoom";
 import { revokeAllPendingAttachments } from "./lib/chatComposerStore";
+import { createFrameBatcher } from "./lib/frameBatcher";
+import {
+  foldCaptainRunStates,
+  foldTopologyRunStates,
+  foldWorkerRunStates,
+  reconcileRunStates,
+  runStateEventKey,
+  sameCacheTelemetry,
+  sameRunStatus,
+  type RunStateEvent,
+} from "./lib/runStatus";
 import { CrewRail } from "./components/CrewRail";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FleetPlane } from "./components/FleetPlane";
@@ -144,59 +155,6 @@ function parseSsePayload(e: Event): SseEventPayload | null {
   } catch {
     return null;
   }
-}
-
-function sameCacheTelemetry(a: PromptCacheTelemetry, b: PromptCacheTelemetry): boolean {
-  return (
-    a.cache_ttl_secs === b.cache_ttl_secs &&
-    a.cache_touched_at === b.cache_touched_at &&
-    a.last_turn_cache_read_tokens === b.last_turn_cache_read_tokens &&
-    a.last_turn_cache_write_tokens === b.last_turn_cache_write_tokens &&
-    a.last_turn_input_tokens === b.last_turn_input_tokens
-  );
-}
-
-function sameRunStatus(
-  a: AgentRunStatus | null | undefined,
-  b: AgentRunStatus | null | undefined,
-): boolean {
-  if (a === b) {
-    return true;
-  }
-  if (!a || !b) {
-    return false;
-  }
-  if (
-    a.phase !== b.phase ||
-    a.detail !== b.detail ||
-    a.provider !== b.provider ||
-    a.model !== b.model ||
-    a.session_active !== b.session_active ||
-    a.updated_at !== b.updated_at ||
-    a.started_at !== b.started_at ||
-    a.pid !== b.pid ||
-    a.last_activity_at !== b.last_activity_at ||
-    a.queued_turns !== b.queued_turns ||
-    a.queued_human_turns !== b.queued_human_turns ||
-    a.queued_auto_turns !== b.queued_auto_turns ||
-    a.waiting_on_background !== b.waiting_on_background ||
-    a.last_output_preview !== b.last_output_preview ||
-    a.pid_alive !== b.pid_alive ||
-    !sameCacheTelemetry(a, b)
-  ) {
-    return false;
-  }
-  const qa = a.queued_items ?? [];
-  const qb = b.queued_items ?? [];
-  if (qa.length !== qb.length) {
-    return false;
-  }
-  for (let i = 0; i < qa.length; i += 1) {
-    if (qa[i]?.id !== qb[i]?.id || qa[i]?.preview !== qb[i]?.preview) {
-      return false;
-    }
-  }
-  return true;
 }
 
 function sameChatMessage(a: ChatMessage, b: ChatMessage): boolean {
@@ -322,6 +280,23 @@ function mergeWorkersPreservingPrompt(
     }
   }
   return changed ? merged : prevList;
+}
+
+/** Longest a live status report waits behind an earlier one during a burst; a lone report is shown at once. */
+const RUN_STATE_BATCH_INTERVAL_MS = 80;
+
+function sameCounts(
+  a: Readonly<Record<string, number>>,
+  b: Readonly<Record<string, number>>,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) {
+    return false;
+  }
+  return keys.every((k) => a[k] === b[k]);
 }
 
 function releaseFocus(): void {
@@ -808,10 +783,12 @@ export function App() {
           setSkills(skillsRes.skills);
           setSkillsDir(skillsRes.skills_dir);
           if (mRes.run_states) {
-            setCaptainRunStatesByMission(mRes.run_states);
+            const snapshot = mRes.run_states;
+            setCaptainRunStatesByMission((prev) => reconcileRunStates(prev, snapshot));
           }
           if (mRes.open_inbox_counts) {
-            setOpenInboxCounts(mRes.open_inbox_counts);
+            const counts = mRes.open_inbox_counts;
+            setOpenInboxCounts((prev) => (sameCounts(prev, counts) ? prev : counts));
           }
           setProviderMode(pRes.mode);
           setProviderStatuses(pRes.providers);
@@ -903,10 +880,12 @@ export function App() {
           setMissions(mRes.missions);
         }
         if (mRes.run_states) {
-          setCaptainRunStatesByMission(mRes.run_states);
+          const snapshot = mRes.run_states;
+          setCaptainRunStatesByMission((prev) => reconcileRunStates(prev, snapshot));
         }
         if (mRes.open_inbox_counts) {
-          setOpenInboxCounts(mRes.open_inbox_counts);
+          const counts = mRes.open_inbox_counts;
+          setOpenInboxCounts((prev) => (sameCounts(prev, counts) ? prev : counts));
         }
         const grouped = new Map<string, Worker[]>();
         for (const w of allWorkersRes.workers) {
@@ -1014,7 +993,8 @@ export function App() {
         if (detail.shared_dir) {
           setSharedDir(detail.shared_dir);
         }
-        setWorkerRunStates(detail.worker_run_states ?? {});
+        const workerSnapshot = detail.worker_run_states ?? {};
+        setWorkerRunStates((prev) => reconcileRunStates(prev, workerSnapshot));
       } catch {
         return;
       } finally {
@@ -1357,7 +1337,8 @@ export function App() {
     };
   }, [auth?.authenticated, client]);
 
-  useEffect(() => {
+  // why: a layout effect swaps in the cached room before the browser paints, so a switch shows the new room in one frame with no empty flash
+  useLayoutEffect(() => {
     const missionChanged = prevMissionIdRef.current !== selectedMissionId;
     if (missionChanged) {
       prevMissionIdRef.current = selectedMissionId;
@@ -1425,6 +1406,20 @@ export function App() {
     let lostBannerTimer: number | null = null;
     let reopenTimer: number | null = null;
 
+    // why: thirty busy agents can report state hundreds of times a second; redrawing for each report leaves no time for typing
+    const runStateBatcher = createFrameBatcher<RunStateEvent>({
+      keyOf: runStateEventKey,
+      minIntervalMs: RUN_STATE_BATCH_INTERVAL_MS,
+      apply: (batch) => {
+        setCaptainRunStatesByMission((prev) => foldCaptainRunStates(prev, batch));
+        const activeMissionId = desiredMissionIdRef.current;
+        setWorkerRunStates((prev) => foldWorkerRunStates(prev, batch, activeMissionId));
+        if (viewModeRef.current === "map") {
+          setTopology((prev) => foldTopologyRunStates(prev, batch));
+        }
+      },
+    });
+
     es.onopen = () => {
       if (lostBannerTimer !== null) {
         window.clearTimeout(lostBannerTimer);
@@ -1436,6 +1431,8 @@ export function App() {
         return;
       }
       sseMissedEventsRef.current = false;
+      // why: anything still queued predates the reload below and must not land after it
+      runStateBatcher.flush();
       // why: the daemon does not replay events, so reload everything that may have changed while disconnected
       void refreshWorkspace();
       void refreshSkills();
@@ -1454,6 +1451,7 @@ export function App() {
       }
     };
     es.onerror = () => {
+      runStateBatcher.flush();
       setSseConnected(false);
       sseMissedEventsRef.current = true;
       if (lostBannerTimer === null) {
@@ -1604,41 +1602,11 @@ export function App() {
     const onAgentState = (e: Event) => {
       const ev = parseSsePayload(e);
       if (ev?.run_status && ev.mission_id) {
-        const nextStatus = ev.run_status;
-        const mid = ev.mission_id;
-        const wid = ev.worker_id ?? null;
-        if (!wid) {
-          setCaptainRunStatesByMission((prev) =>
-            sameRunStatus(prev[mid], nextStatus) ? prev : { ...prev, [mid]: nextStatus },
-          );
-        } else if (mid === desiredMissionIdRef.current) {
-          setWorkerRunStates((prev) =>
-            sameRunStatus(prev[wid], nextStatus) ? prev : { ...prev, [wid]: nextStatus },
-          );
-        }
-        if (viewModeRef.current === "map") {
-          setTopology((prev) => {
-            if (!prev) {
-              return prev;
-            }
-            if (!wid) {
-              if (sameRunStatus(prev.captain_run_states[mid], nextStatus)) {
-                return prev;
-              }
-              return {
-                ...prev,
-                captain_run_states: { ...prev.captain_run_states, [mid]: nextStatus },
-              };
-            }
-            if (sameRunStatus(prev.worker_run_states[wid], nextStatus)) {
-              return prev;
-            }
-            return {
-              ...prev,
-              worker_run_states: { ...prev.worker_run_states, [wid]: nextStatus },
-            };
-          });
-        }
+        runStateBatcher.push({
+          missionId: ev.mission_id,
+          workerId: ev.worker_id ?? null,
+          status: ev.run_status,
+        });
         return;
       }
       // fallback for older daemons that omit run_status in agent.state SSE payloads
@@ -1783,8 +1751,9 @@ export function App() {
       if (usageTimer !== null) {
         window.clearTimeout(usageTimer);
       }
-      setSseConnected(false);
       es.close();
+      runStateBatcher.dispose();
+      setSseConnected(false);
     };
   }, [
     auth?.authenticated,
