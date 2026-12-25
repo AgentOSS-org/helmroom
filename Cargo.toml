@@ -6,7 +6,8 @@ members = [
     "crates/helmroom-server",
     "crates/helmroom",
 ]
-exclude = ["desktop/src-tauri"]
+# why: the verification crates keep their own lock files, so Loom, libFuzzer, Kani and Criterion never reach the released programs
+exclude = ["desktop/src-tauri", "fuzz", "loom", "kani", "benches"]
 
 [workspace.package]
 version = "1.0.7"

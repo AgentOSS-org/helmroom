@@ -1,0 +1,56 @@
+[package]
+name = "helmroom-benches"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# why: a workspace of its own, so Criterion never gets into the lock file of the released programs
+[workspace]
+
+[dependencies]
+helmroom-core = { path = "../crates/helmroom-core" }
+helmroom-store = { path = "../crates/helmroom-store" }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+
+[lib]
+doctest = false
+
+[lints.rust]
+unsafe_code = "deny"
+
+# why: the speed of the code is measured here, so it is built for speed
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+# why: the released programs are built for size, and `--profile shipped` shows what that costs
+[profile.shipped]
+inherits = "bench"
+opt-level = "s"
+
+# why: `test = true` makes `cargo test` run each benchmark once, without measuring
+[[bench]]
+name = "redact"
+harness = false
+test = true
+
+[[bench]]
+name = "skills"
+harness = false
+test = true
+
+[[bench]]
+name = "cron"
+harness = false
+test = true
+
+[[bench]]
+name = "store"
+harness = false
+test = true
