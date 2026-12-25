@@ -39,6 +39,7 @@ import {
   useRoomComposerState,
 } from "../lib/chatComposerStore";
 import { draftAfterSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
+import { formatClockTime, formatFullDateTime } from "../lib/timeFormat";
 import { CrewDefaultsPopover } from "./CrewDefaultsPopover";
 import { MarkdownBody } from "./MarkdownBody";
 import { Modal } from "./Modal";
@@ -163,30 +164,6 @@ const GAP_DIVIDER_SECS = 45 * 60;
 const CHAT_WINDOW_STEP = 25;
 const CHATTER_WINDOW_STEP = 20;
 
-function formatMessageTime(unixSecs: number): string {
-  if (!unixSecs || unixSecs <= 0) {
-    return "";
-  }
-  return new Date(unixSecs * 1000).toLocaleTimeString([], {
-    hour: "numeric",
-    minute: "2-digit",
-  });
-}
-
-function formatFullDateTime(unixSecs: number): string {
-  if (!unixSecs || unixSecs <= 0) {
-    return "";
-  }
-  return new Date(unixSecs * 1000).toLocaleString([], {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
-
 function sameCalendarDay(a: Date, b: Date): boolean {
   return (
     a.getFullYear() === b.getFullYear() &&
@@ -237,7 +214,7 @@ function dividerLabelBefore(prev: ChatMessage | null, cur: ChatMessage): string 
   }
   const gapSecs = cur.created_at - prev.created_at;
   if (gapSecs >= GAP_DIVIDER_SECS) {
-    return `${formatGapDuration(gapSecs)} · ${formatMessageTime(cur.created_at)}`;
+    return `${formatGapDuration(gapSecs)} · ${formatClockTime(cur.created_at)}`;
   }
   return null;
 }
@@ -377,7 +354,7 @@ const MessageBubbleRow = memo(function MessageBubbleRow({
   onPinMessage,
 }: MessageBubbleRowProps) {
   const isHuman = m.sender_role === "human";
-  const timeLabel = formatMessageTime(m.created_at);
+  const timeLabel = formatClockTime(m.created_at);
   return (
     <div className={`msg-row ${isHuman ? "msg-row-human" : "msg-row-agent"}`}>
       {!isHuman && (
@@ -1342,7 +1319,7 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
       {items.map((m, idx) => {
         const prev = idx > 0 ? items[idx - 1] ?? null : null;
         const divider = dividerLabelBefore(prev, m);
-        const timeLabel = formatMessageTime(m.created_at);
+        const timeLabel = formatClockTime(m.created_at);
         if (isOutboundMessageFromAgent(m, activeMission, activeWorker)) {
           const targetName = resolveMessageRecipientLabel(m, activeMission, allMissions, allWorkers);
           const peerTarget = buildPeerTargetForMessage(m, activeMission, allMissions, allWorkers);
@@ -1536,16 +1513,45 @@ const ChatComposer = memo(function ChatComposer({
     [pendingAttachments],
   );
 
+  const sizedComposerRef = useRef<{
+    readonly roomKey: string;
+    readonly text: string;
+    readonly widthPx: number;
+    readonly heightPx: number;
+  } | null>(null);
+
   useLayoutEffect(() => {
     const el = composerInputRef.current;
     if (!el) {
       return;
     }
-    el.style.height = "auto";
     const maxPx = 220;
-    const nextPx = Math.min(maxPx, Math.max(40, el.scrollHeight));
-    el.style.height = `${nextPx}px`;
-    el.style.overflowY = el.scrollHeight > maxPx ? "auto" : "hidden";
+    const sized = sizedComposerRef.current;
+    const widthPx = el.clientWidth;
+    // why: text typed at the end can only make the box taller, so measure it as it stands; collapsing it first re-lays out the whole chat on every keystroke
+    if (
+      sized &&
+      sized.roomKey === roomKey &&
+      sized.widthPx === widthPx &&
+      text.length > sized.text.length &&
+      text.startsWith(sized.text)
+    ) {
+      const contentPx = el.scrollHeight;
+      let heightPx = sized.heightPx;
+      if (contentPx > sized.heightPx) {
+        heightPx = Math.min(maxPx, Math.max(40, contentPx));
+        el.style.height = `${heightPx}px`;
+        el.style.overflowY = contentPx > maxPx ? "auto" : "hidden";
+      }
+      sizedComposerRef.current = { roomKey, text, widthPx, heightPx };
+      return;
+    }
+    el.style.height = "auto";
+    const contentPx = el.scrollHeight;
+    const heightPx = Math.min(maxPx, Math.max(40, contentPx));
+    el.style.height = `${heightPx}px`;
+    el.style.overflowY = contentPx > maxPx ? "auto" : "hidden";
+    sizedComposerRef.current = { roomKey, text, widthPx, heightPx };
   }, [text, roomKey]);
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -3491,7 +3497,7 @@ export const ChatRoom = memo(function ChatRoom({
                           dateTime={new Date(m.created_at * 1000).toISOString()}
                           title={formatFullDateTime(m.created_at)}
                         >
-                          {formatMessageTime(m.created_at)}
+                          {formatClockTime(m.created_at)}
                         </time>
                       )}
                     </div>

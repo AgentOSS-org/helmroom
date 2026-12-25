@@ -1,7 +1,14 @@
 import { useSyncExternalStore } from "react";
-import { revokePendingPreview, type PendingAttachment } from "../components/ChatAttachments";
+import { revokePendingPreview, type PendingAttachment } from "./pendingAttachment";
 
 export const CHAT_DRAFTS_STORAGE_KEY = "helmroom.chatDrafts.v1";
+
+/** A draft is saved this long after the last keystroke. */
+const DRAFT_SAVE_QUIET_MS = 300;
+/** While typing never pauses, drafts are still saved this often. */
+const DRAFT_SAVE_MAX_WAIT_MS = 2000;
+/** How many of the largest drafts are given up, one at a time, when storage is full. */
+const DRAFT_SAVE_MAX_DROPS = 8;
 
 const EMPTY_ATTACHMENTS: readonly PendingAttachment[] = [];
 
@@ -57,18 +64,85 @@ function ensureDraftsLoaded(): void {
   }
 }
 
-function flushDraftsToStorage(): void {
-  try {
-    const obj: Record<string, string> = {};
-    for (const [key, val] of draftsByRoom.entries()) {
-      if (val.length > 0) {
-        obj[key] = val;
-      }
+function writeDraftsToStorage(): void {
+  const entries: [string, string][] = [];
+  for (const [key, val] of draftsByRoom.entries()) {
+    if (val.length > 0) {
+      entries.push([key, val]);
     }
-    sessionStorage.setItem(CHAT_DRAFTS_STORAGE_KEY, JSON.stringify(obj));
+  }
+  // why: when storage is full, give up the largest drafts first so the small ones still survive a reload
+  entries.sort((a, b) => a[1].length - b[1].length);
+  const fewest = Math.max(0, entries.length - DRAFT_SAVE_MAX_DROPS);
+  for (let keep = entries.length; keep >= fewest; keep -= 1) {
+    try {
+      if (keep === 0) {
+        sessionStorage.removeItem(CHAT_DRAFTS_STORAGE_KEY);
+      } else {
+        sessionStorage.setItem(
+          CHAT_DRAFTS_STORAGE_KEY,
+          JSON.stringify(Object.fromEntries(entries.slice(0, keep))),
+        );
+      }
+      return;
+    } catch {
+      continue;
+    }
+  }
+  try {
+    // why: a stale copy must not bring back a draft that was since sent or cleared
+    sessionStorage.removeItem(CHAT_DRAFTS_STORAGE_KEY);
   } catch {
     return;
   }
+}
+
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let unsavedSinceMs: number | null = null;
+let pageHideHooked = false;
+
+/** Writes any unsaved draft changes to session storage now. */
+export function flushRoomDrafts(): void {
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (unsavedSinceMs === null) {
+    return;
+  }
+  unsavedSinceMs = null;
+  writeDraftsToStorage();
+}
+
+function hookPageHide(): void {
+  if (pageHideHooked || typeof window === "undefined" || typeof window.addEventListener !== "function") {
+    return;
+  }
+  pageHideHooked = true;
+  // why: a reload or a closed tab must not lose the last keystrokes that are still waiting to be saved
+  window.addEventListener("pagehide", flushRoomDrafts);
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        flushRoomDrafts();
+      }
+    });
+  }
+}
+
+// why: saving copies every draft into storage, which stalls typing when a draft is hundreds of kilobytes long
+function scheduleDraftSave(): void {
+  hookPageHide();
+  const now = Date.now();
+  if (unsavedSinceMs === null) {
+    unsavedSinceMs = now;
+  }
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+  }
+  const waited = Math.max(0, now - unsavedSinceMs);
+  const delay = Math.max(0, Math.min(DRAFT_SAVE_QUIET_MS, DRAFT_SAVE_MAX_WAIT_MS - waited));
+  saveTimer = setTimeout(flushRoomDrafts, delay);
 }
 
 function refreshRoomSnapshot(roomKey: string): void {
@@ -160,7 +234,7 @@ export function setRoomDraft(roomKey: string, value: string): void {
   } else {
     draftsByRoom.set(roomKey, value);
   }
-  flushDraftsToStorage();
+  scheduleDraftSave();
   refreshRoomSnapshot(roomKey);
 }
 

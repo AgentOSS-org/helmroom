@@ -1,4 +1,12 @@
-import { Fragment, memo, useState, type ReactNode } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  ForwardFinder,
+  classifyTableColumns,
+  getParsedMarkdown,
+  type MdBlock,
+  type MdChunk,
+  type ParsedMarkdown,
+} from "../lib/markdownBlocks";
 
 export interface MarkdownBodyProps {
   readonly text: string;
@@ -505,6 +513,8 @@ function isSafeHttpHref(raw: string): boolean {
 
 function renderInline(text: string, keyPrefix: string, ctx: InlineContext): ReactNode[] {
   const out: ReactNode[] = [];
+  // why: unclosed brackets, backticks, or stars would otherwise rescan the rest of the line once per character
+  const finder = new ForwardFinder(text);
   let i = 0;
   let plain = "";
   let tokIdx = 0;
@@ -525,7 +535,7 @@ function renderInline(text: string, keyPrefix: string, ctx: InlineContext): Reac
         tickLen += 1;
       }
       const delim = "`".repeat(tickLen);
-      const end = text.indexOf(delim, i + tickLen);
+      const end = finder.indexOf(delim, i + tickLen);
       if (end !== -1 && !text.slice(i + tickLen, end).includes("\n")) {
         flushPlain();
         const codeContent = text.slice(i + tickLen, end);
@@ -543,9 +553,9 @@ function renderInline(text: string, keyPrefix: string, ctx: InlineContext): Reac
     }
 
     if (ch === "!" && text[i + 1] === "[") {
-      const closeBracket = text.indexOf("]", i + 2);
+      const closeBracket = finder.indexOf("]", i + 2);
       if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
-        const closeParen = text.indexOf(")", closeBracket + 2);
+        const closeParen = finder.indexOf(")", closeBracket + 2);
         if (closeParen !== -1) {
           const alt = text.slice(i + 2, closeBracket).trim();
           const rawSrc = text.slice(closeBracket + 2, closeParen).trim();
@@ -619,9 +629,9 @@ function renderInline(text: string, keyPrefix: string, ctx: InlineContext): Reac
     }
 
     if (ch === "[") {
-      const closeBracket = text.indexOf("]", i + 1);
+      const closeBracket = finder.indexOf("]", i + 1);
       if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
-        const closeParen = text.indexOf(")", closeBracket + 2);
+        const closeParen = finder.indexOf(")", closeBracket + 2);
         if (closeParen !== -1) {
           const label = text.slice(i + 1, closeBracket);
           const href = text.slice(closeBracket + 2, closeParen).trim();
@@ -683,7 +693,7 @@ function renderInline(text: string, keyPrefix: string, ctx: InlineContext): Reac
     }
 
     if (ch === "*" && text[i + 1] === "*") {
-      const end = text.indexOf("**", i + 2);
+      const end = finder.indexOf("**", i + 2);
       if (end !== -1 && end > i + 2) {
         flushPlain();
         const inner = text.slice(i + 2, end);
@@ -698,7 +708,7 @@ function renderInline(text: string, keyPrefix: string, ctx: InlineContext): Reac
     }
 
     if (ch === "~" && text[i + 1] === "~") {
-      const end = text.indexOf("~~", i + 2);
+      const end = finder.indexOf("~~", i + 2);
       if (end !== -1 && end > i + 2) {
         flushPlain();
         const inner = text.slice(i + 2, end);
@@ -713,7 +723,7 @@ function renderInline(text: string, keyPrefix: string, ctx: InlineContext): Reac
     }
 
     if (ch === "*" && text[i + 1] !== " " && text[i + 1] !== "*") {
-      const end = text.indexOf("*", i + 1);
+      const end = finder.indexOf("*", i + 1);
       if (end !== -1 && end > i + 1 && text[end - 1] !== " ") {
         flushPlain();
         const inner = text.slice(i + 1, end);
@@ -735,228 +745,233 @@ function renderInline(text: string, keyPrefix: string, ctx: InlineContext): Reac
   return out;
 }
 
-type TableAlign = "left" | "center" | "right";
-type TableColKind = "compact" | "medium" | "prose";
-
-type MdBlock =
-  | { readonly kind: "code"; readonly lang: string; readonly code: string }
-  | { readonly kind: "heading"; readonly level: number; readonly text: string }
-  | { readonly kind: "hr" }
-  | { readonly kind: "quote"; readonly lines: readonly string[] }
-  | { readonly kind: "ul"; readonly items: readonly string[] }
-  | { readonly kind: "ol"; readonly items: readonly string[] }
-  | {
-      readonly kind: "table";
-      readonly headers: readonly string[];
-      readonly alignments: readonly TableAlign[];
-      readonly rows: readonly (readonly string[])[];
+function renderBlock(block: MdBlock, bIdx: number, ctx: InlineContext): ReactNode {
+  switch (block.kind) {
+    case "code":
+      return <CodeBlock key={bIdx} lang={block.lang} code={block.code} />;
+    case "hr":
+      return <hr key={bIdx} className="md-hr" />;
+    case "heading":
+      return (
+        <div key={bIdx} className={`md-h md-h-${block.level}`}>
+          {renderInline(block.text, `h-${bIdx}`, ctx)}
+        </div>
+      );
+    case "quote":
+      return (
+        <blockquote key={bIdx} className="md-quote">
+          {block.lines.map((ln, lIdx) => (
+            <Fragment key={lIdx}>
+              {lIdx > 0 && <br />}
+              {renderInline(ln, `q-${bIdx}-${lIdx}`, ctx)}
+            </Fragment>
+          ))}
+        </blockquote>
+      );
+    case "ul":
+      return (
+        <ul key={bIdx} className="md-list">
+          {block.items.map((item, iIdx) => (
+            <li key={iIdx}>{renderInline(item, `ul-${bIdx}-${iIdx}`, ctx)}</li>
+          ))}
+        </ul>
+      );
+    case "ol":
+      return (
+        <ol key={bIdx} className="md-list md-ol">
+          {block.items.map((item, iIdx) => (
+            <li key={iIdx}>{renderInline(item, `ol-${bIdx}-${iIdx}`, ctx)}</li>
+          ))}
+        </ol>
+      );
+    case "table": {
+      const colKinds = classifyTableColumns(block.headers, block.rows);
+      const hasFlexibleCol = colKinds.some((k) => k !== "compact");
+      return (
+        <div key={bIdx} className="md-table-wrap">
+          <table className={`md-table ${hasFlexibleCol ? "md-table-has-prose" : ""}`}>
+            <thead>
+              <tr>
+                {block.headers.map((h, hIdx) => {
+                  const kind = colKinds[hIdx] ?? "medium";
+                  const align = block.alignments[hIdx] ?? "left";
+                  const alignCls = align === "left" ? "" : ` md-align-${align}`;
+                  return (
+                    <th key={hIdx} className={`md-table-col-${kind}${alignCls}`}>
+                      {renderInline(h, `th-${bIdx}-${hIdx}`, ctx)}
+                    </th>
+                  );
+                })}
+              </tr>
+            </thead>
+            <tbody>
+              {block.rows.map((row, rIdx) => (
+                <tr key={rIdx}>
+                  {block.headers.map((_, cIdx) => {
+                    const kind = colKinds[cIdx] ?? "medium";
+                    const align = block.alignments[cIdx] ?? "left";
+                    const alignCls = align === "left" ? "" : ` md-align-${align}`;
+                    return (
+                      <td key={cIdx} className={`md-table-col-${kind}${alignCls}`}>
+                        {renderInline(row[cIdx] ?? "", `td-${bIdx}-${rIdx}-${cIdx}`, ctx)}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
     }
-  | { readonly kind: "para"; readonly lines: readonly string[] };
-
-const FENCE_RE = /^ {0,3}(`{3,}|~{3,})\s*([a-zA-Z0-9_+#.-]*)\s*$/;
-const HEADING_RE = /^ {0,3}(#{1,4})\s+(.+?)\s*$/;
-const HR_RE = /^ {0,3}(?:---+|\*\*\*+|___+)\s*$/;
-const UL_RE = /^\s*[-*•]\s+(.*)$/;
-const OL_RE = /^\s*\d+[.)]\s+(.*)$/;
-const QUOTE_RE = /^ {0,3}>\s?(.*)$/;
-const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
-
-function splitTableRow(raw: string): string[] {
-  let trimmed = raw.trim();
-  if (trimmed.startsWith("|")) {
-    trimmed = trimmed.slice(1);
+    case "para":
+      return (
+        <p key={bIdx} className="md-p">
+          {block.lines.map((ln, lIdx) => (
+            <Fragment key={lIdx}>
+              {lIdx > 0 && <br />}
+              {renderInline(ln, `p-${bIdx}-${lIdx}`, ctx)}
+            </Fragment>
+          ))}
+        </p>
+      );
   }
-  if (trimmed.endsWith("|")) {
-    trimmed = trimmed.slice(0, -1);
+}
+
+/** Chunks built at the start of a long body before its first paint. */
+const HEAD_CHUNKS_AT_MOUNT = 1;
+/** Chunks built at the end of a long body before its first paint; a chat opens scrolled to the end. */
+const TAIL_CHUNKS_AT_MOUNT = 2;
+/** Chunks added at each end per idle step afterwards. */
+const EDGE_CHUNKS_PER_STEP = 3;
+const EMPTY_CHUNK_SET: ReadonlySet<number> = new Set<number>();
+
+/**
+ * Building a body piece by piece changes heights above the reader after first paint.
+ * Only do it where the browser skips off-screen chunks and keeps the reader's place when one resizes.
+ */
+const BUILDS_PROGRESSIVELY =
+  typeof CSS !== "undefined" &&
+  typeof CSS.supports === "function" &&
+  CSS.supports("content-visibility", "auto") &&
+  CSS.supports("overflow-anchor", "auto");
+
+function runWhenIdle(run: () => void): () => void {
+  if (typeof window.requestIdleCallback === "function") {
+    const id = window.requestIdleCallback(run, { timeout: 300 });
+    return () => window.cancelIdleCallback(id);
   }
-  return trimmed.split("|").map((c) => c.trim());
+  const id = window.setTimeout(run, 32);
+  return () => window.clearTimeout(id);
 }
 
-function parseTableAlignments(raw: string): TableAlign[] {
-  return splitTableRow(raw).map((cell) => {
-    const starts = cell.startsWith(":");
-    const ends = cell.endsWith(":");
-    if (starts && ends) {
-      return "center";
-    }
-    if (ends) {
-      return "right";
-    }
-    return "left";
-  });
+interface MarkdownChunkProps {
+  readonly blocks: readonly MdBlock[];
+  readonly chunk: MdChunk;
+  readonly index: number;
+  readonly built: boolean;
+  readonly ctx: InlineContext;
 }
 
-function visibleCellTextLength(cell: string): number {
-  const withoutLinks = cell.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1");
-  const plain = withoutLinks.replace(/[`*_~]/g, "").trim();
-  return plain.length;
-}
-
-function classifyTableColumns(
-  headers: readonly string[],
-  rows: readonly (readonly string[])[],
-): readonly TableColKind[] {
-  return headers.map((header, cIdx) => {
-    let maxLen = visibleCellTextLength(header);
-    for (const row of rows) {
-      const len = visibleCellTextLength(row[cIdx] ?? "");
-      if (len > maxLen) {
-        maxLen = len;
-      }
-    }
-    if (maxLen <= 22) {
-      return "compact";
-    }
-    if (maxLen >= 48) {
-      return "prose";
-    }
-    return "medium";
-  });
-}
-
-function parseBlocks(raw: string): MdBlock[] {
-  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
-  const blocks: MdBlock[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i]!;
-    if (line.trim().length === 0) {
-      i += 1;
-      continue;
-    }
-
-    const fenceMatch = FENCE_RE.exec(line);
-    if (fenceMatch) {
-      const fenceChars = fenceMatch[1]!;
-      const fenceChar = fenceChars[0]!;
-      const fenceMinLen = fenceChars.length;
-      const lang = fenceMatch[2] ?? "";
-      const codeLines: string[] = [];
-      i += 1;
-      while (i < lines.length) {
-        const cur = lines[i]!;
-        const trimmed = cur.trim();
-        if (
-          trimmed.length >= fenceMinLen &&
-          [...trimmed].every((c) => c === fenceChar)
-        ) {
-          i += 1;
-          break;
-        }
-        codeLines.push(cur);
-        i += 1;
-      }
-      blocks.push({ kind: "code", lang, code: codeLines.join("\n") });
-      continue;
-    }
-
-    if (HR_RE.test(line)) {
-      blocks.push({ kind: "hr" });
-      i += 1;
-      continue;
-    }
-
-    const headMatch = HEADING_RE.exec(line);
-    if (headMatch) {
-      blocks.push({
-        kind: "heading",
-        level: headMatch[1]!.length,
-        text: headMatch[2]!,
-      });
-      i += 1;
-      continue;
-    }
-
-    if (QUOTE_RE.test(line)) {
-      const qLines: string[] = [];
-      while (i < lines.length) {
-        const m = QUOTE_RE.exec(lines[i]!);
-        if (!m) {
-          break;
-        }
-        qLines.push(m[1]!);
-        i += 1;
-      }
-      blocks.push({ kind: "quote", lines: qLines });
-      continue;
-    }
-
-    if (UL_RE.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length) {
-        const m = UL_RE.exec(lines[i]!);
-        if (!m) {
-          break;
-        }
-        items.push(m[1]!);
-        i += 1;
-      }
-      blocks.push({ kind: "ul", items });
-      continue;
-    }
-
-    if (OL_RE.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length) {
-        const m = OL_RE.exec(lines[i]!);
-        if (!m) {
-          break;
-        }
-        items.push(m[1]!);
-        i += 1;
-      }
-      blocks.push({ kind: "ol", items });
-      continue;
-    }
-
-    if (
-      line.includes("|") &&
-      i + 1 < lines.length &&
-      TABLE_SEP_RE.test(lines[i + 1]!)
-    ) {
-      const headers = splitTableRow(line);
-      const alignments = parseTableAlignments(lines[i + 1]!);
-      i += 2;
-      const rows: string[][] = [];
-      while (i < lines.length) {
-        const cur = lines[i]!;
-        if (cur.trim().length === 0 || !cur.includes("|")) {
-          break;
-        }
-        rows.push(splitTableRow(cur));
-        i += 1;
-      }
-      blocks.push({ kind: "table", headers, alignments, rows });
-      continue;
-    }
-
-    const paraLines: string[] = [];
-    while (i < lines.length) {
-      const cur = lines[i]!;
-      const nextIsTableSep =
-        cur.includes("|") && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1]!);
-      if (
-        cur.trim().length === 0 ||
-        FENCE_RE.test(cur) ||
-        HR_RE.test(cur) ||
-        HEADING_RE.test(cur) ||
-        QUOTE_RE.test(cur) ||
-        UL_RE.test(cur) ||
-        OL_RE.test(cur) ||
-        nextIsTableSep
-      ) {
-        break;
-      }
-      paraLines.push(cur);
-      i += 1;
-    }
-    if (paraLines.length > 0) {
-      blocks.push({ kind: "para", lines: paraLines });
-    }
+const MarkdownChunk = memo(function MarkdownChunk({
+  blocks,
+  chunk,
+  index,
+  built,
+  ctx,
+}: MarkdownChunkProps) {
+  if (!built) {
+    // why: an empty box has no height of its own once it is on screen, so reserve the estimate until its blocks exist
+    return (
+      <div
+        className="md-chunk md-chunk-pending"
+        data-md-chunk={index}
+        style={{ height: `${chunk.estimatedHeightPx}px` }}
+      />
+    );
   }
+  const rendered: ReactNode[] = [];
+  for (let bIdx = chunk.start; bIdx < chunk.end; bIdx += 1) {
+    rendered.push(renderBlock(blocks[bIdx]!, bIdx, ctx));
+  }
+  return (
+    <div
+      className="md-chunk"
+      data-md-chunk={index}
+      style={{ containIntrinsicSize: `auto 4000px auto ${chunk.estimatedHeightPx}px` }}
+    >
+      {rendered}
+    </div>
+  );
+});
 
-  return blocks;
+interface ChunkedMarkdownProps {
+  readonly parsed: ParsedMarkdown;
+  readonly ctx: InlineContext;
+}
+
+/**
+ * Renders a very long body as chunks the browser can skip while they are off screen.
+ * The two ends are built first, since a chat shows the end of a message and a document
+ * its start; the rest is built during idle time, or at once when scrolled near.
+ * Browsers that cannot do this safely get every chunk at once.
+ */
+function ChunkedMarkdown({ parsed, ctx }: ChunkedMarkdownProps) {
+  const total = parsed.chunks.length;
+  const [step, setStep] = useState(0);
+  const [near, setNear] = useState<ReadonlySet<number>>(EMPTY_CHUNK_SET);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const head = HEAD_CHUNKS_AT_MOUNT + step * EDGE_CHUNKS_PER_STEP;
+  const tail = TAIL_CHUNKS_AT_MOUNT + step * EDGE_CHUNKS_PER_STEP;
+  const complete = !BUILDS_PROGRESSIVELY || head + tail >= total;
+
+  useEffect(() => {
+    if (complete) {
+      return;
+    }
+    return runWhenIdle(() => setStep((cur) => cur + 1));
+  }, [complete, step]);
+
+  useEffect(() => {
+    const root = rootRef.current;
+    if (complete || !root || typeof IntersectionObserver === "undefined") {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const hits: number[] = [];
+        for (const entry of entries) {
+          const idx = Number((entry.target as HTMLElement).dataset.mdChunk);
+          if (entry.isIntersecting && Number.isInteger(idx)) {
+            hits.push(idx);
+          }
+        }
+        if (hits.length > 0) {
+          setNear((prev) => new Set([...prev, ...hits]));
+        }
+      },
+      { rootMargin: "1200px 0px" },
+    );
+    for (const el of root.querySelectorAll(":scope > .md-chunk-pending")) {
+      observer.observe(el);
+    }
+    return () => observer.disconnect();
+  }, [complete, step, near]);
+
+  return (
+    <div className="md-body md-body-chunked" ref={rootRef}>
+      {parsed.chunks.map((chunk, index) => (
+        <MarkdownChunk
+          key={index}
+          blocks={parsed.blocks}
+          chunk={chunk}
+          index={index}
+          built={complete || index < head || index >= total - tail || near.has(index)}
+          ctx={ctx}
+        />
+      ))}
+    </div>
+  );
 }
 
 export const MarkdownBody = memo(function MarkdownBody({
@@ -966,124 +981,20 @@ export const MarkdownBody = memo(function MarkdownBody({
   resolveWorkspaceRawUrl,
   onOpenWorkspaceFile,
 }: MarkdownBodyProps) {
-  const blocks = parseBlocks(text);
-  if (blocks.length === 0) {
+  const parsed = useMemo(() => getParsedMarkdown(text), [text]);
+  const ctx = useMemo<InlineContext>(
+    () => ({ missionId, sharedDir, resolveWorkspaceRawUrl, onOpenWorkspaceFile }),
+    [missionId, sharedDir, resolveWorkspaceRawUrl, onOpenWorkspaceFile],
+  );
+  if (parsed.blocks.length === 0) {
     return null;
   }
-  const ctx: InlineContext = {
-    missionId,
-    sharedDir,
-    resolveWorkspaceRawUrl,
-    onOpenWorkspaceFile,
-  };
+  if (parsed.chunks.length > 0) {
+    return <ChunkedMarkdown key={parsed.id} parsed={parsed} ctx={ctx} />;
+  }
   return (
     <div className="md-body">
-      {blocks.map((block, bIdx) => {
-        switch (block.kind) {
-          case "code":
-            return <CodeBlock key={bIdx} lang={block.lang} code={block.code} />;
-          case "hr":
-            return <hr key={bIdx} className="md-hr" />;
-          case "heading":
-            return (
-              <div key={bIdx} className={`md-h md-h-${block.level}`}>
-                {renderInline(block.text, `h-${bIdx}`, ctx)}
-              </div>
-            );
-          case "quote":
-            return (
-              <blockquote key={bIdx} className="md-quote">
-                {block.lines.map((ln, lIdx) => (
-                  <Fragment key={lIdx}>
-                    {lIdx > 0 && <br />}
-                    {renderInline(ln, `q-${bIdx}-${lIdx}`, ctx)}
-                  </Fragment>
-                ))}
-              </blockquote>
-            );
-          case "ul":
-            return (
-              <ul key={bIdx} className="md-list">
-                {block.items.map((item, iIdx) => (
-                  <li key={iIdx}>{renderInline(item, `ul-${bIdx}-${iIdx}`, ctx)}</li>
-                ))}
-              </ul>
-            );
-          case "ol":
-            return (
-              <ol key={bIdx} className="md-list md-ol">
-                {block.items.map((item, iIdx) => (
-                  <li key={iIdx}>{renderInline(item, `ol-${bIdx}-${iIdx}`, ctx)}</li>
-                ))}
-              </ol>
-            );
-          case "table": {
-            const colKinds = classifyTableColumns(block.headers, block.rows);
-            const hasFlexibleCol = colKinds.some((k) => k !== "compact");
-            return (
-              <div key={bIdx} className="md-table-wrap">
-                <table
-                  className={`md-table ${hasFlexibleCol ? "md-table-has-prose" : ""}`}
-                >
-                  <thead>
-                    <tr>
-                      {block.headers.map((h, hIdx) => {
-                        const kind = colKinds[hIdx] ?? "medium";
-                        const align = block.alignments[hIdx] ?? "left";
-                        const alignCls =
-                          align === "left" ? "" : ` md-align-${align}`;
-                        return (
-                          <th
-                            key={hIdx}
-                            className={`md-table-col-${kind}${alignCls}`}
-                          >
-                            {renderInline(h, `th-${bIdx}-${hIdx}`, ctx)}
-                          </th>
-                        );
-                      })}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {block.rows.map((row, rIdx) => (
-                      <tr key={rIdx}>
-                        {block.headers.map((_, cIdx) => {
-                          const kind = colKinds[cIdx] ?? "medium";
-                          const align = block.alignments[cIdx] ?? "left";
-                          const alignCls =
-                            align === "left" ? "" : ` md-align-${align}`;
-                          return (
-                            <td
-                              key={cIdx}
-                              className={`md-table-col-${kind}${alignCls}`}
-                            >
-                              {renderInline(
-                                row[cIdx] ?? "",
-                                `td-${bIdx}-${rIdx}-${cIdx}`,
-                                ctx,
-                              )}
-                            </td>
-                          );
-                        })}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            );
-          }
-          case "para":
-            return (
-              <p key={bIdx} className="md-p">
-                {block.lines.map((ln, lIdx) => (
-                  <Fragment key={lIdx}>
-                    {lIdx > 0 && <br />}
-                    {renderInline(ln, `p-${bIdx}-${lIdx}`, ctx)}
-                  </Fragment>
-                ))}
-              </p>
-            );
-        }
-      })}
+      {parsed.blocks.map((block, bIdx) => renderBlock(block, bIdx, ctx))}
     </div>
   );
 });

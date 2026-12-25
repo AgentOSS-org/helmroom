@@ -55,6 +55,7 @@ import {
   useRoomComposerState,
 } from "../lib/chatComposerStore";
 import { draftAfterSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
+import { formatClockTime } from "../lib/timeFormat";
 import { MarkdownBody } from "./MarkdownBody";
 import { WorkspaceFilePane, fileExtTag } from "./WorkspaceFilePane";
 import {
@@ -456,16 +457,6 @@ function formatBytes(n: number): string {
     return `${n} B`;
   }
   return `${(n / 1024).toFixed(1)} KB`;
-}
-
-function formatTime(unixSecs: number): string {
-  if (!unixSecs || unixSecs <= 0) {
-    return "";
-  }
-  return new Date(unixSecs * 1000).toLocaleTimeString([], {
-    hour: "numeric",
-    minute: "2-digit",
-  });
 }
 
 function shortPreview(raw: string, maxLen = 68): string {
@@ -3151,7 +3142,7 @@ export function FleetPlane({
                       <div className="plane-msg-meta">
                         <span className="plane-msg-sender">{m.sender_name}</span>
                         {m.created_at > 0 && (
-                          <span className="plane-msg-time">{formatTime(m.created_at)}</span>
+                          <span className="plane-msg-time">{formatClockTime(m.created_at)}</span>
                         )}
                       </div>
                       <div className="plane-msg-body">
