@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use helmroom_core::auth::{ActorType, Principal, Scope};
 use helmroom_core::clock::Timestamp;
@@ -25,6 +25,7 @@ use crate::db::{
     CaptainStore, insert_audit_tx, insert_event_tx, is_unique_violation, map_sql_err,
     set_dir_mode_0700, truncate_chars, verify_principal_alive_tx,
 };
+use crate::scoped_fs::{ScopedDir, ScopedFsError};
 
 pub const MAX_SKILL_FILES: usize = 200;
 pub const MAX_SKILL_FILE_BYTES: u64 = SKILL_FILE_MAX_BYTES;
@@ -446,7 +447,7 @@ impl CaptainStore {
         let final_name = explicit_name.unwrap_or(parsed.name);
         let final_desc = explicit_desc.unwrap_or(parsed.description);
 
-        if let Err(err) = write_staged_skill_dir(&skills_root, &skill_dir, &staged_files) {
+        if let Err(err) = write_staged_skill_dir(&skill_dir, &staged_files) {
             let _ = safe_remove_skill_dir(&skills_root, &slug);
             return Err(err);
         }
@@ -710,7 +711,7 @@ impl CaptainStore {
             ));
         }
 
-        if let Err(err) = copy_collected_skill_files(&skills_root, &dest_dir, &collected) {
+        if let Err(err) = copy_collected_skill_files(&dest_dir, &collected) {
             let _ = safe_remove_skill_dir(&skills_root, &slug);
             return Err(err);
         }
@@ -877,18 +878,14 @@ impl CaptainStore {
                 count += 1;
 
                 let slug = slugify_skill_name(folder_name).unwrap_or_else(|_| "skill".to_string());
-                let skill_md_path = canon_dir.join("SKILL.md");
-                let has_skill_md = fs::symlink_metadata(&skill_md_path)
-                    .map(|m| m.is_file())
-                    .unwrap_or(false);
-                let (name, description) = if has_skill_md {
-                    let md_text = fs::read(&skill_md_path)
-                        .ok()
-                        .map(|bytes| {
-                            let cap = bytes.len().min(65_536);
-                            String::from_utf8_lossy(&bytes[..cap]).into_owned()
-                        })
-                        .unwrap_or_default();
+                // why: only the head of SKILL.md is needed, read from a handle so a link or a huge file cannot stand in for it
+                let skill_md_head = ScopedDir::open(&canon_dir)
+                    .and_then(|dir| dir.open_regular_strict("SKILL.md"))
+                    .ok()
+                    .map(|opened| opened.read_prefix(65_536).unwrap_or_default());
+                let has_skill_md = skill_md_head.is_some();
+                let (name, description) = if let Some(head) = skill_md_head {
+                    let md_text = String::from_utf8_lossy(&head).into_owned();
                     let parsed = parse_skill_md_frontmatter(&slug, &md_text);
                     (parsed.name, parsed.description)
                 } else {
@@ -943,48 +940,29 @@ impl CaptainStore {
         let clean_rel = validate_skill_rel_path(rel_path)?;
         let skill = self.get_skill(principal, id_or_slug)?;
         let skill_dir = self.skill_folder_path(&skill.slug)?;
-        let target = resolve_existing_skill_file(&skill_dir, &clean_rel)?;
-        let meta = fs::symlink_metadata(&target).map_err(|err| {
+        let opened = open_skill_folder(&skill_dir)?
+            .open_regular_strict(&clean_rel)
+            .map_err(|err| skill_fs_error(&clean_rel, "read", err))?;
+        let too_large = || {
             CaptainError::new(
-                ErrorCode::NotFound,
-                format!(
-                    "File '{clean_rel}' not found in skill '{}': {err}",
-                    skill.slug
-                ),
-                "Run `helmroom skill files <slug>` to see available files.",
-            )
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(CaptainError::new(
-                ErrorCode::WorktreeEscape,
-                format!("Symlink file '{clean_rel}' is rejected."),
-                "Skills must contain only regular files inside the skill directory.",
-            ));
-        }
-        if !meta.is_file() {
-            return Err(CaptainError::new(
-                ErrorCode::InvalidInput,
-                format!("Path '{clean_rel}' is not a regular file."),
-                "Pass a file path rather than a directory.",
-            ));
-        }
-        if meta.len() > MAX_SKILL_FILE_BYTES {
-            return Err(CaptainError::new(
                 ErrorCode::InvalidInput,
                 format!("File '{clean_rel}' exceeds the 1 MiB read limit."),
                 "Inspect large files directly on disk.",
-            ));
-        }
-        let raw = fs::read(&target).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed reading skill file '{clean_rel}': {err}"),
-                "Check file permissions inside the skills directory.",
             )
-        })?;
-        let executable = is_file_executable(&meta);
-        let updated_at = file_mtime_timestamp(&meta);
-        let size_bytes = u64::try_from(raw.len()).unwrap_or(meta.len());
+        };
+        if opened.len > MAX_SKILL_FILE_BYTES {
+            return Err(too_large());
+        }
+        let executable = opened.executable;
+        let updated_at = Timestamp::from_unix_secs(opened.mtime_secs());
+        let raw = opened
+            .read_prefix(MAX_SKILL_FILE_BYTES + 1)
+            .map_err(|err| skill_fs_error(&clean_rel, "read", ScopedFsError::Io(err)))?;
+        let size_bytes = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+        // why: the file can grow between the size check and the read
+        if size_bytes > MAX_SKILL_FILE_BYTES {
+            return Err(too_large());
+        }
         match String::from_utf8(raw) {
             Ok(content) => Ok(SkillFileContent {
                 skill_id: skill.id,
@@ -1039,38 +1017,13 @@ impl CaptainStore {
         require_skill_write_permission(principal, &skill, false)?;
 
         let skill_dir = self.skill_folder_path(&skill.slug)?;
-        fs::create_dir_all(&skill_dir).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed ensuring skill folder: {err}"),
-                "Check data directory permissions.",
-            )
-        })?;
-        set_dir_mode_0700(&skill_dir)?;
+        let folder = WritableSkillFolder::open(&skill_dir, true)?;
 
         let (cur_files, cur_bytes) = scan_skill_dir_stats(&skill_dir)?;
-        let existing_target = skill_dir.join(&clean_rel);
-        let (existing_size, existing_exec, is_new_file) =
-            match fs::symlink_metadata(&existing_target) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(CaptainError::new(
-                            ErrorCode::WorktreeEscape,
-                            format!("Refusing to overwrite symlink '{clean_rel}'."),
-                            "Skills must contain only regular files inside the skill root.",
-                        ));
-                    }
-                    if meta.is_dir() {
-                        return Err(CaptainError::new(
-                            ErrorCode::InvalidInput,
-                            format!("Path '{clean_rel}' is an existing directory."),
-                            "Provide a file path instead of a directory path.",
-                        ));
-                    }
-                    (meta.len(), is_file_executable(&meta), false)
-                }
-                Err(_) => (0u64, false, true),
-            };
+        let (existing_size, existing_exec, is_new_file) = match folder.existing_file(&clean_rel)? {
+            Some((len, exec)) => (len, exec, false),
+            None => (0u64, false, true),
+        };
         if is_new_file && usize::try_from(cur_files).unwrap_or(usize::MAX) >= MAX_SKILL_FILES {
             return Err(CaptainError::new(
                 ErrorCode::InvalidInput,
@@ -1089,16 +1042,8 @@ impl CaptainStore {
             ));
         }
 
-        let target = resolve_writable_skill_file(&skill_dir, &clean_rel)?;
         let final_exec = executable.unwrap_or(existing_exec);
-        fs::write(&target, content.as_bytes()).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed writing skill file '{clean_rel}': {err}"),
-                "Check directory permissions for --data-dir.",
-            )
-        })?;
-        set_skill_file_mode(&target, final_exec)?;
+        folder.write(&clean_rel, content.as_bytes(), final_exec)?;
 
         let (file_count, total_bytes) = scan_skill_dir_stats(&skill_dir)?;
         let mut next_name = skill.name.clone();
@@ -1193,39 +1138,16 @@ impl CaptainStore {
         require_skill_write_permission(principal, &skill, false)?;
 
         let skill_dir = self.skill_folder_path(&skill.slug)?;
-        let target = resolve_existing_skill_file(&skill_dir, &clean_rel)?;
-        let meta = fs::symlink_metadata(&target).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::NotFound,
-                format!(
-                    "File '{clean_rel}' not found in skill '{}': {err}",
-                    skill.slug
-                ),
-                "Run `helmroom skill files <slug>` to see available files.",
-            )
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(CaptainError::new(
-                ErrorCode::WorktreeEscape,
-                format!("Refusing to delete symlink '{clean_rel}'."),
-                "Skills must contain only regular files inside the skill root.",
-            ));
-        }
-        if !meta.is_file() {
-            return Err(CaptainError::new(
-                ErrorCode::InvalidInput,
-                format!("Path '{clean_rel}' is not a regular file."),
-                "Delete files by their relative file path.",
-            ));
-        }
-        fs::remove_file(&target).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed deleting skill file '{clean_rel}': {err}"),
-                "Check filesystem permissions for --data-dir.",
-            )
-        })?;
-        prune_empty_parents(&skill_dir, target.parent());
+        WritableSkillFolder::open(&skill_dir, false)
+            .map_err(|err| {
+                if err.code == ErrorCode::Internal {
+                    skill_fs_error(&clean_rel, "delete", ScopedFsError::NotFound)
+                } else {
+                    err
+                }
+            })?
+            .remove(&clean_rel)
+            .map_err(|err| skill_fs_error(&clean_rel, "delete", err))?;
 
         let (file_count, total_bytes) = scan_skill_dir_stats(&skill_dir)?;
         let mut conn = self.conn.lock();
@@ -1967,7 +1889,7 @@ impl CaptainStore {
                     &Uuid::new_v4().simple().to_string()[..8]
                 ))?;
 
-                if let Err(err) = write_staged_skill_dir(&skills_root, &skill_dir, &staged_files) {
+                if let Err(err) = write_staged_skill_dir(&skill_dir, &staged_files) {
                     let _ = safe_remove_skill_dir(&skills_root, &final_slug);
                     return Err(err);
                 }
@@ -2031,15 +1953,7 @@ impl CaptainStore {
                     target_lookup,
                 )?;
                 let skill_dir = skills_root.join(&target.slug);
-                fs::create_dir_all(&skill_dir).map_err(|err| {
-                    CaptainError::new(
-                        ErrorCode::Internal,
-                        format!("Failed ensuring skill folder: {err}"),
-                        "Check data directory permissions.",
-                    )
-                })?;
-                set_dir_mode_0700(&skill_dir)?;
-                verify_child_under_root(&skills_root, &skill_dir)?;
+                let folder = WritableSkillFolder::open(&skill_dir, true)?;
 
                 let existing_files = list_skill_files_on_disk(&skill_dir)?;
                 let mut projected: BTreeMap<String, u64> = existing_files
@@ -2051,23 +1965,7 @@ impl CaptainStore {
                     Vec::with_capacity(proposal.files.len());
                 for change in &proposal.files {
                     let clean_rel = validate_skill_rel_path(&change.path)?;
-                    let candidate_path = skill_dir.join(&clean_rel);
-                    if let Ok(meta) = fs::symlink_metadata(&candidate_path) {
-                        if meta.file_type().is_symlink() {
-                            return Err(CaptainError::new(
-                                ErrorCode::WorktreeEscape,
-                                format!("Refusing to mutate symlink '{clean_rel}'."),
-                                "Remove symlinks from the skill folder.",
-                            ));
-                        }
-                        if meta.is_dir() {
-                            return Err(CaptainError::new(
-                                ErrorCode::InvalidInput,
-                                format!("Path '{clean_rel}' is an existing directory."),
-                                "Use a regular file path.",
-                            ));
-                        }
-                    }
+                    folder.existing_file(&clean_rel)?;
                     if change.delete {
                         projected.remove(&clean_rel);
                         validated_ops.push((clean_rel, None));
@@ -2117,49 +2015,21 @@ impl CaptainStore {
                 for (clean_rel, op) in validated_ops {
                     match op {
                         Some((content, executable)) => {
-                            let target_file = resolve_writable_skill_file(&skill_dir, &clean_rel)?;
-                            fs::write(&target_file, content.as_bytes()).map_err(|err| {
-                                CaptainError::new(
-                                    ErrorCode::Internal,
-                                    format!("Failed writing '{clean_rel}': {err}"),
-                                    "Check filesystem permissions for --data-dir.",
-                                )
-                            })?;
-                            set_skill_file_mode(&target_file, executable)?;
+                            folder.write(&clean_rel, content.as_bytes(), executable)?;
                             if clean_rel == "SKILL.md" {
                                 updated_skill_md = Some(content);
                             }
                         }
-                        None => {
-                            if let Ok(existing_file) =
-                                resolve_existing_skill_file(&skill_dir, &clean_rel)
-                            {
-                                let meta = fs::symlink_metadata(&existing_file).map_err(|err| {
-                                    CaptainError::new(
-                                        ErrorCode::Internal,
-                                        format!("Failed inspecting '{clean_rel}': {err}"),
-                                        "Check filesystem permissions.",
-                                    )
-                                })?;
-                                if meta.file_type().is_symlink() {
-                                    return Err(CaptainError::new(
-                                        ErrorCode::WorktreeEscape,
-                                        format!("Refusing to delete symlink '{clean_rel}'."),
-                                        "Skills must contain only regular files.",
-                                    ));
-                                }
-                                if meta.is_file() {
-                                    fs::remove_file(&existing_file).map_err(|err| {
-                                        CaptainError::new(
-                                            ErrorCode::Internal,
-                                            format!("Failed deleting '{clean_rel}': {err}"),
-                                            "Check filesystem permissions.",
-                                        )
-                                    })?;
-                                    prune_empty_parents(&skill_dir, existing_file.parent());
-                                }
-                            }
-                        }
+                        None => match folder.remove(&clean_rel) {
+                            // why: deleting a file that is already gone is what the proposal asked for
+                            Ok(())
+                            | Err(
+                                ScopedFsError::NotFound
+                                | ScopedFsError::NotDirectory
+                                | ScopedFsError::NotRegular,
+                            ) => {}
+                            Err(err) => return Err(skill_fs_error(&clean_rel, "delete", err)),
+                        },
                     }
                 }
 
@@ -3040,11 +2910,21 @@ struct CollectedImportFile {
 }
 
 fn collect_import_files(canon_src: &Path) -> Result<Vec<CollectedImportFile>, CaptainError> {
+    let unreadable = |what: &str, err: &ScopedFsError| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed reading '{what}': {err}"),
+            "Check read permissions on the source skill folder.",
+        )
+    };
+    // why: the source folder is walked and read through one directory handle, so a link swapped in mid-import cannot pull in a file from elsewhere
+    let source = ScopedDir::open(canon_src)
+        .map_err(|err| unreadable(&canon_src.display().to_string(), &err))?;
     let mut collected = Vec::new();
     let mut total_bytes = 0u64;
-    let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(canon_src.to_path_buf(), Vec::new())];
+    let mut stack: Vec<Vec<String>> = vec![Vec::new()];
 
-    while let Some((dir_path, rel_parts)) = stack.pop() {
+    while let Some(rel_parts) = stack.pop() {
         if rel_parts.len() > MAX_SKILL_REL_PATH_DEPTH {
             return Err(CaptainError::new(
                 ErrorCode::InvalidInput,
@@ -3054,65 +2934,33 @@ fn collect_import_files(canon_src: &Path) -> Result<Vec<CollectedImportFile>, Ca
                 "Flatten deeply nested folders before importing.",
             ));
         }
-        let entries = fs::read_dir(&dir_path).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed reading directory '{}': {err}", dir_path.display()),
-                "Check read permissions on the source skill folder.",
-            )
-        })?;
-        for entry_res in entries {
-            let entry = entry_res.map_err(|err| {
-                CaptainError::new(
-                    ErrorCode::Internal,
-                    format!("Failed reading directory entry: {err}"),
-                    "Check read permissions on the source skill folder.",
-                )
-            })?;
-            let os_name = entry.file_name();
-            let Some(name) = os_name.to_str() else {
-                continue;
-            };
-            if is_ignored_skill_dir(name) {
+        let dir_rel = rel_parts.join("/");
+        let entries = source
+            .list_strict(&dir_rel, true)
+            .map_err(|err| unreadable(&dir_rel, &err))?;
+        for entry in entries {
+            if is_ignored_skill_dir(&entry.name) {
                 continue;
             }
-            let entry_path = entry.path();
-            let sym_meta = fs::symlink_metadata(&entry_path).map_err(|err| {
-                CaptainError::new(
-                    ErrorCode::Internal,
-                    format!("Failed inspecting '{}': {err}", entry_path.display()),
-                    "Verify permissions on the source skill folder.",
-                )
-            })?;
-            if sym_meta.file_type().is_symlink() {
-                let target_canon = fs::canonicalize(&entry_path).map_err(|_| {
-                    CaptainError::new(
-                        ErrorCode::WorktreeEscape,
-                        format!(
-                            "Symlink '{}' inside imported skill could not be safely resolved.",
-                            entry_path.display()
-                        ),
-                        "Remove dangling or external symlinks from the skill folder before importing.",
-                    )
-                })?;
-                if !target_canon.starts_with(canon_src) {
+            let mut next_parts = rel_parts.clone();
+            next_parts.push(entry.name);
+            let joined_rel = next_parts.join("/");
+
+            if entry.is_symlink {
+                // why: a link that stays inside the folder is skipped, one that leaves it or leads nowhere stops the import
+                if source.link_stays_inside(&joined_rel).is_err() {
                     return Err(CaptainError::new(
                         ErrorCode::WorktreeEscape,
                         format!(
-                            "Refusing to import symlink '{}' escaping skill directory.",
-                            entry_path.display()
+                            "Refusing to import symlink '{joined_rel}' that leaves the skill directory or cannot be resolved."
                         ),
-                        "Remove symlinks pointing outside the skill folder before importing.",
+                        "Remove dangling or external symlinks from the skill folder before importing.",
                     ));
                 }
                 continue;
             }
 
-            let mut next_parts = rel_parts.clone();
-            next_parts.push(name.to_string());
-            let joined_rel = next_parts.join("/");
-
-            if sym_meta.is_dir() {
+            if entry.is_dir {
                 if next_parts.len() > MAX_SKILL_REL_PATH_DEPTH {
                     return Err(CaptainError::new(
                         ErrorCode::InvalidInput,
@@ -3122,11 +2970,7 @@ fn collect_import_files(canon_src: &Path) -> Result<Vec<CollectedImportFile>, Ca
                         "Flatten deeply nested folders before importing.",
                     ));
                 }
-                stack.push((entry_path, next_parts));
-                continue;
-            }
-
-            if !sym_meta.is_file() {
+                stack.push(next_parts);
                 continue;
             }
 
@@ -3138,13 +2982,27 @@ fn collect_import_files(canon_src: &Path) -> Result<Vec<CollectedImportFile>, Ca
                     "Trim unnecessary files from the skill folder before importing.",
                 ));
             }
-            let file_len = sym_meta.len();
-            if file_len > MAX_SKILL_FILE_BYTES {
-                return Err(CaptainError::new(
+            let opened = source
+                .open_regular_strict(&clean_rel)
+                .map_err(|err| unreadable(&clean_rel, &err))?;
+            let too_large = || {
+                CaptainError::new(
                     ErrorCode::InvalidInput,
                     format!("File '{clean_rel}' exceeds the 1 MiB per-file limit."),
                     "Keep individual skill files under 1 MiB.",
-                ));
+                )
+            };
+            if opened.len > MAX_SKILL_FILE_BYTES {
+                return Err(too_large());
+            }
+            let executable = opened.executable;
+            let bytes = opened
+                .read_prefix(MAX_SKILL_FILE_BYTES + 1)
+                .map_err(|err| unreadable(&clean_rel, &ScopedFsError::Io(err)))?;
+            let file_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            // why: the file can grow between the size check and the read
+            if file_len > MAX_SKILL_FILE_BYTES {
+                return Err(too_large());
             }
             total_bytes = total_bytes.saturating_add(file_len);
             if total_bytes > MAX_SKILL_TOTAL_BYTES {
@@ -3154,14 +3012,6 @@ fn collect_import_files(canon_src: &Path) -> Result<Vec<CollectedImportFile>, Ca
                     "Remove large artifacts before importing.",
                 ));
             }
-            let bytes = fs::read(&entry_path).map_err(|err| {
-                CaptainError::new(
-                    ErrorCode::Internal,
-                    format!("Failed reading '{}': {err}", entry_path.display()),
-                    "Verify read permissions on the source skill folder.",
-                )
-            })?;
-            let executable = is_file_executable(&sym_meta);
             collected.push(CollectedImportFile {
                 rel_path: clean_rel,
                 bytes,
@@ -3174,282 +3024,187 @@ fn collect_import_files(canon_src: &Path) -> Result<Vec<CollectedImportFile>, Ca
     Ok(collected)
 }
 
-fn write_staged_skill_dir(
-    skills_root: &Path,
-    skill_dir: &Path,
-    files: &BTreeMap<String, (String, bool)>,
-) -> Result<(), CaptainError> {
-    fs::create_dir_all(skill_dir).map_err(|err| {
-        CaptainError::new(
-            ErrorCode::Internal,
-            format!("Failed creating skill folder: {err}"),
-            "Check data directory permissions.",
-        )
-    })?;
-    set_dir_mode_0700(skill_dir)?;
-    verify_child_under_root(skills_root, skill_dir)?;
-
-    for (rel_path, (content, executable)) in files {
-        let target = resolve_writable_skill_file(skill_dir, rel_path)?;
-        fs::write(&target, content.as_bytes()).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed writing '{rel_path}': {err}"),
-                "Check filesystem permissions.",
-            )
-        })?;
-        set_skill_file_mode(&target, *executable)?;
-    }
-    Ok(())
-}
-
-fn copy_collected_skill_files(
-    skills_root: &Path,
-    dest_dir: &Path,
-    files: &[CollectedImportFile],
-) -> Result<(), CaptainError> {
-    fs::create_dir_all(dest_dir).map_err(|err| {
-        CaptainError::new(
-            ErrorCode::Internal,
-            format!("Failed creating skill folder: {err}"),
-            "Check data directory permissions.",
-        )
-    })?;
-    set_dir_mode_0700(dest_dir)?;
-    verify_child_under_root(skills_root, dest_dir)?;
-
-    for item in files {
-        let target = resolve_writable_skill_file(dest_dir, &item.rel_path)?;
-        fs::write(&target, &item.bytes).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed writing imported file '{}': {err}", item.rel_path),
-                "Check filesystem permissions.",
-            )
-        })?;
-        set_skill_file_mode(&target, item.executable)?;
-    }
-    Ok(())
-}
-
-fn verify_child_under_root(root: &Path, child: &Path) -> Result<(), CaptainError> {
-    let sym = fs::symlink_metadata(child).map_err(|err| {
-        CaptainError::new(
-            ErrorCode::Internal,
-            format!("Failed verifying skill directory: {err}"),
-            "Check data directory permissions.",
-        )
-    })?;
-    if sym.file_type().is_symlink() {
-        return Err(CaptainError::new(
+/// Turns a refused or failed skill file operation into the error callers show.
+fn skill_fs_error(clean_rel: &str, action: &str, err: ScopedFsError) -> CaptainError {
+    match err {
+        ScopedFsError::Symlink => CaptainError::new(
             ErrorCode::WorktreeEscape,
-            "Skill directory cannot be a symlink.",
-            "Remove the symlink and recreate the skill cleanly.",
-        ));
-    }
-    let canon_root = fs::canonicalize(root).map_err(|err| {
-        CaptainError::new(
-            ErrorCode::Internal,
-            format!("Failed canonicalizing skills root: {err}"),
-            "Check data directory permissions.",
-        )
-    })?;
-    let canon_child = fs::canonicalize(child).map_err(|err| {
-        CaptainError::new(
-            ErrorCode::Internal,
-            format!("Failed canonicalizing skill directory: {err}"),
-            "Check data directory permissions.",
-        )
-    })?;
-    if canon_child.parent() != Some(canon_root.as_path()) {
-        return Err(CaptainError::new(
+            format!("Refusing to {action} '{clean_rel}' through a symlink."),
+            "Symlinks inside Helmroom skill folders are rejected; remove the symlink first.",
+        ),
+        ScopedFsError::Escape | ScopedFsError::InvalidPath => CaptainError::new(
             ErrorCode::WorktreeEscape,
-            "Skill directory escapes the canonical skills root.",
-            "Use a clean lowercase kebab-case slug.",
-        ));
+            format!("Path '{clean_rel}' escapes the skill folder."),
+            "Use paths strictly contained inside the skill folder.",
+        ),
+        ScopedFsError::NotFound => CaptainError::new(
+            ErrorCode::NotFound,
+            format!("File '{clean_rel}' not found in skill folder."),
+            "Run `helmroom skill files <slug>` to see available files.",
+        ),
+        ScopedFsError::NotRegular => CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("Path '{clean_rel}' is not a regular file."),
+            "Pass a file path rather than a directory.",
+        ),
+        ScopedFsError::NotDirectory => CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("A folder in the path '{clean_rel}' is a file, not a directory."),
+            "Choose a different relative path.",
+        ),
+        other => CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed to {action} skill file '{clean_rel}': {other}"),
+            "Check filesystem permissions for --data-dir.",
+        ),
     }
-    Ok(())
 }
 
-fn resolve_existing_skill_file(skill_dir: &Path, clean_rel: &str) -> Result<PathBuf, CaptainError> {
-    let canon_root = fs::canonicalize(skill_dir).map_err(|err| {
+/// Opens a skill's folder for reading. A link in place of the folder itself is followed, because an operator may link a skill in; nothing below it may be a link.
+fn open_skill_folder(skill_dir: &Path) -> Result<ScopedDir, CaptainError> {
+    ScopedDir::open(skill_dir).map_err(|err| {
         CaptainError::new(
             ErrorCode::NotFound,
             format!("Skill folder does not exist on disk: {err}"),
             "Recreate or inspect the skill folder.",
         )
-    })?;
-    let mut cur = skill_dir.to_path_buf();
-    for comp in Path::new(clean_rel).components() {
-        match comp {
-            Component::Normal(seg) => {
-                cur.push(seg);
-                let sym = fs::symlink_metadata(&cur).map_err(|_| {
-                    CaptainError::new(
-                        ErrorCode::NotFound,
-                        format!("File '{clean_rel}' not found in skill folder."),
-                        "Run `helmroom skill files <slug>` to see available files.",
-                    )
-                })?;
-                if sym.file_type().is_symlink() {
-                    return Err(CaptainError::new(
-                        ErrorCode::WorktreeEscape,
-                        format!("Symlink component detected along '{clean_rel}'."),
-                        "Symlinks inside Captain skill folders are rejected.",
-                    ));
-                }
-            }
-            _ => {
-                return Err(CaptainError::new(
-                    ErrorCode::WorktreeEscape,
-                    format!("Disallowed path component in '{clean_rel}'."),
-                    "Use a clean relative forward-slash path.",
-                ));
-            }
-        }
-    }
-    let canon_target = fs::canonicalize(&cur).map_err(|_| {
-        CaptainError::new(
-            ErrorCode::NotFound,
-            format!("File '{clean_rel}' not found in skill folder."),
-            "Run `helmroom skill files <slug>` to see available files.",
-        )
-    })?;
-    if !canon_target.starts_with(&canon_root) {
-        return Err(CaptainError::new(
-            ErrorCode::WorktreeEscape,
-            format!("Path '{clean_rel}' escapes the skill folder."),
-            "Use paths strictly contained inside the skill folder.",
-        ));
-    }
-    Ok(canon_target)
+    })
 }
 
-fn resolve_writable_skill_file(skill_dir: &Path, clean_rel: &str) -> Result<PathBuf, CaptainError> {
-    let canon_root = fs::canonicalize(skill_dir).map_err(|err| {
-        CaptainError::new(
-            ErrorCode::Internal,
-            format!("Failed canonicalizing skill directory: {err}"),
-            "Check data directory permissions.",
-        )
-    })?;
-    let parts: Vec<&str> = clean_rel.split('/').collect();
-    let Some((file_name, parent_parts)) = parts.split_last() else {
-        return Err(CaptainError::new(
-            ErrorCode::InvalidInput,
-            "Skill file path cannot be empty.",
-            "Pass a clean relative path such as `SKILL.md` or `scripts/run.sh`.",
-        ));
-    };
+/// A skill's folder opened for changes: reached from the skills root, and never through a link.
+struct WritableSkillFolder {
+    skills_root: ScopedDir,
+    name: String,
+}
 
-    let mut cur = canon_root.clone();
-    for dir_seg in parent_parts {
-        cur.push(dir_seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(CaptainError::new(
-                        ErrorCode::WorktreeEscape,
-                        format!("Refusing to traverse symlink directory '{dir_seg}'."),
-                        "Remove symlinks inside the skill directory.",
-                    ));
-                }
-                if !meta.is_dir() {
-                    return Err(CaptainError::new(
-                        ErrorCode::InvalidInput,
-                        format!("Path segment '{dir_seg}' is a file, not a directory."),
-                        "Choose a different relative path.",
-                    ));
-                }
-            }
-            Err(_) => {
-                fs::create_dir(&cur).map_err(|err| {
-                    CaptainError::new(
-                        ErrorCode::Internal,
-                        format!("Failed creating subdirectory '{dir_seg}': {err}"),
-                        "Check data directory permissions.",
-                    )
-                })?;
-            }
+impl WritableSkillFolder {
+    /// Opens the folder, creating it when `create` is set. A link in its place is refused.
+    fn open(skill_dir: &Path, create: bool) -> Result<Self, CaptainError> {
+        let unusable = |detail: String| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed opening skill directory: {detail}"),
+                "Check data directory permissions.",
+            )
+        };
+        let (Some(root), Some(name)) = (
+            skill_dir.parent(),
+            skill_dir.file_name().and_then(|n| n.to_str()),
+        ) else {
+            return Err(unusable("it has no usable name".to_string()));
+        };
+        let skills_root = ScopedDir::open(root).map_err(|err| unusable(err.to_string()))?;
+        skills_root
+            .ensure_dir_strict(name, create, Some(0o700))
+            .map_err(|err| match err {
+                ScopedFsError::Symlink
+                | ScopedFsError::Escape
+                | ScopedFsError::InvalidPath
+                | ScopedFsError::NotDirectory => CaptainError::new(
+                    ErrorCode::WorktreeEscape,
+                    "Skill directory cannot be a symlink.",
+                    "Remove the symlink and recreate the skill cleanly.",
+                ),
+                other => unusable(other.to_string()),
+            })?;
+        Ok(Self {
+            skills_root,
+            name: name.to_string(),
+        })
+    }
+
+    fn rel(&self, clean_rel: &str) -> String {
+        format!("{}/{clean_rel}", self.name)
+    }
+
+    /// The size and executable bit of an existing regular file, or `None` when nothing is there yet.
+    fn existing_file(&self, clean_rel: &str) -> Result<Option<(u64, bool)>, CaptainError> {
+        match self.skills_root.open_regular_strict(&self.rel(clean_rel)) {
+            Ok(opened) => Ok(Some((opened.len, opened.executable))),
+            Err(ScopedFsError::Symlink) => Err(CaptainError::new(
+                ErrorCode::WorktreeEscape,
+                format!("Refusing to overwrite symlink '{clean_rel}'."),
+                "Skills must contain only regular files inside the skill root.",
+            )),
+            Err(ScopedFsError::NotRegular) => Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("Path '{clean_rel}' is an existing directory."),
+                "Provide a file path instead of a directory path.",
+            )),
+            Err(_) => Ok(None),
         }
     }
 
-    let canon_parent = fs::canonicalize(&cur).map_err(|err| {
-        CaptainError::new(
-            ErrorCode::Internal,
-            format!("Failed verifying skill subdirectory: {err}"),
-            "Check data directory permissions.",
-        )
-    })?;
-    if !canon_parent.starts_with(&canon_root) {
-        return Err(CaptainError::new(
-            ErrorCode::WorktreeEscape,
-            format!("Target directory for '{clean_rel}' escapes the skill folder."),
-            "Use clean relative paths contained inside the skill folder.",
-        ));
+    fn write(&self, clean_rel: &str, bytes: &[u8], executable: bool) -> Result<(), CaptainError> {
+        let mode = if executable { 0o755 } else { 0o644 };
+        self.skills_root
+            .write_strict(&self.rel(clean_rel), bytes, false, Some(mode))
+            .map_err(|err| skill_fs_error(clean_rel, "write", err))
     }
 
-    let target = canon_parent.join(file_name);
-    if let Ok(meta) = fs::symlink_metadata(&target)
-        && meta.file_type().is_symlink()
-    {
-        return Err(CaptainError::new(
-            ErrorCode::WorktreeEscape,
-            format!("Refusing to write through symlink '{clean_rel}'."),
-            "Remove the symlink before writing.",
-        ));
+    /// Removes a file and then every folder above it that is left empty.
+    fn remove(&self, clean_rel: &str) -> Result<(), ScopedFsError> {
+        self.skills_root.remove_file_strict(&self.rel(clean_rel))?;
+        let mut parent = clean_rel;
+        while let Some((dir, _)) = parent.rsplit_once('/') {
+            if self
+                .skills_root
+                .remove_empty_dir_strict(&self.rel(dir))
+                .is_err()
+            {
+                break;
+            }
+            parent = dir;
+        }
+        Ok(())
     }
-    Ok(target)
+}
+
+fn write_staged_skill_dir(
+    skill_dir: &Path,
+    files: &BTreeMap<String, (String, bool)>,
+) -> Result<(), CaptainError> {
+    let folder = WritableSkillFolder::open(skill_dir, true)?;
+    for (rel_path, (content, executable)) in files {
+        folder.write(rel_path, content.as_bytes(), *executable)?;
+    }
+    Ok(())
+}
+
+fn copy_collected_skill_files(
+    dest_dir: &Path,
+    files: &[CollectedImportFile],
+) -> Result<(), CaptainError> {
+    let folder = WritableSkillFolder::open(dest_dir, true)?;
+    for item in files {
+        folder.write(&item.rel_path, &item.bytes, item.executable)?;
+    }
+    Ok(())
 }
 
 fn safe_remove_skill_dir(skills_root: &Path, slug: &str) -> Result<(), CaptainError> {
     let clean = validate_skill_slug(slug)?;
-    let target = skills_root.join(&clean);
-    let Ok(sym) = fs::symlink_metadata(&target) else {
+    let Ok(root) = ScopedDir::open(skills_root) else {
         return Ok(());
     };
-    if sym.file_type().is_symlink() {
-        return Err(CaptainError::new(
+    // why: the folder is removed through the handle it was checked with, so a link swapped in for it is never followed
+    match root.remove_dir_all_strict(&clean) {
+        Ok(()) | Err(ScopedFsError::NotFound) => Ok(()),
+        Err(ScopedFsError::Symlink | ScopedFsError::NotDirectory) => Err(CaptainError::new(
             ErrorCode::WorktreeEscape,
             format!("Refusing to remove symlinked skill path '{clean}'."),
             "Inspect the skills directory manually.",
-        ));
-    }
-    verify_child_under_root(skills_root, &target)?;
-    fs::remove_dir_all(&target).map_err(|err| {
-        CaptainError::new(
+        )),
+        Err(err) => Err(CaptainError::new(
             ErrorCode::Internal,
             format!("Failed removing skill folder '{clean}': {err}"),
             "Check filesystem permissions for --data-dir.",
-        )
-    })?;
-    Ok(())
-}
-
-fn prune_empty_parents(skill_dir: &Path, start: Option<&Path>) {
-    let Ok(canon_root) = fs::canonicalize(skill_dir) else {
-        return;
-    };
-    let mut cur = start.and_then(|p| fs::canonicalize(p).ok());
-    while let Some(dir) = cur {
-        if dir == canon_root || !dir.starts_with(&canon_root) {
-            break;
-        }
-        let is_empty = fs::read_dir(&dir)
-            .map(|mut it| it.next().is_none())
-            .unwrap_or(false);
-        if !is_empty {
-            break;
-        }
-        if fs::remove_dir(&dir).is_err() {
-            break;
-        }
-        cur = dir.parent().map(Path::to_path_buf);
+        )),
     }
 }
 
 fn list_skill_files_on_disk(skill_dir: &Path) -> Result<Vec<SkillFileMeta>, CaptainError> {
-    let canon_root = fs::canonicalize(skill_dir).map_err(|err| {
+    let folder = ScopedDir::open(skill_dir).map_err(|err| {
         CaptainError::new(
             ErrorCode::Internal,
             format!("Failed opening skill directory: {err}"),
@@ -3457,46 +3212,32 @@ fn list_skill_files_on_disk(skill_dir: &Path) -> Result<Vec<SkillFileMeta>, Capt
         )
     })?;
     let mut files = Vec::new();
-    let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(canon_root, Vec::new())];
-    while let Some((dir, parts)) = stack.pop() {
+    let mut stack: Vec<Vec<String>> = vec![Vec::new()];
+    while let Some(parts) = stack.pop() {
         if parts.len() > MAX_SKILL_REL_PATH_DEPTH {
             continue;
         }
-        let Ok(entries) = fs::read_dir(&dir) else {
+        let Ok(entries) = folder.list_strict(&parts.join("/"), false) else {
             continue;
         };
-        for entry_res in entries {
-            let Ok(entry) = entry_res else {
-                continue;
-            };
-            let os_name = entry.file_name();
-            let Some(name) = os_name.to_str() else {
-                continue;
-            };
-            if is_ignored_skill_dir(name) {
-                continue;
-            }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
+        for entry in entries {
+            if is_ignored_skill_dir(&entry.name) {
                 continue;
             }
             let mut next = parts.clone();
-            next.push(name.to_string());
-            if meta.is_dir() {
-                stack.push((path, next));
-            } else if meta.is_file() {
+            next.push(entry.name);
+            if entry.is_dir {
+                stack.push(next);
+            } else {
                 let rel = next.join("/");
                 if validate_skill_rel_path(&rel).is_err() {
                     continue;
                 }
                 files.push(SkillFileMeta {
                     path: rel,
-                    size_bytes: meta.len(),
-                    executable: is_file_executable(&meta),
-                    updated_at: file_mtime_timestamp(&meta),
+                    size_bytes: entry.len,
+                    executable: entry.executable,
+                    updated_at: Timestamp::from_unix_secs(entry.mtime_secs),
                 });
                 if files.len() >= MAX_SKILL_FILES {
                     break;
@@ -3560,45 +3301,6 @@ fn count_regular_files_bounded(root: &Path, cap: usize) -> u32 {
         }
     }
     u32::try_from(count).unwrap_or(u32::MAX)
-}
-
-fn file_mtime_timestamp(meta: &fs::Metadata) -> Timestamp {
-    let secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .unwrap_or(0);
-    Timestamp::from_unix_secs(secs)
-}
-
-#[cfg(unix)]
-fn is_file_executable(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    (meta.permissions().mode() & 0o111) != 0
-}
-
-#[cfg(not(unix))]
-fn is_file_executable(_meta: &fs::Metadata) -> bool {
-    false
-}
-
-#[cfg(unix)]
-fn set_skill_file_mode(path: &Path, executable: bool) -> Result<(), CaptainError> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = if executable { 0o755 } else { 0o644 };
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|err| {
-        CaptainError::new(
-            ErrorCode::Internal,
-            format!("Failed setting file permissions ({mode:o}): {err}"),
-            "Check file ownership in --data-dir.",
-        )
-    })
-}
-
-#[cfg(not(unix))]
-fn set_skill_file_mode(_path: &Path, _executable: bool) -> Result<(), CaptainError> {
-    Ok(())
 }
 
 #[cfg(test)]

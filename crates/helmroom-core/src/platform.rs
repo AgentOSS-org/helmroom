@@ -36,7 +36,12 @@ pub fn expand_home_from(raw: &str, home: Option<&Path>) -> PathBuf {
     let rest = trimmed
         .strip_prefix("~/")
         .or_else(|| cfg!(windows).then(|| trimmed.strip_prefix("~\\")).flatten());
-    rest.map_or_else(|| PathBuf::from(trimmed), |rest| home.join(rest))
+    // why: `join` drops `home` when the remainder is itself rooted, so `~//x` would resolve to `/x`
+    let rooted = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    rest.map_or_else(
+        || PathBuf::from(trimmed),
+        |rest| home.join(rest.trim_start_matches(rooted)),
+    )
 }
 
 #[must_use]
@@ -423,3 +428,7 @@ mod tests {
         assert!(tmp.0.join("notes.old").exists());
     }
 }
+
+#[cfg(test)]
+#[path = "platform_proptests.rs"]
+mod proptests;

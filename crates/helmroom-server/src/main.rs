@@ -576,6 +576,10 @@ async fn serve_daemon(
             Arc::clone(&supervisor),
             shutdown_rx.clone(),
         );
+        helmroom_server::maintenance::start_store_maintenance_loop(
+            Arc::clone(&store),
+            shutdown_rx.clone(),
+        );
     }
     let state = Arc::new(
         AppState::new(
@@ -602,16 +606,10 @@ async fn serve_daemon(
     );
 
     if mode == RuntimeMode::Live {
-        let warm_state = Arc::clone(&state);
-        tokio::spawn(async move {
-            let ws = WorkspaceId::default_workspace();
-            let models = helmroom_server::live_probe::discover_live_models_with_remote(
-                &warm_state.store,
-                &ws,
-            )
-            .await;
-            warm_state.model_cache.set(models);
-        });
+        // why: warming through the cache means a console that asks at the same moment joins this fetch instead of starting a second one
+        state
+            .model_cache
+            .refresh_in_background(&state.store, &WorkspaceId::default_workspace());
         tokio::spawn(
             Arc::clone(&state.usage_refresher)
                 .run_background_loop(WorkspaceId::default_workspace(), state.shutdown_rx.clone()),

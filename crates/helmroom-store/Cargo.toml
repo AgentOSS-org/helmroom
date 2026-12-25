@@ -13,6 +13,8 @@ categories.workspace = true
 [dependencies]
 argon2 = "0.6.0"
 blake3 = "1.8.9"
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 helmroom-core = { version = "1.0.7", path = "../helmroom-core" }
 getrandom = "0.4.4"
 hex = "0.4.3"
@@ -24,6 +26,8 @@ uuid = { version = "1.29.3", features = ["v4", "v7"] }
 zeroize = "1.9.2"
 
 [dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "backup", "trace"] }
 tempfile = "3.27.0"
 
 [lints]

@@ -61,9 +61,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::auth_flows::{AuthFlowManager, extract_claude_setup_token};
-use crate::live_probe::{
-    LiveModelCache, LiveUsageRefresher, discover_live_models_with_remote, refresh_accounts_live_api,
-};
+use crate::live_probe::{LiveModelCache, LiveUsageRefresher};
 use crate::mcp::handle_mcp;
 use crate::supervisor::{CrewReportKind, RuntimeMode, Supervisor, WorkerReplyDestination};
 use crate::updater::UpdaterConfig;
@@ -1083,13 +1081,18 @@ async fn list_models(
         Ok(p) => p,
         Err(err) => return err_response(err),
     };
-    if !q.refresh.unwrap_or(false)
-        && let Some(cached) = state.model_cache.get_fresh()
-    {
-        return ok_json(ModelsResponse { models: cached });
-    }
-    let models = discover_live_models_with_remote(&state.store, &principal.workspace_id).await;
-    state.model_cache.set(models.clone());
+    // why: a provider or models.dev can take seconds to answer, so only a caller that asks for a refresh waits for one
+    let models = if q.refresh.unwrap_or(false) {
+        state
+            .model_cache
+            .refresh(&state.store, &principal.workspace_id)
+            .await
+    } else {
+        state
+            .model_cache
+            .current(&state.store, &principal.workspace_id)
+            .await
+    };
     ok_json(ModelsResponse { models })
 }
 
@@ -1126,9 +1129,10 @@ async fn refresh_plan_usage(State(state): State<Arc<AppState>>, headers: HeaderM
                     .await;
             }
         },
-        discover_live_models_with_remote(&state.store, &principal.workspace_id),
+        state
+            .model_cache
+            .refresh(&state.store, &principal.workspace_id),
     );
-    state.model_cache.set(models.clone());
     state.supervisor.invalidate_provider_probe_cache();
     let providers = state.supervisor.probe_providers();
     let plans = match state
@@ -1259,7 +1263,7 @@ async fn delete_project(
     };
     match state.store.delete_project(&principal, &pid) {
         Ok(()) => {
-            state.model_cache.invalidate();
+            invalidate_models(&state, &principal.workspace_id);
             state.supervisor.invalidate_provider_probe_cache();
             state.supervisor.publish_latest_events(&principal, 0);
             ok_json(json!({ "deleted": true, "id": id }))
@@ -1363,6 +1367,16 @@ async fn list_accounts(
     {
         Ok(accounts) => ok_json(ListAccountsResponse { accounts }),
         Err(err) => err_response(err),
+    }
+}
+
+/// Forgets the model list after the connected plans changed. A live daemon starts fetching the new list at once, so the next reader finds it instead of waiting for it.
+fn invalidate_models(state: &AppState, workspace_id: &WorkspaceId) {
+    state.model_cache.invalidate();
+    if state.supervisor.mode() == RuntimeMode::Live {
+        state
+            .model_cache
+            .refresh_in_background(&state.store, workspace_id);
     }
 }
 
@@ -1558,7 +1572,11 @@ async fn create_account(
     match state.store.create_provider_account(&principal, &req) {
         Ok(mut account) => {
             if state.supervisor.mode() == RuntimeMode::Live {
-                refresh_accounts_live_api(&state.store, &principal.workspace_id).await;
+                // why: a provider's usage API can take ten seconds to answer; past the wait the probe finishes on its own and announces its numbers
+                state
+                    .usage_refresher
+                    .refresh_after_account_change(&principal.workspace_id, account.provider)
+                    .await;
                 if let Ok(list) = state
                     .store
                     .list_provider_accounts(&principal.workspace_id, Some(account.provider))
@@ -1631,7 +1649,7 @@ async fn create_account(
                     account = fresh;
                 }
             }
-            state.model_cache.invalidate();
+            invalidate_models(&state, &principal.workspace_id);
             state.supervisor.invalidate_provider_probe_cache();
             announce_accounts_changed(&state, &principal);
             ok_json(account)
@@ -1761,7 +1779,6 @@ async fn poll_account_auth(
     match state.auth_flows.get_flow(&principal.workspace_id, &id) {
         Ok(status) => {
             if status.state == "completed" {
-                state.model_cache.invalidate();
                 state.supervisor.invalidate_provider_probe_cache();
                 let first = {
                     let mut last = state.announced_auth_flow.lock();
@@ -1770,6 +1787,8 @@ async fn poll_account_auth(
                     first
                 };
                 if first {
+                    // why: once per sign-in, or repeated polls would keep throwing away the model list that is being fetched
+                    invalidate_models(&state, &principal.workspace_id);
                     announce_accounts_changed(&state, &principal);
                 }
             }
@@ -1814,7 +1833,7 @@ async fn complete_account_auth(
     {
         Ok(status) => {
             if status.state == "completed" {
-                state.model_cache.invalidate();
+                invalidate_models(&state, &principal.workspace_id);
                 state.supervisor.invalidate_provider_probe_cache();
                 announce_accounts_changed(&state, &principal);
             }
@@ -1894,7 +1913,7 @@ async fn gemini_oauth_callback(
         .await
     {
         Ok(acc) => {
-            state.model_cache.invalidate();
+            invalidate_models(&state, &acc.workspace_id);
             state.supervisor.invalidate_provider_probe_cache();
             let owner = Principal::operator(acc.workspace_id.clone(), "system:oauth");
             announce_accounts_changed(&state, &owner);
@@ -1940,7 +1959,11 @@ async fn update_account(
     match state.store.update_provider_account(&principal, &aid, &req) {
         Ok(mut account) => {
             if state.supervisor.mode() == RuntimeMode::Live {
-                refresh_accounts_live_api(&state.store, &principal.workspace_id).await;
+                // why: bounded like account creation, so one slow provider API cannot stall the save
+                state
+                    .usage_refresher
+                    .refresh_after_account_change(&principal.workspace_id, account.provider)
+                    .await;
                 if let Ok(list) = state
                     .store
                     .list_provider_accounts(&principal.workspace_id, Some(account.provider))
@@ -1949,7 +1972,7 @@ async fn update_account(
                     account = fresh;
                 }
             }
-            state.model_cache.invalidate();
+            invalidate_models(&state, &principal.workspace_id);
             state.supervisor.invalidate_provider_probe_cache();
             announce_accounts_changed(&state, &principal);
             ok_json(account)
@@ -1980,7 +2003,7 @@ async fn delete_account(
     };
     match state.store.delete_provider_account(&principal, &aid) {
         Ok(()) => {
-            state.model_cache.invalidate();
+            invalidate_models(&state, &principal.workspace_id);
             state.supervisor.invalidate_provider_probe_cache();
             announce_accounts_changed(&state, &principal);
             ok_json(json!({ "deleted": true, "id": id }))
@@ -2823,21 +2846,12 @@ async fn archive_mission(
         Ok(m) => m,
         Err(err) => return err_response(err),
     };
-    match state.store.archive_mission(&principal, &mid) {
-        Ok(m) => {
-            let _ = state.store.append_event(
-                &principal.workspace_id,
-                Some(&m.id),
-                None,
-                principal.actor_type,
-                &principal.actor_id,
-                // why: the console refreshes its Captain list on this kind
-                "mission.updated",
-                &format!("Archived Captain {}", m.captain_name),
-            );
-            state.supervisor.publish_latest_events(&principal, 0);
-            ok_json(m)
-        }
+    match state
+        .supervisor
+        .archive_mission_execution(&principal, &mid)
+        .await
+    {
+        Ok(m) => ok_json(m),
         Err(err) => err_response(err),
     }
 }
@@ -5190,11 +5204,7 @@ pub(crate) async fn validate_provider_model_effort(
     } else {
         let live_all = match state.model_cache.get_fresh() {
             Some(cached) => cached,
-            None => {
-                let fresh = discover_live_models_with_remote(&state.store, workspace_id).await;
-                state.model_cache.set(fresh.clone());
-                fresh
-            }
+            None => state.model_cache.refresh(&state.store, workspace_id).await,
         };
         let mut list: Vec<LiveModelInfo> = live_all
             .into_iter()
