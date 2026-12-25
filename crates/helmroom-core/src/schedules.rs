@@ -437,10 +437,21 @@ impl CronSchedule {
                 )
             })?;
 
-        let max_year = start_dt.year().saturating_add(8);
-        let mut date = start_dt.date_naive();
-        let mut hour = start_dt.hour();
-        let mut minute = start_dt.minute();
+        // why: within a day of the first or last instant chrono can hold, the offset pushes local time out of range and `date_naive` would panic
+        let start_local = start_dt
+            .naive_utc()
+            .checked_add_offset(offset)
+            .ok_or_else(|| {
+                CaptainError::new(
+                    ErrorCode::InvalidInput,
+                    "Timestamp out of supported range for cron calculation.",
+                    "Use a timestamp within standard calendar bounds.",
+                )
+            })?;
+        let max_year = start_local.year().saturating_add(8);
+        let mut date = start_local.date();
+        let mut hour = start_local.hour();
+        let mut minute = start_local.minute();
 
         let first_hour = self.hour.first(0, 23).ok_or_else(|| {
             CaptainError::new(

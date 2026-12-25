@@ -11778,3 +11778,7 @@ mod tests {
         assert_eq!(entries[0].kind, CrewReportKind::Failed);
     }
 }
+
+#[cfg(test)]
+#[path = "supervisor_proptests.rs"]
+mod proptests;

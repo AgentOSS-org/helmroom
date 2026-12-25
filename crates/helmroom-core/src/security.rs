@@ -74,7 +74,15 @@ pub fn validate_worktree_rel_path(
 ) -> Result<String, CaptainError> {
     let m = mission_id.as_str();
     let w = worker_id.as_str();
-    if m.contains("..") || w.contains("..") || m.contains('/') || w.contains('/') {
+    // why: an ID read from a request body skips `parse`; an empty or `.` ID names the folder above, and Windows treats a backslash as a path separator
+    let unsafe_id = |id: &str| {
+        id.is_empty()
+            || id == "."
+            || id.contains("..")
+            || id.contains(['/', '\\'])
+            || id.chars().any(char::is_control)
+    };
+    if unsafe_id(m) || unsafe_id(w) {
         return Err(CaptainError::new(
             ErrorCode::WorktreeEscape,
             "Disallowed path component in worktree identifier.",
@@ -276,6 +284,12 @@ pub fn redact_secrets(input: &str) -> String {
     let mut lines = Vec::new();
     for line in input.lines() {
         let mut out = line.to_string();
+        out = redact_header_value(&out, "authorization:");
+        out = redact_header_value(&out, "cookie:");
+        out = redact_header_value(&out, "set-cookie:");
+        out = redact_home_paths(&out);
+        out = redact_emails(&out);
+        // why: a token match also takes the letters that follow it, so `task-cookie:` or `x@task-y.io` would lose the header name or mail domain the passes above look for
         for prefix in [
             "hlm_tok_",
             "hlm_cap_",
@@ -298,11 +312,6 @@ pub fn redact_secrets(input: &str) -> String {
         ] {
             out = redact_token_prefix(&out, prefix);
         }
-        out = redact_header_value(&out, "authorization:");
-        out = redact_header_value(&out, "cookie:");
-        out = redact_header_value(&out, "set-cookie:");
-        out = redact_home_paths(&out);
-        out = redact_emails(&out);
         lines.push(out);
     }
     lines.join("\n")
@@ -362,14 +371,16 @@ fn redact_emails(input: &str) -> String {
     input
         .split(' ')
         .map(|word| {
-            if let Some(at) = word.find('@') {
-                let left = &word[..at];
+            // why: `@pat@example.com` holds an address although its first `@` has nothing before it
+            let has_address = word.match_indices('@').any(|(at, _)| {
                 let right = &word[at + 1..];
-                if !left.is_empty() && right.contains('.') && !right.starts_with('.') {
-                    return "[REDACTED_EMAIL]".to_string();
-                }
+                at > 0 && right.contains('.') && !right.starts_with('.')
+            });
+            if has_address {
+                "[REDACTED_EMAIL]".to_string()
+            } else {
+                word.to_string()
             }
-            word.to_string()
         })
         .collect::<Vec<_>>()
         .join(" ")
