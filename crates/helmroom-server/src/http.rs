@@ -365,6 +365,32 @@ fn is_api_path(path: &str) -> bool {
     path == "/v1" || path.starts_with("/v1/") || path == "/mcp" || path.starts_with("/mcp/")
 }
 
+const MAX_OVERSIZED_DRAIN_BYTES: usize = 8 * 1024 * 1024;
+const MAX_OVERSIZED_DRAIN_WAIT: Duration = Duration::from_millis(500);
+
+// why: RFC 9112 §9.6 — closing HTTP/1.1 with unread request bytes triggers TCP RST (WSAECONNABORTED 10053 on Windows) before the client can read the 413 JSON response
+async fn drain_oversized_body(body: axum::body::Body) {
+    use futures_util::Stream;
+    let mut stream = body.into_data_stream();
+    let mut drained = 0usize;
+    let _ = tokio::time::timeout(MAX_OVERSIZED_DRAIN_WAIT, async {
+        while let Some(chunk) =
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await
+        {
+            match chunk {
+                Ok(bytes) => {
+                    drained = drained.saturating_add(bytes.len());
+                    if drained >= MAX_OVERSIZED_DRAIN_BYTES {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+}
+
 /// Turns the plain-text errors axum writes for API routes into Helmroom's JSON error envelope.
 // why: extractors reject an oversized or malformed body before any handler runs, so handlers cannot format those errors
 async fn json_error_layer(req: Request, next: Next) -> Response {
@@ -372,6 +398,24 @@ async fn json_error_layer(req: Request, next: Next) -> Response {
         return next.run(req).await;
     }
     let is_upload = req.uri().path().ends_with("/workspace/upload");
+    let body_limit = if is_upload {
+        MAX_UPLOAD_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    let declared_len = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    if declared_len.is_some_and(|len| len > body_limit) {
+        drain_oversized_body(req.into_body()).await;
+        let err = plain_error_to_captain_error(StatusCode::PAYLOAD_TOO_LARGE, "", is_upload);
+        let mut out = err_response_with_status(StatusCode::PAYLOAD_TOO_LARGE, err);
+        out.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        return out;
+    }
     let resp = next.run(req).await;
     let status = resp.status();
     let is_plain = resp

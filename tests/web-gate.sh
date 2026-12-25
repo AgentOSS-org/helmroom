@@ -17,4 +17,4 @@ fi
 if [ ! -d "$ROOT_DIR/web/node_modules" ] && [ -f "$ROOT_DIR/web/package-lock.json" ]; then
     (cd "$ROOT_DIR/web" && (npm ci --offline --prefer-offline --no-audit --no-fund 2>/dev/null || npm ci --no-audit --no-fund))
 fi
-(cd "$ROOT_DIR/web" && npx --no-install tsc --noEmit && npm run build)
+(cd "$ROOT_DIR/web" && npx --no-install tsc --noEmit && npm test && npm run build)
