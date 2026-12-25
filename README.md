@@ -19,7 +19,7 @@ Helmroom is a local app for running a team of AI coding agents. You talk to a **
 
 It runs on the coding agent plans you already have: Claude, Codex, Gemini, Grok, OpenCode, OpenCode Go, and OpenRouter. No API proxy, no vendor lock-in, no telemetry.
 
-[Quickstart](#quickstart) | [Features](#why-people-use-helmroom) | [Providers](#bring-your-own-plans) | [CLI and MCP](#cli-and-mcp-quick-reference) | [Security](#security) | [Build from source](#build-from-source) | [Website](https://helmroom.dev) | [Docs](https://helmroom.dev/docs) | [Releases](https://get.helmroom.dev)
+[Quickstart](#quickstart) | [Features](#why-people-use-helmroom) | [Providers](#bring-your-own-plans) | [CLI and MCP](#cli-and-mcp-quick-reference) | [Security](#security) | [Build from source](#build-from-source) | [Website](https://helmroom.dev) | [Docs](https://helmroom.dev/docs) | [Changelog](CHANGELOG.md) | [Releases](https://get.helmroom.dev)
 
 <p align="center">
   <img alt="Helmroom light-mode walkthrough: Captain chat, nested crewmate rooms, and 2D Fleet Map (Orbit and Tree views)" src="docs/assets/helmroom-walkthrough-light.gif" width="100%">

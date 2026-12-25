@@ -25,6 +25,7 @@ use url::Url;
 
 use crate::client::ApiClient;
 
+const RELEASE_NOTES_URL: &str = "https://github.com/AgentOSS-org/helmroom/releases/tag/";
 const MAX_ARCHIVE_ENTRIES: usize = 512;
 const METADATA_TIMEOUT_SECS: u64 = 30;
 const DOWNLOAD_TIMEOUT_SECS: u64 = 300;
@@ -1056,6 +1057,10 @@ pub async fn handle_update_cmd(
                 UPDATE_SIGNER_IDENTITY,
                 base_str
             ));
+            crate::print_out(&format!(
+                "  What's new     : {RELEASE_NOTES_URL}{}",
+                latest_sv.canonical_tag()
+            ));
             if let Some(dv) = daemon_version {
                 crate::print_out(&format!("  Running daemon : {dv}"));
             }
@@ -1360,6 +1365,7 @@ pub async fn handle_update_cmd(
             target_tag,
             install_dir.display()
         ));
+        crate::print_out(&format!("What's new: {RELEASE_NOTES_URL}{target_tag}"));
         if restarted {
             crate::print_out(&format!(
                 "Daemon restarted and healthy ({}).",
