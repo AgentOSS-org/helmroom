@@ -9191,6 +9191,14 @@ fn slugify_name(raw: &str) -> String {
     }
 }
 
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
 fn sanitize_cli_command(raw: &str) -> Result<String, CaptainError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -9210,16 +9218,18 @@ fn sanitize_cli_command(raw: &str) -> Result<String, CaptainError> {
             "Use an executable name on PATH or a normalized absolute / ~/-prefixed path.",
         ));
     }
+    let allow_path_spaces = is_windows_drive_path(trimmed) && !trimmed.contains(" -");
     let valid_chars = trimmed.chars().enumerate().all(|(idx, c)| {
         c.is_ascii_alphanumeric()
-            || matches!(c, '.' | '_' | '-' | '/' | '@' | ':' | '+')
+            || matches!(c, '.' | '_' | '-' | '/' | '\\' | '@' | ':' | '+')
             || (idx == 0 && c == '~')
+            || (allow_path_spaces && c == ' ')
     });
     if !valid_chars || trimmed.starts_with('-') {
         return Err(CaptainError::new(
             ErrorCode::InvalidInput,
             "CLI command must be a single executable name or path without spaces or shell operators.",
-            "Examples: `claude-acc1`, `/usr/local/bin/claude-acc1`, or `~/.local/bin/claude-acc1`.",
+            "Examples: `claude-acc1`, `/usr/local/bin/claude-acc1`, `C:\\Users\\you\\AppData\\Roaming\\npm\\claude.cmd`, or `~/.local/bin/claude-acc1`.",
         ));
     }
     Ok(trimmed.to_string())
@@ -11783,5 +11793,31 @@ mod lifecycle_tests {
         assert_eq!(titles(), ["captain", "global", "other"]);
         store.delete_mission(&op, &mission.id).expect("delete");
         assert_eq!(titles(), ["global", "other"]);
+    }
+
+    #[test]
+    fn sanitize_cli_command_accepts_windows_paths_and_rejects_shell_injection() {
+        for ok in [
+            "",
+            "claude-acc1",
+            "/usr/local/bin/claude-acc1",
+            "~/.local/bin/claude-acc1",
+            r"~\AppData\Roaming\npm\claude.cmd",
+            r"C:\Users\runneradmin\AppData\Local\Temp\.tmp1234\fake-claude.cmd",
+            r"C:\Program Files\nodejs\claude.cmd",
+        ] {
+            assert_eq!(sanitize_cli_command(ok).expect(ok), ok);
+        }
+        for bad in [
+            "claude --dangerously-skip-permissions",
+            "/usr/bin/claude --flag",
+            r"C:\Program Files\nodejs\claude.cmd --flag",
+            r"C:\Users\alex\claude.cmd;calc.exe",
+            r"C:\Users\alex\..\claude.cmd",
+            "claude|cat",
+            "-claude",
+        ] {
+            assert!(sanitize_cli_command(bad).is_err(), "expected err for {bad}");
+        }
     }
 }
