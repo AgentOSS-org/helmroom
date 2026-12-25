@@ -5,6 +5,7 @@ mod auth;
 mod db;
 mod pins;
 mod schedules;
+mod scoped_fs;
 mod skills;
 
 pub use auth::{
