@@ -34,7 +34,9 @@ use helmroom_core::types::{
     MissionId, PromptCacheTelemetry, QueuedTurnKind, QueuedTurnSummary, TokenUsage, UsageBucket,
     Worker, WorkerDefaults, WorkerId, WorkspaceId,
 };
-use helmroom_store::{AccountProbeUpdate, CaptainStore, NewAgentRun, PersistentAgentRun};
+use helmroom_store::{
+    AccountProbeUpdate, CaptainStore, ChangedSharedFile, NewAgentRun, PersistentAgentRun,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -5221,7 +5223,7 @@ impl Supervisor {
             last_activity_at: Arc::clone(&cap_activity),
         };
         let runs_dir = self.store.runs_dir();
-        let (pre_files, _) = helmroom_store::scan_shared_workspace_disk(&shared_dir);
+        let (pre_files, _) = scan_shared_dir(&shared_dir);
         let handle = match spawn_detached_harness(
             &runs_dir,
             &run_id,
@@ -5329,7 +5331,7 @@ impl Supervisor {
             if self.store.is_agent_run_cancelled(&run_id) {
                 return;
             }
-            let (lock_retry_pre, _) = helmroom_store::scan_shared_workspace_disk(&shared_dir);
+            let (lock_retry_pre, _) = scan_shared_dir(&shared_dir);
             if let Ok(lock_retry_handle) = spawn_detached_harness(
                 &runs_dir,
                 &run_id,
@@ -5380,7 +5382,7 @@ impl Supervisor {
             active_session = false;
             state_target.session_active = false;
             state_target.set("retrying", "Resetting stale session...");
-            let (retry_pre, _) = helmroom_store::scan_shared_workspace_disk(&shared_dir);
+            let (retry_pre, _) = scan_shared_dir(&shared_dir);
             if let Ok(retry_handle) = spawn_detached_harness(
                 &runs_dir,
                 &run_id,
@@ -5796,7 +5798,7 @@ impl Supervisor {
             last_activity_at: Arc::clone(&activity_atom),
         };
         let runs_dir = self.store.runs_dir();
-        let (pre_files, _) = helmroom_store::scan_shared_workspace_disk(&shared_dir);
+        let (pre_files, _) = scan_shared_dir(&shared_dir);
         let handle = match spawn_detached_harness(
             &runs_dir,
             &run_id,
@@ -5914,7 +5916,7 @@ impl Supervisor {
             if self.store.is_agent_run_cancelled(&run_id) {
                 return;
             }
-            let (lock_retry_pre, _) = helmroom_store::scan_shared_workspace_disk(&shared_dir);
+            let (lock_retry_pre, _) = scan_shared_dir(&shared_dir);
             if let Ok(lock_retry_handle) = spawn_detached_harness(
                 &runs_dir,
                 &run_id,
@@ -5961,7 +5963,7 @@ impl Supervisor {
             active_session = false;
             state_target.session_active = false;
             state_target.set("retrying", "Resetting stale session...");
-            let (retry_pre, _) = helmroom_store::scan_shared_workspace_disk(&shared_dir);
+            let (retry_pre, _) = scan_shared_dir(&shared_dir);
             if let Ok(retry_handle) = spawn_detached_harness(
                 &runs_dir,
                 &run_id,
@@ -6575,7 +6577,7 @@ impl Supervisor {
                 last_activity_at: Arc::clone(&activity_atom),
             };
             let runs_dir = sup.store.runs_dir();
-            let (pre_files, _) = helmroom_store::scan_shared_workspace_disk(&workdir);
+            let (pre_files, _) = scan_shared_dir(&workdir);
             let handle = match spawn_detached_harness(
                 &runs_dir,
                 &run_id,
@@ -6713,7 +6715,7 @@ impl Supervisor {
                 if sup.store.is_agent_run_cancelled(&run_id) {
                     return;
                 }
-                let (lock_retry_pre, _) = helmroom_store::scan_shared_workspace_disk(&workdir);
+                let (lock_retry_pre, _) = scan_shared_dir(&workdir);
                 if let Ok(lock_retry_handle) = spawn_detached_harness(
                     &runs_dir,
                     &run_id,
@@ -6760,7 +6762,7 @@ impl Supervisor {
                 active_session = false;
                 state_target.session_active = false;
                 state_target.set("retrying", "Resetting stale session...");
-                let (retry_pre, _) = helmroom_store::scan_shared_workspace_disk(&workdir);
+                let (retry_pre, _) = scan_shared_dir(&workdir);
                 if let Ok(retry_handle) = spawn_detached_harness(
                     &runs_dir,
                     &run_id,
@@ -9151,40 +9153,64 @@ fn drain_stderr_preview(
     }
 }
 
+/// Runs slow file-system or database work so the other tasks on this runtime thread keep moving.
+fn off_the_async_path<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
+}
+
+/// Walks a shared workspace, which can hold hundreds of thousands of files, off the async path.
+fn scan_shared_dir(dir: &Path) -> (BTreeMap<String, (u64, i64)>, Vec<String>) {
+    off_the_async_path(|| helmroom_store::scan_shared_workspace_disk(dir))
+}
+
 fn record_post_run_disk_activity(
     workdir: &Path,
     pre_files: Option<&BTreeMap<String, (u64, i64)>>,
     observed_read_paths: &std::collections::BTreeSet<String>,
     state_target: &RunStateTarget<'_>,
 ) {
-    let (post_files, _) = helmroom_store::scan_shared_workspace_disk(workdir);
-    let actor_name = resolve_run_actor_name(state_target);
-    let mut modified_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    if let Some(pre) = pre_files {
-        for (rel, (sz, mtime)) in &post_files {
-            if pre.get(rel) != Some(&(*sz, *mtime)) {
-                let _ = state_target.sup.store.record_disk_file_author(
-                    state_target.workspace_id,
-                    state_target.mission_id,
-                    rel,
-                    &actor_name,
-                    *sz,
-                    *mtime,
-                );
-                modified_paths.insert(rel.clone());
+    off_the_async_path(|| {
+        let (post_files, _) = helmroom_store::scan_shared_workspace_disk(workdir);
+        let actor_name = resolve_run_actor_name(state_target);
+        let mut changed = Vec::new();
+        let mut removed = Vec::new();
+        if let Some(pre) = pre_files {
+            for (rel, (size_bytes, mtime)) in &post_files {
+                if pre.get(rel) != Some(&(*size_bytes, *mtime)) {
+                    changed.push(ChangedSharedFile {
+                        path: rel,
+                        size_bytes: *size_bytes,
+                        mtime: *mtime,
+                    });
+                }
             }
-        }
-    }
-    for rel in observed_read_paths {
-        if !modified_paths.contains(rel) && post_files.contains_key(rel) {
-            let _ = state_target.sup.store.record_shared_file_read(
-                state_target.workspace_id,
-                state_target.mission_id,
-                rel,
-                &actor_name,
+            removed.extend(
+                pre.keys()
+                    .filter(|rel| !post_files.contains_key(*rel))
+                    .map(String::as_str),
             );
         }
-    }
+        let modified: HashSet<&str> = changed.iter().map(|file| file.path).collect();
+        let read: Vec<&str> = observed_read_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|rel| !modified.contains(rel) && post_files.contains_key(*rel))
+            .collect();
+        // why: one transaction for the whole run, where a row at a time made a run that touched a large checkout hold up every other writer
+        let _ = state_target.sup.store.record_run_disk_activity(
+            state_target.workspace_id,
+            state_target.mission_id,
+            &actor_name,
+            &changed,
+            &removed,
+            &read,
+        );
+    });
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -9209,12 +9235,7 @@ async fn tail_detached_harness(
     let pre_paths: Vec<String> = pre_files
         .as_ref()
         .map(|m| m.keys().cloned().collect())
-        .unwrap_or_else(|| {
-            helmroom_store::scan_shared_workspace_disk(workdir)
-                .0
-                .into_keys()
-                .collect()
-        });
+        .unwrap_or_else(|| scan_shared_dir(workdir).0.into_keys().collect());
     let mut observed_read_paths: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     if pid > 0 {
@@ -9493,7 +9514,7 @@ async fn run_harness_once(
     pid_slot: Option<(&Mutex<HashMap<WorkerId, u32>>, &WorkerId)>,
     state_target: &mut RunStateTarget<'_>,
 ) -> Result<HarnessRunOutcome, std::io::Error> {
-    let (pre_files, _) = helmroom_store::scan_shared_workspace_disk(workdir);
+    let (pre_files, _) = scan_shared_dir(workdir);
     let pre_paths: Vec<String> = pre_files.keys().cloned().collect();
     let skills_dir = state_target.sup.store.skills_dir().display().to_string();
     let attached_skills = resolve_attached_skills_for_target(state_target);

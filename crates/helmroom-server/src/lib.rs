@@ -4,6 +4,7 @@
 pub mod auth_flows;
 pub mod http;
 pub mod live_probe;
+pub mod maintenance;
 pub mod mcp;
 pub mod pins_api;
 pub mod scheduler;

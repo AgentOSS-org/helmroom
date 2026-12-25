@@ -117,6 +117,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (26, include_str!("../migrations/026_skill_pulls.sql")),
     (27, include_str!("../migrations/027_prompt_cache_ttl.sql")),
+    (28, include_str!("../migrations/028_large_db_indexes.sql")),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
@@ -222,10 +223,11 @@ const READ_POOL_SIZE: usize = 4;
 const BUSY_TIMEOUT_MS: i64 = 5_000;
 const PAGE_CACHE_KIB: i64 = 32_768;
 const MMAP_BYTES: i64 = 268_435_456;
+const WAL_KEEP_BYTES: i64 = 33_554_432;
 
 pub struct CaptainStore {
     // why: fields drop in order, and only a writable last connection can checkpoint and remove the WAL, so readers must close before `conn`
-    read_pool: Vec<Mutex<Connection>>,
+    pub(crate) read_pool: Vec<Mutex<Connection>>,
     read_cursor: AtomicUsize,
     pub(crate) conn: Mutex<Connection>,
     pub(crate) db_path: PathBuf,
@@ -272,6 +274,9 @@ impl CaptainStore {
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(map_sql_err)?;
         apply_speed_pragmas(&conn)?;
+        // why: without a limit the write-ahead log stays as large as the biggest burst of writes it ever held
+        conn.pragma_update(None, "journal_size_limit", WAL_KEEP_BYTES)
+            .map_err(map_sql_err)?;
         set_file_mode_0600(&db_path)?;
 
         let mut store = Self {
@@ -297,20 +302,22 @@ impl CaptainStore {
             return Ok(Vec::new());
         }
         (0..READ_POOL_SIZE)
-            .map(|_| {
-                let conn = Connection::open_with_flags(
-                    &self.db_path,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                        | OpenFlags::SQLITE_OPEN_URI,
-                )
-                .map_err(map_sql_err)?;
-                apply_speed_pragmas(&conn)?;
-                conn.pragma_update(None, "query_only", "ON")
-                    .map_err(map_sql_err)?;
-                Ok(Mutex::new(conn))
-            })
+            .map(|_| self.open_reader().map(Mutex::new))
             .collect()
+    }
+
+    pub(crate) fn open_reader(&self) -> Result<Connection, CaptainError> {
+        let conn = Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(map_sql_err)?;
+        apply_speed_pragmas(&conn)?;
+        conn.pragma_update(None, "query_only", "ON")
+            .map_err(map_sql_err)?;
+        Ok(conn)
     }
 
     #[must_use]
@@ -362,16 +369,19 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
 
         let now = self.clock.now().unix_secs();
+        let mut backed_up = false;
         for &(target_version, sql) in MIGRATIONS {
             if target_version <= current_version {
                 continue;
             }
-            if current_version > 0 {
+            // why: one copy from before the first pending step restores the whole upgrade, and a copy per step filled disks with near-identical databases
+            if current_version > 0 && !backed_up {
                 let backup_path = PathBuf::from(format!(
                     "{}.pre-v{target_version}.bak",
                     self.db_path.display()
                 ));
                 vacuum_into_locked(&conn, &backup_path)?;
+                backed_up = true;
             }
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2608,56 +2618,38 @@ impl CaptainStore {
         select_cols: &str,
     ) -> Result<Vec<Worker>, CaptainError> {
         principal.require_scope(Scope::WorkerRead)?;
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let conn = self.read_conn();
+        let ws = principal.workspace_id.as_str();
         let mut out = Vec::new();
-        if let Some(mid) = mission_id {
-            let sql = format!(
-                "SELECT {WORKER_SELECT_COLS} FROM ( \
-                    SELECT {select_cols} FROM workers \
-                    WHERE workspace_id = ?1 AND mission_id = ?2 \
-                    ORDER BY \
-                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN 1 ELSE 0 END ASC, \
-                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN -updated_at ELSE depth END ASC, \
-                        created_at ASC, \
-                        id ASC \
-                    LIMIT ?3 \
-                ) ORDER BY depth ASC, created_at ASC, id ASC"
-            );
-            let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map(
-                    params![principal.workspace_id.as_str(), mid.as_str(), limit_i64],
-                    map_worker_row,
-                )
-                .map_err(map_sql_err)?;
-            for r in rows {
-                out.push(r.map_err(map_sql_err)??);
-            }
-        } else {
-            let sql = format!(
-                "SELECT {WORKER_SELECT_COLS} FROM ( \
-                    SELECT {select_cols} FROM workers \
-                    WHERE workspace_id = ?1 \
-                    ORDER BY \
-                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN 1 ELSE 0 END ASC, \
-                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN -updated_at ELSE depth END ASC, \
-                        created_at ASC, \
-                        id ASC \
-                    LIMIT ?2 \
-                ) ORDER BY depth ASC, created_at ASC, id ASC"
-            );
-            let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map(
-                    params![principal.workspace_id.as_str(), limit_i64],
-                    map_worker_row,
-                )
-                .map_err(map_sql_err)?;
-            for r in rows {
-                out.push(r.map_err(map_sql_err)??);
+        {
+            let conn = self.read_conn();
+            if let Some(mid) = mission_id {
+                let mut stmt = conn
+                    .prepare_cached(&format!(
+                        "SELECT {select_cols} FROM workers WHERE workspace_id = ?1 AND mission_id = ?2"
+                    ))
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(params![ws, mid.as_str()], map_worker_row)
+                    .map_err(map_sql_err)?;
+                for r in rows {
+                    out.push(r.map_err(map_sql_err)??);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare_cached(&format!(
+                        "SELECT {select_cols} FROM workers WHERE workspace_id = ?1"
+                    ))
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(params![ws], map_worker_row)
+                    .map_err(map_sql_err)?;
+                for r in rows {
+                    out.push(r.map_err(map_sql_err)??);
+                }
             }
         }
+        // why: ordering here costs microseconds, where SQLite sorted every wide worker row twice on each poll
+        order_listed_workers(&mut out, limit);
         Ok(out)
     }
 
@@ -9604,6 +9596,37 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
     })())
 }
 
+/// Orders a worker list by depth, then age. When there are more workers than `limit`, the ones kept are
+/// those still in play, shallowest first, and then the most recently finished.
+fn order_listed_workers(workers: &mut Vec<Worker>, limit: usize) {
+    if workers.len() > limit {
+        workers.sort_by(|a, b| {
+            retention_rank(a)
+                .cmp(&retention_rank(b))
+                .then(a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
+        workers.truncate(limit);
+    }
+    workers.sort_by(|a, b| {
+        a.depth
+            .cmp(&b.depth)
+            .then(a.created_at.cmp(&b.created_at))
+            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+    });
+}
+
+fn retention_rank(worker: &Worker) -> (u8, i64) {
+    if matches!(
+        worker.state,
+        WorkerState::Merged | WorkerState::Aborted | WorkerState::Failed
+    ) {
+        (1, worker.updated_at.unix_secs().saturating_neg())
+    } else {
+        (0, i64::from(worker.depth))
+    }
+}
+
 fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, CaptainError>> {
     let id_s: String = r.get(0)?;
     let ws_s: String = r.get(1)?;
@@ -11244,6 +11267,96 @@ mod read_path_tests {
             "INSERT INTO shared_files (workspace_id, mission_id, path, content, size_bytes, updated_by, updated_at) VALUES (?1, ?2, ?3, '', 7, ?4, 100)",
             params![mission.workspace_id.as_str(), mission.id.as_str(), path, author],
         )?;
+        Ok(())
+    }
+
+    /// The ordering and cut `list_workers` used to ask SQLite for, kept as the reference.
+    const SQL_WORKER_ORDER: &str = "SELECT id FROM ( \
+        SELECT id, depth, created_at FROM workers \
+        WHERE workspace_id = ?1 AND (?2 IS NULL OR mission_id = ?2) \
+        ORDER BY \
+            CASE WHEN state IN ('merged', 'aborted', 'failed') THEN 1 ELSE 0 END ASC, \
+            CASE WHEN state IN ('merged', 'aborted', 'failed') THEN -updated_at ELSE depth END ASC, \
+            created_at ASC, \
+            id ASC \
+        LIMIT ?3 \
+    ) ORDER BY depth ASC, created_at ASC, id ASC";
+
+    #[test]
+    fn worker_lists_keep_the_order_and_the_cut_sqlite_used_to_produce() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let store = CaptainStore::open(tmp.path().join("captain.db"))?;
+        let op = operator();
+        let alpha = add_mission(&store, "Alpha")?;
+        let beta = add_mission(&store, "Beta")?;
+        let states = [
+            "queued",
+            "running",
+            "needs_human",
+            "ready_for_review",
+            "merged",
+            "aborted",
+            "failed",
+        ];
+        let total = 48;
+        let mut seed: u64 = 0x5EED;
+        for i in 0..total {
+            let mission = if i % 3 == 0 { &beta } else { &alpha };
+            let worker = store.spawn_worker_nested(
+                &op,
+                &mission.id,
+                None,
+                Some(&format!("Crew {i}")),
+                Some("orb"),
+                "Task",
+                "Prompt",
+                ProviderPlan::Claude,
+            )?;
+            // why: few distinct values, so equal depths and timestamps are common and the tie-breaks are exercised
+            let mut next = |modulus: u64| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                i64::try_from((seed >> 33) % modulus).unwrap_or(0)
+            };
+            let state = states[usize::try_from(next(7)).unwrap_or(0)];
+            store.conn.lock().execute(
+                "UPDATE workers SET state = ?1, depth = ?2, created_at = ?3, updated_at = ?4 WHERE id = ?5",
+                params![
+                    state,
+                    1 + next(4),
+                    1_700_000_000 + next(5),
+                    1_700_000_100 + next(6),
+                    worker.id.as_str()
+                ],
+            )?;
+        }
+
+        for filter in [None, Some(&alpha.id), Some(&beta.id)] {
+            for limit in [1_usize, 2, 7, 15, 31, 32, 33, 47, 48, 49, 10_000] {
+                let expected: Vec<String> = {
+                    let conn = store.conn.lock();
+                    let mut stmt = conn.prepare(SQL_WORKER_ORDER)?;
+                    stmt.query_map(
+                        params![
+                            op.workspace_id.as_str(),
+                            filter.map(MissionId::as_str),
+                            i64::try_from(limit)?
+                        ],
+                        |r| r.get(0),
+                    )?
+                    .collect::<Result<_, _>>()?
+                };
+                for cols in [WORKER_LITE_SELECT_COLS, WORKER_SELECT_COLS] {
+                    let listed: Vec<String> = store
+                        .list_workers_with_limit(&op, filter, limit, cols)?
+                        .into_iter()
+                        .map(|w| w.id.as_str().to_string())
+                        .collect();
+                    assert_eq!(listed, expected, "limit {limit}, mission {filter:?}");
+                }
+            }
+        }
         Ok(())
     }
 

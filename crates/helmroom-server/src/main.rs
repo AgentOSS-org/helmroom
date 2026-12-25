@@ -576,6 +576,10 @@ async fn serve_daemon(
             Arc::clone(&supervisor),
             shutdown_rx.clone(),
         );
+        helmroom_server::maintenance::start_store_maintenance_loop(
+            Arc::clone(&store),
+            shutdown_rx.clone(),
+        );
     }
     let state = Arc::new(
         AppState::new(

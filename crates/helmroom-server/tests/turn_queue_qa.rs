@@ -1876,3 +1876,144 @@ printf '{{"type":"result","subtype":"success","session_id":"sess-human","result"
         "Expected CapB wake after human reset; got: {after_reset:#?}"
     );
 }
+
+async fn send_captain_chat(
+    client: &reqwest::Client,
+    url: &str,
+    mission: &Mission,
+    body: &str,
+) -> Result<(), String> {
+    let status = client
+        .post(format!("{url}/v1/chat"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&SendChatRequest {
+            mission_id: mission.id.clone(),
+            target_worker_id: None,
+            from_worker_id: None,
+            from_mission_id: None,
+            body: body.to_string(),
+            attachments: Vec::new(),
+        })
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("chat send failed: {status}"))
+    }
+}
+
+async fn wait_for_file_author(
+    harness: &LiveTestHarness,
+    mission: &Mission,
+    path: &str,
+    author: &str,
+) -> Result<(), String> {
+    let op = helmroom_core::auth::Principal::operator(mission.workspace_id.clone(), "operator");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        let (files, _) = harness
+            .state
+            .store
+            .list_shared_workspace(&op, &mission.id)
+            .map_err(|e| e.to_string())?;
+        last = files
+            .iter()
+            .map(|f| format!("{}={}", f.path, f.updated_by))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if files
+            .iter()
+            .any(|f| f.path == path && f.updated_by == author)
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    Err(format!(
+        "{path} never showed author {author}; listing: {last}"
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_records_who_wrote_shared_files_and_forgets_the_ones_it_deleted() {
+    let harness = spawn_live_server().await.expect("spawn server");
+    let client = reqwest::Client::new();
+    let calls = harness.tmp.path().join("calls.log");
+    let fake_cli = harness.tmp.path().join("fake-claude-files");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+ARGS="$*"
+if [[ "$ARGS" == *"WRITE_FILES"* ]]; then
+  mkdir -p notes
+  echo "first draft" > notes/from-run.md
+  echo "kept" > keep.md
+fi
+if [[ "$ARGS" == *"DELETE_FILE"* ]]; then
+  rm -f notes/from-run.md
+fi
+echo call >> "{}"
+echo '{{"type":"system","subtype":"init","session_id":"sess-files-1"}}'
+echo '{{"type":"result","subtype":"success","session_id":"sess-files-1","result":"done"}}'
+"#,
+        calls.display()
+    );
+    write_executable(&fake_cli, &script).expect("write fake cli");
+    register_claude_seat(&client, &harness.url, &fake_cli, "FilesSeat")
+        .await
+        .expect("register seat");
+    let mission = create_captain_mission(&client, &harness.url, "Scribe")
+        .await
+        .expect("create mission");
+    let shared_dir = harness.state.store.shared_workspace_dir(&mission.id);
+
+    send_captain_chat(&client, &harness.url, &mission, "WRITE_FILES")
+        .await
+        .expect("send first chat");
+    wait_for_log_lines(&calls, 1, Duration::from_secs(8))
+        .await
+        .expect("first run");
+    wait_for_file_author(&harness, &mission, "notes/from-run.md", "Scribe")
+        .await
+        .expect("the run's new file is credited to the Captain");
+    wait_for_file_author(&harness, &mission, "keep.md", "Scribe")
+        .await
+        .expect("every file of the run is credited in the same pass");
+    wait_for_captain_idle(
+        &client,
+        &harness.url,
+        mission.id.as_str(),
+        Duration::from_secs(8),
+    )
+    .await
+    .expect("idle after first run");
+
+    send_captain_chat(&client, &harness.url, &mission, "DELETE_FILE")
+        .await
+        .expect("send second chat");
+    wait_for_log_lines(&calls, 2, Duration::from_secs(8))
+        .await
+        .expect("second run");
+    wait_for_captain_idle(
+        &client,
+        &harness.url,
+        mission.id.as_str(),
+        Duration::from_secs(8),
+    )
+    .await
+    .expect("idle after second run");
+
+    // why: a file that comes back after the run deleted it is a new file, and must not inherit the old author
+    fs::create_dir_all(shared_dir.join("notes")).expect("notes dir");
+    fs::write(shared_dir.join("notes/from-run.md"), "written by a person").expect("rewrite");
+    wait_for_file_author(&harness, &mission, "notes/from-run.md", "agent")
+        .await
+        .expect("the deleted file's author row is gone");
+    wait_for_file_author(&harness, &mission, "keep.md", "Scribe")
+        .await
+        .expect("the untouched file keeps its author");
+}
