@@ -3404,6 +3404,7 @@ mod tests {
                     workspace_dir: String::new(),
 
                     parent_project_id: None,
+                    sandbox_profile_id: None,
                 },
             )
             .expect("project");

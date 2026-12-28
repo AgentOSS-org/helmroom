@@ -78,6 +78,7 @@ async fn create_project(
             description: String::new(),
             workspace_dir: String::new(),
             parent_project_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await?
@@ -109,6 +110,7 @@ async fn create_captain(
             captain_avatar: None,
             project_id,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await?
@@ -176,6 +178,7 @@ async fn spawn_crewmate(
             model: None,
             reasoning_effort: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await?
@@ -575,6 +578,7 @@ async fn broadcast_rejects_non_operator_tokens_and_invalid_inputs() -> TestResul
             captain_avatar: None,
             project_id: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await?
@@ -597,6 +601,7 @@ async fn broadcast_rejects_non_operator_tokens_and_invalid_inputs() -> TestResul
             model: None,
             reasoning_effort: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await?

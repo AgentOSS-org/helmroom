@@ -5,6 +5,7 @@ mod auth;
 mod db;
 mod hygiene;
 mod pins;
+mod sandbox;
 mod schedules;
 mod scoped_fs;
 mod skills;
@@ -21,6 +22,10 @@ pub use db::{
 };
 pub use hygiene::{
     ChangedSharedFile, MAX_NEW_AUTHOR_ROWS_PER_RUN, RunDiskActivitySummary, SharedFilePruneSummary,
+};
+pub use sandbox::{
+    NewSandboxInstance, SandboxArtifactDir, SandboxInstanceUpdate, SandboxSecretChange,
+    require_sandbox_admin,
 };
 pub use schedules::ClaimedScheduleFiring;
 pub use skills::{MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES};

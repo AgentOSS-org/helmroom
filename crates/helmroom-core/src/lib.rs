@@ -8,6 +8,7 @@ pub mod error;
 pub mod pins;
 pub mod platform;
 pub mod provider;
+pub mod sandbox;
 pub mod schedules;
 pub mod security;
 pub mod skills;
@@ -34,6 +35,15 @@ pub use provider::{
     HarnessCommand, LiveModelInfo, ModelSpec, ProviderPlan, ProviderStatus, ReasoningEffort,
     StreamEvent, catalog_live_models, catalog_models, default_model_for, estimate_cost_micros,
     harness_allowed_efforts, lookup_model, supported_efforts_for,
+};
+pub use sandbox::{
+    CreateSandboxProfileRequest, DeleteSandboxProfileResponse, DestroySandboxResponse,
+    ExposeSandboxPortRequest, ForkSandboxRequest, ListSandboxInstancesResponse,
+    ListSandboxKindsResponse, ListSandboxProfilesResponse, RestoreSandboxRequest,
+    SandboxCapabilities, SandboxExposedPortResponse, SandboxInstance, SandboxInstanceId,
+    SandboxKind, SandboxKindInfo, SandboxProbeResponse, SandboxProfile, SandboxProfileId,
+    SandboxSnapshotResponse, SandboxState, SandboxTopology, SnapshotSandboxRequest,
+    UpdateSandboxProfileRequest, UpdateWorkerSandboxRequest, resolve_sandbox_profile_id,
 };
 pub use schedules::{
     CronSchedule, MAX_ACTIVE_SCHEDULES_PER_MISSION, MIN_INTERVAL_SECS, OverlapPolicy, ScheduleId,

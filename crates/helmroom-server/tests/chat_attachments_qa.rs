@@ -88,6 +88,7 @@ async fn chat_attachments_upload_validation_roundtrip_mcp_and_cli() {
             captain_avatar: Some("nova".to_string()),
             project_id: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -551,6 +552,7 @@ async fn live_agent_turn_receives_attached_files_block_without_mutating_stored_b
             captain_avatar: Some("nova".to_string()),
             project_id: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await

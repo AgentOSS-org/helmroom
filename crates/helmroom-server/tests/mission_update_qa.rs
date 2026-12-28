@@ -74,6 +74,7 @@ async fn move_captain_between_projects_and_update_emoji_icons() -> TestResult {
             workspace_dir: String::new(),
 
             parent_project_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await?
@@ -90,6 +91,7 @@ async fn move_captain_between_projects_and_update_emoji_icons() -> TestResult {
             workspace_dir: String::new(),
 
             parent_project_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await?
@@ -112,6 +114,7 @@ async fn move_captain_between_projects_and_update_emoji_icons() -> TestResult {
             captain_avatar: Some("compass".to_string()),
             project_id: Some(proj_a.id.clone()),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await?
@@ -150,6 +153,7 @@ async fn move_captain_between_projects_and_update_emoji_icons() -> TestResult {
             model: None,
             reasoning_effort: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await?

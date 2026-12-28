@@ -7,6 +7,8 @@ pub mod live_probe;
 pub mod maintenance;
 pub mod mcp;
 pub mod pins_api;
+pub mod sandbox;
+pub mod sandbox_api;
 pub mod scheduler;
 pub mod skills_api;
 pub mod supervisor;

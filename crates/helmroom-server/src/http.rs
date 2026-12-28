@@ -63,6 +63,7 @@ use tokio::time::{MissedTickBehavior, interval};
 use crate::auth_flows::{AuthFlowManager, extract_claude_setup_token};
 use crate::live_probe::{LiveModelCache, LiveUsageRefresher};
 use crate::mcp::handle_mcp;
+use crate::sandbox::SandboxManager;
 use crate::supervisor::{CrewReportKind, RuntimeMode, Supervisor, WorkerReplyDestination};
 use crate::updater::UpdaterConfig;
 
@@ -98,6 +99,8 @@ pub struct AppState {
     pub auth_flows: Arc<AuthFlowManager>,
     pub model_cache: Arc<LiveModelCache>,
     pub usage_refresher: Arc<LiveUsageRefresher>,
+    /// Sandbox profiles and the VMs agents run in. Shared with the supervisor.
+    pub sandboxes: Arc<SandboxManager>,
     pub config: AppConfig,
     pub mcp_hmac_key: [u8; 32],
     pub inflight: Arc<Semaphore>,
@@ -143,10 +146,13 @@ impl AppState {
             )
         })?;
         let usage_refresher = Arc::clone(supervisor.usage_refresher());
+        let sandboxes = Arc::new(SandboxManager::new(Arc::clone(&store), &config.data_dir));
+        supervisor.attach_sandboxes(Arc::clone(&sandboxes));
         Ok(Self {
             store,
             supervisor,
             usage_refresher,
+            sandboxes,
             auth_flows: Arc::new(AuthFlowManager::new()),
             model_cache: Arc::new(LiveModelCache::new()),
             config,
@@ -350,6 +356,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/events/recent", get(events_recent))
         .route("/v1/audit", get(list_audit))
         .merge(crate::skills_api::skills_routes())
+        .merge(crate::sandbox_api::sandbox_routes())
         .route("/mcp", post(handle_mcp))
         .route("/", get(serve_console_index))
         .route("/assets/{*path}", get(serve_console_asset))
@@ -1081,6 +1088,9 @@ async fn openapi_json() -> Response {
         paths.insert((*k).to_string(), v.clone());
     }
     for (k, v) in crate::skills_api::skills_openapi_entries() {
+        paths.insert(k.to_string(), v);
+    }
+    for (k, v) in crate::sandbox_api::sandbox_openapi_entries() {
         paths.insert(k.to_string(), v);
     }
     ok_json(json!({
@@ -2497,6 +2507,13 @@ async fn create_mission(
             Err(err) => return err_response(err),
         }
     }
+    if let Some(profile_id) = req.sandbox_profile_id.as_ref()
+        && let Err(err) = state
+            .store
+            .check_sandbox_assignment(&principal, Some(profile_id), false)
+    {
+        return err_response(err);
+    }
     let branch = req.target_branch.as_deref().unwrap_or("");
     match state.store.create_mission_full(
         &principal,
@@ -2513,6 +2530,17 @@ async fn create_mission(
         req.captain_reasoning,
     ) {
         Ok(mission) => {
+            let mission = match req.sandbox_profile_id.as_ref() {
+                Some(profile_id) => match state
+                    .store
+                    .set_mission_sandbox_profile(&principal, &mission.id, Some(profile_id), false)
+                    .and_then(|()| state.store.get_mission(&principal, &mission.id))
+                {
+                    Ok(updated) => updated,
+                    Err(err) => return err_response(err),
+                },
+                None => mission,
+            };
             let intro = if mission.title == mission.captain_name {
                 format!(
                     "Hi, I am {}. Ready to coordinate and spin up specialist crewmates whenever you are.",
@@ -2586,6 +2614,13 @@ async fn update_mission(
         Err(err) => return err_response(err),
     };
     let project_ref = req.project_id.as_ref().map(|inner| inner.as_ref());
+    if let Some(change) = req.sandbox_profile_id.as_ref()
+        && let Err(err) = state
+            .store
+            .check_sandbox_assignment(&principal, change.as_ref(), true)
+    {
+        return err_response(err);
+    }
     match state.store.update_mission(
         &principal,
         &mid,
@@ -2594,6 +2629,17 @@ async fn update_mission(
         req.captain_avatar.as_deref(),
     ) {
         Ok(mission) => {
+            let mission = match req.sandbox_profile_id.as_ref() {
+                Some(change) => match state
+                    .store
+                    .set_mission_sandbox_profile(&principal, &mid, change.as_ref(), true)
+                    .and_then(|()| state.store.get_mission(&principal, &mid))
+                {
+                    Ok(updated) => updated,
+                    Err(err) => return err_response(err),
+                },
+                None => mission,
+            };
             state.supervisor.publish_latest_events(&principal, 0);
             ok_json(mission)
         }
@@ -5264,6 +5310,13 @@ async fn spawn_worker(
     {
         return err_response(err);
     }
+    if let Some(profile_id) = req.sandbox_profile_id.as_ref()
+        && let Err(err) = state
+            .store
+            .check_sandbox_assignment(&principal, Some(profile_id), false)
+    {
+        return err_response(err);
+    }
     let spawn_provider = req.provider.or(Some(effective_provider));
     let worker = match state.store.spawn_worker_with_profile(
         &principal,
@@ -5280,6 +5333,23 @@ async fn spawn_worker(
     ) {
         Ok(w) => w,
         Err(err) => return err_response(err),
+    };
+    let worker = match req.sandbox_profile_id.as_ref() {
+        Some(profile_id) => match state.store.set_worker_sandbox_profile(
+            &principal,
+            &worker.id,
+            Some(profile_id),
+            false,
+        ) {
+            Ok(updated) => updated,
+            Err(err) => {
+                // why: a crewmate whose sandbox could not be recorded would run somewhere it was not meant to
+                let sys = Principal::operator(worker.workspace_id.clone(), "system:supervisor");
+                let _ = state.store.destroy_worker_subtree(&sys, &worker.id);
+                return err_response(err);
+            }
+        },
+        None => worker,
     };
     match state
         .supervisor

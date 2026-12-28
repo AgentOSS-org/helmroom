@@ -678,6 +678,7 @@ dependencies = [
 name = "helmroom-server"
 version = "1.0.9"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "base64",
  "blake3",
@@ -700,6 +701,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "zeroize",
 ]
 
 [[package]]

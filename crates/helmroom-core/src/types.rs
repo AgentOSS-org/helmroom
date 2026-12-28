@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::clock::Timestamp;
 use crate::error::{CaptainError, ErrorCode};
 use crate::provider::{ProviderPlan, ReasoningEffort};
+use crate::sandbox::SandboxProfileId;
 use crate::state::WorkerState;
 
 pub const DEFAULT_WORKSPACE_ID: &str = "default";
@@ -238,6 +239,9 @@ pub struct Project {
     pub sort_order: i64,
     #[serde(default)]
     pub worker_defaults: Option<WorkerDefaults>,
+    /// The sandbox this project's Captains and crewmates run in; `None` inherits, and finally runs on the Helmroom host.
+    #[serde(default)]
+    pub sandbox_profile_id: Option<SandboxProfileId>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -338,6 +342,9 @@ pub struct Mission {
     pub last_turn_cache_write_tokens: u64,
     #[serde(default)]
     pub last_turn_input_tokens: u64,
+    /// The sandbox this Captain and its crewmates run in; `None` inherits, and finally runs on the Helmroom host.
+    #[serde(default)]
+    pub sandbox_profile_id: Option<SandboxProfileId>,
     pub status: MissionStatus,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -389,6 +396,9 @@ pub struct Worker {
     pub last_turn_cache_write_tokens: u64,
     #[serde(default)]
     pub last_turn_input_tokens: u64,
+    /// The sandbox this crewmate runs in; `None` inherits, and finally runs on the Helmroom host.
+    #[serde(default)]
+    pub sandbox_profile_id: Option<SandboxProfileId>,
     pub state: WorkerState,
     pub files_changed: u32,
     pub lines_added: u32,

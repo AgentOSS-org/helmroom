@@ -142,6 +142,7 @@ async fn create_captain_mission(
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -446,6 +447,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-cap-1","result":"
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -647,6 +649,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-cap-fail","result
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
