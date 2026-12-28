@@ -144,6 +144,53 @@ jobs:
         run: |
           cargo build --locked --bin helmroom
           cargo test --locked --no-fail-fast -p helmroom-core -p helmroom-store -p helmroom -p helmroom-server
+      - name: Check and test the desktop app
+        run: |
+          cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked
+      - name: CLI and demo smoke check
+        run: |
+          cargo build --locked --bin helmroomd
+          ./target/debug/helmroom.exe --version
+          ./target/debug/helmroomd.exe --version
+          TEMP_DATA="$(mktemp -d)"
+          trap 'rm -rf "$TEMP_DATA"' EXIT
+          HELMROOM_DATA_DIR="$TEMP_DATA" ./target/debug/helmroom.exe demo --once --port 17910
+
+  test-macos:
+    name: Tests on macOS
+    # why: standard macos-15 runners are free on public repositories only
+    if: ${{ github.event_name == 'workflow_dispatch' && (!github.event.repository.private || inputs.allow_private) }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Build embedded web console bundle
+        working-directory: web
+        run: npm ci && npm run build
+      - name: Test the shipped packages
+        run: |
+          cargo build --locked --bin helmroom --bin helmroomd
+          cargo test --locked --no-fail-fast -p helmroom-core -p helmroom-store -p helmroom -p helmroom-server
+      - name: Check and test the desktop app
+        run: |
+          cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked
+      - name: CLI and demo smoke check
+        run: |
+          ./target/debug/helmroom --version
+          ./target/debug/helmroomd --version
+          TEMP_DATA="$(mktemp -d)"
+          trap 'rm -rf "$TEMP_DATA"' EXIT
+          HELMROOM_DATA_DIR="$TEMP_DATA" ./target/debug/helmroom demo --once --port 17910
 
   publish-desktop-draft:
     name: Upload Desktop Artifacts to Draft Release
