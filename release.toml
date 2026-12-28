@@ -34,4 +34,9 @@ nix = false
 pypi = false
 winget = false
 deb_rpm = false
-mcp_registry = false
+mcp_registry = true
+[channels.mcp_config]
+server_name = "dev.helmroom/helmroom"
+transport = "streamable-http"
+remote_url = "https://mcp.helmroom.dev/mcp"
+description = "Local multi-agent command room for Captains, nested crewmates, and shared workspaces."
