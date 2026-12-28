@@ -160,8 +160,12 @@ fn every_target_is_named_in_all_three_places() {
 fn the_prefixes_are_still_the_ones_the_redactor_knows() {
     let path = here().join("../crates/helmroom-core/src/security.rs");
     let code = fs::read_to_string(path).expect("security.rs");
-    let start = code.find("pub fn redact_secrets").expect("redact_secrets");
-    let list = &code[start..start + code[start..].find("] {").expect("the end of the list")];
+    let fn_start = code.find("pub fn redact_secrets").expect("redact_secrets");
+    let loop_start = fn_start
+        + code[fn_start..]
+            .find("for prefix in [")
+            .expect("prefix loop");
+    let list = &code[loop_start..loop_start + code[loop_start..].find("] {").expect("end of list")];
     let in_code: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
     assert_eq!(in_code, helmroom_fuzz::TOKEN_PREFIXES);
 }

@@ -9,39 +9,17 @@ use helmroom_core::types::WorkspaceId;
 
 const STILL_OPEN: &str = "this gap is closed: remove its exception from the fuzz target";
 
-fn sk() -> String {
-    ["sk", ""].join("-")
-}
-
-#[test]
-fn a_word_with_sk_in_it_takes_a_header_name_with_it() {
-    // why: the key prefixes are looked for first and inside words, so `Risk-Cookie:` is no header any more when headers are looked for
-    let line = "Risk-Cookie: session=made-up";
-    assert_eq!(
-        redact_secrets(line),
-        "Ri[REDACTED]: session=made-up",
-        "{STILL_OPEN}"
-    );
-    let line = format!("key={}made-up-Authorization: Bearer made-up", sk());
-    assert!(
-        redact_secrets(&line).ends_with(": Bearer made-up"),
-        "{STILL_OPEN}"
-    );
-}
-
-#[test]
-fn a_mail_address_with_sk_in_its_domain_keeps_its_name() {
-    let line = "write to ada@helpdesk-mail.example now";
-    let out = redact_secrets(line);
-    assert_eq!(out, "write to ada@helpde[REDACTED] now", "{STILL_OPEN}");
-}
-
 #[test]
 fn an_ordinary_word_with_sk_in_it_is_cut() {
     // why: not a leak, but a report that says `di[REDACTED]` instead of `disk-usage` helps nobody
     assert_eq!(
         redact_secrets("disk-usage 42%"),
         "di[REDACTED] 42%",
+        "{STILL_OPEN}"
+    );
+    assert_eq!(
+        redact_secrets("Risk-Cookie: session=made-up"),
+        "Ri[REDACTED]: [REDACTED]",
         "{STILL_OPEN}"
     );
 }
@@ -59,15 +37,6 @@ fn a_header_inside_json_is_not_seen() {
 fn a_home_folder_on_windows_keeps_the_user_name() {
     let line = r"C:\Users\ada\AppData\Local\helmroom\data";
     assert_eq!(redact_secrets(line), line, "{STILL_OPEN}");
-}
-
-#[test]
-fn a_mail_address_after_an_at_sign_is_not_seen() {
-    assert_eq!(
-        redact_secrets("@ada@example.com"),
-        "@ada@example.com",
-        "{STILL_OPEN}"
-    );
 }
 
 fn note(scope: PinScope, title: &str, body: &str) -> PinItem {

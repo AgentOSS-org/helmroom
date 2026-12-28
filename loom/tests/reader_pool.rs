@@ -1,4 +1,4 @@
-// why: stands for `read_pool`, `read_cursor`, `conn`, `read_conn` and `lock_conn` of `CaptainStore` in `crates/helmroom-store/src/db.rs`
+// why: stands for `read_pool`, `read_cursor`, `conn`, `read_conn` and `lock_conn` of `CaptainStore` in `crates/helmroom-store/src/db.rs`, and for `refresh_planner_statistics` in `hygiene.rs` beside it
 
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -168,12 +168,31 @@ impl Store {
         drop(conn);
         self.read(Read::Works)
     }
+
+    // why: stands for `refresh_planner_statistics`, which works on the writer first and then puts a fresh connection into every place of the pool
+    fn refresh_planner_statistics(&self) {
+        {
+            let conn = self.lock_conn();
+            let _in_use = self.enter(&conn, false);
+            self.query();
+        }
+        for reader in &self.read_pool {
+            let mut place = lock(reader);
+            self.query();
+            assert!(
+                !place.in_use.load(SeqCst),
+                "a connection was replaced under a reader"
+            );
+            *place = Connection::default();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 enum Does {
     Reads(Read),
     Writes,
+    Refreshes,
 }
 
 fn run(store: &Store, does: Does) {
@@ -181,6 +200,10 @@ fn run(store: &Store, does: Does) {
     let done = catch_unwind(AssertUnwindSafe(|| match does {
         Does::Reads(read) => store.read(read),
         Does::Writes => store.write_and_read_back(),
+        Does::Refreshes => {
+            store.refresh_planner_statistics();
+            Ok(())
+        }
     }));
     match does {
         Does::Reads(Read::Panics) => assert!(done.is_err()),
@@ -236,6 +259,26 @@ fn a_connection_comes_back_after_an_error_and_after_a_panic() {
 fn errors_and_good_reads_share_two_connections() {
     check(2, &[WORKS, FAILS, PANICS], Code::AsItIs, None);
     check(2, &[WORKS; 3], Code::AsItIs, None);
+}
+
+#[test]
+fn every_connection_is_replaced_while_readers_and_a_writer_go_on() {
+    check(1, &[Does::Refreshes, WORKS, FAILS], Code::AsItIs, None);
+    check(2, &[Does::Refreshes, WORKS, PANICS], Code::AsItIs, None);
+    check(
+        2,
+        &[Does::Refreshes, Does::Writes, WORKS],
+        Code::AsItIs,
+        None,
+    );
+    check(
+        0,
+        &[Does::Refreshes, Does::Writes, WORKS],
+        Code::AsItIs,
+        None,
+    );
+    let busy = &[Does::Refreshes, WORKS, WORKS, Does::Writes, FAILS];
+    check(READ_POOL_SIZE, busy, Code::AsItIs, switches(2));
 }
 
 #[test]
@@ -371,13 +414,13 @@ fn the_code_is_still_the_one_this_model_stands_for() {
     lines.extend(lines_with(file, part, &words));
     let known = [
         "const READ_POOL_SIZE: usize = 4;",
-        "read_pool: Vec<Mutex<Connection>>,",
+        "pub(crate) read_pool: Vec<Mutex<Connection>>,",
         "read_cursor: AtomicUsize,",
         "pub(crate) conn: Mutex<Connection>,",
         "fn open_read_pool(&self) -> Result<Vec<Mutex<Connection>>, CaptainError> {",
         "(0..READ_POOL_SIZE)",
+        ".map(|_| self.open_reader().map(Mutex::new))",
         "| OpenFlags::SQLITE_OPEN_NO_MUTEX",
-        "Ok(Mutex::new(conn))",
         "pub(crate) fn lock_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {",
         "self.conn.lock()",
         "pub(crate) fn read_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {",
@@ -394,4 +437,15 @@ fn the_code_is_still_the_one_this_model_stands_for() {
         lines, known,
         "the reader pool changed: compare this model with it, then correct the model and this list"
     );
+
+    let file = "crates/helmroom-store/src/hygiene.rs";
+    let part = ("pub fn refresh_planner_statistics", "fn verified_missing");
+    let refresh = lines_with(file, part, &["lock()", "read_pool", "open_reader"]);
+    let known = [
+        "let conn = self.conn.lock();",
+        "for reader in &self.read_pool {",
+        "let fresh = self.open_reader()?;",
+        "*reader.lock() = fresh;",
+    ];
+    assert_eq!(refresh, known, "how the pool is refreshed changed");
 }

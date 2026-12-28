@@ -42,10 +42,6 @@ const HEADER_NAMES: [&str; 8] = [
     "SET-COOKIE",
 ];
 
-fn is_token_letter(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '=')
-}
-
 fn without_mark(text: &str) -> String {
     let mut text = text.to_string();
     while text.contains(MARK) {
@@ -60,7 +56,6 @@ struct Planted {
 }
 
 fn plant(input: &mut Input<'_>, before: &str) -> Planted {
-    let line_so_far = before.rsplit('\n').next().unwrap_or(before);
     match input.byte() % 4 {
         0 => {
             let prefix = input.pick(&TOKEN_PREFIXES);
@@ -74,11 +69,9 @@ fn plant(input: &mut Input<'_>, before: &str) -> Planted {
             let name = input.pick(&HEADER_NAMES);
             let gap = input.pick(&[" ", "", "\t", " Bearer ", " Basic "]);
             let tail = input.word(40, VALUE_LETTERS);
-            // why: known gap, a key or a word such as `Risk-` directly before the name is redacted first and takes the name with it
-            let swallowed = line_so_far.chars().next_back().is_some_and(is_token_letter);
             Planted {
                 text: format!("{name}:{gap}{MARK}{tail}"),
-                must_hide: !swallowed,
+                must_hide: true,
             }
         }
         2 => {
@@ -97,12 +90,10 @@ fn plant(input: &mut Input<'_>, before: &str) -> Planted {
             let domain = input.word(12, b"abcdefghijklmnopqrstuvwxyz0123456789-");
             let tld = input.pick(&["com", "dev", "example", "co.uk"]);
             let email = format!("{MARK}{local}@x{domain}.{tld}");
-            // why: known gap, a key prefix such as `sk-` inside an address is redacted first, and what is left no longer looks like an address
-            let mangled = TOKEN_PREFIXES.iter().any(|p| email.contains(p));
             let alone = before.is_empty() || before.ends_with([' ', '\n']);
             Planted {
                 text: format!("{}{email} ", if alone { "" } else { " " }),
-                must_hide: !mangled,
+                must_hide: true,
             }
         }
     }
