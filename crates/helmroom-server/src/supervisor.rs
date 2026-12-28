@@ -4465,6 +4465,7 @@ impl Supervisor {
                             &out.stderr_raw,
                             &out.raw_error_json,
                             out.exit_code,
+                            state_target.session_active,
                         );
                         if txt.trim().is_empty() {
                             format!("Spun down cleanly (last summary: {}).", node.last_summary)
@@ -4794,6 +4795,7 @@ impl Supervisor {
             &outcome.stderr_raw,
             &outcome.raw_error_json,
             outcome.exit_code,
+            state_target.session_active,
         );
         if !outcome.succeeded_cleanly() || summary_text.trim().is_empty() {
             state_target.set(
@@ -6219,6 +6221,7 @@ impl Supervisor {
         if self.store.is_agent_run_cancelled(run_id) {
             return;
         }
+        let had_resumed_session = active_session;
         let final_status = if outcome.succeeded_cleanly() {
             "completed"
         } else {
@@ -6262,6 +6265,7 @@ impl Supervisor {
             &outcome.stderr_raw,
             &outcome.raw_error_json,
             outcome.exit_code,
+            had_resumed_session,
         );
         if !replaced {
             self.record_harness_outcome_usage(
@@ -6849,6 +6853,7 @@ impl Supervisor {
         if self.store.is_agent_run_cancelled(run_id) {
             return;
         }
+        let had_resumed_session = active_session;
         let final_status = if outcome.succeeded_cleanly() {
             "completed"
         } else {
@@ -6873,6 +6878,7 @@ impl Supervisor {
             &outcome.stderr_raw,
             &outcome.raw_error_json,
             outcome.exit_code,
+            had_resumed_session,
         );
         let session_to_save = if replaced {
             active_session = false;
@@ -9965,6 +9971,142 @@ fn strip_host_provider_envs_std(cmd: &mut std::process::Command) {
     }
 }
 
+/// Maps known provider CLI failure text to a concrete user-actionable recovery hint.
+fn diagnose_harness_failure(
+    resumed_session: bool,
+    exit_code: Option<i32>,
+    combined_error: &str,
+) -> Option<&'static str> {
+    let lower = combined_error.to_ascii_lowercase();
+
+    if lower.contains("no conversation found")
+        || lower.contains("session not found")
+        || lower.contains("invalid session")
+        || lower.contains("conversation not found")
+        || lower.contains("thread not found")
+        || lower.contains("unknown session")
+        || lower.contains("session expired")
+        || (lower.contains("session") && lower.contains("not found"))
+    {
+        return Some(
+            "The saved provider session is no longer valid. Use Clear context in the room header and resend your message.",
+        );
+    }
+
+    if lower.contains("context length exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("too many tokens")
+        || lower.contains("token limit")
+    {
+        return Some(
+            "Conversation context is full. Use Compact context (to carry over a summary) or Clear context to start fresh.",
+        );
+    }
+
+    if lower.contains("run ended with no output")
+        || lower.contains("no output and no recorded error")
+        || lower.contains("finished without returning a text reply")
+    {
+        if resumed_session {
+            return Some(
+                "Likely a stale, corrupted, or full resumed session. Try Clear context (or Compact context first to keep a summary), then resend.",
+            );
+        }
+        return Some(
+            "The provider CLI exited without producing a reply. Retry your message; if it repeats, verify account credentials and headroom in Settings -> Plans & Usage.",
+        );
+    }
+
+    if lower.contains("unauthorized")
+        || lower.contains("unauthenticated")
+        || lower.contains("invalid api key")
+        || lower.contains("invalid_api_key")
+        || lower.contains("authentication failed")
+        || lower.contains("auth failed")
+        || lower.contains("not logged in")
+        || lower.contains("login required")
+        || lower.contains("token expired")
+        || lower.contains("re-authenticate")
+        || lower.contains("status 401")
+        || lower.contains("http 401")
+        || lower.contains("error 401")
+    {
+        return Some(
+            "Account credentials are missing or expired. Reconnect this seat in Settings -> Plans & Usage.",
+        );
+    }
+
+    if lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("quota exceeded")
+        || lower.contains("insufficient_quota")
+        || lower.contains("usage limit")
+        || lower.contains("credit balance")
+        || lower.contains("overloaded")
+        || lower.contains("capacity")
+        || lower.contains("status 429")
+        || lower.contains("http 429")
+        || lower.contains("error 429")
+        || lower.contains("status 529")
+    {
+        return Some(
+            "This seat hit a rate limit, quota, or provider capacity cap. Wait for reset, switch to another connected account or model in the room header, or check Settings -> Plans & Usage.",
+        );
+    }
+
+    if lower.contains("model not found")
+        || lower.contains("model_not_found")
+        || lower.contains("unknown model")
+        || lower.contains("invalid model")
+        || lower.contains("unsupported model")
+        || lower.contains("unsupported reasoning")
+        || lower.contains("invalid effort")
+        || lower.contains("invalid reasoning")
+    {
+        return Some(
+            "The selected model or reasoning effort is not supported on this seat. Choose another model or effort level from the room header.",
+        );
+    }
+
+    if lower.contains("command not found")
+        || lower.contains("enoent")
+        || lower.contains("not recognized as an internal or external command")
+        || (lower.contains("binary not found") && lower.contains("shim"))
+    {
+        return Some(
+            "The provider CLI could not be launched. Check that the CLI is installed and verify its CLI command path in Settings -> Plans & Usage.",
+        );
+    }
+
+    if lower.contains("timed out")
+        || lower.contains("etimedout")
+        || lower.contains("econnrefused")
+        || lower.contains("econnreset")
+        || lower.contains("enotfound")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("failed to lookup address")
+        || lower.contains("network is unreachable")
+    {
+        return Some(
+            "Could not reach the provider API or the turn timed out. Check network connectivity and retry.",
+        );
+    }
+
+    if resumed_session && exit_code.is_some_and(|c| c != 0) {
+        return Some(
+            "If this repeats, try Clear context in the room header or verify account status in Settings -> Plans & Usage.",
+        );
+    }
+
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_harness_reply(
     provider: ProviderPlan,
@@ -9976,6 +10118,7 @@ fn resolve_harness_reply(
     stderr_raw: &str,
     raw_error_json: &str,
     exit_code: Option<i32>,
+    resumed_session: bool,
 ) -> String {
     let stderr_filtered = strip_benign_shim_stderr(stderr_raw);
     let stderr_clean = stderr_filtered.trim();
@@ -9983,42 +10126,62 @@ fn resolve_harness_reply(
         || "unknown status".to_string(),
         |c| format!("exit code {c}"),
     );
-    let candidate = if !failure_reason.trim().is_empty() {
-        if !stderr_clean.is_empty() && !failure_reason.contains(stderr_clean) {
+    let (mut candidate, is_failure_or_empty) = if !failure_reason.trim().is_empty() {
+        let base = if !stderr_clean.is_empty() && !failure_reason.contains(stderr_clean) {
             let preview: String = stderr_clean.chars().take(400).collect();
             format!("{}\n{preview}", failure_reason.trim())
         } else {
             failure_reason.trim().to_string()
-        }
+        };
+        (base, true)
     } else if !final_reply.trim().is_empty() {
-        final_reply.trim().to_string()
+        (final_reply.trim().to_string(), false)
     } else if !delta_buf.trim().is_empty() {
-        delta_buf.trim().to_string()
+        (delta_buf.trim().to_string(), false)
     } else if !plain_lines.is_empty() {
-        plain_lines.join("\n")
+        (plain_lines.join("\n"), false)
     } else if !stderr_clean.is_empty() {
         let preview: String = stderr_clean.chars().take(600).collect();
-        format!(
-            "{} (`{program}`, {exit_detail}) returned an error:\n{preview}",
-            provider.display_name()
+        (
+            format!(
+                "{} (`{program}`, {exit_detail}) returned an error:\n{preview}",
+                provider.display_name()
+            ),
+            true,
         )
     } else if !raw_error_json.trim().is_empty() {
-        format!(
-            "{} (`{program}`, {exit_detail}) returned an error:\n{}",
-            provider.display_name(),
-            raw_error_json.trim()
+        (
+            format!(
+                "{} (`{program}`, {exit_detail}) returned an error:\n{}",
+                provider.display_name(),
+                raw_error_json.trim()
+            ),
+            true,
         )
     } else if exit_code.is_some_and(|c| c != 0) {
-        format!(
-            "{} (`{program}`) exited with {exit_detail} without returning output. Verify your connected account credentials in Settings -> Plans & Usage.",
-            provider.display_name()
+        (
+            format!(
+                "{} (`{program}`) exited with {exit_detail} without returning output. Verify your connected account credentials in Settings -> Plans & Usage.",
+                provider.display_name()
+            ),
+            true,
         )
     } else {
-        format!(
-            "{} finished without returning a text reply.",
-            provider.display_name()
+        (
+            format!(
+                "{} finished without returning a text reply.",
+                provider.display_name()
+            ),
+            true,
         )
     };
+    if is_failure_or_empty
+        && !candidate.contains("Suggested fix:")
+        && let Some(hint) = diagnose_harness_failure(resumed_session, exit_code, &candidate)
+    {
+        candidate.push_str("\n\nSuggested fix: ");
+        candidate.push_str(hint);
+    }
     clamp_reply_to_message_limit(redact_secrets(&candidate))
 }
 
@@ -11776,6 +11939,118 @@ mod tests {
         let entries = &pending[&mission.id].entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].kind, CrewReportKind::Failed);
+    }
+
+    #[test]
+    fn resolve_harness_reply_diagnoses_empty_agy_resumed_session_and_common_failures() {
+        // Exact reported Gemini agy exit-0 empty-run warning on a resumed session -> Clear context hint
+        let agy_resumed = resolve_harness_reply(
+            ProviderPlan::Gemini,
+            "agy",
+            "",
+            "",
+            "",
+            &[],
+            "warning: run ended with no output and no recorded error",
+            "",
+            Some(0),
+            true,
+        );
+        assert!(agy_resumed.contains("Suggested fix:"));
+        assert!(agy_resumed.contains("Clear context"));
+
+        // Same empty exit-0 on a fresh (non-resumed) session -> retry/credentials hint, not stale session
+        let agy_fresh = resolve_harness_reply(
+            ProviderPlan::Gemini,
+            "agy",
+            "",
+            "",
+            "",
+            &[],
+            "warning: run ended with no output and no recorded error",
+            "",
+            Some(0),
+            false,
+        );
+        assert!(agy_fresh.contains("Suggested fix:"));
+        assert!(agy_fresh.contains("Plans & Usage"));
+
+        // Context limit -> Compact or Clear context
+        let ctx_full = resolve_harness_reply(
+            ProviderPlan::Claude,
+            "claude",
+            "",
+            "prompt is too long: 210000 tokens > 200000 maximum",
+            "",
+            &[],
+            "",
+            "",
+            Some(1),
+            true,
+        );
+        assert!(ctx_full.contains("Compact context"));
+        assert!(ctx_full.contains("Clear context"));
+
+        // Auth failure -> reconnect in Settings
+        let auth = resolve_harness_reply(
+            ProviderPlan::Codex,
+            "codex",
+            "",
+            "",
+            "",
+            &[],
+            "HTTP 401 Unauthorized: token expired",
+            "",
+            Some(1),
+            false,
+        );
+        assert!(auth.contains("Reconnect this seat"));
+
+        // Rate limit -> wait or switch account/model
+        let rate = resolve_harness_reply(
+            ProviderPlan::Claude,
+            "claude",
+            "",
+            "HTTP 429 rate limit exceeded",
+            "",
+            &[],
+            "",
+            "",
+            Some(1),
+            true,
+        );
+        assert!(rate.contains("rate limit"));
+        assert!(rate.contains("switch to another connected account"));
+
+        // Unsupported model -> pick another model
+        let model = resolve_harness_reply(
+            ProviderPlan::OpenCode,
+            "opencode",
+            "",
+            "model not found: foo/bar",
+            "",
+            &[],
+            "",
+            "",
+            Some(1),
+            false,
+        );
+        assert!(model.contains("Choose another model"));
+
+        // Normal successful reply mentioning error keywords in prose must NEVER get a bogus Suggested fix
+        let prose = resolve_harness_reply(
+            ProviderPlan::Gemini,
+            "agy",
+            "I fixed the HTTP 401 unauthorized and rate limit error handling.",
+            "",
+            "",
+            &[],
+            "",
+            "",
+            Some(0),
+            true,
+        );
+        assert!(!prose.contains("Suggested fix:"));
     }
 }
 
