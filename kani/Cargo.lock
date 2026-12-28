@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "helmroom-core"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "chrono",
  "hex",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "helmroom-store"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "argon2",
  "blake3",
