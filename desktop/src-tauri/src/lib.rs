@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use tauri::Manager;
@@ -18,7 +20,11 @@ const DAEMON_BG_HANDOFF_TIMEOUT_SECS: u64 = 120;
 const HEALTHZ_CONNECT_TIMEOUT_MS: u64 = 500;
 const HEALTHZ_IO_TIMEOUT_MS: u64 = 2_000;
 const HEALTHZ_READ_LIMIT: u64 = 8192;
-const MAX_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
+// why: streaming downloads have no total file size limit; this bounds only a single IPC chunk
+const MAX_DOWNLOAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CONCURRENT_DOWNLOADS: usize = 16;
+const MAX_LEGACY_SINGLE_SHOT_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
+const DOWNLOAD_WRITER_BUF_BYTES: usize = 256 * 1024;
 // why: Linux and macOS limit a name to 255 bytes, which must also fit the " (n)" suffix for duplicates
 const MAX_DOWNLOAD_NAME_BYTES: usize = 180;
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 25 * 1024 * 1024;
@@ -478,7 +484,7 @@ fn decode_base64(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, Strin
         .ok_or_else(|| "Base64 payload size overflow.".to_string())?;
     if expected_len > max_decoded_bytes {
         return Err(format!(
-            "Download exceeds maximum allowed size of {} MiB.",
+            "Download chunk exceeds maximum allowed size of {} MiB.",
             max_decoded_bytes / (1024 * 1024)
         ));
     }
@@ -543,6 +549,216 @@ fn save_bytes_to_dir(dir: &Path, filename: &str, bytes: &[u8]) -> Result<PathBuf
     Err("Failed allocating a unique filename in Downloads.".to_string())
 }
 
+struct ActiveDownload {
+    downloads_dir: PathBuf,
+    clean_name: String,
+    part_path: PathBuf,
+    writer: Option<BufWriter<std::fs::File>>,
+    bytes_written: u64,
+    committed: bool,
+}
+
+impl Drop for ActiveDownload {
+    fn drop(&mut self) {
+        // why: close the handle before unlinking so Windows lets us remove the temp .part file
+        let _ = self.writer.take();
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.part_path);
+        }
+    }
+}
+
+struct DownloadSessions {
+    next_id: AtomicU64,
+    active: Mutex<HashMap<String, ActiveDownload>>,
+}
+
+impl DownloadSessions {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn begin(&self, downloads_dir: &Path, filename: &str) -> Result<String, String> {
+        let clean_name = sanitize_download_filename(filename)?;
+        std::fs::create_dir_all(downloads_dir)
+            .map_err(|err| format!("Failed creating Downloads directory: {err}"))?;
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| "Download state lock poisoned.".to_string())?;
+        if guard.len() >= MAX_CONCURRENT_DOWNLOADS {
+            return Err("Too many concurrent downloads in progress.".to_string());
+        }
+        for _ in 0..32 {
+            let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let download_id = format!("dl-{}-{seq}", std::process::id());
+            let part_path = downloads_dir.join(format!(".helmroom-{download_id}.part"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part_path)
+            {
+                Ok(file) => {
+                    guard.insert(
+                        download_id.clone(),
+                        ActiveDownload {
+                            downloads_dir: downloads_dir.to_path_buf(),
+                            clean_name,
+                            part_path,
+                            writer: Some(BufWriter::with_capacity(DOWNLOAD_WRITER_BUF_BYTES, file)),
+                            bytes_written: 0,
+                            committed: false,
+                        },
+                    );
+                    return Ok(download_id);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("Failed creating temporary download file: {err}")),
+            }
+        }
+        Err("Failed allocating a temporary download file in Downloads.".to_string())
+    }
+
+    fn append(&self, download_id: &str, bytes: &[u8]) -> Result<u64, String> {
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| "Download state lock poisoned.".to_string())?;
+        let write_result = {
+            let session = guard
+                .get_mut(download_id)
+                .ok_or_else(|| "Download session not found or already closed.".to_string())?;
+            let writer = session
+                .writer
+                .as_mut()
+                .ok_or_else(|| "Download writer is already closed.".to_string())?;
+            match writer.write_all(bytes) {
+                Ok(()) => {
+                    session.bytes_written =
+                        session.bytes_written.saturating_add(bytes.len() as u64);
+                    Ok(session.bytes_written)
+                }
+                Err(err) => Err(format!("Failed writing downloaded file: {err}")),
+            }
+        };
+        if write_result.is_err() {
+            // why: dropping the removed session closes the handle and removes the partial file
+            guard.remove(download_id);
+        }
+        write_result
+    }
+
+    fn finish(&self, download_id: &str) -> Result<PathBuf, String> {
+        let mut session = {
+            let mut guard = self
+                .active
+                .lock()
+                .map_err(|_| "Download state lock poisoned.".to_string())?;
+            guard
+                .remove(download_id)
+                .ok_or_else(|| "Download session not found or already closed.".to_string())?
+        };
+        if let Some(mut writer) = session.writer.take() {
+            writer
+                .flush()
+                .map_err(|err| format!("Failed flushing downloaded file: {err}"))?;
+            // explicit drop before moving so Windows does not reject renaming/linking an open handle
+            drop(writer);
+        }
+        for _ in 0..32 {
+            let target = unique_download_path(&session.downloads_dir, &session.clean_name);
+            match std::fs::hard_link(&session.part_path, &target) {
+                Ok(()) => {
+                    session.committed = true;
+                    let _ = std::fs::remove_file(&session.part_path);
+                    return Ok(target);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => {
+                    // why: filesystems such as FAT32/exFAT disallow hard links; fall back to rename
+                    if target.exists() {
+                        continue;
+                    }
+                    match std::fs::rename(&session.part_path, &target) {
+                        Ok(()) => {
+                            session.committed = true;
+                            return Ok(target);
+                        }
+                        Err(rename_err) => {
+                            return Err(format!("Failed finalizing downloaded file: {rename_err}"));
+                        }
+                    }
+                }
+            }
+        }
+        Err("Failed allocating a unique filename in Downloads.".to_string())
+    }
+
+    fn abort(&self, download_id: &str) {
+        if let Ok(mut guard) = self.active.lock() {
+            guard.remove(download_id);
+        }
+    }
+}
+
+#[tauri::command]
+async fn begin_download_to_downloads(
+    app: tauri::AppHandle,
+    sessions: tauri::State<'_, Arc<DownloadSessions>>,
+    filename: String,
+) -> Result<String, String> {
+    let downloads_dir = resolve_downloads_dir(&app)?;
+    let sessions = Arc::clone(&*sessions);
+    tauri::async_runtime::spawn_blocking(move || sessions.begin(&downloads_dir, &filename))
+        .await
+        .map_err(|err| format!("Failed starting download: {err}"))?
+}
+
+#[tauri::command]
+async fn append_download_chunk(
+    sessions: tauri::State<'_, Arc<DownloadSessions>>,
+    download_id: String,
+    bytes_base64: String,
+) -> Result<u64, String> {
+    let sessions = Arc::clone(&*sessions);
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = decode_base64(&bytes_base64, MAX_DOWNLOAD_CHUNK_BYTES)?;
+        sessions.append(&download_id, &bytes)
+    })
+    .await
+    .map_err(|err| format!("Failed writing download chunk: {err}"))?
+}
+
+#[tauri::command]
+async fn finish_download_to_downloads(
+    sessions: tauri::State<'_, Arc<DownloadSessions>>,
+    download_id: String,
+) -> Result<String, String> {
+    let sessions = Arc::clone(&*sessions);
+    tauri::async_runtime::spawn_blocking(move || {
+        let saved_path = sessions.finish(&download_id)?;
+        Ok(saved_path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|err| format!("Failed finishing download: {err}"))?
+}
+
+#[tauri::command]
+async fn abort_download_to_downloads(
+    sessions: tauri::State<'_, Arc<DownloadSessions>>,
+    download_id: String,
+) -> Result<(), String> {
+    let sessions = Arc::clone(&*sessions);
+    tauri::async_runtime::spawn_blocking(move || {
+        sessions.abort(&download_id);
+    })
+    .await
+    .map_err(|err| format!("Failed aborting download: {err}"))
+}
+
 #[tauri::command]
 fn save_download_to_downloads(
     app: tauri::AppHandle,
@@ -550,7 +766,7 @@ fn save_download_to_downloads(
     bytes_base64: String,
 ) -> Result<String, String> {
     let clean_name = sanitize_download_filename(&filename)?;
-    let bytes = decode_base64(&bytes_base64, MAX_DOWNLOAD_BYTES)?;
+    let bytes = decode_base64(&bytes_base64, MAX_LEGACY_SINGLE_SHOT_DOWNLOAD_BYTES)?;
     let downloads_dir = resolve_downloads_dir(&app)?;
     let saved_path = save_bytes_to_dir(&downloads_dir, &clean_name, &bytes)?;
     Ok(saved_path.to_string_lossy().to_string())
@@ -831,12 +1047,17 @@ pub fn run() {
     cleanup_stale_windows_old_desktop_binary();
 
     let builder = tauri::Builder::default()
+        .manage(Arc::new(DownloadSessions::new()))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
             daemon_health_probe,
             open_external_url,
             save_download_to_downloads,
+            begin_download_to_downloads,
+            append_download_chunk,
+            finish_download_to_downloads,
+            abort_download_to_downloads,
             read_clipboard_image
         ])
         .setup(|app| {
@@ -940,7 +1161,7 @@ mod tests {
     #[cfg(unix)]
     use super::capture_child_stdout;
     use super::{
-        daemon_healthz_ok_at, decode_base64, encode_base64, helmroomd_bin_name,
+        DownloadSessions, daemon_healthz_ok_at, decode_base64, encode_base64, helmroomd_bin_name,
         is_embedded_tauri_url, local_daemon_url, parse_healthz_http_response, png_prefix,
         preferred_clipboard_image_mime, resolve_helmroomd_binary_from, sanitize_download_filename,
         save_bytes_to_dir, unique_download_path, validate_external_url,
@@ -1341,5 +1562,49 @@ mod tests {
         assert!(!is_embedded_tauri_url("http://127.0.0.1:7710/"));
         assert!(!is_embedded_tauri_url("http://localhost:7710/"));
         assert!(!is_embedded_tauri_url("https://helmroom.example.com/"));
+    }
+
+    #[test]
+    fn streaming_download_sessions_write_multiple_chunks_deduplicate_and_clean_up_aborts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempTestDir::new("desktop-stream-dl")?;
+        let sessions = DownloadSessions::new();
+
+        let id1 = sessions.begin(dir.path(), "archive.tar.gz")?;
+        assert_eq!(sessions.append(&id1, b"first-")?, 6);
+        assert_eq!(sessions.append(&id1, b"second-")?, 13);
+        assert_eq!(sessions.append(&id1, b"third")?, 18);
+        let saved1 = sessions.finish(&id1)?;
+        assert_eq!(saved1, dir.path().join("archive.tar.gz"));
+        assert_eq!(fs::read(&saved1)?, b"first-second-third");
+
+        // Second download of the same name deduplicates cleanly and leaves no .part files.
+        let id2 = sessions.begin(dir.path(), "archive.tar.gz")?;
+        sessions.append(&id2, b"second-copy")?;
+        let saved2 = sessions.finish(&id2)?;
+        assert_eq!(saved2, dir.path().join("archive.tar (1).gz"));
+        assert_eq!(fs::read(&saved2)?, b"second-copy");
+
+        // Aborted session removes its temporary .part file.
+        let id3 = sessions.begin(dir.path(), "canceled.bin")?;
+        sessions.append(&id3, b"partial-data")?;
+        sessions.abort(&id3);
+        assert!(sessions.append(&id3, b"more").is_err());
+        assert!(sessions.finish(&id3).is_err());
+
+        // Empty 0-byte streaming download also succeeds cleanly.
+        let id4 = sessions.begin(dir.path(), "empty.bin")?;
+        let saved4 = sessions.finish(&id4)?;
+        assert_eq!(fs::read(&saved4)?, b"");
+
+        let leftovers: Vec<_> = fs::read_dir(dir.path())?
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected zero leftover .part files, found: {leftovers:?}"
+        );
+        Ok(())
     }
 }

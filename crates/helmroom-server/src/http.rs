@@ -51,8 +51,8 @@ use helmroom_core::types::{
     WorkspaceId,
 };
 use helmroom_store::{
-    AccountProbeUpdate, CaptainStore, SharedFileRangeChunk, read_disk_file_range,
-    verify_decoy_password, verify_password,
+    AccountProbeUpdate, CaptainStore, OpenSharedFileDownload, SharedFileRangeChunk,
+    read_disk_file_range, verify_decoy_password, verify_password,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -4230,6 +4230,86 @@ fn build_range_chunk_response(
     (StatusCode::OK, resp_headers, chunk.bytes).into_response()
 }
 
+fn build_streaming_download_response(opened: OpenSharedFileDownload, rel_path: &str) -> Response {
+    const DOWNLOAD_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+    let (mime_type, total_len) = match &opened {
+        OpenSharedFileDownload::Disk {
+            total_len,
+            mime_type,
+            ..
+        } => (mime_type.as_str(), *total_len),
+        OpenSharedFileDownload::Memory { bytes, mime_type } => {
+            (mime_type.as_str(), u64::try_from(bytes.len()).unwrap_or(0))
+        }
+    };
+    let mut resp_headers = HeaderMap::new();
+    let ct = HeaderValue::from_str(mime_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    resp_headers.insert(header::CONTENT_TYPE, ct);
+    resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    resp_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp_headers.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("cross-origin"),
+    );
+    let (safe_ascii, rfc5987) = sanitize_content_disposition_filename(rel_path);
+    let disp = format!("attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{rfc5987}");
+    if let Ok(hv) = HeaderValue::from_str(&disp) {
+        resp_headers.insert(header::CONTENT_DISPOSITION, hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&total_len.to_string()) {
+        resp_headers.insert(header::CONTENT_LENGTH, hv);
+    }
+    match opened {
+        OpenSharedFileDownload::Disk {
+            file, total_len, ..
+        } => {
+            let async_file = tokio::fs::File::from_std(file);
+            // why: cap reads to the snapshotted total_len so Content-Length stays valid even if an agent appends mid-download
+            let stream = futures_util::stream::unfold(
+                (async_file, total_len),
+                |(mut f, remaining)| async move {
+                    if remaining == 0 {
+                        return None;
+                    }
+                    let to_read =
+                        usize::try_from(remaining.min(DOWNLOAD_STREAM_CHUNK_BYTES as u64))
+                            .unwrap_or(DOWNLOAD_STREAM_CHUNK_BYTES);
+                    let mut buf = vec![0u8; to_read];
+                    match tokio::io::AsyncReadExt::read(&mut f, &mut buf).await {
+                        Ok(0) => None,
+                        Ok(n) => {
+                            buf.truncate(n);
+                            let next_remaining = remaining.saturating_sub(n as u64);
+                            Some((
+                                Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                                (f, next_remaining),
+                            ))
+                        }
+                        Err(err) => Some((Err(err), (f, 0))),
+                    }
+                },
+            );
+            (
+                StatusCode::OK,
+                resp_headers,
+                axum::body::Body::from_stream(stream),
+            )
+                .into_response()
+        }
+        OpenSharedFileDownload::Memory { bytes, .. } => {
+            (StatusCode::OK, resp_headers, bytes).into_response()
+        }
+    }
+}
+
 fn serve_workspace_asset_bytes(
     state: &Arc<AppState>,
     principal: &Principal,
@@ -4238,6 +4318,15 @@ fn serve_workspace_asset_bytes(
     range_header: Option<&str>,
     download: bool,
 ) -> Response {
+    if download && range_header.is_none() {
+        return match state
+            .store
+            .open_shared_file_for_download(principal, mid, raw_path)
+        {
+            Ok(opened) => build_streaming_download_response(opened, raw_path),
+            Err(err) => err_response(err),
+        };
+    }
     match state
         .store
         .read_shared_file_range(principal, mid, raw_path, range_header)

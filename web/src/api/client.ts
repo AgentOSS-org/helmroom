@@ -1,4 +1,4 @@
-import { classifyTauriDownloadError } from "../utils/fileViewer";
+import { streamResponseToTauriDownloads, type TauriInvokeFn } from "../utils/fileViewer";
 import type {
   AdminInterjectResponse,
   AgentRunStatus,
@@ -1007,50 +1007,115 @@ export class CaptainClient {
   ): Promise<DownloadWorkspaceFileResult> {
     const rawBase = (filename ?? path.split("/").pop() ?? "download").trim();
     const finalName = rawBase.length > 0 ? rawBase : "download";
-    const { bytes, contentType } = await this.fetchWorkspaceRawBytes(missionId, path, {
-      download: true,
-    });
+    const downloadUrl = this.workspaceFileDownloadUrl(missionId, path);
+    const headers: Record<string, string> = {};
+    if (this.bearerToken.length > 0) {
+      headers.Authorization = `Bearer ${this.bearerToken}`;
+    }
+    const credentials: RequestCredentials = this.baseUrl === "" ? "same-origin" : "include";
 
     const tauriInvoke =
       typeof window !== "undefined"
         ? (
             window as Window & {
               readonly __TAURI_INTERNALS__?: {
-                readonly invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+                readonly invoke?: TauriInvokeFn;
               };
             }
           ).__TAURI_INTERNALS__?.invoke
         : undefined;
 
     if (typeof tauriInvoke === "function") {
-      // why: chunk uint8-to-binary-string conversion so large files never overflow call stack limits before base64 encoding
-      const chunkSize = 0x8000;
-      const parts: string[] = [];
-      for (let i = 0; i < bytes.byteLength; i += chunkSize) {
-        const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
-        parts.push(String.fromCharCode(...slice));
+      const res = await fetch(downloadUrl, {
+        method: "GET",
+        headers,
+        credentials,
+      });
+      if (!res.ok) {
+        let msg = `Failed downloading file (HTTP ${res.status})`;
+        try {
+          const parsed = (await res.json()) as { error?: { message?: string } };
+          if (parsed?.error?.message) {
+            msg = parsed.error.message;
+          }
+        } catch {
+          msg = `Failed downloading file (HTTP ${res.status})`;
+        }
+        throw new CaptainApiError(
+          "E_INTERNAL",
+          msg,
+          "Verify file access and daemon connectivity.",
+          res.status,
+        );
       }
-      const bytesBase64 = btoa(parts.join(""));
-      let saved: unknown;
-      try {
-        saved = await tauriInvoke("save_download_to_downloads", {
-          filename: finalName,
-          bytesBase64,
-        });
-      } catch (err) {
-        // why: Tauri v2 rejects failed commands with a plain string instead of an Error instance
-        throw new Error(classifyTauriDownloadError(err).message);
-      }
+      const { savedPath, bytes } = await streamResponseToTauriDownloads(
+        res,
+        finalName,
+        tauriInvoke,
+      );
       return {
         filename: finalName,
-        savedPath: typeof saved === "string" ? saved : null,
-        bytes: bytes.byteLength,
+        savedPath,
+        bytes,
       };
     }
 
-    const blob = new Blob([bytes.slice()], {
-      type: contentType || "application/octet-stream",
+    if (this.bearerToken.length === 0 && this.baseUrl === "") {
+      // why: on same-origin browser sessions, let the browser stream multi-GB files straight to disk
+      // via Content-Disposition: attachment after a lightweight HEAD check confirms file access
+      const qs = new URLSearchParams({ path, download: "1" });
+      const sameOriginUrl = `/v1/missions/${encodeURIComponent(missionId)}/workspace/raw?${qs.toString()}`;
+      const headRes = await fetch(sameOriginUrl, {
+        method: "HEAD",
+        credentials: "same-origin",
+      });
+      if (!headRes.ok) {
+        throw new CaptainApiError(
+          "E_INTERNAL",
+          `Failed downloading file (HTTP ${headRes.status})`,
+          "Verify file access and daemon connectivity.",
+          headRes.status,
+        );
+      }
+      const rawLen = Number(headRes.headers.get("content-length") ?? "0");
+      const bytes = Number.isFinite(rawLen) && rawLen >= 0 ? rawLen : 0;
+      const link = document.createElement("a");
+      link.href = sameOriginUrl;
+      link.download = finalName;
+      link.style.display = "none";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      return {
+        filename: finalName,
+        savedPath: null,
+        bytes,
+      };
+    }
+
+    const res = await fetch(downloadUrl, {
+      method: "GET",
+      headers,
+      credentials,
     });
+    if (!res.ok) {
+      let msg = `Failed downloading file (HTTP ${res.status})`;
+      try {
+        const parsed = (await res.json()) as { error?: { message?: string } };
+        if (parsed?.error?.message) {
+          msg = parsed.error.message;
+        }
+      } catch {
+        msg = `Failed downloading file (HTTP ${res.status})`;
+      }
+      throw new CaptainApiError(
+        "E_INTERNAL",
+        msg,
+        "Verify file access and daemon connectivity.",
+        res.status,
+      );
+    }
+    const blob = await res.blob();
     const objectUrl = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = objectUrl;
@@ -1063,7 +1128,7 @@ export class CaptainClient {
     return {
       filename: finalName,
       savedPath: null,
-      bytes: bytes.byteLength,
+      bytes: blob.size,
     };
   }
 

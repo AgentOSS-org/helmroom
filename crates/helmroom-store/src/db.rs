@@ -6812,7 +6812,6 @@ impl CaptainStore {
         let is_binary_ext = is_binary_shared_extension(&rel);
         let disk_root = self.shared_workspace_dir(mission_id);
         if let Some(opened) = open_shared_disk_file(&disk_root, &rel) {
-            const MAX_BINARY_ASSET_BYTES: u64 = 256 * 1024 * 1024;
             const MAX_INLINE_TEXT_BYTES: u64 = 4 * 1024 * 1024;
             const MAX_TRUNCATED_TEXT_PREFIX_BYTES: u64 = 256 * 1024;
             let disk_len = opened.len;
@@ -6830,13 +6829,6 @@ impl CaptainStore {
             };
             read_by.dedup();
             if is_binary_ext {
-                if disk_len > MAX_BINARY_ASSET_BYTES {
-                    return Err(CaptainError::new(
-                        ErrorCode::InvalidInput,
-                        format!("Shared file '{rel}' exceeds 256 MB media streaming limit."),
-                        "Open very large artifacts directly from the shared workspace folder.",
-                    ));
-                }
                 return Ok(SharedFile {
                     mission_id: mission_id.clone(),
                     path: rel,
@@ -7030,6 +7022,33 @@ impl CaptainStore {
             }
         })?;
         Ok((real_file, rel, opened.len, opened.mtime_nanos()))
+    }
+
+    pub fn open_shared_file_for_download(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        raw_path: &str,
+    ) -> Result<OpenSharedFileDownload, CaptainError> {
+        principal.require_scope(Scope::WorkspaceRead)?;
+        principal.require_mission_access(mission_id)?;
+        let rel = validate_shared_rel_path(raw_path)?;
+        let mime_type = infer_shared_file_mime(&rel).to_string();
+
+        let disk_root = self.shared_workspace_dir(mission_id);
+        if let Some(opened) = open_shared_disk_file(&disk_root, &rel) {
+            return Ok(OpenSharedFileDownload::Disk {
+                file: opened.file,
+                total_len: opened.len,
+                mime_type,
+            });
+        }
+
+        let (bytes, mime) = self.read_shared_file_bytes(principal, mission_id, raw_path)?;
+        Ok(OpenSharedFileDownload::Memory {
+            bytes,
+            mime_type: mime,
+        })
     }
 
     pub fn read_shared_file_range(
@@ -10103,6 +10122,19 @@ fn resolve_principal_display_name(
     principal.actor_id.clone()
 }
 
+#[derive(Debug)]
+pub enum OpenSharedFileDownload {
+    Disk {
+        file: fs::File,
+        total_len: u64,
+        mime_type: String,
+    },
+    Memory {
+        bytes: Vec<u8>,
+        mime_type: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct SharedFileRangeChunk {
     pub bytes: Vec<u8>,
@@ -10141,7 +10173,6 @@ fn read_open_file_range(
 ) -> Result<SharedFileRangeChunk, CaptainError> {
     use std::io::{Read, Seek, SeekFrom};
 
-    const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024;
     const MAX_NON_RANGE_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -10152,13 +10183,6 @@ fn read_open_file_range(
             "Verify permissions on the shared workspace directory.",
         )
     };
-    if total_len > MAX_STREAM_BYTES {
-        return Err(CaptainError::new(
-            ErrorCode::InvalidInput,
-            format!("File '{display_name}' exceeds 256 MB media streaming limit."),
-            "Open very large artifacts directly from the shared workspace folder.",
-        ));
-    }
     if let Some(raw_range) = range_header {
         if total_len == 0 {
             return Ok(SharedFileRangeChunk {

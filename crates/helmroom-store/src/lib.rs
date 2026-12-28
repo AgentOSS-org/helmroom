@@ -15,8 +15,8 @@ pub use auth::{
     verify_password,
 };
 pub use db::{
-    AccountProbeUpdate, CaptainStore, MetricsSnapshot, NewAgentRun, OperatorRecord,
-    PersistentAgentRun, SharedFileRangeChunk, TokenMetadata, extract_workspace_ref,
+    AccountProbeUpdate, CaptainStore, MetricsSnapshot, NewAgentRun, OpenSharedFileDownload,
+    OperatorRecord, PersistentAgentRun, SharedFileRangeChunk, TokenMetadata, extract_workspace_ref,
     maybe_migrate_legacy_captain_data_dir, read_disk_file_range, scan_shared_workspace_disk,
 };
 pub use hygiene::{
