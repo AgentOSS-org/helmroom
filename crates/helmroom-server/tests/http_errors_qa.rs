@@ -200,10 +200,44 @@ async fn every_api_error_is_json() -> TestResult {
 async fn cancel_turn_rejects_an_unknown_mode() -> TestResult {
     let server = Server::start().await?;
     let mission = server.create_captain().await?;
-    let req = server
-        .request(Method::POST, &format!("/v1/missions/{mission}/cancel-turn"))
+    let url = format!("/v1/missions/{mission}/cancel-turn");
+
+    // Unknown mode and malformed / non-JSON non-empty bodies must fail with JSON 400.
+    let unknown = server
+        .request(Method::POST, &url)
         .json(&json!({ "mode": "typo" }));
-    assert_json_error(req, StatusCode::BAD_REQUEST).await
+    assert_json_error(unknown, StatusCode::BAD_REQUEST).await?;
+
+    let garbage = server
+        .request(Method::POST, &url)
+        .header("content-type", "text/plain")
+        .body("not json");
+    assert_json_error(garbage, StatusCode::BAD_REQUEST).await?;
+
+    let broken_json = server
+        .request(Method::POST, &url)
+        .header("content-type", "application/json")
+        .body("{not-json");
+    assert_json_error(broken_json, StatusCode::BAD_REQUEST).await?;
+
+    // Empty body (with or without JSON content-type) and valid JSON mode default cleanly.
+    let empty_plain = server.request(Method::POST, &url).send().await?;
+    assert_eq!(empty_plain.status(), StatusCode::OK);
+
+    let empty_json_ct = server
+        .request(Method::POST, &url)
+        .header("content-type", "application/json")
+        .send()
+        .await?;
+    assert_eq!(empty_json_ct.status(), StatusCode::OK);
+
+    let valid_mode = server
+        .request(Method::POST, &url)
+        .json(&json!({ "mode": "deliver_queued" }))
+        .send()
+        .await?;
+    assert_eq!(valid_mode.status(), StatusCode::OK);
+    Ok(())
 }
 
 #[tokio::test]
