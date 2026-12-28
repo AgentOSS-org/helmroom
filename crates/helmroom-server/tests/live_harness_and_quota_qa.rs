@@ -606,6 +606,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"H
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Medium),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -879,6 +880,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"H
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Medium),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -1586,6 +1588,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Noted initial turn","
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Medium),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -1746,6 +1749,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Noted initial turn","
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -1927,6 +1931,7 @@ printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"result\":\"Spawned $w1_
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Medium),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -2117,6 +2122,7 @@ printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"result\":\"Spawned $w1_
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -2358,6 +2364,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Crewmate standing by.
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Medium),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -2381,6 +2388,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Crewmate standing by.
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Medium),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -2410,6 +2418,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Crewmate standing by.
                     provider: Some(ProviderPlan::Claude),
                     model: Some("claude-sonnet-4-6".to_string()),
                     reasoning_effort: Some(ReasoningEffort::Low),
+                    sandbox_profile_id: None,
                 })
                 .send()
                 .await
@@ -2922,6 +2931,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Medium),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -2945,6 +2955,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             provider: Some(ProviderPlan::Gemini),
             model: Some("gemini-4-helium".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -2974,6 +2985,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             provider: Some(ProviderPlan::Gemini),
             model: Some("gemini-4-carbon".to_string()),
             reasoning_effort: Some(ReasoningEffort::Max),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -2998,6 +3010,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             provider: Some(ProviderPlan::Gemini),
             model: Some("gemini-pro-orchestrator".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -3022,6 +3035,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             provider: Some(ProviderPlan::Gemini),
             model: Some("gemini-helium".to_string()),
             reasoning_effort: Some(ReasoningEffort::Max),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -3060,6 +3074,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             provider: Some(ProviderPlan::Gemini),
             model: Some("gemini-helium".to_string()),
             reasoning_effort: Some(ReasoningEffort::Xhigh),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -3080,6 +3095,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -3151,6 +3167,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             provider: Some(ProviderPlan::Claude),
             model: Some("sonnet".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -3173,6 +3190,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             provider: Some(ProviderPlan::Claude),
             model: Some("sonnet".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -3364,6 +3382,7 @@ printf '%s\n' "{{\"type\":\"result\",\"is_error\":false,\"result\":\"Done ${{tag
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -3388,6 +3407,7 @@ printf '%s\n' "{{\"type\":\"result\",\"is_error\":false,\"result\":\"Done ${{tag
                 provider: Some(ProviderPlan::Claude),
                 model: Some("claude-sonnet-4-6".to_string()),
                 reasoning_effort: Some(ReasoningEffort::Low),
+                sandbox_profile_id: None,
             })
             .send()
             .await
@@ -3959,6 +3979,7 @@ async fn live_project_worker_defaults_inherit_global_override_and_reset() {
             workspace_dir: String::new(),
 
             parent_project_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -3975,6 +3996,7 @@ async fn live_project_worker_defaults_inherit_global_override_and_reset() {
             workspace_dir: String::new(),
 
             parent_project_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -4000,6 +4022,7 @@ async fn live_project_worker_defaults_inherit_global_override_and_reset() {
             captain_avatar: Some("nova".to_string()),
             project_id: Some(alpha.id.clone()),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -4022,6 +4045,7 @@ async fn live_project_worker_defaults_inherit_global_override_and_reset() {
             captain_avatar: Some("atlas".to_string()),
             project_id: Some(beta.id.clone()),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -4122,6 +4146,7 @@ async fn live_project_worker_defaults_inherit_global_override_and_reset() {
             provider: Some(ProviderPlan::Codex),
             model: Some("gpt-5.4".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -4148,6 +4173,7 @@ async fn live_project_worker_defaults_inherit_global_override_and_reset() {
             provider: Some(ProviderPlan::Codex),
             model: Some("gpt-5.4".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -4188,6 +4214,7 @@ async fn live_project_worker_defaults_inherit_global_override_and_reset() {
             provider: None,
             model: None,
             reasoning_effort: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -4416,6 +4443,7 @@ esac
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -4445,6 +4473,7 @@ esac
                     provider: Some(ProviderPlan::Claude),
                     model: Some("claude-sonnet-4-6".to_string()),
                     reasoning_effort: Some(ReasoningEffort::Low),
+                    sandbox_profile_id: None,
                 })
                 .send()
                 .await
@@ -4746,6 +4775,7 @@ exit 0
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -4768,6 +4798,7 @@ exit 0
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -5108,6 +5139,7 @@ exit 0
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -5130,6 +5162,7 @@ exit 0
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -5152,6 +5185,7 @@ exit 0
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -5303,6 +5337,7 @@ exit 0
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -5580,6 +5615,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-bg-final","result
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -5995,6 +6031,7 @@ echo '{"type":"result","subtype":"success","session_id":"sess-endturn-1","result
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -6168,6 +6205,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -6205,6 +6243,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -6229,6 +6268,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -6262,6 +6302,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -6349,6 +6390,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -6381,6 +6423,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -6419,6 +6462,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -6440,6 +6484,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             model: Some("claude-sonnet-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Low),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -6681,6 +6726,7 @@ echo '{"type":"result","subtype":"success","session_id":"sess-shim-1","result":"
             captain_provider: ProviderPlan::Claude,
             captain_model: Some("claude-sonnet-4-6".to_string()),
             captain_reasoning: Some(ReasoningEffort::Low),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -7164,6 +7210,7 @@ printf '%s\n' '{"type":"result","subtype":"success","session_id":"claude-math-1"
             captain_provider: ProviderPlan::Codex,
             captain_model: Some("gpt-5.4".to_string()),
             captain_reasoning: Some(ReasoningEffort::Medium),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -7282,6 +7329,7 @@ printf '%s\n' '{"type":"result","subtype":"success","session_id":"claude-math-1"
                 captain_provider: *plan,
                 captain_model: Some((*model).to_string()),
                 captain_reasoning: Some(ReasoningEffort::Medium),
+                sandbox_profile_id: None,
             })
             .send()
             .await
@@ -7462,6 +7510,7 @@ fi
             captain_provider: ProviderPlan::Codex,
             captain_model: Some("gpt-5.4".to_string()),
             captain_reasoning: Some(ReasoningEffort::Medium),
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -7484,6 +7533,7 @@ fi
             model: Some("gpt-5.4".to_string()),
             reasoning_effort: Some(ReasoningEffort::Medium),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -8055,6 +8105,7 @@ fi
             captain_provider: ProviderPlan::Grok,
             captain_model: Some("grok-4.7".to_string()),
             captain_reasoning: Some(ReasoningEffort::High),
+            sandbox_profile_id: None,
         })
         .send()
         .await

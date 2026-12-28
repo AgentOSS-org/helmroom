@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::clock::Timestamp;
 use crate::error::{CaptainError, ErrorCode};
 use crate::provider::{LiveModelInfo, ProviderPlan, ProviderStatus, ReasoningEffort};
+use crate::sandbox::SandboxProfileId;
 use crate::security::sanitize_user_text;
 use crate::types::{
     AccountId, AgentRunStatus, AuditEntry, ChatMessage, ChatRelation, Event, InboxId, InboxItem,
@@ -119,6 +120,12 @@ pub struct UpdateMissionRequest {
     pub captain_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captain_avatar: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub sandbox_profile_id: Option<Option<SandboxProfileId>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +158,8 @@ pub struct CreateMissionRequest {
     pub project_id: Option<ProjectId>,
     #[serde(default)]
     pub account_id: Option<AccountId>,
+    #[serde(default)]
+    pub sandbox_profile_id: Option<SandboxProfileId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,6 +171,8 @@ pub struct CreateProjectRequest {
     pub workspace_dir: String,
     #[serde(default)]
     pub parent_project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub sandbox_profile_id: Option<SandboxProfileId>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -176,6 +187,12 @@ pub struct UpdateProjectRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub parent_project_id: Option<Option<ProjectId>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub sandbox_profile_id: Option<Option<SandboxProfileId>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -406,6 +423,8 @@ pub struct SpawnWorkerRequest {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub account_id: Option<AccountId>,
+    #[serde(default)]
+    pub sandbox_profile_id: Option<SandboxProfileId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -734,6 +753,7 @@ mod tests {
             project_id: None,
             captain_name: Some("Atlas".to_string()),
             captain_avatar: None,
+            sandbox_profile_id: None,
         })?;
         assert!(!ser_omitted.contains("project_id"));
 
@@ -741,6 +761,7 @@ mod tests {
             project_id: Some(None),
             captain_name: None,
             captain_avatar: None,
+            sandbox_profile_id: None,
         })?;
         assert_eq!(ser_null, r#"{"project_id":null}"#);
 

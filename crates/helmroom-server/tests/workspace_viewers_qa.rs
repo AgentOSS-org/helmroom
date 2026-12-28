@@ -163,6 +163,7 @@ async fn create_mission(
             captain_avatar: Some("nova".to_string()),
             project_id: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await

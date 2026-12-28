@@ -994,6 +994,7 @@ fn grok_provider_store_roundtrip_accounts_missions_workers_and_defaults() {
                 workspace_dir: String::new(),
 
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )
         .expect("create project");

@@ -308,6 +308,7 @@ async fn dispatch_tool(
                     description,
                     workspace_dir,
                     parent_project_id,
+                    sandbox_profile_id: None,
                 },
             )?;
             state.supervisor.publish_latest_events(principal, 0);
@@ -777,6 +778,11 @@ async fn dispatch_tool(
             {
                 return res;
             }
+            if let Some(res) =
+                crate::sandbox_api::dispatch_sandbox_mcp_tool(state, principal, other, args)
+            {
+                return res;
+            }
             Err(CaptainError::new(
                 ErrorCode::NotFound,
                 format!("Unknown MCP tool '{other}'."),
@@ -1126,5 +1132,6 @@ pub fn mcp_tool_schemas() -> Vec<Value> {
     tools.extend(crate::pins_api::pin_mcp_tool_schemas());
     tools.extend(crate::scheduler::schedule_mcp_tool_schemas());
     tools.extend(crate::skills_api::skills_mcp_tool_schemas());
+    tools.extend(crate::sandbox_api::sandbox_mcp_tool_schemas());
     tools
 }

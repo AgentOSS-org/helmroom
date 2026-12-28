@@ -5,6 +5,7 @@ mod config;
 mod mcp_bridge;
 mod open_cmd;
 mod pins_cmd;
+mod sandbox_cmd;
 mod schedules_cmd;
 mod skills_cmd;
 mod uninstall_cmd;
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use helmroom_core::contract::{
     AskInboxRequest, BroadcastChatRequest, BroadcastChatResponse, CreateMissionRequest,
@@ -32,6 +33,7 @@ use helmroom_core::contract::{
 };
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::provider::{ProviderPlan, ReasoningEffort};
+use helmroom_core::sandbox::SandboxProfileId;
 use helmroom_core::security::{
     MAX_ATTACHMENT_UPLOAD_BYTES, MAX_CHAT_ATTACHMENTS, redact_secrets, validate_cli_url,
 };
@@ -51,6 +53,7 @@ use crate::open_cmd::{
     OpenOptions, default_open_listen, handle_open_cmd, resolve_helmroomd_binary,
 };
 use crate::pins_cmd::{PinCmd, handle_pin_cmd};
+use crate::sandbox_cmd::{SandboxCmd, handle_sandbox_cmd, resolve_sandbox_flag};
 use crate::schedules_cmd::{ScheduleCmd, handle_schedule};
 use crate::skills_cmd::{SkillCmd, handle_skill_cmd};
 use crate::uninstall_cmd::handle_uninstall;
@@ -70,7 +73,7 @@ enum ColorMode {
     name = "helmroom",
     version,
     about = "Coordinate Captains and arbitrarily nested crewmates with scoped chatrooms and a shared workspace",
-    after_help = "Examples:\n  helmroom open\n  helmroom demo\n  helmroom providers --json\n  helmroom mission create --name Nova --title \"Launch Crew\" --goal \"Coordinate API and docs\" --provider claude\n  helmroom crewmate spawn --mission m-1 --name Scout --title \"API research\" --prompt \"Draft spec\" --provider codex\n  helmroom chat send --mission m-1 \"Let's start with the API contract\"\n  helmroom workspace write --mission m-1 brief.md \"# Launch Brief\""
+    after_help = "Examples:\n  helmroom open\n  helmroom demo\n  helmroom providers --json\n  helmroom mission create --name Nova --title \"Launch Crew\" --goal \"Coordinate API and docs\" --provider claude\n  helmroom crewmate spawn --mission m-1 --name Scout --title \"API research\" --prompt \"Draft spec\" --provider codex\n  helmroom chat send --mission m-1 \"Let's start with the API contract\"\n  helmroom workspace write --mission m-1 brief.md \"# Launch Brief\"\n  helmroom sandbox list --mission m-1"
 )]
 struct Cli {
     #[arg(
@@ -231,6 +234,14 @@ enum Commands {
         #[command(subcommand)]
         action: ScheduleCmd,
     },
+    #[command(
+        visible_alias = "sandboxes",
+        about = "Manage MicroVM sandbox profiles and the VMs that Captains and crewmates run in"
+    )]
+    Sandbox {
+        #[command(subcommand)]
+        action: SandboxCmd,
+    },
     #[command(about = "Run the stdio MCP bridge or emit harness MCP config snippets")]
     Mcp {
         #[command(subcommand)]
@@ -332,6 +343,12 @@ enum ProjectCmd {
         workspace_dir: String,
         #[arg(long, help = "Optional parent project ID to nest this project under")]
         parent: Option<String>,
+        #[arg(
+            long,
+            value_name = "PROFILE_ID",
+            help = "Sandbox profile ID (sbx-..., or `default`) that Captains in this project run in unless they pick their own"
+        )]
+        sandbox: Option<String>,
     },
     #[command(about = "List projects in sidebar order")]
     List,
@@ -359,6 +376,20 @@ enum ProjectCmd {
             help = "Promote project to top-level (no parent)"
         )]
         top_level: bool,
+        #[arg(
+            long,
+            value_name = "PROFILE_ID",
+            conflicts_with = "no_sandbox",
+            help = "Sandbox profile ID (sbx-..., or `default`) for Captains in this project (human operator only)"
+        )]
+        sandbox: Option<String>,
+        #[arg(
+            long = "no-sandbox",
+            default_value_t = false,
+            conflicts_with = "sandbox",
+            help = "Remove the project's sandbox profile (human operator only)"
+        )]
+        no_sandbox: bool,
     },
     #[command(about = "Reorder projects at top-level or under a parent project")]
     Reorder {
@@ -412,6 +443,12 @@ enum MissionCmd {
             help = "Optional connected account ID (from `helmroom usage --json`) to pin this Captain to a specific seat"
         )]
         account: Option<String>,
+        #[arg(
+            long,
+            value_name = "PROFILE_ID",
+            help = "Sandbox profile ID (sbx-..., or `default`) to run this Captain and its crew in a MicroVM; omit to inherit from the project, else run on the host"
+        )]
+        sandbox: Option<String>,
     },
     #[command(about = "List missions in the workspace")]
     List,
@@ -477,6 +514,20 @@ enum MissionCmd {
         name: Option<String>,
         #[arg(long, help = "New Captain avatar ID or emoji (e.g. nova or emoji:🦀)")]
         avatar: Option<String>,
+        #[arg(
+            long,
+            value_name = "PROFILE_ID",
+            conflicts_with = "no_sandbox",
+            help = "Sandbox profile ID (sbx-..., or `default`) this Captain runs in from its next turn (human operator only)"
+        )]
+        sandbox: Option<String>,
+        #[arg(
+            long = "no-sandbox",
+            default_value_t = false,
+            conflicts_with = "sandbox",
+            help = "Remove the Captain's own sandbox, so it inherits from its project (human operator only)"
+        )]
+        no_sandbox: bool,
     },
     #[command(about = "Reorder Captains within a project or Unassigned")]
     Reorder {
@@ -491,44 +542,54 @@ enum MissionCmd {
     },
 }
 
+// why: boxed so one long flag list does not size every other crewmate subcommand
+#[derive(Debug, Args)]
+struct SpawnArgs {
+    #[arg(long, help = "Captain mission ID")]
+    mission: String,
+    #[arg(
+        long = "parent",
+        alias = "parent-worker",
+        help = "Optional parent crewmate ID for nested sub-crewmates"
+    )]
+    parent_worker: Option<String>,
+    #[arg(long, help = "Optional crewmate display name")]
+    name: Option<String>,
+    #[arg(long, help = "Optional crewmate avatar ID")]
+    avatar: Option<String>,
+    #[arg(long, help = "Short task title")]
+    title: String,
+    #[arg(long, help = "Instructions for the crewmate")]
+    prompt: String,
+    #[arg(
+        long,
+        help = "Optional provider (claude|codex|gemini|grok|opencode|opencode-go|openrouter); omit to use workspace default"
+    )]
+    provider: Option<String>,
+    #[arg(
+        long,
+        help = "Optional model ID; omit to use provider or workspace default"
+    )]
+    model: Option<String>,
+    #[arg(long, help = "Optional reasoning effort (off|low|medium|high|max)")]
+    reasoning: Option<String>,
+    #[arg(
+        long,
+        help = "Optional connected account ID (from `helmroom usage --json`) to pin this crewmate to a specific seat"
+    )]
+    account: Option<String>,
+    #[arg(
+        long,
+        value_name = "PROFILE_ID",
+        help = "Sandbox profile ID (sbx-..., or `default`) to run this crewmate in; omit to inherit from its parent, Captain or project"
+    )]
+    sandbox: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum WorkerCmd {
     #[command(about = "Spawn a crewmate under a Captain or recursively under a parent crewmate")]
-    Spawn {
-        #[arg(long, help = "Captain mission ID")]
-        mission: String,
-        #[arg(
-            long = "parent",
-            alias = "parent-worker",
-            help = "Optional parent crewmate ID for nested sub-crewmates"
-        )]
-        parent_worker: Option<String>,
-        #[arg(long, help = "Optional crewmate display name")]
-        name: Option<String>,
-        #[arg(long, help = "Optional crewmate avatar ID")]
-        avatar: Option<String>,
-        #[arg(long, help = "Short task title")]
-        title: String,
-        #[arg(long, help = "Instructions for the crewmate")]
-        prompt: String,
-        #[arg(
-            long,
-            help = "Optional provider (claude|codex|gemini|grok|opencode|opencode-go|openrouter); omit to use workspace default"
-        )]
-        provider: Option<String>,
-        #[arg(
-            long,
-            help = "Optional model ID; omit to use provider or workspace default"
-        )]
-        model: Option<String>,
-        #[arg(long, help = "Optional reasoning effort (off|low|medium|high|max)")]
-        reasoning: Option<String>,
-        #[arg(
-            long,
-            help = "Optional connected account ID (from `helmroom usage --json`) to pin this crewmate to a specific seat"
-        )]
-        account: Option<String>,
-    },
+    Spawn(Box<SpawnArgs>),
     #[command(about = "List crewmates and overlap warnings")]
     List {
         #[arg(long, help = "Filter by mission ID")]
@@ -854,6 +915,11 @@ fn emit_json<T: serde::Serialize>(val: &T) -> Result<(), CaptainError> {
     })?;
     print_out(&rendered);
     Ok(())
+}
+
+/// What a "created" line says about the sandbox an agent was given; empty when it has none of its own.
+fn sandbox_suffix(profile_id: Option<&SandboxProfileId>) -> String {
+    profile_id.map_or_else(String::new, |id| format!(" [sandbox {}]", id.as_str()))
 }
 
 fn use_color(mode: ColorMode) -> bool {
@@ -1313,13 +1379,16 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                 description,
                 workspace_dir,
                 parent,
+                sandbox,
             } => {
                 let parent_project_id = parent.as_deref().map(ProjectId::parse).transpose()?;
+                let sandbox_profile_id = resolve_sandbox_flag(&api, sandbox.as_deref()).await?;
                 let payload = CreateProjectRequest {
                     name,
                     description,
                     workspace_dir,
                     parent_project_id,
+                    sandbox_profile_id,
                 };
                 let proj: Project = api
                     .request_json(Method::POST, "/v1/projects", Some(&payload))
@@ -1371,6 +1440,8 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                 description,
                 parent,
                 top_level,
+                sandbox,
+                no_sandbox,
             } => {
                 let pid = ProjectId::parse(&project_id)?;
                 let parent_project_id = if top_level {
@@ -1380,17 +1451,30 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                 } else {
                     None
                 };
-                if name.is_none() && description.is_none() && parent_project_id.is_none() {
+                if name.is_none()
+                    && description.is_none()
+                    && parent_project_id.is_none()
+                    && sandbox.is_none()
+                    && !no_sandbox
+                {
                     return Err(CaptainError::new(
                         ErrorCode::InvalidInput,
-                        "Specify at least one field to update (--name, --description, --parent, or --top-level).",
+                        "Specify at least one field to update (--name, --description, --parent, --top-level, --sandbox, or --no-sandbox).",
                         "Run `helmroom project rename --help` for usage.",
                     ));
                 }
+                let sandbox_profile_id = if no_sandbox {
+                    Some(None)
+                } else {
+                    resolve_sandbox_flag(&api, sandbox.as_deref())
+                        .await?
+                        .map(Some)
+                };
                 let payload = UpdateProjectRequest {
                     name,
                     description,
                     parent_project_id,
+                    sandbox_profile_id,
                 };
                 let proj: Project = api
                     .request_json(
@@ -1476,6 +1560,7 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                 model,
                 reasoning,
                 account,
+                sandbox,
             } => {
                 let prov = ProviderPlan::parse(&provider)?;
                 let eff_reasoning = reasoning
@@ -1506,6 +1591,7 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                     captain_avatar: avatar,
                     project_id: None,
                     account_id,
+                    sandbox_profile_id: resolve_sandbox_flag(&api, sandbox.as_deref()).await?,
                 };
                 let m: Mission = api
                     .request_json(Method::POST, "/v1/missions", Some(&payload))
@@ -1514,12 +1600,13 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                     emit_json(&m)?;
                 } else {
                     print_out(&format!(
-                        "Captain {} ({}) created on {} / {} ({})",
+                        "Captain {} ({}) created on {} / {} ({}){}",
                         m.captain_name,
                         m.id.as_str(),
                         m.captain_provider.display_name(),
                         m.captain_model,
-                        m.captain_reasoning.as_str()
+                        m.captain_reasoning.as_str(),
+                        sandbox_suffix(m.sandbox_profile_id.as_ref())
                     ));
                 }
                 Ok(())
@@ -1647,6 +1734,7 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                     project_id,
                     captain_name: None,
                     captain_avatar: None,
+                    sandbox_profile_id: None,
                 };
                 let m: Mission = api
                     .request_json(
@@ -1677,6 +1765,8 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                 unassigned,
                 name,
                 avatar,
+                sandbox,
+                no_sandbox,
             } => {
                 let mid = MissionId::parse(&mission_id)?;
                 let project_id = if unassigned {
@@ -1686,17 +1776,30 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                 } else {
                     None
                 };
-                if project_id.is_none() && name.is_none() && avatar.is_none() {
+                if project_id.is_none()
+                    && name.is_none()
+                    && avatar.is_none()
+                    && sandbox.is_none()
+                    && !no_sandbox
+                {
                     return Err(CaptainError::new(
                         ErrorCode::InvalidInput,
-                        "Specify at least one field to update (--project, --unassigned, --name, or --avatar).",
+                        "Specify at least one field to update (--project, --unassigned, --name, --avatar, --sandbox, or --no-sandbox).",
                         "Run `helmroom mission update --help` for usage.",
                     ));
                 }
+                let sandbox_profile_id = if no_sandbox {
+                    Some(None)
+                } else {
+                    resolve_sandbox_flag(&api, sandbox.as_deref())
+                        .await?
+                        .map(Some)
+                };
                 let payload = UpdateMissionRequest {
                     project_id,
                     captain_name: name,
                     captain_avatar: avatar,
+                    sandbox_profile_id,
                 };
                 let m: Mission = api
                     .request_json(
@@ -1756,18 +1859,20 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
             }
         },
         Commands::Worker { action } => match action {
-            WorkerCmd::Spawn {
-                mission,
-                parent_worker,
-                name,
-                avatar,
-                title,
-                prompt,
-                provider,
-                model,
-                reasoning,
-                account,
-            } => {
+            WorkerCmd::Spawn(args) => {
+                let SpawnArgs {
+                    mission,
+                    parent_worker,
+                    name,
+                    avatar,
+                    title,
+                    prompt,
+                    provider,
+                    model,
+                    reasoning,
+                    account,
+                    sandbox,
+                } = *args;
                 let mid = MissionId::parse(&mission)?;
                 let parent_wid = parent_worker.as_deref().map(WorkerId::parse).transpose()?;
                 let prov = provider.as_deref().map(ProviderPlan::parse).transpose()?;
@@ -1787,6 +1892,7 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                     model,
                     reasoning_effort: eff_reasoning,
                     account_id,
+                    sandbox_profile_id: resolve_sandbox_flag(&api, sandbox.as_deref()).await?,
                 };
                 let w: Worker = api
                     .request_json(Method::POST, "/v1/workers", Some(&payload))
@@ -1795,14 +1901,15 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                     emit_json(&w)?;
                 } else {
                     print_out(&format!(
-                        "Crewmate {} ({}) [depth {}, {}] spawned on {} / {} ({})",
+                        "Crewmate {} ({}) [depth {}, {}] spawned on {} / {} ({}){}",
                         w.name,
                         w.id.as_str(),
                         w.depth,
                         w.state.as_str(),
                         w.provider.display_name(),
                         w.model,
-                        w.reasoning_effort.as_str()
+                        w.reasoning_effort.as_str(),
+                        sandbox_suffix(w.sandbox_profile_id.as_ref())
                     ));
                 }
                 Ok(())
@@ -2401,6 +2508,9 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
         },
         Commands::Pin { action } => handle_pin_cmd(&api, cli.json, action).await,
         Commands::Schedule { action } => handle_schedule(&api, action, cli.json).await,
+        Commands::Sandbox { action } => {
+            handle_sandbox_cmd(&api, action, cli.json, cli.token_stdin).await
+        }
         Commands::Restart => handle_restart_cmd(&api, cli.json).await,
         Commands::Open { .. }
         | Commands::Completions { .. }
@@ -2680,7 +2790,12 @@ async fn handle_demo(port: Option<u16>, once: bool, json_mode: bool) -> Result<(
 mod tests {
     use clap::Parser;
 
-    use super::{ChatCmd, Cli, Commands, PinCmd, resolve_active_url, resolve_demo_port};
+    use super::{
+        ChatCmd, Cli, Commands, MissionCmd, PinCmd, ProjectCmd, WorkerCmd, resolve_active_url,
+        resolve_demo_port, sandbox_suffix,
+    };
+    use crate::sandbox_cmd::{SandboxCmd, SandboxProfileCmd};
+    use helmroom_core::sandbox::SandboxProfileId;
 
     #[test]
     fn pin_cli_subcommands_parse_cleanly() {
@@ -3037,6 +3152,150 @@ mod tests {
             ])
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_flags_and_subcommands_parse_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+        const PROFILE: &str = "sbx-0123456789abcdef0123456789abcdef";
+
+        let create = Cli::try_parse_from([
+            "helmroom",
+            "mission",
+            "create",
+            "--title",
+            "Crew",
+            "--goal",
+            "Ship",
+            "--sandbox",
+            PROFILE,
+        ])?;
+        match create.command {
+            Some(Commands::Mission {
+                action: MissionCmd::Create { sandbox, .. },
+            }) => assert_eq!(sandbox.as_deref(), Some(PROFILE)),
+            _ => return Err("expected mission create".into()),
+        }
+        let plain = Cli::try_parse_from([
+            "helmroom", "mission", "create", "--title", "T", "--goal", "G",
+        ])?;
+        assert!(matches!(
+            plain.command,
+            Some(Commands::Mission {
+                action: MissionCmd::Create { sandbox: None, .. }
+            })
+        ));
+
+        let spawn = Cli::try_parse_from([
+            "helmroom",
+            "crewmate",
+            "spawn",
+            "--mission",
+            "m-1",
+            "--title",
+            "Scout",
+            "--prompt",
+            "Look around",
+            "--sandbox",
+            "default",
+        ])?;
+        match spawn.command {
+            Some(Commands::Worker {
+                action: WorkerCmd::Spawn(args),
+            }) => {
+                assert_eq!(args.sandbox.as_deref(), Some("default"));
+                assert_eq!(args.mission, "m-1");
+                assert_eq!(args.title, "Scout");
+            }
+            _ => return Err("expected crewmate spawn".into()),
+        }
+
+        let project = Cli::try_parse_from([
+            "helmroom",
+            "project",
+            "create",
+            "--name",
+            "Lab",
+            "--sandbox",
+            PROFILE,
+        ])?;
+        assert!(matches!(
+            project.command,
+            Some(Commands::Project {
+                action: ProjectCmd::Create {
+                    sandbox: Some(_),
+                    ..
+                }
+            })
+        ));
+
+        let update = Cli::try_parse_from(["helmroom", "mission", "update", "m-1", "--no-sandbox"])?;
+        match update.command {
+            Some(Commands::Mission {
+                action:
+                    MissionCmd::Update {
+                        sandbox,
+                        no_sandbox,
+                        ..
+                    },
+            }) => {
+                assert!(sandbox.is_none());
+                assert!(no_sandbox);
+            }
+            _ => return Err("expected mission update".into()),
+        }
+        let rename =
+            Cli::try_parse_from(["helmroom", "project", "update", "p-1", "--sandbox", PROFILE])?;
+        assert!(matches!(
+            rename.command,
+            Some(Commands::Project {
+                action: ProjectCmd::Rename {
+                    sandbox: Some(_),
+                    no_sandbox: false,
+                    ..
+                }
+            })
+        ));
+        for clash in [["mission", "update", "m-1"], ["project", "rename", "p-1"]] {
+            let mut argv = vec!["helmroom"];
+            argv.extend_from_slice(&clash);
+            argv.extend_from_slice(&["--sandbox", PROFILE, "--no-sandbox"]);
+            assert!(
+                Cli::try_parse_from(argv).is_err(),
+                "setting and clearing a sandbox at once is refused"
+            );
+        }
+
+        let list = Cli::try_parse_from(["helmroom", "sandbox", "profile", "list", "--json"])?;
+        assert!(list.json);
+        assert!(matches!(
+            list.command,
+            Some(Commands::Sandbox {
+                action: SandboxCmd::Profile {
+                    action: SandboxProfileCmd::List
+                }
+            })
+        ));
+        let aliased = Cli::try_parse_from(["helmroom", "sandboxes", "list", "--mission", "m-1"])?;
+        assert!(matches!(
+            aliased.command,
+            Some(Commands::Sandbox {
+                action: SandboxCmd::List { .. }
+            })
+        ));
+        let probe = Cli::try_parse_from(["helmroom", "sandbox", "profiles", "probe", PROFILE])?;
+        assert!(matches!(
+            probe.command,
+            Some(Commands::Sandbox {
+                action: SandboxCmd::Profile {
+                    action: SandboxProfileCmd::Probe { .. }
+                }
+            })
+        ));
+
+        let id = SandboxProfileId::parse(PROFILE)?;
+        assert_eq!(sandbox_suffix(Some(&id)), format!(" [sandbox {PROFILE}]"));
+        assert_eq!(sandbox_suffix(None), "");
         Ok(())
     }
 }
