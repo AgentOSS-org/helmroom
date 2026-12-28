@@ -66,11 +66,10 @@ fn classify(err: io::Error) -> ScopedFsError {
 
 /// Refuses anything that is not a plain relative forward-slash path, the same way on every platform.
 fn plain_rel(rel: &str) -> Result<&Path, ScopedFsError> {
-    let has_drive = rel.as_bytes().get(1) == Some(&b':');
+    // why: Windows interprets `:` in any segment as a drive prefix (`a/C:`) or NTFS alternate data stream (`foo:bar`)
     if rel.is_empty()
         || rel.starts_with('/')
-        || has_drive
-        || rel.contains(['\\', '\0'])
+        || rel.contains(['\\', '\0', ':'])
         || rel.split('/').any(|part| part.is_empty() || part == "..")
     {
         return Err(ScopedFsError::InvalidPath);

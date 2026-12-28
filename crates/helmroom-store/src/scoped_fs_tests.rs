@@ -110,6 +110,8 @@ fn paths_that_are_not_plain_relative_paths_are_refused_everywhere() {
         "C:\\Windows\\win.ini",
         "C:/Windows/win.ini",
         "c:secret.md",
+        "a/C:",
+        "a/foo:bar",
         "\\\\server\\share\\secret.md",
         "//server/share/secret.md",
         "\\\\?\\C:\\Windows\\win.ini",
