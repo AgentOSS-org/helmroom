@@ -36,28 +36,49 @@ describe("version normalization and Tauri embedded origin detection", () => {
     assert.equal(
       resolveLiveDaemonConsoleUrl(
         { kind: "local", url: "", bearerToken: "" },
-        { protocol: "tauri:", hostname: "localhost", pathname: "/captain/m-1", search: "?tab=1", hash: "" },
+        { protocol: "tauri:", hostname: "localhost" },
       ),
-      "http://127.0.0.1:7710/captain/m-1?tab=1",
+      "http://127.0.0.1:7710/",
     );
     assert.equal(
       resolveLiveDaemonConsoleUrl(
-        { kind: "local", url: "http://127.0.0.1:7799/", bearerToken: "" },
-        { protocol: "http:", hostname: "tauri.localhost", pathname: "/", search: "", hash: "" },
+        { kind: "local", url: "http://127.0.0.1:7799/ignored?x=1#y", bearerToken: "" },
+        { protocol: "http:", hostname: "tauri.localhost" },
       ),
       "http://127.0.0.1:7799/",
     );
     assert.equal(
       resolveLiveDaemonConsoleUrl(
+        { kind: "local", url: "http://localhost:7710", bearerToken: "" },
+        { protocol: "tauri:", hostname: "localhost" },
+      ),
+      "http://localhost:7710/",
+    );
+    assert.equal(
+      resolveLiveDaemonConsoleUrl(
+        { kind: "local", url: "javascript:alert(1)", bearerToken: "" },
+        { protocol: "tauri:", hostname: "localhost" },
+      ),
+      null,
+    );
+    assert.equal(
+      resolveLiveDaemonConsoleUrl(
+        { kind: "local", url: "http://evil.example:7710/", bearerToken: "" },
+        { protocol: "tauri:", hostname: "localhost" },
+      ),
+      null,
+    );
+    assert.equal(
+      resolveLiveDaemonConsoleUrl(
         { kind: "remote", url: "https://helmroom.example.com", bearerToken: "tok" },
-        { protocol: "tauri:", hostname: "localhost", pathname: "/", search: "", hash: "" },
+        { protocol: "tauri:", hostname: "localhost" },
       ),
       null,
     );
     assert.equal(
       resolveLiveDaemonConsoleUrl(
         { kind: "local", url: "", bearerToken: "" },
-        { protocol: "http:", hostname: "127.0.0.1", pathname: "/", search: "", hash: "" },
+        { protocol: "http:", hostname: "127.0.0.1" },
       ),
       null,
     );

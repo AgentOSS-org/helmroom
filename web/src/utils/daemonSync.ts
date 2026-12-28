@@ -8,9 +8,6 @@ export const DEFAULT_POLL_INTERVAL_MS = 400;
 export interface LocationLike {
   readonly protocol: string;
   readonly hostname: string;
-  readonly pathname: string;
-  readonly search: string;
-  readonly hash: string;
 }
 
 export function normalizeVersionTag(raw: string): string {
@@ -26,9 +23,7 @@ export function formatVersionTag(raw: string): string {
   return normalized.length > 0 ? `v${normalized}` : "";
 }
 
-export function isTauriEmbeddedLocation(
-  loc: Pick<LocationLike, "protocol" | "hostname">,
-): boolean {
+export function isTauriEmbeddedLocation(loc: LocationLike): boolean {
   return loc.protocol === "tauri:" || loc.hostname === "tauri.localhost";
 }
 
@@ -39,11 +34,37 @@ export function resolveLiveDaemonConsoleUrl(
   if (cfg.kind !== "local" || !isTauriEmbeddedLocation(loc)) {
     return null;
   }
-  const base = cfg.url.trim().replace(/\/+$/, "") || DEFAULT_LOCAL_DAEMON_ORIGIN;
-  const pathname = loc.pathname && loc.pathname.startsWith("/") ? loc.pathname : "/";
-  const search = loc.search ?? "";
-  const hash = loc.hash ?? "";
-  return `${base}${pathname}${search}${hash}`;
+  const rawUrl = cfg.url.trim();
+  if (rawUrl.length === 0) {
+    return `${DEFAULT_LOCAL_DAEMON_ORIGIN}/`;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:") {
+    return null;
+  }
+  // why: reconstruct from static loopback host literals and a validated port integer so no raw DOM/storage text enters location.replace()
+  const safeHost =
+    parsed.hostname === "127.0.0.1"
+      ? "127.0.0.1"
+      : parsed.hostname === "localhost"
+        ? "localhost"
+        : null;
+  if (!safeHost) {
+    return null;
+  }
+  if (parsed.port === "") {
+    return `http://${safeHost}/`;
+  }
+  const portNum = Number.parseInt(parsed.port, 10);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    return null;
+  }
+  return `http://${safeHost}:${portNum}/`;
 }
 
 export type UiVersionSyncDecision =
