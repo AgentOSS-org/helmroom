@@ -371,6 +371,37 @@ mod links {
     }
 
     #[test]
+    fn absolute_links_using_a_symlinked_root_alias_stay_usable() {
+        // why: simulates macOS `/var` -> `/private/var`, where the caller's root path is a symlink alias of `canonicalize(root)`
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_parent = tmp.path().join("private");
+        let real_root = real_parent.join("workspace");
+        let alias_parent = tmp.path().join("alias");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(real_root.join("notes")).expect("notes");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(real_root.join("notes/plan.md"), "inside").expect("plan");
+        fs::write(outside.join("secret.md"), "secret").expect("secret");
+        symlink(&real_parent, &alias_parent).expect("alias parent");
+
+        let aliased_root = alias_parent.join("workspace");
+        symlink(aliased_root.join("notes"), real_root.join("via-alias")).expect("alias link");
+        symlink(&outside, real_root.join("escape")).expect("escape link");
+
+        let dir = ScopedDir::open(&aliased_root).expect("open via alias");
+        assert_eq!(read(&dir, "via-alias/plan.md").expect("read"), "inside");
+        dir.write("via-alias/out.md", b"ok").expect("write");
+        assert_eq!(
+            fs::read_to_string(real_root.join("notes/out.md")).expect("written"),
+            "ok"
+        );
+        assert!(matches!(
+            read(&dir, "escape/secret.md"),
+            Err(ScopedFsError::Escape)
+        ));
+    }
+
+    #[test]
     fn absolute_links_cannot_be_chained_or_dotted_out_of_the_directory() {
         let sb = sandbox();
         let dotted = sb.dir.real_root().join("notes/../../outside");

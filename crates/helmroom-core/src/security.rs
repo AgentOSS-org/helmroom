@@ -74,12 +74,12 @@ pub fn validate_worktree_rel_path(
 ) -> Result<String, CaptainError> {
     let m = mission_id.as_str();
     let w = worker_id.as_str();
-    // why: an ID read from a request body skips `parse`; an empty or `.` ID names the folder above, and Windows treats a backslash as a path separator
+    // why: an ID read from a request body skips `parse`; an empty or `.` ID names the folder above, and Windows treats backslashes and `:` drive prefixes as path separators/roots
     let unsafe_id = |id: &str| {
         id.is_empty()
             || id == "."
             || id.contains("..")
-            || id.contains(['/', '\\'])
+            || id.contains(['/', '\\', ':'])
             || id.chars().any(char::is_control)
     };
     if unsafe_id(m) || unsafe_id(w) {
