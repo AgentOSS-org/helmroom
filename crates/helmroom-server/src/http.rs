@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
+use axum::extract::rejection::{BytesRejection, JsonRejection};
 use axum::extract::{
     ConnectInfo, DefaultBodyLimit, FromRequestParts, Path as AxumPath, Query, Request, State,
 };
@@ -24,7 +24,7 @@ use helmroom_core::auth::{ActorType, Principal, Scope};
 use helmroom_core::clock::{Clock, SystemClock};
 use helmroom_core::contract::{
     AdminInterjectRequest, ApplySystemUpdateRequest, ApplySystemUpdateResponse, AskInboxRequest,
-    BroadcastChatRequest, BroadcastChatResponse, BroadcastDeliveryResult,
+    BroadcastChatRequest, BroadcastChatResponse, BroadcastDeliveryResult, CancelTurnRequest,
     CompleteProviderAuthRequest, CreateAccountRequest, CreateMissionRequest, CreateProjectRequest,
     CreateWorkspaceFolderRequest, DetectLocalProfilesResponse, DoctorCheck, DoctorReport,
     HealthResponse, InboxReplyResponse, LEGACY_PROTOCOL_HEADER, ListAccountsResponse,
@@ -2694,19 +2694,37 @@ async fn get_mission(
     .await
 }
 
-fn parse_cancel_turn_request(
-    body: &[u8],
-) -> Result<helmroom_core::contract::CancelTurnRequest, CaptainError> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(helmroom_core::contract::CancelTurnRequest::default());
-    }
-    serde_json::from_slice(body).map_err(|err| {
-        CaptainError::new(
+/// Accepts either a JSON body decoded by Axum's `Json<T>` extractor or an empty body (defaulting
+/// to `T::default()`), while still rejecting malformed JSON or non-empty non-JSON payloads.
+fn resolve_optional_json_request<T: Default>(
+    headers: &HeaderMap,
+    body: Result<Json<T>, JsonRejection>,
+    label: &str,
+    hint: &str,
+) -> Result<T, CaptainError> {
+    let content_len = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let has_transfer_encoding = headers.contains_key(header::TRANSFER_ENCODING);
+    let is_empty_body = match content_len {
+        Some(0) => true,
+        Some(_) => false,
+        None => !has_transfer_encoding,
+    };
+    match body {
+        Ok(Json(req)) => Ok(req),
+        Err(JsonRejection::MissingJsonContentType(_) | JsonRejection::JsonSyntaxError(_))
+            if is_empty_body =>
+        {
+            Ok(T::default())
+        }
+        Err(err) => Err(CaptainError::new(
             ErrorCode::InvalidInput,
-            format!("Invalid cancel-turn payload: {err}"),
-            "Send an empty body or JSON with a supported `mode`.",
-        )
-    })
+            format!("Invalid {label} payload: {err}"),
+            hint,
+        )),
+    }
 }
 
 /// Reads are workspace-wide, so handlers that change a Captain's own turn, context or profile must
@@ -2748,7 +2766,7 @@ async fn cancel_mission_turn(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Result<Json<CancelTurnRequest>, JsonRejection>,
 ) -> Response {
     let _permit = match try_acquire_permit(&state) {
         Ok(p) => p,
@@ -2765,13 +2783,18 @@ async fn cancel_mission_turn(
         Ok(m) => m,
         Err(err) => return err_response(err),
     };
-    let req = match parse_cancel_turn_request(&body) {
-        Ok(r) => r,
-        Err(err) => return err_response(err),
-    };
     if let Err(err) = require_captain_control(&principal, &mid) {
         return err_response(err);
     }
+    let req = match resolve_optional_json_request(
+        &headers,
+        body,
+        "cancel-turn",
+        "Send an empty body or JSON with a supported `mode`.",
+    ) {
+        Ok(r) => r,
+        Err(err) => return err_response(err),
+    };
     let mission = match state.store.get_mission(&principal, &mid) {
         Ok(m) => m,
         Err(err) => return err_response(err),
@@ -2790,7 +2813,7 @@ async fn cancel_worker_turn(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Result<Json<CancelTurnRequest>, JsonRejection>,
 ) -> Response {
     let _permit = match try_acquire_permit(&state) {
         Ok(p) => p,
@@ -2807,10 +2830,6 @@ async fn cancel_worker_turn(
         Ok(w) => w,
         Err(err) => return err_response(err),
     };
-    let req = match parse_cancel_turn_request(&body) {
-        Ok(r) => r,
-        Err(err) => return err_response(err),
-    };
     let worker = match state.store.get_worker(&principal, &wid) {
         Ok(w) => w,
         Err(err) => return err_response(err),
@@ -2818,6 +2837,15 @@ async fn cancel_worker_turn(
     if let Err(err) = require_worker_control(&state, &principal, &worker) {
         return err_response(err);
     }
+    let req = match resolve_optional_json_request(
+        &headers,
+        body,
+        "cancel-turn",
+        "Send an empty body or JSON with a supported `mode`.",
+    ) {
+        Ok(r) => r,
+        Err(err) => return err_response(err),
+    };
     let mission = match state.store.get_mission(&principal, &worker.mission_id) {
         Ok(m) => m,
         Err(err) => return err_response(err),
@@ -6059,7 +6087,7 @@ async fn system_update_check(
 async fn system_update_apply(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Json<ApplySystemUpdateRequest>, JsonRejection>,
 ) -> Response {
     let _permit = match try_acquire_permit(&state) {
         Ok(p) => p,
@@ -6075,19 +6103,14 @@ async fn system_update_apply(
     if let Err(err) = principal.require_human_admin() {
         return err_response(err);
     }
-    let req: ApplySystemUpdateRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        ApplySystemUpdateRequest::default()
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(err) => {
-                return err_response(CaptainError::new(
-                    ErrorCode::InvalidInput,
-                    format!("Invalid update apply payload: {err}"),
-                    "Send optional JSON such as {\"version\":\"v1.1.0\",\"restart\":true} or an empty body.",
-                ));
-            }
-        }
+    let req = match resolve_optional_json_request(
+        &headers,
+        body,
+        "update apply",
+        "Send optional JSON such as {\"version\":\"v1.1.0\",\"restart\":true} or an empty body.",
+    ) {
+        Ok(v) => v,
+        Err(err) => return err_response(err),
     };
     let Ok(guard) = Arc::clone(&state.lifecycle_lock).try_lock_owned() else {
         return err_response(CaptainError::new(
