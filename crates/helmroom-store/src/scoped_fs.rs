@@ -143,6 +143,8 @@ pub(crate) struct ScopedEntry {
 pub(crate) struct ScopedDir {
     dir: Dir,
     real_root: PathBuf,
+    // why: OS path aliases (such as macOS `/var` -> `/private/var` or Windows `\\?\C:\` -> `C:\`) mean an absolute intra-workspace symlink may spell the same directory differently than `canonicalize`; stripping an alias only yields a relative path that is still opened strictly through `self.dir`
+    alias_roots: Vec<PathBuf>,
 }
 
 impl ScopedDir {
@@ -150,7 +152,39 @@ impl ScopedDir {
     pub(crate) fn open(root: &Path) -> Result<Self, ScopedFsError> {
         let real_root = std::fs::canonicalize(root).map_err(classify)?;
         let dir = Dir::open_ambient_dir(&real_root, ambient_authority()).map_err(classify)?;
-        Ok(Self { dir, real_root })
+        let mut alias_roots = Vec::new();
+        if root.is_absolute() && root != real_root {
+            alias_roots.push(root.to_path_buf());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for (real_prefix, alias_prefix) in [("/private/var", "/var"), ("/private/tmp", "/tmp")]
+            {
+                if let Ok(rest) = real_root.strip_prefix(real_prefix) {
+                    let alias = Path::new(alias_prefix).join(rest);
+                    if alias != real_root && !alias_roots.contains(&alias) {
+                        alias_roots.push(alias);
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Some(s) = real_root.to_str()
+                && let Some(stripped) = s.strip_prefix(r"\\?\")
+                && !stripped.starts_with("UNC\\")
+            {
+                let alias = PathBuf::from(stripped);
+                if alias != real_root && !alias_roots.contains(&alias) {
+                    alias_roots.push(alias);
+                }
+            }
+        }
+        Ok(Self {
+            dir,
+            real_root,
+            alias_roots,
+        })
     }
 
     /// Creates the directory when it is missing, then opens it.
@@ -419,9 +453,15 @@ impl ScopedDir {
                 continue;
             }
             rewrites += 1;
-            let Ok(inside) = target.strip_prefix(&self.real_root) else {
-                return Err(ScopedFsError::Escape);
-            };
+            let inside = target
+                .strip_prefix(&self.real_root)
+                .ok()
+                .or_else(|| {
+                    self.alias_roots
+                        .iter()
+                        .find_map(|alias| target.strip_prefix(alias).ok())
+                })
+                .ok_or(ScopedFsError::Escape)?;
             if rewrites > MAX_LINK_REWRITES {
                 return Err(ScopedFsError::Escape);
             }

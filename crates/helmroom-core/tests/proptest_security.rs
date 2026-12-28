@@ -575,7 +575,7 @@ fn an_address_after_a_stray_at_sign_is_redacted() {
 
 #[test]
 fn a_worktree_id_that_is_not_one_plain_folder_name_is_refused() {
-    for raw in ["\0", "\\", "a\\b", "a\nb", "", "."] {
+    for raw in ["\0", "\\", "a\\b", "a\nb", "", ".", "C:", "D:foo"] {
         assert!(
             validate_worktree_rel_path(&id_from_json(raw), &id_from_json("w-1")).is_err(),
             "mission {raw:?}"
