@@ -1,0 +1,60 @@
+[package]
+name = "helmroom-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# why: a workspace of its own, so nothing here gets into the lock file or the programs people download
+[workspace]
+
+[dependencies]
+helmroom-core = { path = "../crates/helmroom-core" }
+libfuzzer-sys = "0.4.13"
+serde_json = "1.0.157"
+
+[lints.rust]
+unsafe_code = "deny"
+
+# why: a sum that is too large must stop the run, also where the shipped programs would go on with a wrong number
+[profile.release]
+debug = 1
+overflow-checks = true
+
+[[bin]]
+name = "fuzz_redact_secrets"
+path = "fuzz_targets/fuzz_redact_secrets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cron_schedule"
+path = "fuzz_targets/fuzz_cron_schedule.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_skill_pull_detect"
+path = "fuzz_targets/fuzz_skill_pull_detect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_platform_shim"
+path = "fuzz_targets/fuzz_platform_shim.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pin_context"
+path = "fuzz_targets/fuzz_pin_context.rs"
+test = false
+doc = false
+bench = false

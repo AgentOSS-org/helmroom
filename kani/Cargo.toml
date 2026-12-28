@@ -1,0 +1,25 @@
+[package]
+name = "helmroom-kani-proofs"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# why: a workspace of its own, so the proofs and what they need never reach the lock file of the released programs
+[workspace]
+
+[dependencies]
+helmroom-core = { path = "../crates/helmroom-core" }
+
+# why: only the ordinary tests need the store, to hold the models against the real code; `cargo kani` never builds it
+[dev-dependencies]
+helmroom-store = { path = "../crates/helmroom-store" }
+tempfile = "3.27.0"
+
+[lib]
+doctest = false
+
+[lints.rust]
+unsafe_code = "deny"
+# why: `cargo kani` sets `kani`, and the compiler of an ordinary build has to be told that the name is known
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
