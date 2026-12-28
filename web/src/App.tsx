@@ -43,6 +43,17 @@ import { CaptainSidebar } from "./components/CaptainSidebar";
 import { ChatRoom } from "./components/ChatRoom";
 import { revokeAllPendingAttachments } from "./lib/chatComposerStore";
 import { createFrameBatcher } from "./lib/frameBatcher";
+import {
+  clearReloadGuardVersion,
+  decideUiVersionSync,
+  formatVersionTag,
+  isTauriEmbeddedLocation,
+  normalizeVersionTag,
+  probeUiRootReady,
+  readReloadGuardVersion,
+  resolveLiveDaemonConsoleUrl,
+  writeReloadGuardVersion,
+} from "./utils/daemonSync";
 import { extractErrorMessage } from "./utils/fileViewer";
 import {
   foldCaptainRunStates,
@@ -688,6 +699,115 @@ export function App() {
     };
   }, [client]);
 
+  const [versionSyncNotice, setVersionSyncNotice] = useState<string | null>(null);
+  const [embeddedHandoffBypassed, setEmbeddedHandoffBypassed] = useState(false);
+  const [embeddedHandoffSecs, setEmbeddedHandoffSecs] = useState(0);
+  const versionSyncInFlightRef = useRef(false);
+
+  const isEmbeddedTauriLocal =
+    typeof window !== "undefined" &&
+    daemonConfig.kind === "local" &&
+    isTauriEmbeddedLocation(window.location);
+
+  const liveLocalConsoleUrl =
+    typeof window !== "undefined"
+      ? resolveLiveDaemonConsoleUrl(daemonConfig, window.location)
+      : null;
+
+  const verifyLiveUiVersion = useCallback(async () => {
+    if (versionSyncInFlightRef.current || typeof window === "undefined") {
+      return;
+    }
+    versionSyncInFlightRef.current = true;
+    try {
+      const h = await client.healthz();
+      if (!h.ok || h.version.trim().length === 0) {
+        return;
+      }
+      const liveTag = formatVersionTag(h.version);
+      if (liveTag) {
+        setDaemonVersion(liveTag);
+      }
+      const uiVersion = typeof __HELMROOM_UI_VERSION__ === "string" ? __HELMROOM_UI_VERSION__ : "";
+      const decision = decideUiVersionSync({
+        uiVersion,
+        daemonVersion: h.version,
+        isProd: Boolean(import.meta.env?.PROD),
+        isEmbeddedTauriLocal,
+        liveConsoleUrl: liveLocalConsoleUrl,
+        lastReloadedForVersion: readReloadGuardVersion(),
+      });
+      if (decision.action === "none") {
+        if (normalizeVersionTag(uiVersion) === normalizeVersionTag(h.version)) {
+          clearReloadGuardVersion();
+        }
+        return;
+      }
+      const probeUrl = decision.action === "navigate" ? decision.targetUrl : "/";
+      const ready = await probeUiRootReady(probeUrl);
+      if (!ready) {
+        return;
+      }
+      setVersionSyncNotice(
+        `Verified Helmroom ${liveTag || "daemon"} online — loading updated console...`,
+      );
+      if (decision.targetVersion) {
+        writeReloadGuardVersion(decision.targetVersion);
+      }
+      window.setTimeout(() => {
+        if (decision.action === "navigate") {
+          window.location.replace(decision.targetUrl);
+        } else {
+          window.location.reload();
+        }
+      }, 250);
+    } catch {
+      return;
+    } finally {
+      versionSyncInFlightRef.current = false;
+    }
+  }, [client, isEmbeddedTauriLocal, liveLocalConsoleUrl]);
+
+  useEffect(() => {
+    if (!isEmbeddedTauriLocal || !liveLocalConsoleUrl || embeddedHandoffBypassed) {
+      return;
+    }
+    let cancelled = false;
+    const startedAt = Date.now();
+    const tick = window.setInterval(() => {
+      if (!cancelled) {
+        setEmbeddedHandoffSecs(Math.floor((Date.now() - startedAt) / 1000));
+      }
+    }, 1000);
+
+    const poll = async () => {
+      while (!cancelled) {
+        try {
+          const health = await client.healthz();
+          if (health.ok && (await probeUiRootReady(liveLocalConsoleUrl))) {
+            if (cancelled) {
+              return;
+            }
+            const tag = formatVersionTag(health.version);
+            if (tag) {
+              writeReloadGuardVersion(tag);
+            }
+            window.location.replace(liveLocalConsoleUrl);
+            return;
+          }
+        } catch {
+          // Daemon still starting or migrating; keep polling cleanly.
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 400));
+      }
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+      window.clearInterval(tick);
+    };
+  }, [client, isEmbeddedTauriLocal, liveLocalConsoleUrl, embeddedHandoffBypassed]);
+
   useEffect(() => {
     if (!auth?.authenticated) {
       return;
@@ -696,18 +816,10 @@ export function App() {
       return;
     }
     systemUpdateAutoClientRef.current = client;
-    void client
-      .healthz()
-      .then((h) => {
-        if (systemUpdateAutoClientRef.current === client && h.version.trim().length > 0) {
-          const v = h.version.trim();
-          setDaemonVersion(v.startsWith("v") ? v : `v${v}`);
-        }
-      })
-      .catch(() => {});
+    void verifyLiveUiVersion();
     // why: perform a single privacy-preserving signed release check on connect so the bottom-left version bar shows live update status immediately
     void checkSystemUpdate(false).catch(() => {});
-  }, [auth?.authenticated, client, checkSystemUpdate]);
+  }, [auth?.authenticated, client, checkSystemUpdate, verifyLiveUiVersion]);
 
   // why: overlapping usage reads can resolve out of order, so an older response must never replace newer numbers
   const applyPlanUsage = useCallback((seq: number, res: PlanUsageResponse) => {
@@ -1435,6 +1547,7 @@ export function App() {
       // why: anything still queued predates the reload below and must not land after it
       runStateBatcher.flush();
       // why: the daemon does not replay events, so reload everything that may have changed while disconnected
+      void verifyLiveUiVersion();
       void refreshWorkspace();
       void refreshSkills();
       const curMissionId = desiredMissionIdRef.current;
@@ -2944,11 +3057,43 @@ export function App() {
   return (
     <ErrorBoundary>
       <div className="app-frame">
-        {connectingDaemon && !auth && !loadErr && (
+        {versionSyncNotice && (
+          <div className="top-toast top-toast-connecting" role="status" data-version-sync="true">
+            <span>{versionSyncNotice}</span>
+          </div>
+        )}
+        {connectingDaemon && !auth && !loadErr && !versionSyncNotice && (
           <div className="top-toast top-toast-connecting" role="status">
             <span>Connecting to Helmroom daemon...</span>
           </div>
         )}
+        {isEmbeddedTauriLocal && !embeddedHandoffBypassed ? (
+          <div className="daemon-boot-gate" role="status" data-embedded-handoff-gate="true">
+            <div className="daemon-boot-gate-card">
+              <HelmroomLogo size={36} />
+              <h1 className="daemon-boot-gate-title">Starting Helmroom daemon…</h1>
+              <p className="daemon-boot-gate-sub">
+                Waiting for the live local daemon to finish startup and verify its console before
+                opening
+                {embeddedHandoffSecs >= 2 ? ` (${embeddedHandoffSecs}s)` : ""}.
+              </p>
+              {embeddedHandoffSecs >= 8 && (
+                <div className="daemon-boot-gate-actions">
+                  <button
+                    type="button"
+                    className="btn-pill btn-pill-subtle"
+                    onClick={() => {
+                      setEmbeddedHandoffBypassed(true);
+                      openSettings("daemon");
+                    }}
+                  >
+                    Configure remote daemon
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        ) : null}
         {connectionLost && (
           <div className="top-toast" role="status" data-connection-lost="true">
             <span>Lost connection to the Helmroom daemon. Reconnecting...</span>
