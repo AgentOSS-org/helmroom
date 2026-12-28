@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3bd5bfadba4b8890023af024470c5ab4ab3aea098c0f93b398faee9fa28effc0 # shrinks to before = "", (local, domain) = ("0_0", "ask-aa.test"), after = ""
+cc 73bf73ba87fd820765c713471f475e972be06ae983d61a2c3f67094e67d0bd69 # shrinks to mission = "-", worker = ""
+cc 5e9d521f18f8a41d3b2b013a82bf8a5faf64be1e8820e8cff481008b759f9684 # shrinks to before = "hlm_tok_", name = "authorization:", gap = "", value = "A!A0!A!!", after = ""
+cc 5463acad458805e5751426dceb2d9d01e9843b5e5c0cad59a4cacbec73685c07 # shrinks to before = "", after = "", prefix = "hlm_tok_", body = "a_a=0a_-=0=-", (local, domain) = ("aa_", "ask-aa.test"), root = "/home/", user = "aaaaaa", name = "authorization:", value = "0aA00a!a"
+cc 6d228bf6e2d800ca40df9bac409b0040b9c8084fe34c7c1ba12c47cccc62eb24 # shrinks to before = "@", (local, domain) = ("aaa", "a0.test"), after = ""
+cc d3110752c0c9b5a1c080c7f265e2e394cd0ba5f7b82faab609823506ba93e250 # shrinks to mission = "a", worker = "\\"
+cc 105eafda963537f01eaee8654890daecf237bc4b598370d4a43ff152e346a5a9 # shrinks to mission = "\0", worker = "a"

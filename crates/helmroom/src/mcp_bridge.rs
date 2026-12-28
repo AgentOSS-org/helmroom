@@ -260,7 +260,7 @@ pub fn render_mcp_client_config(
         );
     }
 
-    let home = std::env::var("HOME").ok().map(PathBuf::from);
+    let home = helmroom_core::platform::user_home_dir();
     let (snippet, target) = match client_name {
         "claude-code" => (
             json!({ "mcpServers": { "helmroom": entry } }),

@@ -188,7 +188,11 @@ async fn execute_claimed_firing(
 
     let target_busy =
         supervisor.is_mission_or_worker_busy(&sched.mission_id, sched.worker_id.as_ref());
-    if sched.overlap_policy == OverlapPolicy::SkipIfBusy && target_busy {
+    // why: a one-shot timer has no later run to fall back on, so skipping it would lose the prompt for good
+    if sched.overlap_policy == OverlapPolicy::SkipIfBusy
+        && sched.kind != ScheduleKind::Once
+        && target_busy
+    {
         let _ = store.finalize_claimed_schedule_run(
             &ws,
             &sched.id,
@@ -1109,4 +1113,71 @@ pub fn schedule_mcp_tool_schemas() -> Vec<Value> {
             }
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RuntimeMode;
+    use helmroom_core::clock::FixedClock;
+    use helmroom_core::provider::ProviderPlan;
+    use helmroom_core::types::{AgentRunStatus, WorkspaceId};
+
+    #[tokio::test]
+    async fn a_one_shot_timer_is_delivered_even_when_its_target_is_busy() {
+        let start = 1_760_000_000;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock = Arc::new(FixedClock::new(start));
+        let store = Arc::new(
+            CaptainStore::open_with_clock(
+                tmp.path().join("captain.db"),
+                Arc::clone(&clock) as Arc<dyn helmroom_core::clock::Clock>,
+            )
+            .expect("store"),
+        );
+        let sup = Arc::new(Supervisor::new(
+            Arc::clone(&store),
+            RuntimeMode::SimulatedDemo,
+            "http://127.0.0.1:0".to_string(),
+        ));
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws.clone(), "operator");
+        let mission = store
+            .create_mission(&op, "Cap", "Goal", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let once = store
+            .create_schedule(
+                &op,
+                &CreateScheduleRequest {
+                    mission_id: mission.id.clone(),
+                    worker_id: None,
+                    name: "Wake".to_string(),
+                    prompt: "Check the build".to_string(),
+                    kind: ScheduleKind::Once,
+                    interval_secs: None,
+                    cron_expr: None,
+                    tz_offset_mins: Some(0),
+                    tz_label: None,
+                    run_at: Some(Timestamp::from_unix_secs(start + 60)),
+                    overlap_policy: None,
+                },
+            )
+            .expect("schedule");
+        assert_eq!(once.overlap_policy, OverlapPolicy::SkipIfBusy);
+        let mut busy = AgentRunStatus::idle(
+            ProviderPlan::Claude,
+            "m",
+            true,
+            Timestamp::from_unix_secs(start),
+        );
+        busy.phase = "thinking".to_string();
+        sup.set_run_state(&ws, &mission.id, None, busy);
+        clock.set(start + 60);
+        assert_eq!(run_scheduler_tick(&store, &sup).await, 1);
+        let after = store.get_schedule(&op, &once.id).expect("schedule");
+        assert_eq!(after.last_run_status, Some(ScheduleRunOutcome::Dispatched));
+        assert_eq!(after.run_count, 1);
+        clock.set(start + 120);
+        assert_eq!(run_scheduler_tick(&store, &sup).await, 0, "fires once");
+    }
 }

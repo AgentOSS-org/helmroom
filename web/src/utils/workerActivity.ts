@@ -194,7 +194,8 @@ export function isCaptainInactive(
 
 export function formatIdleDuration(updatedAtSecs: number, nowSecs: number): string {
   const diffSecs = Math.max(0, Math.floor(nowSecs - updatedAtSecs));
-  if (diffSecs < 60) {
+  // why: a missing timestamp must not show up as "NaNd"
+  if (!Number.isFinite(diffSecs) || diffSecs < 60) {
     return "<1m";
   }
   const mins = Math.floor(diffSecs / 60);

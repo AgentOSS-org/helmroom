@@ -440,6 +440,10 @@
   font-size: 12.5px;
 }
 
+.pins-search-input::-webkit-search-cancel-button {
+  display: none;
+}
+
 .pins-search-clear {
   position: absolute;
   right: 4px;

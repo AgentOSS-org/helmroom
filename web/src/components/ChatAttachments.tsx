@@ -1,19 +1,11 @@
 import { useCallback, useEffect, useRef } from "react";
 import type { ChatAttachment } from "../api/types";
+import { revokePendingPreview, type PendingAttachment } from "../lib/pendingAttachment";
 
 export const MAX_CHAT_ATTACHMENTS = 16;
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
-export interface PendingAttachment {
-  readonly localId: string;
-  readonly name: string;
-  readonly mimeType: string;
-  readonly sizeBytes: number;
-  readonly previewUrl: string | null;
-  readonly status: "uploading" | "ready" | "error";
-  readonly uploaded: ChatAttachment | null;
-  readonly error: string | null;
-}
+export { revokePendingPreview, type PendingAttachment };
 
 const IMAGE_EXTS = [
   ".png",
@@ -442,12 +434,6 @@ export function hasDraggedFiles(data: DataTransfer | null): boolean {
   }
   const types = Array.from(data.types);
   return types.includes("Files");
-}
-
-export function revokePendingPreview(item: PendingAttachment): void {
-  if (item.previewUrl) {
-    URL.revokeObjectURL(item.previewUrl);
-  }
 }
 
 export function PaperclipIcon({ size = 15 }: { readonly size?: number }) {

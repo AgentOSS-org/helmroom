@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use helmroom_core::clock::{Clock, SystemClock, Timestamp};
 use helmroom_core::contract::LocalProfileCandidate;
 use helmroom_core::error::{CaptainError, ErrorCode};
+use helmroom_core::platform::expand_home;
 use helmroom_core::provider::{
     LiveModelInfo, ProviderPlan, ReasoningEffort, StreamUsageDelta, catalog_live_models,
     catalog_models, estimate_cost_micros, harness_allowed_efforts, supported_efforts_for,
@@ -23,56 +24,160 @@ use tokio::sync::{broadcast, watch};
 use crate::auth_flows::{
     CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_TOKEN_URL, encode_form_urlencoded, write_secure_json_file,
 };
-use crate::supervisor::{resolve_cli_binary_for_plan, resolve_cli_command};
+use crate::supervisor::{
+    provider_command, provider_std_command, resolve_cli_binary_for_plan, resolve_cli_command,
+};
 
-const MODEL_CACHE_TTL_SECS: u64 = 600;
+const MODEL_CACHE_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Default)]
+struct ModelCacheState {
+    entry: Option<(Instant, Vec<LiveModelInfo>)>,
+    /// Counts invalidations, so a discovery that started before one is never stored.
+    epoch: u64,
+}
+
+#[derive(Debug)]
 pub struct LiveModelCache {
-    inner: Mutex<Option<(Instant, Vec<LiveModelInfo>)>>,
+    inner: Mutex<ModelCacheState>,
+    /// Held by the one discovery that may run at a time.
+    flight: Arc<tokio::sync::Mutex<()>>,
+    endpoints: Mutex<LiveModelEndpoints>,
+    ttl: Duration,
+}
+
+impl Default for LiveModelCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LiveModelCache {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Mutex::new(ModelCacheState::default()),
+            flight: Arc::new(tokio::sync::Mutex::new(())),
+            endpoints: Mutex::new(LiveModelEndpoints::production()),
+            ttl: MODEL_CACHE_TTL,
+        }
+    }
+
+    pub fn set_endpoints(&self, endpoints: LiveModelEndpoints) {
+        *self.endpoints.lock() = endpoints;
     }
 
     #[must_use]
     pub fn get_fresh(&self) -> Option<Vec<LiveModelInfo>> {
         let guard = self.inner.lock();
-        let (ts, models) = guard.as_ref()?;
-        if ts.elapsed() < Duration::from_secs(MODEL_CACHE_TTL_SECS) {
+        let (ts, models) = guard.entry.as_ref()?;
+        if ts.elapsed() < self.ttl {
             Some(models.clone())
         } else {
             None
         }
     }
 
+    /// The stored list even when it is due for a refresh; nothing after an invalidation.
+    #[must_use]
+    pub fn get_stale(&self) -> Option<Vec<LiveModelInfo>> {
+        let guard = self.inner.lock();
+        guard.entry.as_ref().map(|(_, models)| models.clone())
+    }
+
     pub fn set(&self, models: Vec<LiveModelInfo>) {
         let mut guard = self.inner.lock();
-        *guard = Some((Instant::now(), models));
+        guard.entry = Some((Instant::now(), models));
     }
 
     pub fn invalidate(&self) {
         let mut guard = self.inner.lock();
-        *guard = None;
+        guard.entry = None;
+        guard.epoch = guard.epoch.wrapping_add(1);
     }
-}
 
-fn expand_home(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home).join(rest);
+    /// Answers without waiting on any remote model list, and starts a background refresh when the stored list is missing or old.
+    pub async fn current(
+        self: &Arc<Self>,
+        store: &Arc<CaptainStore>,
+        workspace_id: &WorkspaceId,
+    ) -> Vec<LiveModelInfo> {
+        if let Some(models) = self.get_fresh() {
+            return models;
+        }
+        self.refresh_in_background(store, workspace_id);
+        match self.get_stale() {
+            Some(models) => models,
+            None => discover_live_models_local(store, workspace_id).await,
+        }
     }
-    if trimmed == "~"
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home);
+
+    /// Runs a full discovery and waits for it, for callers that asked for fresh data.
+    pub async fn refresh(
+        &self,
+        store: &CaptainStore,
+        workspace_id: &WorkspaceId,
+    ) -> Vec<LiveModelInfo> {
+        let asked_at = Instant::now();
+        let _flight = self.flight.lock().await;
+        // why: a discovery that finished while this caller waited for its turn already holds the answer
+        let landed = {
+            let guard = self.inner.lock();
+            guard
+                .entry
+                .as_ref()
+                .filter(|(stored_at, _)| *stored_at >= asked_at)
+                .map(|(_, models)| models.clone())
+        };
+        match landed {
+            Some(models) => models,
+            None => self.discover_and_store(store, workspace_id).await.0,
+        }
     }
-    PathBuf::from(trimmed)
+
+    /// Starts a discovery in the background unless one is already running.
+    pub fn refresh_in_background(
+        self: &Arc<Self>,
+        store: &Arc<CaptainStore>,
+        workspace_id: &WorkspaceId,
+    ) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Ok(flight) = Arc::clone(&self.flight).try_lock_owned() else {
+            return;
+        };
+        let this = Arc::clone(self);
+        let store = Arc::clone(store);
+        let ws = workspace_id.clone();
+        runtime.spawn(async move {
+            let _flight = flight;
+            // why: one retry covers an account change that landed mid-discovery; after a second one the next reader starts over
+            for _ in 0..2 {
+                if this.discover_and_store(&store, &ws).await.1 {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Discovers the models and stores them, unless the accounts changed meanwhile. Call with the flight held.
+    async fn discover_and_store(
+        &self,
+        store: &CaptainStore,
+        workspace_id: &WorkspaceId,
+    ) -> (Vec<LiveModelInfo>, bool) {
+        let epoch = self.inner.lock().epoch;
+        let endpoints = self.endpoints.lock().clone();
+        let models = discover_live_models(store, workspace_id, Some(&endpoints)).await;
+        let mut guard = self.inner.lock();
+        // why: a list gathered before an account change may still offer the models of a plan that is gone
+        let stored = guard.epoch == epoch;
+        if stored {
+            guard.entry = Some((Instant::now(), models.clone()));
+        }
+        (models, stored)
+    }
 }
 
 fn offline_mode_enabled() -> bool {
@@ -1281,7 +1386,7 @@ fn detect_codex_client_version() -> String {
     let Some(codex_bin) = resolve_cli_binary_for_plan(ProviderPlan::Codex) else {
         return "0.162.1".to_string();
     };
-    if let Ok(output) = Command::new(&codex_bin)
+    if let Ok(output) = provider_std_command(&codex_bin)
         .arg("--version")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1366,7 +1471,7 @@ pub async fn verify_agy_cli_signed_in() -> Result<(), CaptainError> {
             ),
         ));
     };
-    let mut cmd = tokio::process::Command::new(&bin);
+    let mut cmd = provider_command(&bin);
     cmd.args(["login", "--status"])
         .env_remove("GEMINI_API_KEY")
         .env_remove("GOOGLE_API_KEY")
@@ -1804,7 +1909,7 @@ fn extract_json_value_from_stdout(stdout_str: &str) -> Option<Value> {
 }
 
 async fn run_agy_probe_args(bin: &Path, args: &[&str]) -> Option<(String, String)> {
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = provider_command(bin);
     cmd.args(args)
         .env_remove("GEMINI_API_KEY")
         .env_remove("GOOGLE_API_KEY")
@@ -2000,7 +2105,7 @@ async fn run_grok_cli_args(
     args: &[&str],
     timeout: Duration,
 ) -> Result<GrokCliOutput, GrokCliFailure> {
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = provider_command(bin);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2634,15 +2739,6 @@ async fn refresh_providers_live_api(
     let Ok(rows) = store.list_account_secrets_internal(workspace_id) else {
         return 0;
     };
-    let Ok(http) = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(8))
-        .user_agent("helmroom-daemon/0.1")
-        .build()
-    else {
-        return 0;
-    };
-
     let mut by_provider: BTreeMap<ProviderPlan, Vec<(ProviderAccount, String)>> = BTreeMap::new();
     for (acc, secret) in rows {
         if providers.contains(&acc.provider) {
@@ -2652,6 +2748,18 @@ async fn refresh_providers_live_api(
                 .push((acc, secret));
         }
     }
+    // why: building a TLS client is the slow part of a refresh with nothing to probe, and every provider without accounts would pay for one
+    if by_provider.is_empty() {
+        return 0;
+    }
+    let Ok(http) = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(8))
+        .user_agent("helmroom-daemon/0.1")
+        .build()
+    else {
+        return 0;
+    };
 
     // why: seats of one provider share an upstream rate limiter, so they run one after another while different providers still refresh in parallel
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2710,6 +2818,8 @@ pub struct LiveUsageTiming {
     pub min_cooldown: Duration,
     pub post_turn_cooldown: Duration,
     pub post_turn_debounce: Duration,
+    /// How long an account change waits for that provider's fresh numbers before answering without them.
+    pub account_change_wait: Duration,
 }
 
 impl Default for LiveUsageTiming {
@@ -2719,6 +2829,7 @@ impl Default for LiveUsageTiming {
             min_cooldown: Duration::from_secs(45),
             post_turn_cooldown: Duration::from_secs(20),
             post_turn_debounce: Duration::from_secs(2),
+            account_change_wait: Duration::from_secs(2),
         }
     }
 }
@@ -2849,6 +2960,41 @@ impl LiveUsageRefresher {
         // why: a refresh that was already in flight answers this request too, so concurrent clicks collapse into one upstream call
         if slot.flights_completed() == seen {
             self.run_flight(workspace_id, provider, &slot, true).await;
+        }
+    }
+
+    async fn refresh_provider_after_change(
+        &self,
+        workspace_id: &WorkspaceId,
+        provider: ProviderPlan,
+    ) {
+        let slot = self.slot(workspace_id, provider);
+        let _flight = slot.flight.lock().await;
+        // why: a flight that was already running may have read the accounts before the change, so it cannot answer for this one
+        self.run_flight(workspace_id, provider, &slot, true).await;
+    }
+
+    /// Probes every provider again after the connected accounts changed and waits a bounded time for the numbers of `provider`.
+    /// A probe that takes longer keeps running and announces its numbers with `usage.updated`.
+    pub async fn refresh_after_account_change(
+        self: &Arc<Self>,
+        workspace_id: &WorkspaceId,
+        provider: ProviderPlan,
+    ) {
+        let max_wait = self.timing.lock().account_change_wait;
+        let mut awaited = None;
+        for plan in ProviderPlan::ALL {
+            let this = Arc::clone(self);
+            let ws = workspace_id.clone();
+            // why: detached, so a slow provider API neither holds up the caller nor loses its result when the caller stops waiting
+            let task =
+                tokio::spawn(async move { this.refresh_provider_after_change(&ws, plan).await });
+            if plan == provider {
+                awaited = Some(task);
+            }
+        }
+        if let Some(task) = awaited {
+            let _ = tokio::time::timeout(max_wait, task).await;
         }
     }
 
@@ -3476,16 +3622,17 @@ pub fn discover_live_models_sync() -> Vec<LiveModelInfo> {
 
 async fn fetch_claude_live_models(
     http: &reqwest::Client,
+    url: &str,
     oauth_token: Option<String>,
     api_key: Option<String>,
 ) -> Vec<LiveModelInfo> {
     let req = if let Some(tok) = oauth_token {
-        http.get("https://api.anthropic.com/v1/models?limit=100")
+        http.get(url)
             .bearer_auth(tok)
             .header("anthropic-version", "2023-06-01")
             .header("anthropic-beta", "oauth-2025-04-20")
     } else if let Some(key) = api_key {
-        http.get("https://api.anthropic.com/v1/models?limit=100")
+        http.get(url)
             .header("x-api-key", key)
             .header("anthropic-version", "2023-06-01")
     } else {
@@ -3542,6 +3689,7 @@ async fn fetch_claude_live_models(
 
 async fn fetch_codex_live_models(
     http: &reqwest::Client,
+    url: &str,
     codex_creds: Option<(String, Option<String>)>,
     openai_key: Option<String>,
     client_version: String,
@@ -3550,9 +3698,7 @@ async fn fetch_codex_live_models(
     let mut seen = BTreeSet::new();
     if let Some((tok, account_id)) = codex_creds {
         let mut req = http
-            .get(format!(
-                "https://chatgpt.com/backend-api/codex/models?client_version={client_version}"
-            ))
+            .get(format!("{url}?client_version={client_version}"))
             .bearer_auth(tok);
         if let Some(aid) = account_id {
             req = req.header("ChatGPT-Account-ID", aid);
@@ -3627,7 +3773,7 @@ async fn fetch_agy_live_models() -> Vec<LiveModelInfo> {
     let Some(bin) = resolve_cli_binary_for_plan(ProviderPlan::Gemini) else {
         return Vec::new();
     };
-    let mut cmd = tokio::process::Command::new(&bin);
+    let mut cmd = provider_command(&bin);
     cmd.arg("models")
         .env_remove("GEMINI_API_KEY")
         .env_remove("GOOGLE_API_KEY")
@@ -3840,25 +3986,26 @@ async fn fetch_opencode_endpoint_models(
 
 async fn fetch_openrouter_live_models(
     http: &reqwest::Client,
+    endpoints: &LiveModelEndpoints,
     api_key: Option<String>,
 ) -> Vec<LiveModelInfo> {
     let resp = if let Some(key) = api_key {
         match http
-            .get("https://openrouter.ai/api/v1/models/user")
+            .get(&endpoints.openrouter_user_models_url)
             .bearer_auth(&key)
             .send()
             .await
         {
             Ok(r) if r.status().is_success() => Some(r),
             _ => http
-                .get("https://openrouter.ai/api/v1/models")
+                .get(&endpoints.openrouter_models_url)
                 .send()
                 .await
                 .ok()
                 .filter(|r| r.status().is_success()),
         }
     } else {
-        http.get("https://openrouter.ai/api/v1/models")
+        http.get(&endpoints.openrouter_models_url)
             .send()
             .await
             .ok()
@@ -3939,11 +4086,46 @@ async fn fetch_openrouter_live_models(
     out
 }
 
+const MODELS_DEV_URL: &str = "https://models.dev/api.json";
+// why: this list only fills gaps and the built-in catalog covers for it, so a slow site must not hold up the request
+const MODELS_DEV_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Where the model lists come from, so tests can stand in local servers for the providers and models.dev.
+#[derive(Debug, Clone)]
+pub struct LiveModelEndpoints {
+    pub anthropic_models_url: String,
+    pub codex_models_url: String,
+    pub opencode_models_url: String,
+    pub opencode_go_models_url: String,
+    pub openrouter_user_models_url: String,
+    pub openrouter_models_url: String,
+    pub models_dev_url: String,
+    pub models_dev_timeout: Duration,
+}
+
+impl LiveModelEndpoints {
+    #[must_use]
+    pub fn production() -> Self {
+        Self {
+            anthropic_models_url: "https://api.anthropic.com/v1/models?limit=100".to_string(),
+            codex_models_url: "https://chatgpt.com/backend-api/codex/models".to_string(),
+            opencode_models_url: "https://opencode.ai/inference/v1/models".to_string(),
+            opencode_go_models_url: "https://opencode.ai/inference/go/v1/models".to_string(),
+            openrouter_user_models_url: "https://openrouter.ai/api/v1/models/user".to_string(),
+            openrouter_models_url: "https://openrouter.ai/api/v1/models".to_string(),
+            models_dev_url: MODELS_DEV_URL.to_string(),
+            models_dev_timeout: MODELS_DEV_TIMEOUT,
+        }
+    }
+}
+
 async fn fetch_models_dev_registry(
     http: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
 ) -> BTreeMap<ProviderPlan, Vec<LiveModelInfo>> {
     let mut map: BTreeMap<ProviderPlan, Vec<LiveModelInfo>> = BTreeMap::new();
-    let Ok(resp) = http.get("https://models.dev/api.json").send().await else {
+    let Ok(resp) = http.get(url).timeout(timeout).send().await else {
         return map;
     };
     if !resp.status().is_success() {
@@ -4022,6 +4204,22 @@ async fn fetch_models_dev_registry(
 pub async fn discover_live_models_with_remote(
     store: &CaptainStore,
     workspace_id: &WorkspaceId,
+) -> Vec<LiveModelInfo> {
+    discover_live_models(store, workspace_id, Some(&LiveModelEndpoints::production())).await
+}
+
+/// The models of the connected plans as far as they are known without the network or a provider CLI: local caches, then the built-in catalog.
+pub async fn discover_live_models_local(
+    store: &CaptainStore,
+    workspace_id: &WorkspaceId,
+) -> Vec<LiveModelInfo> {
+    discover_live_models(store, workspace_id, None).await
+}
+
+async fn discover_live_models(
+    store: &CaptainStore,
+    workspace_id: &WorkspaceId,
+    remote: Option<&LiveModelEndpoints>,
 ) -> Vec<LiveModelInfo> {
     let rows = store
         .list_account_secrets_internal(workspace_id)
@@ -4103,6 +4301,7 @@ pub async fn discover_live_models_with_remote(
     let local_dirs = codex_dirs;
     let local_grok_dirs = grok_dirs.clone();
     let connected_for_blocking = connected.clone();
+    let wants_codex_version = remote.is_some();
     let (local_models, codex_client_ver) = tokio::task::spawn_blocking(move || {
         let mut local_out = Vec::new();
         let mut local_seen = BTreeSet::new();
@@ -4113,7 +4312,7 @@ pub async fn discover_live_models_with_remote(
             &mut local_out,
             &mut local_seen,
         );
-        let ver = if connected_for_blocking.contains(&ProviderPlan::Codex) {
+        let ver = if wants_codex_version && connected_for_blocking.contains(&ProviderPlan::Codex) {
             detect_codex_client_version()
         } else {
             "0.162.1".to_string()
@@ -4128,6 +4327,11 @@ pub async fn discover_live_models_with_remote(
             out.push(m);
         }
     }
+
+    let Some(endpoints) = remote else {
+        fill_missing_from_catalog(&connected, &mut out, &mut seen);
+        return out;
+    };
 
     let has_local_grok_models = out.iter().any(|m| m.provider == ProviderPlan::Grok);
     let grok_fallback_home = if grok_has_default_home {
@@ -4159,14 +4363,27 @@ pub async fn discover_live_models_with_remote(
     {
         let fetch_claude = async {
             if connected.contains(&ProviderPlan::Claude) {
-                fetch_claude_live_models(&http, claude_oauth, anthropic_key).await
+                fetch_claude_live_models(
+                    &http,
+                    &endpoints.anthropic_models_url,
+                    claude_oauth,
+                    anthropic_key,
+                )
+                .await
             } else {
                 Vec::new()
             }
         };
         let fetch_codex = async {
             if connected.contains(&ProviderPlan::Codex) {
-                fetch_codex_live_models(&http, codex_creds, openai_key, codex_client_ver).await
+                fetch_codex_live_models(
+                    &http,
+                    &endpoints.codex_models_url,
+                    codex_creds,
+                    openai_key,
+                    codex_client_ver,
+                )
+                .await
             } else {
                 Vec::new()
             }
@@ -4189,7 +4406,7 @@ pub async fn discover_live_models_with_remote(
             if connected.contains(&ProviderPlan::OpenCode) {
                 fetch_opencode_endpoint_models(
                     &http,
-                    "https://opencode.ai/inference/v1/models",
+                    &endpoints.opencode_models_url,
                     ProviderPlan::OpenCode,
                     opencode_key,
                     35,
@@ -4203,7 +4420,7 @@ pub async fn discover_live_models_with_remote(
             if connected.contains(&ProviderPlan::OpenCodeGo) {
                 fetch_opencode_endpoint_models(
                     &http,
-                    "https://opencode.ai/inference/go/v1/models",
+                    &endpoints.opencode_go_models_url,
                     ProviderPlan::OpenCodeGo,
                     opencode_go_key,
                     30,
@@ -4215,7 +4432,7 @@ pub async fn discover_live_models_with_remote(
         };
         let fetch_or = async {
             if connected.contains(&ProviderPlan::OpenRouter) {
-                fetch_openrouter_live_models(&http, openrouter_key).await
+                fetch_openrouter_live_models(&http, endpoints, openrouter_key).await
             } else {
                 Vec::new()
             }
@@ -4270,7 +4487,12 @@ pub async fn discover_live_models_with_remote(
                     }
                 }
             }
-            let registry = fetch_models_dev_registry(&http).await;
+            let registry = fetch_models_dev_registry(
+                &http,
+                &endpoints.models_dev_url,
+                endpoints.models_dev_timeout,
+            )
+            .await;
             for plan in missing_direct {
                 if let Some(reg_models) = registry.get(&plan) {
                     for m in reg_models {
@@ -4283,7 +4505,17 @@ pub async fn discover_live_models_with_remote(
         }
     }
 
-    for plan in &connected {
+    fill_missing_from_catalog(&connected, &mut out, &mut seen);
+    out
+}
+
+/// Gives every connected plan that has no model yet its built-in catalog entries.
+fn fill_missing_from_catalog(
+    connected: &BTreeSet<ProviderPlan>,
+    out: &mut Vec<LiveModelInfo>,
+    seen: &mut BTreeSet<(ProviderPlan, String)>,
+) {
+    for plan in connected {
         let count_for_plan = out.iter().filter(|m| m.provider == *plan).count();
         if count_for_plan == 0 {
             for m in catalog_live_models()
@@ -4296,7 +4528,6 @@ pub async fn discover_live_models_with_remote(
             }
         }
     }
-    out
 }
 
 #[derive(Debug, Clone)]
@@ -4334,18 +4565,15 @@ pub fn resolve_account_execution(
             cli_command: String::new(),
         };
     }
-    let Some(chosen) = (if let Some(pid) = preferred_account_id {
-        matching
-            .iter()
-            .find(|(a, _)| &a.id == pid)
-            .or_else(|| matching.first())
-    } else {
-        matching.iter().max_by_key(|(a, _)| {
-            (
-                a.weekly_left_pct.unwrap_or(100),
-                a.five_hour_left_pct.unwrap_or(100),
-                u8::from(a.is_default),
-            )
+    let pinned = preferred_account_id.and_then(|pid| matching.iter().find(|(a, _)| &a.id == pid));
+    // why: `max_by_key` keeps the last of equal seats, and the list starts with the default and oldest ones
+    let Some(chosen) = pinned.or_else(|| {
+        matching.iter().rev().max_by_key(|(a, _)| {
+            let weekly = a.weekly_left_pct.unwrap_or(100);
+            let five_hour = a.five_hour_left_pct.unwrap_or(100);
+            // why: a seat with either window used up cannot run a turn, however much the other has left
+            let usable = weekly > 0 && five_hour > 0;
+            (usable, weekly, five_hour, a.is_default)
         })
     }) else {
         return ResolvedAccountExecution {
@@ -4801,5 +5029,214 @@ mod tests {
             reqwest::header::HeaderValue::from_static("600"),
         );
         assert_eq!(claude_retry_delay(&headers), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn auto_routing_avoids_used_up_and_disabled_seats() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = CaptainStore::open(tmp.path().join("t.db")).expect("store");
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws.clone(), "qa");
+        let seat = |label: &str, left: Option<(u8, u8)>, is_default: bool| {
+            let acc = store
+                .create_provider_account(
+                    &op,
+                    &CreateAccountRequest {
+                        provider: ProviderPlan::Codex,
+                        label: label.to_string(),
+                        auth_method: "device_oauth".to_string(),
+                        workspace_ref: String::new(),
+                        cli_command: String::new(),
+                        config_dir: tmp.path().join(label).display().to_string(),
+                        env_var_name: String::new(),
+                        secret_value: String::new(),
+                        is_default,
+                    },
+                )
+                .expect("account");
+            if let Some((weekly, five_hour)) = left {
+                store
+                    .update_account_probe_snapshot(
+                        &ws,
+                        &acc.id,
+                        &AccountProbeUpdate {
+                            weekly_left_pct: Some(weekly),
+                            five_hour_left_pct: Some(five_hour),
+                            ..carry_over_update(&acc)
+                        },
+                    )
+                    .expect("snapshot");
+            }
+            acc.id
+        };
+        let used_up = seat("used-up", Some((90, 0)), true);
+        let low = seat("low", Some((40, 100)), false);
+        let best = seat("best", Some((80, 60)), false);
+        let pick = |preferred: Option<&helmroom_core::types::AccountId>| {
+            resolve_account_execution(&store, &ws, ProviderPlan::Codex, preferred).account_id
+        };
+        assert_eq!(pick(None), Some(best.clone()));
+        assert_eq!(pick(Some(&low)), Some(low.clone()), "a pinned seat wins");
+        let disable = |id: &helmroom_core::types::AccountId| {
+            store
+                .update_provider_account(
+                    &op,
+                    id,
+                    &helmroom_core::contract::UpdateAccountRequest {
+                        label: None,
+                        cli_command: None,
+                        config_dir: None,
+                        enabled: Some(false),
+                        is_default: None,
+                    },
+                )
+                .expect("disable");
+        };
+        disable(&low);
+        assert_eq!(pick(Some(&low)), Some(best.clone()));
+        disable(&best);
+        assert_eq!(pick(None), Some(used_up), "the last seat is still tried");
+    }
+
+    /// A local stand-in for the OpenCode Go model list and models.dev. The registry answers only once `open` is set.
+    async fn model_upstream() -> (
+        LiveModelEndpoints,
+        Arc<watch::Sender<bool>>,
+        Arc<Mutex<u32>>,
+    ) {
+        use axum::routing::get;
+        let open = Arc::new(watch::channel(true).0);
+        let calls = Arc::new(Mutex::new(0u32));
+        let (gate, counter) = (Arc::clone(&open), Arc::clone(&calls));
+        let app = axum::Router::new()
+            .route(
+                "/direct",
+                get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+            )
+            .route(
+                "/registry",
+                get(move || {
+                    let (gate, counter) = (Arc::clone(&gate), Arc::clone(&counter));
+                    async move {
+                        let call = {
+                            let mut calls = counter.lock();
+                            *calls += 1;
+                            *calls
+                        };
+                        let _ = gate.subscribe().wait_for(|open| *open).await;
+                        axum::Json(json!({ "opencode-go": { "models": {
+                            format!("call-{call}"): { "name": "From registry", "tool_call": true }
+                        } } }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let none = format!("{base}/none");
+        let endpoints = LiveModelEndpoints {
+            anthropic_models_url: none.clone(),
+            codex_models_url: none.clone(),
+            opencode_models_url: none.clone(),
+            opencode_go_models_url: format!("{base}/direct"),
+            openrouter_user_models_url: none.clone(),
+            openrouter_models_url: none,
+            models_dev_url: format!("{base}/registry"),
+            models_dev_timeout: Duration::from_secs(10),
+        };
+        (endpoints, open, calls)
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_model_list_is_served_while_one_refresh_replaces_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(CaptainStore::open(tmp.path().join("t.db")).expect("store"));
+        let ws = WorkspaceId::default_workspace();
+        store
+            .create_provider_account(
+                &Principal::operator(ws.clone(), "qa"),
+                &CreateAccountRequest {
+                    provider: ProviderPlan::OpenCodeGo,
+                    label: "Go".to_string(),
+                    auth_method: "api_key".to_string(),
+                    workspace_ref: String::new(),
+                    cli_command: String::new(),
+                    config_dir: String::new(),
+                    env_var_name: String::new(),
+                    secret_value: "go-key".to_string(),
+                    is_default: true,
+                },
+            )
+            .expect("account");
+        let (endpoints, open, calls) = model_upstream().await;
+        let mut cache = LiveModelCache::new();
+        cache.ttl = Duration::ZERO;
+        cache.set_endpoints(endpoints);
+        let cache = Arc::new(cache);
+        let ids = |models: Vec<LiveModelInfo>| -> Vec<String> {
+            models.into_iter().map(|m| m.id).collect()
+        };
+        let stored = || cache.get_stale().map(ids);
+
+        let first = ids(cache.refresh(&store, &ws).await);
+        assert_eq!(first, ["opencode-go/call-1"]);
+        assert!(
+            cache.get_fresh().is_none(),
+            "already due with a zero lifetime"
+        );
+
+        open.send_replace(false);
+        for _ in 0..3 {
+            assert_eq!(ids(cache.current(&store, &ws).await), first);
+        }
+        until("the refresh to reach the registry", || *calls.lock() == 2).await;
+        open.send_replace(true);
+        until("the refreshed list", || {
+            stored() == Some(vec!["opencode-go/call-2".to_string()])
+        })
+        .await;
+        assert_eq!(*calls.lock(), 2, "three readers shared one refresh");
+
+        open.send_replace(false);
+        cache.current(&store, &ws).await;
+        until("the next refresh to reach the registry", || {
+            *calls.lock() == 3
+        })
+        .await;
+        cache.invalidate();
+        assert_eq!(stored(), None);
+        let offline = cache.current(&store, &ws).await;
+        assert!(!offline.is_empty() && offline.iter().all(|m| m.source != "models.dev"));
+        open.send_replace(true);
+        until("the list fetched after the account change", || {
+            stored() == Some(vec!["opencode-go/call-4".to_string()])
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_model_registry_gives_up_after_its_own_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/api.json", listener.local_addr().expect("addr"));
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .build()
+            .expect("client");
+        let started = Instant::now();
+        let found = fetch_models_dev_registry(&http, &url, Duration::from_millis(200)).await;
+        assert!(found.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

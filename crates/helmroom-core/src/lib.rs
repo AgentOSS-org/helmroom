@@ -6,6 +6,7 @@ pub mod clock;
 pub mod contract;
 pub mod error;
 pub mod pins;
+pub mod platform;
 pub mod provider;
 pub mod schedules;
 pub mod security;

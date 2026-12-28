@@ -39,6 +39,8 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::scoped_fs::{OpenedFile, ScopedDir, ScopedFsError};
+
 use crate::auth::{
     RATE_BASE_LOCKOUT_SECS, RATE_MAX_FAILURES, RATE_MAX_LOCKOUT_SECS, RATE_WINDOW_SECS,
     SESSION_TTL_SECS, hash_password, hash_token, random_hex, verify_decoy_password,
@@ -115,6 +117,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (26, include_str!("../migrations/026_skill_pulls.sql")),
     (27, include_str!("../migrations/027_prompt_cache_ttl.sql")),
+    (28, include_str!("../migrations/028_large_db_indexes.sql")),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
@@ -220,10 +223,11 @@ const READ_POOL_SIZE: usize = 4;
 const BUSY_TIMEOUT_MS: i64 = 5_000;
 const PAGE_CACHE_KIB: i64 = 32_768;
 const MMAP_BYTES: i64 = 268_435_456;
+const WAL_KEEP_BYTES: i64 = 33_554_432;
 
 pub struct CaptainStore {
     // why: fields drop in order, and only a writable last connection can checkpoint and remove the WAL, so readers must close before `conn`
-    read_pool: Vec<Mutex<Connection>>,
+    pub(crate) read_pool: Vec<Mutex<Connection>>,
     read_cursor: AtomicUsize,
     pub(crate) conn: Mutex<Connection>,
     pub(crate) db_path: PathBuf,
@@ -270,6 +274,9 @@ impl CaptainStore {
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(map_sql_err)?;
         apply_speed_pragmas(&conn)?;
+        // why: without a limit the write-ahead log stays as large as the biggest burst of writes it ever held
+        conn.pragma_update(None, "journal_size_limit", WAL_KEEP_BYTES)
+            .map_err(map_sql_err)?;
         set_file_mode_0600(&db_path)?;
 
         let mut store = Self {
@@ -295,20 +302,22 @@ impl CaptainStore {
             return Ok(Vec::new());
         }
         (0..READ_POOL_SIZE)
-            .map(|_| {
-                let conn = Connection::open_with_flags(
-                    &self.db_path,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                        | OpenFlags::SQLITE_OPEN_URI,
-                )
-                .map_err(map_sql_err)?;
-                apply_speed_pragmas(&conn)?;
-                conn.pragma_update(None, "query_only", "ON")
-                    .map_err(map_sql_err)?;
-                Ok(Mutex::new(conn))
-            })
+            .map(|_| self.open_reader().map(Mutex::new))
             .collect()
+    }
+
+    pub(crate) fn open_reader(&self) -> Result<Connection, CaptainError> {
+        let conn = Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(map_sql_err)?;
+        apply_speed_pragmas(&conn)?;
+        conn.pragma_update(None, "query_only", "ON")
+            .map_err(map_sql_err)?;
+        Ok(conn)
     }
 
     #[must_use]
@@ -360,16 +369,19 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
 
         let now = self.clock.now().unix_secs();
+        let mut backed_up = false;
         for &(target_version, sql) in MIGRATIONS {
             if target_version <= current_version {
                 continue;
             }
-            if current_version > 0 {
+            // why: one copy from before the first pending step restores the whole upgrade, and a copy per step filled disks with near-identical databases
+            if current_version > 0 && !backed_up {
                 let backup_path = PathBuf::from(format!(
                     "{}.pre-v{target_version}.bak",
                     self.db_path.display()
                 ));
                 vacuum_into_locked(&conn, &backup_path)?;
+                backed_up = true;
             }
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1905,6 +1917,19 @@ impl CaptainStore {
                 "Run `helmroom mission list` to see active missions.",
             ));
         }
+        // why: an archived Captain can no longer be messaged, so leaving its crew running or its questions open strands them
+        tx.execute(
+            "UPDATE workers SET state = 'aborted', session_id = NULL, cache_ttl_secs = NULL, cache_touched_at = NULL, last_turn_cache_read_tokens = 0, last_turn_cache_write_tokens = 0, last_turn_input_tokens = 0, updated_at = ?1 WHERE workspace_id = ?2 AND mission_id = ?3 AND state NOT IN ('merged', 'aborted', 'failed')",
+            params![now.unix_secs(), principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        recompute_overlaps_tx(&tx, &principal.workspace_id, mission_id)?;
+        dismiss_open_inbox_items_tx(&tx, &principal.workspace_id, mission_id, None, now)?;
+        tx.execute(
+            "UPDATE auth_tokens SET revoked_at = ?1 WHERE workspace_id = ?2 AND mission_scope = ?3 AND revoked_at IS NULL",
+            params![now.unix_secs(), principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
         insert_audit_tx(
             &tx,
             &principal.workspace_id,
@@ -1917,7 +1942,9 @@ impl CaptainStore {
         )?;
         tx.commit().map_err(map_sql_err)?;
         drop(conn);
-        self.get_mission(principal, mission_id)
+        // why: a Captain that archives itself has just had its own token revoked
+        let sys = Principal::operator(principal.workspace_id.clone(), "system:archive");
+        self.get_mission(&sys, mission_id)
     }
 
     pub fn delete_mission(
@@ -1986,6 +2013,16 @@ impl CaptainStore {
         .map_err(map_sql_err)?;
         tx.execute(
             "DELETE FROM mission_messages WHERE workspace_id = ?1 AND (to_mission_id = ?2 OR from_mission_id = ?2)",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM pins WHERE workspace_id = ?1 AND scope IN ('mission', 'worker') AND mission_id = ?2",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM skill_attachments WHERE workspace_id = ?1 AND ((scope = 'mission' AND target_id = ?2) OR (scope = 'worker' AND target_id IN (SELECT id FROM workers WHERE workspace_id = ?1 AND mission_id = ?2)))",
             params![principal.workspace_id.as_str(), mission_id.as_str()],
         )
         .map_err(map_sql_err)?;
@@ -2581,56 +2618,38 @@ impl CaptainStore {
         select_cols: &str,
     ) -> Result<Vec<Worker>, CaptainError> {
         principal.require_scope(Scope::WorkerRead)?;
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let conn = self.read_conn();
+        let ws = principal.workspace_id.as_str();
         let mut out = Vec::new();
-        if let Some(mid) = mission_id {
-            let sql = format!(
-                "SELECT {WORKER_SELECT_COLS} FROM ( \
-                    SELECT {select_cols} FROM workers \
-                    WHERE workspace_id = ?1 AND mission_id = ?2 \
-                    ORDER BY \
-                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN 1 ELSE 0 END ASC, \
-                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN -updated_at ELSE depth END ASC, \
-                        created_at ASC, \
-                        id ASC \
-                    LIMIT ?3 \
-                ) ORDER BY depth ASC, created_at ASC, id ASC"
-            );
-            let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map(
-                    params![principal.workspace_id.as_str(), mid.as_str(), limit_i64],
-                    map_worker_row,
-                )
-                .map_err(map_sql_err)?;
-            for r in rows {
-                out.push(r.map_err(map_sql_err)??);
-            }
-        } else {
-            let sql = format!(
-                "SELECT {WORKER_SELECT_COLS} FROM ( \
-                    SELECT {select_cols} FROM workers \
-                    WHERE workspace_id = ?1 \
-                    ORDER BY \
-                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN 1 ELSE 0 END ASC, \
-                        CASE WHEN state IN ('merged', 'aborted', 'failed') THEN -updated_at ELSE depth END ASC, \
-                        created_at ASC, \
-                        id ASC \
-                    LIMIT ?2 \
-                ) ORDER BY depth ASC, created_at ASC, id ASC"
-            );
-            let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map(
-                    params![principal.workspace_id.as_str(), limit_i64],
-                    map_worker_row,
-                )
-                .map_err(map_sql_err)?;
-            for r in rows {
-                out.push(r.map_err(map_sql_err)??);
+        {
+            let conn = self.read_conn();
+            if let Some(mid) = mission_id {
+                let mut stmt = conn
+                    .prepare_cached(&format!(
+                        "SELECT {select_cols} FROM workers WHERE workspace_id = ?1 AND mission_id = ?2"
+                    ))
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(params![ws, mid.as_str()], map_worker_row)
+                    .map_err(map_sql_err)?;
+                for r in rows {
+                    out.push(r.map_err(map_sql_err)??);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare_cached(&format!(
+                        "SELECT {select_cols} FROM workers WHERE workspace_id = ?1"
+                    ))
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(params![ws], map_worker_row)
+                    .map_err(map_sql_err)?;
+                for r in rows {
+                    out.push(r.map_err(map_sql_err)??);
+                }
             }
         }
+        // why: ordering here costs microseconds, where SQLite sorted every wide worker row twice on each poll
+        order_listed_workers(&mut out, limit);
         Ok(out)
     }
 
@@ -4918,7 +4937,15 @@ impl CaptainStore {
                 )?;
                 stopped_ids.push(node.id.clone());
             }
+            dismiss_open_inbox_items_tx(
+                &tx,
+                &principal.workspace_id,
+                &target.mission_id,
+                Some(&node.id),
+                now,
+            )?;
         }
+        recompute_overlaps_tx(&tx, &principal.workspace_id, &target.mission_id)?;
         insert_audit_tx(
             &tx,
             &principal.workspace_id,
@@ -4963,11 +4990,22 @@ impl CaptainStore {
             )
             .map_err(map_sql_err)?;
             tx.execute(
+                "DELETE FROM pins WHERE workspace_id = ?1 AND scope = 'worker' AND worker_id = ?2",
+                params![principal.workspace_id.as_str(), wid.as_str()],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "DELETE FROM skill_attachments WHERE workspace_id = ?1 AND scope = 'worker' AND target_id = ?2",
+                params![principal.workspace_id.as_str(), wid.as_str()],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
                 "DELETE FROM workers WHERE workspace_id = ?1 AND id = ?2",
                 params![principal.workspace_id.as_str(), wid.as_str()],
             )
             .map_err(map_sql_err)?;
         }
+        recompute_overlaps_tx(&tx, &principal.workspace_id, &target.mission_id)?;
         insert_event_tx(
             &tx,
             &principal.workspace_id,
@@ -6046,8 +6084,9 @@ impl CaptainStore {
     ) -> Result<(), CaptainError> {
         let now = self.clock.now().unix_secs();
         let conn = self.conn.lock();
+        // why: a stop can land between creating the run and starting its process, and it must win
         conn.execute(
-            "UPDATE agent_runs SET status = 'running', pid = ?1, stdout_path = ?2, stderr_path = ?3, exit_path = ?4, started_at = COALESCE(started_at, ?5), updated_at = ?5 WHERE id = ?6",
+            "UPDATE agent_runs SET status = 'running', pid = ?1, stdout_path = ?2, stderr_path = ?3, exit_path = ?4, started_at = COALESCE(started_at, ?5), updated_at = ?5 WHERE id = ?6 AND status <> 'cancelled'",
             params![
                 i64::from(pid),
                 stdout_path,
@@ -6065,7 +6104,7 @@ impl CaptainStore {
         let now = self.clock.now().unix_secs();
         let conn = self.conn.lock();
         conn.execute(
-            "UPDATE agent_runs SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            "UPDATE agent_runs SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status <> 'cancelled'",
             params![status, now, run_id],
         )
         .map_err(map_sql_err)?;
@@ -6388,11 +6427,6 @@ impl CaptainStore {
             validate_shared_rel_path(clean_dir)?
         };
         let disk_root = self.shared_workspace_dir(mission_id);
-        let target_dir = if validated_prefix.is_empty() {
-            disk_root.clone()
-        } else {
-            disk_root.join(&validated_prefix)
-        };
         if validated_prefix.is_empty() && !disk_root.is_dir() {
             let files = self.list_recorded_shared_files(
                 principal,
@@ -6404,63 +6438,35 @@ impl CaptainStore {
         let mut files = BTreeMap::new();
         let mut folders = BTreeSet::new();
 
-        if disk_root.is_dir() && target_dir.is_dir() {
-            let canon_root = fs::canonicalize(&disk_root).map_err(|err| {
-                CaptainError::new(
-                    ErrorCode::Internal,
-                    format!("Failed resolving workspace root: {err}"),
-                    "Verify permissions on the shared workspace directory.",
-                )
-            })?;
-            let canon_target = fs::canonicalize(&target_dir).map_err(|err| {
-                CaptainError::new(
-                    ErrorCode::Internal,
-                    format!("Failed resolving workspace folder '{validated_prefix}': {err}"),
-                    "Verify permissions on the shared workspace directory.",
-                )
-            })?;
-            if !canon_target.starts_with(&canon_root) {
+        // why: the folder is listed through the workspace's directory handle, so a link cannot make this list a folder outside it
+        let entries = match ScopedDir::open(&disk_root).and_then(|dir| dir.list(&validated_prefix))
+        {
+            Ok(entries) => entries,
+            Err(err) if err.is_refusal() => {
                 return Err(CaptainError::new(
                     ErrorCode::Forbidden,
                     "Folder escapes the mission shared workspace.",
                     "Use a relative path inside the mission shared directory.",
                 ));
             }
-            if let Ok(entries) = fs::read_dir(&canon_target) {
-                for entry in entries.flatten() {
-                    let file_name = entry.file_name();
-                    let Some(name) = file_name.to_str() else {
-                        continue;
-                    };
-                    if name.is_empty() || name.starts_with('.') {
-                        continue;
-                    }
-                    let path = entry.path();
-                    let Ok(meta) = fs::symlink_metadata(&path) else {
-                        continue;
-                    };
-                    if meta.file_type().is_symlink() {
-                        continue;
-                    }
-                    let rel = if validated_prefix.is_empty() {
-                        name.to_string()
-                    } else {
-                        format!("{validated_prefix}/{name}")
-                    };
-                    let Ok(clean_rel) = validate_shared_rel_path(&rel) else {
-                        continue;
-                    };
-                    if meta.is_dir() {
-                        folders.insert(clean_rel);
-                    } else if meta.is_file() {
-                        let mtime = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-                        files.insert(clean_rel, (meta.len(), mtime));
-                    }
-                }
+            Err(_) => Vec::new(),
+        };
+        for entry in entries {
+            if entry.name.is_empty() || entry.name.starts_with('.') {
+                continue;
+            }
+            let rel = if validated_prefix.is_empty() {
+                entry.name
+            } else {
+                format!("{validated_prefix}/{}", entry.name)
+            };
+            let Ok(clean_rel) = validate_shared_rel_path(&rel) else {
+                continue;
+            };
+            if entry.is_dir {
+                folders.insert(clean_rel);
+            } else {
+                files.insert(clean_rel, (entry.len, entry.mtime_secs));
             }
         }
         let files = self.attach_shared_file_metadata(principal, mission_id, files)?;
@@ -6664,6 +6670,11 @@ impl CaptainStore {
                     "Create a Captain before creating workspace folders.",
                 ));
             }
+            // why: the folder is made through the workspace's directory handle, so the check and the creation are one step
+            let disk_root = self.shared_workspace_dir(mission_id);
+            open_shared_workspace_for_write(&disk_root, &rel)?
+                .create_dir_all(&rel)
+                .map_err(|err| shared_write_error(&rel, "creating shared folder", &err))?;
             insert_event_tx(
                 &tx,
                 &principal.workspace_id,
@@ -6677,15 +6688,6 @@ impl CaptainStore {
             )?;
             tx.commit().map_err(map_sql_err)?;
         }
-        let disk_root = self.shared_workspace_dir(mission_id);
-        let dir_path = disk_root.join(&rel);
-        fs::create_dir_all(&dir_path).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed creating shared folder '{rel}': {err}"),
-                "Verify permissions on --data-dir.",
-            )
-        })?;
         self.list_shared_folders(principal, mission_id)
     }
 
@@ -6809,29 +6811,26 @@ impl CaptainStore {
         let mime_type = infer_shared_file_mime(&rel).to_string();
         let is_binary_ext = is_binary_shared_extension(&rel);
         let disk_root = self.shared_workspace_dir(mission_id);
-        let disk_path = disk_root.join(&rel);
-        if let Ok(meta) = fs::symlink_metadata(&disk_path)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-            && let (Ok(canon_root), Ok(canon_file)) =
-                (fs::canonicalize(&disk_root), fs::canonicalize(&disk_path))
-            && canon_file.starts_with(&canon_root)
-        {
+        if let Some(opened) = open_shared_disk_file(&disk_root, &rel) {
             const MAX_BINARY_ASSET_BYTES: u64 = 256 * 1024 * 1024;
             const MAX_INLINE_TEXT_BYTES: u64 = 4 * 1024 * 1024;
-            const MAX_TRUNCATED_TEXT_PREFIX_BYTES: usize = 256 * 1024;
-            let disk_mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+            const MAX_TRUNCATED_TEXT_PREFIX_BYTES: u64 = 256 * 1024;
+            let disk_len = opened.len;
+            let disk_mtime = opened.mtime_secs();
+            let read_failed = |err: std::io::Error| {
+                CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("Failed reading shared file '{rel}': {err}"),
+                    "Verify permissions on the shared workspace directory.",
+                )
+            };
             let (updated_by, updated_at) = match db_row {
                 Some((_, _, by, db_ts)) => (by, db_ts.max(disk_mtime)),
                 None => ("agent".to_string(), disk_mtime),
             };
             read_by.dedup();
             if is_binary_ext {
-                if meta.len() > MAX_BINARY_ASSET_BYTES {
+                if disk_len > MAX_BINARY_ASSET_BYTES {
                     return Err(CaptainError::new(
                         ErrorCode::InvalidInput,
                         format!("Shared file '{rel}' exceeds 256 MB media streaming limit."),
@@ -6842,7 +6841,7 @@ impl CaptainStore {
                     mission_id: mission_id.clone(),
                     path: rel,
                     content: String::new(),
-                    size_bytes: meta.len(),
+                    size_bytes: disk_len,
                     updated_by,
                     updated_at: Timestamp::from_unix_secs(updated_at),
                     read_by,
@@ -6851,32 +6850,16 @@ impl CaptainStore {
                     mime_type,
                 });
             }
-            if meta.len() > MAX_INLINE_TEXT_BYTES {
-                use std::io::Read;
-                let mut f = fs::File::open(&canon_file).map_err(|err| {
-                    CaptainError::new(
-                        ErrorCode::Internal,
-                        format!("Failed reading shared file '{rel}': {err}"),
-                        "Verify permissions on the shared workspace directory.",
-                    )
-                })?;
-                let mut buf = Vec::with_capacity(MAX_TRUNCATED_TEXT_PREFIX_BYTES);
-                f.by_ref()
-                    .take(MAX_TRUNCATED_TEXT_PREFIX_BYTES as u64)
-                    .read_to_end(&mut buf)
-                    .map_err(|err| {
-                        CaptainError::new(
-                            ErrorCode::Internal,
-                            format!("Failed reading shared file '{rel}': {err}"),
-                            "Verify permissions on the shared workspace directory.",
-                        )
-                    })?;
+            if disk_len > MAX_INLINE_TEXT_BYTES {
+                let buf = opened
+                    .read_prefix(MAX_TRUNCATED_TEXT_PREFIX_BYTES)
+                    .map_err(read_failed)?;
                 if let Some(prefix) = decode_utf8_prefix(&buf) {
                     return Ok(SharedFile {
                         mission_id: mission_id.clone(),
                         path: rel,
                         content: prefix,
-                        size_bytes: meta.len(),
+                        size_bytes: disk_len,
                         updated_by,
                         updated_at: Timestamp::from_unix_secs(updated_at),
                         read_by,
@@ -6889,7 +6872,7 @@ impl CaptainStore {
                     mission_id: mission_id.clone(),
                     path: rel,
                     content: String::new(),
-                    size_bytes: meta.len(),
+                    size_bytes: disk_len,
                     updated_by,
                     updated_at: Timestamp::from_unix_secs(updated_at),
                     read_by,
@@ -6898,19 +6881,16 @@ impl CaptainStore {
                     mime_type,
                 });
             }
-            let bytes = fs::read(&canon_file).map_err(|err| {
-                CaptainError::new(
-                    ErrorCode::Internal,
-                    format!("Failed reading shared file '{rel}': {err}"),
-                    "Verify permissions on the shared workspace directory.",
-                )
-            })?;
+            // why: the size limit was checked on this same handle, so a file swapped in later cannot be read past it
+            let bytes = opened
+                .read_prefix(MAX_INLINE_TEXT_BYTES)
+                .map_err(read_failed)?;
             match String::from_utf8(bytes) {
                 Ok(content) => {
                     return Ok(SharedFile {
                         mission_id: mission_id.clone(),
                         path: rel,
-                        size_bytes: u64::try_from(content.len()).unwrap_or(meta.len()),
+                        size_bytes: u64::try_from(content.len()).unwrap_or(disk_len),
                         content,
                         updated_by,
                         updated_at: Timestamp::from_unix_secs(updated_at),
@@ -6925,7 +6905,7 @@ impl CaptainStore {
                         mission_id: mission_id.clone(),
                         path: rel,
                         content: String::new(),
-                        size_bytes: meta.len(),
+                        size_bytes: disk_len,
                         updated_by,
                         updated_at: Timestamp::from_unix_secs(updated_at),
                         read_by,
@@ -6972,22 +6952,15 @@ impl CaptainStore {
         let mime_type = infer_shared_file_mime(&rel).to_string();
 
         let disk_root = self.shared_workspace_dir(mission_id);
-        let disk_path = disk_root.join(&rel);
-        if let Ok(meta) = fs::symlink_metadata(&disk_path)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-            && let (Ok(canon_root), Ok(canon_file)) =
-                (fs::canonicalize(&disk_root), fs::canonicalize(&disk_path))
-            && canon_file.starts_with(&canon_root)
-        {
-            if meta.len() > MAX_RAW_BYTES {
+        if let Some(opened) = open_shared_disk_file(&disk_root, &rel) {
+            if opened.len > MAX_RAW_BYTES {
                 return Err(CaptainError::new(
                     ErrorCode::InvalidInput,
                     format!("Shared file '{rel}' exceeds 64 MB asset preview limit."),
                     "Open large artifacts directly from the shared workspace folder.",
                 ));
             }
-            let bytes = fs::read(&canon_file).map_err(|err| {
+            let bytes = opened.read_prefix(MAX_RAW_BYTES).map_err(|err| {
                 CaptainError::new(
                     ErrorCode::Internal,
                     format!("Failed reading shared file '{rel}': {err}"),
@@ -6997,7 +6970,7 @@ impl CaptainStore {
             return Ok((bytes, mime_type));
         }
 
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let db_content: Option<String> = conn
             .query_row(
                 "SELECT content FROM shared_files WHERE workspace_id = ?1 AND mission_id = ?2 AND path = ?3",
@@ -7026,48 +6999,37 @@ impl CaptainStore {
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
         let disk_root = self.shared_workspace_dir(mission_id);
-        let disk_path = disk_root.join(&rel);
-        let meta = fs::symlink_metadata(&disk_path).map_err(|_| {
+        let not_found = |what: &str| {
             CaptainError::new(
                 ErrorCode::NotFound,
-                format!("Shared file '{rel}' not found on disk."),
+                format!("Shared file '{rel}' {what}."),
                 "List files in the mission shared workspace first.",
             )
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(CaptainError::new(
-                ErrorCode::NotFound,
-                format!("Shared file '{rel}' is not a regular file."),
-                "List files in the mission shared workspace first.",
-            ));
-        }
-        let canon_root = fs::canonicalize(&disk_root).map_err(|err| {
+        };
+        let escapes = || {
             CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed resolving workspace root: {err}"),
-                "Verify permissions on the shared workspace directory.",
-            )
-        })?;
-        let canon_file = fs::canonicalize(&disk_path).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed resolving shared file '{rel}': {err}"),
-                "Verify permissions on the shared workspace directory.",
-            )
-        })?;
-        if !canon_file.starts_with(&canon_root) {
-            return Err(CaptainError::new(
                 ErrorCode::Forbidden,
                 "Path escapes the mission shared workspace.",
                 "Use a relative path inside the mission shared directory.",
-            ));
-        }
-        let mtime_nanos = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        Ok((canon_file, rel, meta.len(), mtime_nanos))
+            )
+        };
+        let scoped = ScopedDir::open(&disk_root).map_err(|_| not_found("not found on disk"))?;
+        let opened = scoped.open_regular(&rel).map_err(|err| match err {
+            ScopedFsError::Escape | ScopedFsError::InvalidPath => escapes(),
+            ScopedFsError::Symlink | ScopedFsError::NotRegular => {
+                not_found("is not a regular file")
+            }
+            _ => not_found("not found on disk"),
+        })?;
+        // why: transcoders and PDF renderers are separate programs and need a path; it is the real path of the file just opened and checked
+        let real_file = scoped.real_path(&rel).map_err(|err| {
+            if err.is_refusal() {
+                escapes()
+            } else {
+                not_found("not found on disk")
+            }
+        })?;
+        Ok((real_file, rel, opened.len, opened.mtime_nanos()))
     }
 
     pub fn read_shared_file_range(
@@ -7083,15 +7045,8 @@ impl CaptainStore {
         let mime_type = infer_shared_file_mime(&rel).to_string();
 
         let disk_root = self.shared_workspace_dir(mission_id);
-        let disk_path = disk_root.join(&rel);
-        if let Ok(meta) = fs::symlink_metadata(&disk_path)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-            && let (Ok(canon_root), Ok(canon_file)) =
-                (fs::canonicalize(&disk_root), fs::canonicalize(&disk_path))
-            && canon_file.starts_with(&canon_root)
-        {
-            return read_disk_file_range(&canon_file, &rel, &mime_type, range_header);
+        if let Some(opened) = open_shared_disk_file(&disk_root, &rel) {
+            return read_open_file_range(opened.file, opened.len, &rel, &mime_type, range_header);
         }
 
         let (bytes, mime) = self.read_shared_file_bytes(principal, mission_id, raw_path)?;
@@ -7145,24 +7100,28 @@ impl CaptainStore {
         let now = self.clock.now();
         let size_bytes = u64::try_from(content.len()).unwrap_or(0);
 
-        let disk_root = self.shared_workspace_dir(mission_id);
-        let disk_path = disk_root.join(&rel);
-        if let Some(parent) = disk_path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                CaptainError::new(
-                    ErrorCode::Internal,
-                    format!("Failed preparing shared file directory: {err}"),
-                    "Verify permissions on --data-dir.",
+        {
+            let conn = self.conn.lock();
+            verify_principal_alive_tx(&conn, principal, now.unix_secs())?;
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                    params![principal.workspace_id.as_str(), mission_id.as_str()],
+                    |r| r.get(0),
                 )
-            })?;
+                .map_err(map_sql_err)?;
+            if exists == 0 {
+                return Err(CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Captain '{}' not found.", mission_id.as_str()),
+                    "Create a Captain before writing shared workspace files.",
+                ));
+            }
         }
-        fs::write(&disk_path, content).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed writing shared file to disk: {err}"),
-                "Verify disk space and permissions.",
-            )
-        })?;
+        let disk_root = self.shared_workspace_dir(mission_id);
+        open_shared_workspace_for_write(&disk_root, &rel)?
+            .write(&rel, content.as_bytes())
+            .map_err(|err| shared_write_error(&rel, "writing shared file to disk", &err))?;
 
         let mut conn = self.conn.lock();
         let tx = conn
@@ -7295,8 +7254,7 @@ impl CaptainStore {
         let rel = validate_shared_rel_path(&raw_rel)?;
 
         let disk_root = self.shared_workspace_dir(mission_id);
-        let attachments_dir = disk_root.join("attachments");
-        fs::create_dir_all(&attachments_dir).map_err(|err| {
+        fs::create_dir_all(&disk_root).map_err(|err| {
             CaptainError::new(
                 ErrorCode::Internal,
                 format!("Failed preparing attachments directory: {err}"),
@@ -7317,75 +7275,34 @@ impl CaptainStore {
                 "Ensure the shared workspace directory is a regular directory.",
             ));
         }
-        let attach_meta = fs::symlink_metadata(&attachments_dir).map_err(|err| {
+        let scoped = ScopedDir::open(&disk_root).map_err(|err| {
             CaptainError::new(
                 ErrorCode::Internal,
-                format!("Failed inspecting attachments directory: {err}"),
+                format!("Failed opening shared workspace root: {err}"),
                 "Verify permissions on --data-dir.",
             )
         })?;
-        if attach_meta.file_type().is_symlink() || !attach_meta.is_dir() {
-            return Err(CaptainError::new(
-                ErrorCode::WorktreeEscape,
-                "Attachments directory cannot be a symlink.",
-                "Ensure <shared_dir>/attachments is a regular directory.",
-            ));
-        }
-        let canon_root = fs::canonicalize(&disk_root).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed resolving shared workspace root: {err}"),
-                "Verify permissions on --data-dir.",
-            )
-        })?;
-        let canon_attach = fs::canonicalize(&attachments_dir).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed resolving attachments directory: {err}"),
-                "Verify permissions on --data-dir.",
-            )
-        })?;
-        if !canon_attach.starts_with(&canon_root) {
-            return Err(CaptainError::new(
-                ErrorCode::WorktreeEscape,
-                "Attachments directory escapes the mission shared workspace.",
-                "Remove symlinked directories inside the mission shared workspace.",
-            ));
-        }
-
-        let disk_path = disk_root.join(&rel);
-        if let Ok(existing) = fs::symlink_metadata(&disk_path)
-            && existing.file_type().is_symlink()
-        {
-            return Err(CaptainError::new(
-                ErrorCode::WorktreeEscape,
-                "Target attachment path is a symlink.",
-                "Retry the upload.",
-            ));
-        }
-        fs::write(&disk_path, bytes).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed writing attachment to disk: {err}"),
-                "Verify disk space and permissions on --data-dir.",
-            )
-        })?;
-        let canon_file = fs::canonicalize(&disk_path).map_err(|err| {
-            let _ = fs::remove_file(&disk_path);
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed verifying attachment path: {err}"),
-                "Verify permissions on --data-dir.",
-            )
-        })?;
-        if !canon_file.starts_with(&canon_root) {
-            let _ = fs::remove_file(&disk_path);
-            return Err(CaptainError::new(
-                ErrorCode::WorktreeEscape,
-                "Uploaded attachment escaped the mission shared workspace.",
-                "Verify the shared workspace directory has no symlinks.",
-            ));
-        }
+        // why: an upload takes no link at all, creates `attachments` from the workspace handle, and refuses to replace an existing file, so a planted link can neither redirect nor receive it
+        scoped
+            .write_strict(&rel, bytes, true, None)
+            .map_err(|err| match err {
+                ScopedFsError::Symlink | ScopedFsError::NotDirectory => CaptainError::new(
+                    ErrorCode::WorktreeEscape,
+                    "Attachments directory cannot be a symlink.",
+                    "Ensure <shared_dir>/attachments is a regular directory.",
+                ),
+                ScopedFsError::Escape | ScopedFsError::InvalidPath => CaptainError::new(
+                    ErrorCode::WorktreeEscape,
+                    "Uploaded attachment escaped the mission shared workspace.",
+                    "Verify the shared workspace directory has no symlinks.",
+                ),
+                other => CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("Failed writing attachment to disk: {other}"),
+                    "Verify disk space and permissions on --data-dir.",
+                ),
+            })?;
+        let real_file = scoped.real_root().join(&rel);
 
         let size_bytes = u64::try_from(bytes.len()).unwrap_or(0);
         let mime_type = infer_attachment_mime(&rel, mime_hint);
@@ -7403,7 +7320,7 @@ impl CaptainStore {
             )
             .map_err(map_sql_err)?;
         if exists == 0 {
-            let _ = fs::remove_file(&canon_file);
+            let _ = scoped.remove_file_strict(&rel);
             return Err(CaptainError::new(
                 ErrorCode::NotFound,
                 format!("Captain '{}' not found.", mission_id.as_str()),
@@ -7451,7 +7368,7 @@ impl CaptainStore {
             name: clean_name,
             mime_type,
             size_bytes,
-            abs_path: canon_file.display().to_string(),
+            abs_path: real_file.display().to_string(),
         })
     }
 
@@ -7471,7 +7388,7 @@ impl CaptainStore {
             ));
         }
         let disk_root = self.shared_workspace_dir(mission_id);
-        let canon_root = fs::canonicalize(&disk_root).map_err(|_| {
+        let scoped = ScopedDir::open(&disk_root).map_err(|_| {
             CaptainError::new(
                 ErrorCode::NotFound,
                 "Mission shared workspace has no uploaded attachments yet.",
@@ -7485,47 +7402,52 @@ impl CaptainStore {
             if !seen.insert(rel.clone()) {
                 continue;
             }
-            let disk_path = disk_root.join(&rel);
-            let meta = fs::symlink_metadata(&disk_path).map_err(|_| {
+            let escapes = || {
                 CaptainError::new(
-                    ErrorCode::NotFound,
-                    format!("Attachment '{rel}' not found in shared workspace."),
-                    "Upload the file to the mission shared workspace before sending it in chat.",
-                )
-            })?;
-            if meta.file_type().is_symlink() {
-                return Err(CaptainError::new(
-                    ErrorCode::WorktreeEscape,
-                    format!("Attachment '{rel}' cannot be a symlink."),
-                    "Attach regular files inside the mission shared workspace.",
-                ));
-            }
-            if !meta.is_file() {
-                return Err(CaptainError::new(
-                    ErrorCode::InvalidInput,
-                    format!("Attachment '{rel}' is not a regular file."),
-                    "Attach individual files rather than directories.",
-                ));
-            }
-            let canon_file = fs::canonicalize(&disk_path).map_err(|err| {
-                CaptainError::new(
-                    ErrorCode::Internal,
-                    format!("Failed resolving attachment '{rel}': {err}"),
-                    "Verify permissions on the shared workspace directory.",
-                )
-            })?;
-            if !canon_file.starts_with(&canon_root) {
-                return Err(CaptainError::new(
                     ErrorCode::WorktreeEscape,
                     format!("Attachment '{rel}' escapes the mission shared workspace."),
                     "Use relative paths inside the mission shared workspace.",
-                ));
-            }
+                )
+            };
+            let opened = scoped.open_regular(&rel).map_err(|err| match err {
+                ScopedFsError::Symlink => CaptainError::new(
+                    ErrorCode::WorktreeEscape,
+                    format!("Attachment '{rel}' cannot be a symlink."),
+                    "Attach regular files inside the mission shared workspace.",
+                ),
+                ScopedFsError::NotRegular => CaptainError::new(
+                    ErrorCode::InvalidInput,
+                    format!("Attachment '{rel}' is not a regular file."),
+                    "Attach individual files rather than directories.",
+                ),
+                ScopedFsError::Escape | ScopedFsError::InvalidPath => escapes(),
+                ScopedFsError::NotFound | ScopedFsError::NotDirectory => CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Attachment '{rel}' not found in shared workspace."),
+                    "Upload the file to the mission shared workspace before sending it in chat.",
+                ),
+                other => CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("Failed resolving attachment '{rel}': {other}"),
+                    "Verify permissions on the shared workspace directory.",
+                ),
+            })?;
+            let real_file = scoped.real_path(&rel).map_err(|err| {
+                if err.is_refusal() {
+                    escapes()
+                } else {
+                    CaptainError::new(
+                        ErrorCode::Internal,
+                        format!("Failed resolving attachment '{rel}': {err}"),
+                        "Verify permissions on the shared workspace directory.",
+                    )
+                }
+            })?;
             out.push(ChatAttachment {
                 name: extract_attachment_display_name(&rel),
                 mime_type: infer_attachment_mime(&rel, None),
-                size_bytes: meta.len(),
-                abs_path: canon_file.display().to_string(),
+                size_bytes: opened.len,
+                abs_path: real_file.display().to_string(),
                 rel_path: rel,
             });
         }
@@ -7537,11 +7459,16 @@ impl CaptainStore {
             return;
         }
         let disk_root = self.shared_workspace_dir(&msg.mission_id);
+        let mut scoped: Option<Option<ScopedDir>> = None;
         for att in &mut msg.attachments {
             if att.abs_path.is_empty() {
-                let candidate = disk_root.join(&att.rel_path);
-                att.abs_path = fs::canonicalize(&candidate)
-                    .unwrap_or(candidate)
+                // why: the path shown to an agent must not be one a link leads out of the workspace
+                let real = scoped
+                    .get_or_insert_with(|| ScopedDir::open(&disk_root).ok())
+                    .as_ref()
+                    .and_then(|dir| dir.real_path(&att.rel_path).ok());
+                att.abs_path = real
+                    .unwrap_or_else(|| disk_root.join(&att.rel_path))
                     .display()
                     .to_string();
             }
@@ -8621,6 +8548,56 @@ pub(crate) fn verify_principal_alive_tx(
     }
 }
 
+/// Closes questions nobody can answer any more: those of one crewmate, or of a whole mission.
+fn dismiss_open_inbox_items_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    mission_id: &MissionId,
+    worker_id: Option<&WorkerId>,
+    now: Timestamp,
+) -> Result<(), CaptainError> {
+    tx.execute(
+        "UPDATE inbox_items SET status = 'dismissed', answered_at = ?1 WHERE workspace_id = ?2 AND mission_id = ?3 AND (?4 IS NULL OR worker_id = ?4) AND status = 'open'",
+        params![
+            now.unix_secs(),
+            workspace_id.as_str(),
+            mission_id.as_str(),
+            worker_id.map(WorkerId::as_str)
+        ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+/// Opens a shared workspace for a write, creating its folder first.
+fn open_shared_workspace_for_write(disk_root: &Path, rel: &str) -> Result<ScopedDir, CaptainError> {
+    ScopedDir::create(disk_root).map_err(|err| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed resolving shared workspace path '{rel}': {err}"),
+            "Verify permissions on --data-dir.",
+        )
+    })
+}
+
+/// Turns a refused or failed workspace write into the error callers show.
+// why: agents write to this directory freely, so a link they made must not turn a workspace write into a write anywhere on disk
+fn shared_write_error(rel: &str, action: &str, err: &ScopedFsError) -> CaptainError {
+    if err.is_refusal() {
+        CaptainError::new(
+            ErrorCode::WorktreeEscape,
+            format!("Shared path '{rel}' leaves the shared workspace through a symlink."),
+            "Write to a regular file or folder inside the shared workspace.",
+        )
+    } else {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("Failed {action}: {err}"),
+            "Verify disk space and permissions on --data-dir.",
+        )
+    }
+}
+
 fn recompute_overlaps_tx(
     tx: &rusqlite::Transaction<'_>,
     workspace_id: &WorkspaceId,
@@ -9214,6 +9191,14 @@ fn slugify_name(raw: &str) -> String {
     }
 }
 
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
 fn sanitize_cli_command(raw: &str) -> Result<String, CaptainError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -9233,16 +9218,18 @@ fn sanitize_cli_command(raw: &str) -> Result<String, CaptainError> {
             "Use an executable name on PATH or a normalized absolute / ~/-prefixed path.",
         ));
     }
+    let allow_path_spaces = is_windows_drive_path(trimmed) && !trimmed.contains(" -");
     let valid_chars = trimmed.chars().enumerate().all(|(idx, c)| {
         c.is_ascii_alphanumeric()
-            || matches!(c, '.' | '_' | '-' | '/' | '@' | ':' | '+')
+            || matches!(c, '.' | '_' | '-' | '/' | '\\' | '@' | ':' | '+')
             || (idx == 0 && c == '~')
+            || (allow_path_spaces && c == ' ')
     });
     if !valid_chars || trimmed.starts_with('-') {
         return Err(CaptainError::new(
             ErrorCode::InvalidInput,
             "CLI command must be a single executable name or path without spaces or shell operators.",
-            "Examples: `claude-acc1`, `/usr/local/bin/claude-acc1`, or `~/.local/bin/claude-acc1`.",
+            "Examples: `claude-acc1`, `/usr/local/bin/claude-acc1`, `C:\\Users\\you\\AppData\\Roaming\\npm\\claude.cmd`, or `~/.local/bin/claude-acc1`.",
         ));
     }
     Ok(trimmed.to_string())
@@ -9617,6 +9604,37 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
             updated_at: Timestamp::from_unix_secs(updated),
         })
     })())
+}
+
+/// Orders a worker list by depth, then age. When there are more workers than `limit`, the ones kept are
+/// those still in play, shallowest first, and then the most recently finished.
+fn order_listed_workers(workers: &mut Vec<Worker>, limit: usize) {
+    if workers.len() > limit {
+        workers.sort_by(|a, b| {
+            retention_rank(a)
+                .cmp(&retention_rank(b))
+                .then(a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
+        workers.truncate(limit);
+    }
+    workers.sort_by(|a, b| {
+        a.depth
+            .cmp(&b.depth)
+            .then(a.created_at.cmp(&b.created_at))
+            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+    });
+}
+
+fn retention_rank(worker: &Worker) -> (u8, i64) {
+    if matches!(
+        worker.state,
+        WorkerState::Merged | WorkerState::Aborted | WorkerState::Failed
+    ) {
+        (1, worker.updated_at.unix_secs().saturating_neg())
+    } else {
+        (0, i64::from(worker.depth))
+    }
 }
 
 fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, CaptainError>> {
@@ -10100,20 +10118,40 @@ pub fn read_disk_file_range(
     mime_type: &str,
     range_header: Option<&str>,
 ) -> Result<SharedFileRangeChunk, CaptainError> {
+    let not_found = |err: std::io::Error| {
+        CaptainError::new(
+            ErrorCode::NotFound,
+            format!("File '{display_name}' not found: {err}"),
+            "Verify the file still exists on disk.",
+        )
+    };
+    let file = fs::File::open(canon_file).map_err(not_found)?;
+    let total_len = file.metadata().map_err(not_found)?.len();
+    read_open_file_range(file, total_len, display_name, mime_type, range_header)
+}
+
+/// Serves a whole file or one byte range from a handle that is already open.
+// why: the caller checked this handle, so nothing can be swapped in between the check and the read
+fn read_open_file_range(
+    mut file: fs::File,
+    total_len: u64,
+    display_name: &str,
+    mime_type: &str,
+    range_header: Option<&str>,
+) -> Result<SharedFileRangeChunk, CaptainError> {
     use std::io::{Read, Seek, SeekFrom};
 
     const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024;
     const MAX_NON_RANGE_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
-    let meta = fs::metadata(canon_file).map_err(|err| {
+    let failed = |what: &str, err: std::io::Error| {
         CaptainError::new(
-            ErrorCode::NotFound,
-            format!("File '{display_name}' not found: {err}"),
-            "Verify the file still exists on disk.",
+            ErrorCode::Internal,
+            format!("Failed {what} '{display_name}': {err}"),
+            "Verify permissions on the shared workspace directory.",
         )
-    })?;
-    let total_len = meta.len();
+    };
     if total_len > MAX_STREAM_BYTES {
         return Err(CaptainError::new(
             ErrorCode::InvalidInput,
@@ -10145,28 +10183,11 @@ pub fn read_disk_file_range(
             .saturating_sub(1);
         let end = requested_end.min(max_end).min(total_len.saturating_sub(1));
         let len = usize::try_from(end.saturating_sub(start).saturating_add(1)).unwrap_or(0);
-        let mut file = fs::File::open(canon_file).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed opening '{display_name}': {err}"),
-                "Verify permissions on the shared workspace directory.",
-            )
-        })?;
-        file.seek(SeekFrom::Start(start)).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed seeking '{display_name}': {err}"),
-                "Verify permissions on the shared workspace directory.",
-            )
-        })?;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|err| failed("seeking", err))?;
         let mut buf = vec![0u8; len];
-        file.read_exact(&mut buf).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed reading '{display_name}': {err}"),
-                "Verify permissions on the shared workspace directory.",
-            )
-        })?;
+        file.read_exact(&mut buf)
+            .map_err(|err| failed("reading", err))?;
         return Ok(SharedFileRangeChunk {
             bytes: buf,
             mime_type: mime_type.to_string(),
@@ -10180,21 +10201,9 @@ pub fn read_disk_file_range(
             .saturating_sub(1)
             .min(total_len.saturating_sub(1));
         let len = usize::try_from(end.saturating_add(1)).unwrap_or(0);
-        let mut file = fs::File::open(canon_file).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed opening '{display_name}': {err}"),
-                "Verify permissions on the shared workspace directory.",
-            )
-        })?;
         let mut buf = vec![0u8; len];
-        file.read_exact(&mut buf).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed reading '{display_name}': {err}"),
-                "Verify permissions on the shared workspace directory.",
-            )
-        })?;
+        file.read_exact(&mut buf)
+            .map_err(|err| failed("reading", err))?;
         return Ok(SharedFileRangeChunk {
             bytes: buf,
             mime_type: mime_type.to_string(),
@@ -10203,20 +10212,24 @@ pub fn read_disk_file_range(
             unsatisfiable: false,
         });
     }
-    let bytes = fs::read(canon_file).map_err(|err| {
-        CaptainError::new(
-            ErrorCode::Internal,
-            format!("Failed reading '{display_name}': {err}"),
-            "Verify permissions on the shared workspace directory.",
-        )
-    })?;
+    let mut bytes = Vec::with_capacity(usize::try_from(total_len).unwrap_or(0));
+    // why: the file can grow after its length was read, and the reply must not grow with it
+    file.take(MAX_NON_RANGE_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|err| failed("reading", err))?;
     Ok(SharedFileRangeChunk {
+        total_len: u64::try_from(bytes.len()).unwrap_or(total_len),
         bytes,
         mime_type: mime_type.to_string(),
-        total_len,
         range: None,
         unsatisfiable: false,
     })
+}
+
+/// Opens a regular file of a shared workspace through the workspace's directory handle.
+/// `None` means the file is not on disk as a regular file inside the workspace, so only a recorded copy can answer.
+fn open_shared_disk_file(disk_root: &Path, rel: &str) -> Option<OpenedFile> {
+    ScopedDir::open(disk_root).ok()?.open_regular(rel).ok()
 }
 
 fn parse_http_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
@@ -11267,6 +11280,96 @@ mod read_path_tests {
         Ok(())
     }
 
+    /// The ordering and cut `list_workers` used to ask SQLite for, kept as the reference.
+    const SQL_WORKER_ORDER: &str = "SELECT id FROM ( \
+        SELECT id, depth, created_at FROM workers \
+        WHERE workspace_id = ?1 AND (?2 IS NULL OR mission_id = ?2) \
+        ORDER BY \
+            CASE WHEN state IN ('merged', 'aborted', 'failed') THEN 1 ELSE 0 END ASC, \
+            CASE WHEN state IN ('merged', 'aborted', 'failed') THEN -updated_at ELSE depth END ASC, \
+            created_at ASC, \
+            id ASC \
+        LIMIT ?3 \
+    ) ORDER BY depth ASC, created_at ASC, id ASC";
+
+    #[test]
+    fn worker_lists_keep_the_order_and_the_cut_sqlite_used_to_produce() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let store = CaptainStore::open(tmp.path().join("captain.db"))?;
+        let op = operator();
+        let alpha = add_mission(&store, "Alpha")?;
+        let beta = add_mission(&store, "Beta")?;
+        let states = [
+            "queued",
+            "running",
+            "needs_human",
+            "ready_for_review",
+            "merged",
+            "aborted",
+            "failed",
+        ];
+        let total = 48;
+        let mut seed: u64 = 0x5EED;
+        for i in 0..total {
+            let mission = if i % 3 == 0 { &beta } else { &alpha };
+            let worker = store.spawn_worker_nested(
+                &op,
+                &mission.id,
+                None,
+                Some(&format!("Crew {i}")),
+                Some("orb"),
+                "Task",
+                "Prompt",
+                ProviderPlan::Claude,
+            )?;
+            // why: few distinct values, so equal depths and timestamps are common and the tie-breaks are exercised
+            let mut next = |modulus: u64| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                i64::try_from((seed >> 33) % modulus).unwrap_or(0)
+            };
+            let state = states[usize::try_from(next(7)).unwrap_or(0)];
+            store.conn.lock().execute(
+                "UPDATE workers SET state = ?1, depth = ?2, created_at = ?3, updated_at = ?4 WHERE id = ?5",
+                params![
+                    state,
+                    1 + next(4),
+                    1_700_000_000 + next(5),
+                    1_700_000_100 + next(6),
+                    worker.id.as_str()
+                ],
+            )?;
+        }
+
+        for filter in [None, Some(&alpha.id), Some(&beta.id)] {
+            for limit in [1_usize, 2, 7, 15, 31, 32, 33, 47, 48, 49, 10_000] {
+                let expected: Vec<String> = {
+                    let conn = store.conn.lock();
+                    let mut stmt = conn.prepare(SQL_WORKER_ORDER)?;
+                    stmt.query_map(
+                        params![
+                            op.workspace_id.as_str(),
+                            filter.map(MissionId::as_str),
+                            i64::try_from(limit)?
+                        ],
+                        |r| r.get(0),
+                    )?
+                    .collect::<Result<_, _>>()?
+                };
+                for cols in [WORKER_LITE_SELECT_COLS, WORKER_SELECT_COLS] {
+                    let listed: Vec<String> = store
+                        .list_workers_with_limit(&op, filter, limit, cols)?
+                        .into_iter()
+                        .map(|w| w.id.as_str().to_string())
+                        .collect();
+                    assert_eq!(listed, expected, "limit {limit}, mission {filter:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn readers_see_commits_at_once_and_never_wait_for_an_open_write() -> TestResult {
         let tmp = tempfile::tempdir()?;
@@ -11431,5 +11534,290 @@ mod read_path_tests {
         let (files, _, total, lazy) = store.list_shared_workspace_adaptive(&op, &mission.id, 30)?;
         assert_eq!((files.len(), total, lazy), (30, 30, false));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use helmroom_core::contract::{CreateScheduleRequest, UpdateScheduleRequest};
+    use helmroom_core::schedules::ScheduleKind;
+
+    fn setup() -> (tempfile::TempDir, CaptainStore, Principal, Mission) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = CaptainStore::open(tmp.path().join("captain.db")).expect("open");
+        let op = Principal::operator(WorkspaceId::default_workspace(), "operator");
+        let mission = store
+            .create_mission(&op, "Cap", "Goal", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        (tmp, store, op, mission)
+    }
+
+    fn running_worker(store: &CaptainStore, op: &Principal, mission: &Mission) -> Worker {
+        let w = store
+            .spawn_worker(op, &mission.id, "Scout", "Look", ProviderPlan::Claude)
+            .expect("worker");
+        store
+            .transition_worker(op, &w.id, WorkerTransition::Start, None)
+            .expect("start")
+    }
+
+    fn open_questions(store: &CaptainStore, op: &Principal) -> usize {
+        store
+            .list_inbox(op, None, true)
+            .expect("inbox")
+            .iter()
+            .filter(|i| i.status == InboxStatus::Open)
+            .count()
+    }
+
+    #[test]
+    fn archiving_a_captain_stops_its_crew_and_closes_its_questions() {
+        let (_tmp, store, op, mission) = setup();
+        let worker = running_worker(&store, &op, &mission);
+        for wid in [None, Some(&worker.id)] {
+            store
+                .ask_inbox(&op, &mission.id, wid, InboxKind::Question, "Which one?")
+                .expect("ask");
+        }
+        assert_eq!(open_questions(&store, &op), 2);
+        let archived = store.archive_mission(&op, &mission.id).expect("archive");
+        assert_eq!(archived.status, MissionStatus::Archived);
+        assert_eq!(
+            store.get_worker(&op, &worker.id).expect("worker").state,
+            WorkerState::Aborted
+        );
+        assert_eq!(open_questions(&store, &op), 0);
+    }
+
+    #[test]
+    fn stopping_a_crewmate_closes_only_its_own_questions() {
+        let (_tmp, store, op, mission) = setup();
+        let worker = running_worker(&store, &op, &mission);
+        for wid in [None, Some(&worker.id)] {
+            store
+                .ask_inbox(&op, &mission.id, wid, InboxKind::Question, "Which one?")
+                .expect("ask");
+        }
+        store
+            .abort_worker_subtree(&op, &worker.id, "stop")
+            .expect("abort");
+        assert_eq!(open_questions(&store, &op), 1);
+    }
+
+    #[test]
+    fn a_cancelled_run_never_becomes_running_or_finished() {
+        let (_tmp, store, _op, mission) = setup();
+        let run = store
+            .create_agent_run(&NewAgentRun {
+                workspace_id: mission.workspace_id.clone(),
+                mission_id: mission.id.clone(),
+                worker_id: None,
+                actor_name: "Cap".to_string(),
+                provider: ProviderPlan::Claude,
+                model: "m".to_string(),
+                program: "claude".to_string(),
+                workdir: String::new(),
+                reply_dest_json: "\"Human\"".to_string(),
+                had_session: false,
+                steer_message: None,
+            })
+            .expect("run");
+        store
+            .cancel_agent_runs_for_captain(&mission.id)
+            .expect("cancel");
+        store
+            .mark_agent_run_running(&run.id, 4242, "", "", "")
+            .expect("mark");
+        assert!(store.is_agent_run_cancelled(&run.id));
+        store
+            .finish_agent_run(&run.id, "completed")
+            .expect("finish");
+        assert!(store.is_agent_run_cancelled(&run.id));
+        assert!(store.list_unfinished_agent_runs().expect("list").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_writes_never_follow_symlinks_out_of_the_workspace() {
+        let (tmp, store, op, mission) = setup();
+        let root = store.shared_workspace_dir(&mission.id);
+        fs::create_dir_all(root.join("real")).expect("dirs");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("secret.md"), "keep").expect("secret");
+        let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+        link(outside.clone(), root.join("dir")).expect("dir link");
+        link(outside.join("secret.md"), root.join("file.md")).expect("file link");
+        link(outside.join("new.md"), root.join("dangling.md")).expect("dangling link");
+        link(root.join("real"), root.join("inner")).expect("inner link");
+
+        for path in ["dir/a.md", "file.md", "dangling.md"] {
+            let err = store
+                .write_shared_file(&op, &mission.id, path, "x")
+                .expect_err(path);
+            assert_eq!(err.code, ErrorCode::WorktreeEscape, "{path}");
+        }
+        let err = store
+            .create_shared_folder(&op, &mission.id, "dir/sub")
+            .expect_err("folder");
+        assert_eq!(err.code, ErrorCode::WorktreeEscape);
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.md")).expect("read"),
+            "keep"
+        );
+        assert_eq!(fs::read_dir(&outside).expect("ls").count(), 1);
+
+        store
+            .write_shared_file(&op, &mission.id, "inner/ok.md", "x")
+            .expect("links inside the workspace stay usable");
+    }
+
+    #[test]
+    fn writing_to_an_unknown_captain_leaves_nothing_on_disk() {
+        let (_tmp, store, op, _mission) = setup();
+        let ghost = MissionId::parse("m-ghost").expect("id");
+        assert!(store.write_shared_file(&op, &ghost, "a.md", "x").is_err());
+        assert!(!store.shared_workspace_dir(&ghost).exists());
+    }
+
+    #[test]
+    fn renaming_a_timer_keeps_its_next_run_and_orphans_are_purged_later() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = 1_760_000_000;
+        let clock = Arc::new(helmroom_core::clock::FixedClock::new(base));
+        let store = CaptainStore::open_with_clock(
+            tmp.path().join("captain.db"),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .expect("open");
+        let op = Principal::operator(WorkspaceId::default_workspace(), "operator");
+        let mission = store
+            .create_mission(&op, "Cap", "Goal", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let sched = store
+            .create_schedule(
+                &op,
+                &CreateScheduleRequest {
+                    mission_id: mission.id.clone(),
+                    worker_id: None,
+                    name: "Hourly".to_string(),
+                    prompt: "Check".to_string(),
+                    kind: ScheduleKind::Interval,
+                    interval_secs: Some(3_600),
+                    cron_expr: None,
+                    tz_offset_mins: Some(0),
+                    tz_label: None,
+                    run_at: None,
+                    overlap_policy: None,
+                },
+            )
+            .expect("schedule");
+        clock.set(base + 3_000);
+        let edit = |name: &str, secs: i64| UpdateScheduleRequest {
+            name: Some(name.to_string()),
+            interval_secs: Some(secs),
+            ..UpdateScheduleRequest::default()
+        };
+        let renamed = store
+            .update_schedule(&op, &sched.id, &edit("Pulse", 3_600))
+            .expect("rename");
+        assert_eq!(renamed.next_run_at, sched.next_run_at);
+        let retimed = store
+            .update_schedule(&op, &sched.id, &edit("Pulse", 7_200))
+            .expect("retime");
+        assert_eq!(
+            retimed.next_run_at.map(Timestamp::unix_secs),
+            Some(base + 3_000 + 7_200)
+        );
+
+        store.delete_mission(&op, &mission.id).expect("delete");
+        assert_eq!(
+            store.purge_expired_schedules(base + 3_001).expect("purge"),
+            0
+        );
+        assert_eq!(
+            store
+                .purge_expired_schedules(base + 100_000)
+                .expect("purge"),
+            1,
+            "a timer whose Captain is gone must not stay forever"
+        );
+    }
+
+    #[test]
+    fn pins_go_with_their_captain_or_crewmate_and_shared_pins_stay() {
+        use helmroom_core::pins::{CreatePinRequest, PinFilter, PinScope};
+        let (_tmp, store, op, mission) = setup();
+        let other = store
+            .create_mission(&op, "Other", "Goal", "", "main", ProviderPlan::Claude)
+            .expect("other");
+        let worker = running_worker(&store, &op, &mission);
+        let pin = |title: &str, scope, mid: Option<&Mission>, wid: Option<&WorkerId>| {
+            store
+                .create_pin(
+                    &op,
+                    &CreatePinRequest {
+                        scope,
+                        mission_id: mid.map(|m| m.id.clone()),
+                        worker_id: wid.cloned(),
+                        title: title.to_string(),
+                        body: Some("note".to_string()),
+                        ..CreatePinRequest::default()
+                    },
+                )
+                .expect(title);
+        };
+        pin("global", PinScope::Global, None, None);
+        pin("other", PinScope::Mission, Some(&other), None);
+        pin("captain", PinScope::Mission, Some(&mission), None);
+        pin(
+            "crewmate",
+            PinScope::Worker,
+            Some(&mission),
+            Some(&worker.id),
+        );
+        let titles = || {
+            let mut t: Vec<String> = store
+                .list_pins(&op, &PinFilter::default())
+                .expect("pins")
+                .into_iter()
+                .map(|p| p.title)
+                .collect();
+            t.sort();
+            t
+        };
+        store
+            .destroy_worker_subtree(&op, &worker.id)
+            .expect("destroy");
+        assert_eq!(titles(), ["captain", "global", "other"]);
+        store.delete_mission(&op, &mission.id).expect("delete");
+        assert_eq!(titles(), ["global", "other"]);
+    }
+
+    #[test]
+    fn sanitize_cli_command_accepts_windows_paths_and_rejects_shell_injection() {
+        for ok in [
+            "",
+            "claude-acc1",
+            "/usr/local/bin/claude-acc1",
+            "~/.local/bin/claude-acc1",
+            r"~\AppData\Roaming\npm\claude.cmd",
+            r"C:\Users\runneradmin\AppData\Local\Temp\.tmp1234\fake-claude.cmd",
+            r"C:\Program Files\nodejs\claude.cmd",
+        ] {
+            assert_eq!(sanitize_cli_command(ok).expect(ok), ok);
+        }
+        for bad in [
+            "claude --dangerously-skip-permissions",
+            "/usr/bin/claude --flag",
+            r"C:\Program Files\nodejs\claude.cmd --flag",
+            r"C:\Users\alex\claude.cmd;calc.exe",
+            r"C:\Users\alex\..\claude.cmd",
+            "claude|cat",
+            "-claude",
+        ] {
+            assert!(sanitize_cli_command(bad).is_err(), "expected err for {bad}");
+        }
     }
 }

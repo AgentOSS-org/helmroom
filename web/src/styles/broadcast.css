@@ -136,7 +136,7 @@
 }
 
 .broadcast-body {
-  padding: 16px 18px 18px;
+  padding: 16px 18px 0;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -466,7 +466,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding-top: 2px;
+  position: sticky;
+  bottom: 0;
+  margin: 0 -18px;
+  padding: 2px 18px 18px;
+  background: var(--surface);
 }
 
 .broadcast-shortcut-hint {
@@ -633,4 +637,12 @@
 .broadcast-status-fail {
   background: var(--danger-subtle);
   color: var(--danger);
+}
+
+@media (max-width: 1080px) {
+  .sidebar-tool-btn {
+    padding: 0 4px;
+    gap: 4px;
+    font-size: 11px;
+  }
 }

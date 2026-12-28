@@ -11,6 +11,8 @@ import type { ChatMessage, PeerConvoTarget, PeerParticipant } from "../api/types
 import { AvatarPortrait, PanelLeftIcon, PanelRightIcon } from "./Avatars";
 import { MessageAttachmentGrid } from "./ChatAttachments";
 import { MarkdownBody } from "./MarkdownBody";
+import { draftAfterSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
+import { formatClockTime } from "../lib/timeFormat";
 
 const PEER_WINDOW_STEP = 25;
 
@@ -28,16 +30,6 @@ interface Props {
   readonly sharedDir?: string | undefined;
   readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
   readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
-}
-
-function formatMessageTime(unixSecs: number): string {
-  if (!unixSecs || unixSecs <= 0) {
-    return "";
-  }
-  return new Date(unixSecs * 1000).toLocaleTimeString([], {
-    hour: "numeric",
-    minute: "2-digit",
-  });
 }
 
 function matchesParticipant(
@@ -200,12 +192,17 @@ export const PeerConvoView = memo(function PeerConvoView({
     if (!trimmed || sending) {
       return;
     }
+    const tooLarge = messageTooLargeError(trimmed);
+    if (tooLarge) {
+      setErr(tooLarge);
+      return;
+    }
     setErr(null);
     setSending(true);
     try {
       forceScrollBottomRef.current = true;
       await onSendAdminInterject(trimmed);
-      setText("");
+      setText((current) => draftAfterSend(current, text));
     } catch (eObj) {
       setErr(eObj instanceof Error ? eObj.message : "Failed sending Admin message.");
     } finally {
@@ -219,7 +216,7 @@ export const PeerConvoView = memo(function PeerConvoView({
   }
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !isImeComposing(e)) {
       e.preventDefault();
       void submitAdminMessage();
     }
@@ -363,7 +360,7 @@ export const PeerConvoView = memo(function PeerConvoView({
               </div>
             ) : (
               visibleMessages.map((m) => {
-                const timeLabel = formatMessageTime(m.created_at);
+                const timeLabel = formatClockTime(m.created_at);
                 if (m.relation === "admin_interject" || m.sender_role === "admin") {
                   return (
                     <div

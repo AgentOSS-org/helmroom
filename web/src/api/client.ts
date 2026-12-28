@@ -1,3 +1,4 @@
+import { classifyTauriDownloadError } from "../utils/fileViewer";
 import type {
   AdminInterjectResponse,
   AgentRunStatus,
@@ -138,6 +139,15 @@ export class CaptainApiError extends Error {
   }
 }
 
+function daemonUnreachableError(): CaptainApiError {
+  return new CaptainApiError(
+    "E_UNREACHABLE",
+    "Could not reach the Helmroom daemon. Check that it is running, then try again.",
+    "Start helmroomd or check the connection in Settings.",
+    0,
+  );
+}
+
 export class CaptainClient {
   private readonly baseUrl: string;
   private readonly bearerToken: string;
@@ -199,7 +209,7 @@ export class CaptainClient {
           504,
         );
       }
-      throw eObj;
+      throw daemonUnreachableError();
     } finally {
       if (timer !== null) {
         window.clearTimeout(timer);
@@ -785,7 +795,7 @@ export class CaptainClient {
           504,
         );
       }
-      throw eObj;
+      throw daemonUnreachableError();
     } finally {
       if (timer !== null) {
         window.clearTimeout(timer);
@@ -1021,10 +1031,16 @@ export class CaptainClient {
         parts.push(String.fromCharCode(...slice));
       }
       const bytesBase64 = btoa(parts.join(""));
-      const saved = await tauriInvoke("save_download_to_downloads", {
-        filename: finalName,
-        bytesBase64,
-      });
+      let saved: unknown;
+      try {
+        saved = await tauriInvoke("save_download_to_downloads", {
+          filename: finalName,
+          bytesBase64,
+        });
+      } catch (err) {
+        // why: Tauri v2 rejects failed commands with a plain string instead of an Error instance
+        throw new Error(classifyTauriDownloadError(err).message);
+      }
       return {
         filename: finalName,
         savedPath: typeof saved === "string" ? saved : null,

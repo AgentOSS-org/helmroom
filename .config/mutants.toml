@@ -1,0 +1,26 @@
+# Run from the root of the repository: cargo mutants --config .config/mutants.toml
+# The whole story is in docs/VERIFICATION.md.
+
+# why: these files decide what is secret, who may do what, what an agent is told, which program is started and when a prompt fires, so a weak test here costs the most
+examine_globs = [
+    "crates/helmroom-core/src/security.rs",
+    "crates/helmroom-core/src/auth.rs",
+    "crates/helmroom-core/src/pins.rs",
+    "crates/helmroom-core/src/platform.rs",
+    "crates/helmroom-core/src/schedules.rs",
+    "crates/helmroom-store/src/auth.rs",
+]
+additional_cargo_args = ["--locked"]
+# why: `target/` is already ignored by git, so the report (`target/mutants.out/`) never shows up as a new file
+output = "target"
+# why: a mutant that loops for ever must not hold up the run; the tests of the two crates take a few seconds, and a busy machine needs room
+minimum_test_timeout = 60
+timeout_multiplier = 3.0
+
+# why: each of these changes nothing that a test could see
+exclude_re = [
+    # why: the step back to the start of a character ends at byte 0 either way, as byte 0 is always the start of one
+    "replace > with >= in truncate_utf8_bytes",
+    # why: a header name is plain ASCII, so the place after it is always inside the line and between two characters; both sides are always true
+    "replace && with \\|\\| in redact_header_value",
+]

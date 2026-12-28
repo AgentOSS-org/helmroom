@@ -1768,3 +1768,171 @@ fn crewmate_spawn_prompt_accepts_up_to_the_message_limit() {
     }
     assert!(spawn(MAX_MESSAGE_BODY_BYTES + 1).is_err());
 }
+
+type UpgradeResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn index_names(db_path: &std::path::Path) -> UpgradeResult<Vec<String>> {
+    let raw = Connection::open(db_path)?;
+    let mut stmt = raw.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name",
+    )?;
+    let names = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(names)
+}
+
+fn backup_names(dir: &std::path::Path) -> UpgradeResult<Vec<String>> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.contains(".pre-v"))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+fn schema_version(db_path: &std::path::Path) -> UpgradeResult<i64> {
+    Ok(Connection::open(db_path)?.query_row(
+        "SELECT MAX(version) FROM schema_migrations",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn table_rows(db_path: &std::path::Path, table: &str) -> UpgradeResult<i64> {
+    Ok(Connection::open(db_path)?
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?)
+}
+
+#[test]
+fn migration_028_swaps_the_indexes_keeps_every_row_and_is_idempotent() -> UpgradeResult<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("captain.db");
+    let ws = WorkspaceId::default_workspace();
+    let op = Principal::operator(ws.clone(), "dub");
+    let store = CaptainStore::open(&db_path).expect("open store");
+    let mission = store
+        .create_mission(&op, "Nova", "Ship", "", "main", ProviderPlan::Claude)
+        .expect("create mission");
+    for i in 0..40 {
+        let path = format!("docs/file-{i:02}.md");
+        store
+            .record_disk_file_author(&ws, &mission.id, &path, "Scout", 7, 1_700_000_000)
+            .expect("record author");
+        store
+            .record_shared_file_read(&ws, &mission.id, &path, "Quill")
+            .expect("record read");
+        store
+            .send_chat_message(&op, &mission.id, None, None, None, "status?")
+            .expect("send chat");
+    }
+    drop(store);
+
+    {
+        let raw = Connection::open(&db_path).expect("raw sqlite");
+        raw.execute_batch(
+            "DROP INDEX idx_chat_workspace_recent;
+             CREATE INDEX idx_shared_files_mission ON shared_files(workspace_id, mission_id, path ASC);
+             CREATE INDEX idx_shared_file_reads_mission ON shared_file_reads(workspace_id, mission_id, path);
+             DELETE FROM schema_migrations WHERE version >= 28;",
+        )
+        .expect("rewind to v27");
+    }
+    assert!(index_names(&db_path)?.contains(&"idx_shared_files_mission".to_string()));
+
+    let store = CaptainStore::open(&db_path).expect("upgrade v27 database");
+    assert_eq!(
+        store
+            .list_chat_messages(&op, &mission.id, None)
+            .expect("list chat")
+            .len(),
+        40
+    );
+    drop(store);
+
+    let upgraded = index_names(&db_path)?;
+    assert!(!upgraded.contains(&"idx_shared_files_mission".to_string()));
+    assert!(!upgraded.contains(&"idx_shared_file_reads_mission".to_string()));
+    assert!(upgraded.contains(&"idx_chat_workspace_recent".to_string()));
+    assert_eq!(schema_version(&db_path)?, 28);
+    let recorded: i64 = Connection::open(&db_path)
+        .expect("raw sqlite")
+        .query_row(
+            "SELECT COUNT(*) FROM shared_files f JOIN shared_file_reads r ON r.workspace_id = f.workspace_id AND r.mission_id = f.mission_id AND r.path = f.path WHERE f.updated_by = 'Scout' AND r.reader_name = 'Quill'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count recorded files");
+    assert_eq!(recorded, 40);
+    assert_eq!(backup_names(dir.path())?, vec!["captain.db.pre-v28.bak"]);
+    let backup = dir.path().join("captain.db.pre-v28.bak");
+    assert_eq!(schema_version(&backup)?, 27);
+    assert_eq!(table_rows(&backup, "shared_files")?, 40);
+
+    // why: an upgrade with nothing left to do must not write another backup or touch the indexes
+    std::fs::remove_file(&backup).expect("remove backup");
+    drop(CaptainStore::open(&db_path).expect("reopen at v28"));
+    assert!(backup_names(dir.path())?.is_empty());
+    assert_eq!(index_names(&db_path)?, upgraded);
+
+    // why: a daemon stopped after the indexes changed but before the version was recorded runs the step again
+    Connection::open(&db_path)
+        .expect("raw sqlite")
+        .execute("DELETE FROM schema_migrations WHERE version = 28", [])
+        .expect("forget v28");
+    drop(CaptainStore::open(&db_path).expect("apply v28 a second time"));
+    assert_eq!(index_names(&db_path)?, upgraded);
+    assert_eq!(schema_version(&db_path)?, 28);
+    assert_eq!(table_rows(&db_path, "shared_files")?, 40);
+    assert_eq!(table_rows(&db_path, "shared_file_reads")?, 40);
+    assert_eq!(table_rows(&db_path, "chat_messages")?, 40);
+    Ok(())
+}
+
+#[test]
+fn an_upgrade_over_several_versions_takes_one_backup() -> UpgradeResult<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("captain.db");
+    let op = Principal::operator(WorkspaceId::default_workspace(), "dub");
+    let store = CaptainStore::open(&db_path).expect("open store");
+    let mission = store
+        .create_mission(&op, "Nova", "Ship", "", "main", ProviderPlan::Claude)
+        .expect("create mission");
+    drop(store);
+    assert!(
+        backup_names(dir.path())?.is_empty(),
+        "a new database has nothing to back up"
+    );
+
+    {
+        let raw = Connection::open(&db_path).expect("raw sqlite");
+        for table in ["missions", "workers"] {
+            for col in [
+                "cache_ttl_secs",
+                "cache_touched_at",
+                "last_turn_cache_read_tokens",
+                "last_turn_cache_write_tokens",
+                "last_turn_input_tokens",
+            ] {
+                raw.execute(&format!("ALTER TABLE {table} DROP COLUMN {col}"), [])
+                    .expect("drop v27 column");
+            }
+        }
+        raw.execute("DELETE FROM schema_migrations WHERE version >= 27", [])
+            .expect("rewind to v26");
+    }
+
+    let store = CaptainStore::open(&db_path).expect("upgrade v26 database");
+    assert_eq!(
+        store.get_mission(&op, &mission.id).expect("mission").id,
+        mission.id
+    );
+    drop(store);
+    assert_eq!(schema_version(&db_path)?, 28);
+    assert_eq!(backup_names(dir.path())?, vec!["captain.db.pre-v27.bak"]);
+    assert_eq!(
+        schema_version(&dir.path().join("captain.db.pre-v27.bak"))?,
+        26
+    );
+    Ok(())
+}

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 use crate::http::{AppState, resolve_request_principal};
-use crate::live_probe::{discover_live_models_with_remote, probe_accounts_local};
+use crate::live_probe::probe_accounts_local;
 use crate::supervisor::RuntimeMode;
 
 pub const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
@@ -255,14 +255,10 @@ async fn dispatch_tool(
             Ok(json!({ "mode": state.supervisor.mode().as_str(), "providers": providers }))
         }
         "models_list" => {
-            let models = if let Some(cached) = state.model_cache.get_fresh() {
-                cached
-            } else {
-                let fresh =
-                    discover_live_models_with_remote(&state.store, &principal.workspace_id).await;
-                state.model_cache.set(fresh.clone());
-                fresh
-            };
+            let models = state
+                .model_cache
+                .current(&state.store, &principal.workspace_id)
+                .await;
             Ok(json!({ "models": models }))
         }
         "plan_usage" => {
@@ -413,7 +409,10 @@ async fn dispatch_tool(
         }
         "mission_archive" => {
             let mid = MissionId::parse(req_str(args, "mission_id")?)?;
-            let m = state.store.archive_mission(principal, &mid)?;
+            let m = state
+                .supervisor
+                .archive_mission_execution(principal, &mid)
+                .await?;
             serde_json::to_value(m).map_err(map_ser_err)
         }
         "update_mission" | "captain_update_mission" | "mission_update" => {

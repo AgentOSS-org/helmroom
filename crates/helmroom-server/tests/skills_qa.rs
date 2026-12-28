@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -654,7 +656,7 @@ async fn skills_http_mcp_cli_parity_auth_events_and_symlink_safety() {
             let tok = op_tok.clone();
             let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
             async move {
-                let out = tokio::process::Command::new(&bin)
+                let out = tokio::process::Command::from(common::cli_command(&bin))
                     .args(["--url", &base, "--json"])
                     .args(&owned_args)
                     .env("HELMROOM_TOKEN", &tok)
@@ -1276,7 +1278,7 @@ async fn skills_auto_slug_and_agent_proposals_http_qa() {
         fs::write(&local_script, "#!/usr/bin/env bash\necho cli-propose\n")
             .expect("write local script");
 
-        let create_out = tokio::process::Command::new(&bin_path)
+        let create_out = tokio::process::Command::from(common::cli_command(&bin_path))
             .args([
                 "--url",
                 &url,
@@ -1302,7 +1304,7 @@ async fn skills_auto_slug_and_agent_proposals_http_qa() {
         assert_eq!(create_json["slug"], "auto-slug-cli-skill");
 
         let file_arg = format!("scripts/check.sh={}", local_script.display());
-        let propose_out = tokio::process::Command::new(&bin_path)
+        let propose_out = tokio::process::Command::from(common::cli_command(&bin_path))
             .args([
                 "--url",
                 &url,
@@ -1335,7 +1337,7 @@ async fn skills_auto_slug_and_agent_proposals_http_qa() {
         assert_eq!(prop_json["slug"], "cli-proposed-skill");
         assert_eq!(prop_json["default_global"], true);
 
-        let list_props_out = tokio::process::Command::new(&bin_path)
+        let list_props_out = tokio::process::Command::from(common::cli_command(&bin_path))
             .args([
                 "--url",
                 &url,

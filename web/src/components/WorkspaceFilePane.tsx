@@ -1,11 +1,27 @@
 import {
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import type { CaptainClient } from "../api/client";
 import type { SharedFile } from "../api/types";
+import {
+  IMAGE_ZOOM_MAX,
+  IMAGE_ZOOM_MIN,
+  MEDIA_STAGE_PADDING_PX,
+  computeDoubleClickZoom,
+  computeFitZoomPercent,
+  computeWheelZoomPercent,
+  computeZoomScrollPosition,
+  extractErrorMessage,
+  stepZoomPercent,
+  type ImageZoom,
+} from "../utils/fileViewer";
 import { AvatarPortrait } from "./Avatars";
 import { MarkdownBody, svgMarkupToDataUri } from "./MarkdownBody";
 import { PdfViewer } from "./PdfViewer";
@@ -200,6 +216,38 @@ function DownloadIcon({ size = 13 }: { readonly size?: number }) {
   );
 }
 
+function ExpandIcon({ expanded, size = 13 }: { readonly expanded: boolean; readonly size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {expanded ? (
+        <>
+          <path d="M6 2.5v3.5H2.5" />
+          <path d="M10 13.5V10h3.5" />
+          <path d="M10 2.5v3.5h3.5" />
+          <path d="M6 13.5V10H2.5" />
+        </>
+      ) : (
+        <>
+          <path d="M2.5 6V2.5H6" />
+          <path d="M13.5 10v3.5H10" />
+          <path d="M13.5 6V2.5H10" />
+          <path d="M2.5 10v3.5H6" />
+        </>
+      )}
+    </svg>
+  );
+}
+
 export function WorkspaceFilePane({
   file,
   client,
@@ -219,7 +267,7 @@ export function WorkspaceFilePane({
   const [paneWidth, setPaneWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("captain.filePaneWidth"));
-      if (Number.isFinite(saved) && saved >= 360 && saved <= 960) {
+      if (Number.isFinite(saved) && saved >= 360 && saved <= 2400) {
         return saved;
       }
     } catch {
@@ -227,13 +275,17 @@ export function WorkspaceFilePane({
     }
     return 540;
   });
+  const [expanded, setExpanded] = useState(false);
   const [resizing, setResizing] = useState(false);
   const [mode, setMode] = useState<"preview" | "source">("preview");
   const [backdrop, setBackdrop] = useState<"checker" | "dark" | "light">("checker");
-  const [zoom, setZoom] = useState<"fit" | 100 | 150 | 200>("fit");
+  const [zoom, setZoom] = useState<ImageZoom>("fit");
   const [naturalDims, setNaturalDims] = useState<{ readonly w: number; readonly h: number } | null>(
     null,
   );
+  const [fitZoomPct, setFitZoomPct] = useState<number>(100);
+  const [canPan, setCanPan] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
   const [mediaDuration, setMediaDuration] = useState<number | null>(null);
   const [mediaErr, setMediaErr] = useState(false);
   const [mediaTranscode, setMediaTranscode] = useState(false);
@@ -247,6 +299,25 @@ export function WorkspaceFilePane({
   const [downloadedNotice, setDownloadedNotice] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const lastPathRef = useRef<string>("");
+  const paneRef = useRef<HTMLElement | null>(null);
+  const mediaStageRef = useRef<HTMLDivElement | null>(null);
+  const mediaImgRef = useRef<HTMLImageElement | null>(null);
+  const panDragRef = useRef<{
+    readonly pointerId: number;
+    readonly startX: number;
+    readonly startY: number;
+    readonly startScrollLeft: number;
+    readonly startScrollTop: number;
+  } | null>(null);
+  const pendingScrollRef = useRef<{ readonly scrollLeft: number; readonly scrollTop: number } | null>(
+    null,
+  );
+  const zoomRef = useRef<ImageZoom>(zoom);
+  zoomRef.current = zoom;
+  const naturalDimsRef = useRef<{ readonly w: number; readonly h: number } | null>(naturalDims);
+  naturalDimsRef.current = naturalDims;
+  const fitZoomPctRef = useRef<number>(fitZoomPct);
+  fitZoomPctRef.current = fitZoomPct;
 
   const ext = file ? fileExtTag(file.path) : { label: "FILE", kind: "text" as FileExtKind };
   const isEditableSheet = ext.kind === "sheet" && (ext.label === "CSV" || ext.label === "TSV");
@@ -291,6 +362,9 @@ export function WorkspaceFilePane({
           : "source",
       );
       setZoom("fit");
+      setIsPanning(false);
+      panDragRef.current = null;
+      pendingScrollRef.current = null;
     }
   }, [file]);
 
@@ -336,6 +410,148 @@ export function WorkspaceFilePane({
     setMediaTranscoding(preferTranscodeVideo);
   }, [imageSrc, mediaSrc, preferTranscodeVideo]);
 
+  const isImagePreview =
+    file !== null && ((mode === "preview" && ext.kind === "svg") || ext.kind === "image");
+
+  const updateStageMetrics = useCallback(() => {
+    const stage = mediaStageRef.current;
+    if (!stage) {
+      setCanPan(false);
+      return;
+    }
+    const dims = naturalDimsRef.current;
+    if (dims && dims.w > 0 && dims.h > 0) {
+      setFitZoomPct(
+        computeFitZoomPercent(
+          dims.w,
+          dims.h,
+          stage.clientWidth,
+          stage.clientHeight,
+          MEDIA_STAGE_PADDING_PX * 2,
+        ),
+      );
+    }
+    setCanPan(
+      stage.scrollWidth > stage.clientWidth + 1 ||
+        stage.scrollHeight > stage.clientHeight + 1,
+    );
+  }, []);
+
+  const applyImageZoom = useCallback(
+    (nextZoom: ImageZoom, anchor?: { readonly x: number; readonly y: number }) => {
+      const stage = mediaStageRef.current;
+      const img = mediaImgRef.current;
+      const dims = naturalDimsRef.current;
+      if (!stage) {
+        setZoom(nextZoom);
+        return;
+      }
+      if (nextZoom === "fit") {
+        pendingScrollRef.current = { scrollLeft: 0, scrollTop: 0 };
+        setZoom("fit");
+        return;
+      }
+      const prevRect = img?.getBoundingClientRect();
+      const prevImgW = prevRect?.width ?? 0;
+      const prevImgH = prevRect?.height ?? 0;
+      const nextImgW =
+        dims && dims.w > 0
+          ? Math.max(1, Math.round((dims.w * nextZoom) / 100))
+          : prevImgW > 0
+            ? Math.max(
+                1,
+                Math.round(
+                  (prevImgW * nextZoom) /
+                    (zoomRef.current === "fit" ? fitZoomPctRef.current : zoomRef.current),
+                ),
+              )
+            : 0;
+      const nextImgH =
+        dims && dims.h > 0
+          ? Math.max(1, Math.round((dims.h * nextZoom) / 100))
+          : prevImgH > 0
+            ? Math.max(
+                1,
+                Math.round(
+                  (prevImgH * nextZoom) /
+                    (zoomRef.current === "fit" ? fitZoomPctRef.current : zoomRef.current),
+                ),
+              )
+            : 0;
+      if (nextImgW > 0 && nextImgH > 0) {
+        const pointerX = anchor?.x ?? stage.clientWidth / 2;
+        const pointerY = anchor?.y ?? stage.clientHeight / 2;
+        pendingScrollRef.current = computeZoomScrollPosition({
+          prevImgW,
+          prevImgH,
+          nextImgW,
+          nextImgH,
+          viewportW: stage.clientWidth,
+          viewportH: stage.clientHeight,
+          scrollLeft: stage.scrollLeft,
+          scrollTop: stage.scrollTop,
+          pointerX,
+          pointerY,
+          padding: MEDIA_STAGE_PADDING_PX,
+        });
+      }
+      setZoom(nextZoom);
+    },
+    [],
+  );
+
+  useLayoutEffect(() => {
+    if (!isImagePreview) {
+      pendingScrollRef.current = null;
+      return;
+    }
+    const stage = mediaStageRef.current;
+    if (stage && pendingScrollRef.current) {
+      stage.scrollLeft = pendingScrollRef.current.scrollLeft;
+      stage.scrollTop = pendingScrollRef.current.scrollTop;
+      pendingScrollRef.current = null;
+    }
+    updateStageMetrics();
+  }, [isImagePreview, zoom, naturalDims, paneWidth, expanded, updateStageMetrics]);
+
+  useEffect(() => {
+    if (!isImagePreview) {
+      setCanPan(false);
+      setIsPanning(false);
+      panDragRef.current = null;
+      return;
+    }
+    const stage = mediaStageRef.current;
+    if (!stage) {
+      return;
+    }
+    updateStageMetrics();
+    const onWheel = (e: globalThis.WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) {
+        return;
+      }
+      e.preventDefault();
+      const rect = stage.getBoundingClientRect();
+      const currentPct =
+        zoomRef.current === "fit" ? fitZoomPctRef.current : zoomRef.current;
+      const nextPct = computeWheelZoomPercent(currentPct, e.deltaY);
+      applyImageZoom(nextPct, {
+        x: e.clientX - rect.left,
+        y: e.clientY - rect.top,
+      });
+    };
+    stage.addEventListener("wheel", onWheel, { passive: false });
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => updateStageMetrics());
+      ro.observe(stage);
+    }
+    return () => {
+      stage.removeEventListener("wheel", onWheel);
+      ro?.disconnect();
+    };
+  }, [isImagePreview, imageSrc, applyImageZoom, updateStageMetrics]);
+
   if (!file && !loading) {
     return null;
   }
@@ -356,12 +572,17 @@ export function WorkspaceFilePane({
     e.preventDefault();
     e.stopPropagation();
     const startX = e.clientX;
-    const startW = paneWidth;
+    const measuredW = paneRef.current?.getBoundingClientRect().width;
+    const startW = expanded && measuredW && measuredW > 0 ? Math.round(measuredW) : paneWidth;
+    if (expanded) {
+      setExpanded(false);
+      setPaneWidth(startW);
+    }
     setResizing(true);
-    let latestW = paneWidth;
+    let latestW = startW;
 
     const onMove = (ev: globalThis.PointerEvent) => {
-      const maxW = Math.min(960, Math.max(420, window.innerWidth - 120));
+      const maxW = Math.max(420, window.innerWidth - 48);
       const delta = startX - ev.clientX;
       latestW = Math.round(Math.min(maxW, Math.max(360, startW + delta)));
       setPaneWidth(latestW);
@@ -389,6 +610,96 @@ export function WorkspaceFilePane({
     }
   }
 
+  function handleMediaPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+    if (e.button !== 0 && e.button !== 1) {
+      return;
+    }
+    const stage = mediaStageRef.current;
+    if (!stage) {
+      return;
+    }
+    const scrollable =
+      stage.scrollWidth > stage.clientWidth + 1 ||
+      stage.scrollHeight > stage.clientHeight + 1;
+    if (!scrollable) {
+      return;
+    }
+    e.preventDefault();
+    stage.focus({ preventScroll: true });
+    panDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startScrollLeft: stage.scrollLeft,
+      startScrollTop: stage.scrollTop,
+    };
+    setIsPanning(true);
+    try {
+      stage.setPointerCapture(e.pointerId);
+    } catch {
+      return;
+    }
+  }
+
+  function handleMediaPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
+    const drag = panDragRef.current;
+    const stage = mediaStageRef.current;
+    if (!drag || !stage || drag.pointerId !== e.pointerId) {
+      return;
+    }
+    stage.scrollLeft = drag.startScrollLeft - (e.clientX - drag.startX);
+    stage.scrollTop = drag.startScrollTop - (e.clientY - drag.startY);
+  }
+
+  function handleMediaPointerEnd(e: ReactPointerEvent<HTMLDivElement>) {
+    const drag = panDragRef.current;
+    const stage = mediaStageRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) {
+      return;
+    }
+    panDragRef.current = null;
+    setIsPanning(false);
+    if (stage) {
+      try {
+        if (stage.hasPointerCapture(e.pointerId)) {
+          stage.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        return;
+      }
+    }
+  }
+
+  function handleMediaDoubleClick(e: ReactMouseEvent<HTMLDivElement>) {
+    const stage = mediaStageRef.current;
+    if (!stage) {
+      return;
+    }
+    const rect = stage.getBoundingClientRect();
+    const next = computeDoubleClickZoom(zoom, fitZoomPct);
+    applyImageZoom(next, {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+    });
+  }
+
+  function handleMediaKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
+    const effective = zoom === "fit" ? fitZoomPct : zoom;
+    if (e.key === "+" || e.key === "=") {
+      e.preventDefault();
+      applyImageZoom(stepZoomPercent(effective, "in"));
+    } else if (e.key === "-" || e.key === "_") {
+      e.preventDefault();
+      applyImageZoom(stepZoomPercent(effective, "out"));
+    } else if (e.key === "0") {
+      e.preventDefault();
+      applyImageZoom("fit");
+    } else if (e.key === "1") {
+      e.preventDefault();
+      applyImageZoom(100);
+    }
+  }
+
   async function handleSave() {
     if (!file || saving || isBinaryFile) {
       return;
@@ -401,7 +712,7 @@ export function WorkspaceFilePane({
       setSavedFlash(true);
       window.setTimeout(() => setSavedFlash(false), 1800);
     } catch (eObj) {
-      setErr(eObj instanceof Error ? eObj.message : "Failed saving file.");
+      setErr(extractErrorMessage(eObj, "Failed saving file."));
     } finally {
       setSaving(false);
     }
@@ -431,16 +742,19 @@ export function WorkspaceFilePane({
         setDownloadedNotice((prev) => (prev === notice ? null : prev));
       }, 2800);
     } catch (eObj) {
-      setErr(eObj instanceof Error ? eObj.message : "Failed downloading file.");
+      setErr(extractErrorMessage(eObj, "Failed downloading file."));
     } finally {
       setDownloading(false);
     }
   }
 
+  const effectiveZoomPct = zoom === "fit" ? fitZoomPct : zoom;
+
   return (
     <aside
+      ref={paneRef}
       className={`file-inspector-pane ${variant === "map" ? "file-inspector-pane-map" : "file-inspector-pane-chat"} ${resizing ? "panel-resizing" : ""}`}
-      style={{ width: `min(${paneWidth}px, calc(100% - 28px))` }}
+      style={{ width: expanded ? "calc(100% - 28px)" : `min(${paneWidth}px, calc(100% - 28px))` }}
       role="dialog"
       aria-label={file ? `Workspace file ${file.path}` : "Loading workspace file"}
       data-workspace-file-pane={file?.path ?? "loading"}
@@ -454,6 +768,7 @@ export function WorkspaceFilePane({
         title="Drag to resize horizontally (double-click to reset)"
         onPointerDown={handleResizeDown}
         onDoubleClick={() => {
+          setExpanded(false);
           setPaneWidth(540);
           try {
             localStorage.setItem("captain.filePaneWidth", "540");
@@ -533,6 +848,16 @@ export function WorkspaceFilePane({
             </button>
           )}
           {savedFlash && !isDirty && <span className="file-saved-tag">Saved</span>}
+          <button
+            type="button"
+            className="icon-btn"
+            data-action="toggle-expand-file-pane"
+            aria-label={expanded ? "Restore file pane width" : "Expand file pane"}
+            title={expanded ? "Restore pane width" : "Expand pane to full width"}
+            onClick={() => setExpanded((prev) => !prev)}
+          >
+            <ExpandIcon expanded={expanded} size={13} />
+          </button>
           <button
             type="button"
             className="icon-btn"
@@ -647,51 +972,108 @@ export function WorkspaceFilePane({
                 ))}
               </div>
               <div className="file-media-seg" role="group" aria-label="Zoom level">
-                {(["fit", 100, 150, 200] as const).map((z) => (
-                  <button
-                    key={String(z)}
-                    type="button"
-                    className={`file-media-seg-btn ${zoom === z ? "file-media-seg-active" : ""}`}
-                    onClick={() => setZoom(z)}
-                  >
-                    {z === "fit" ? "Fit" : `${z}%`}
-                  </button>
-                ))}
+                <button
+                  type="button"
+                  data-media-zoom="fit"
+                  className={`file-media-seg-btn ${zoom === "fit" ? "file-media-seg-active" : ""}`}
+                  onClick={() => applyImageZoom("fit")}
+                  title="Fit to pane (0)"
+                >
+                  Fit
+                </button>
+                <button
+                  type="button"
+                  data-media-zoom="out"
+                  className="file-media-seg-btn"
+                  aria-label="Zoom out"
+                  disabled={effectiveZoomPct <= IMAGE_ZOOM_MIN}
+                  onClick={() => applyImageZoom(stepZoomPercent(effectiveZoomPct, "out"))}
+                  title="Zoom out (-)"
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  data-media-zoom="100"
+                  className={`file-media-seg-btn file-media-zoom-val mono ${zoom === 100 ? "file-media-seg-active" : ""}`}
+                  onClick={() => applyImageZoom(100)}
+                  title="Actual size 100% (1)"
+                >
+                  {effectiveZoomPct}%
+                </button>
+                <button
+                  type="button"
+                  data-media-zoom="in"
+                  className="file-media-seg-btn"
+                  aria-label="Zoom in"
+                  disabled={effectiveZoomPct >= IMAGE_ZOOM_MAX}
+                  onClick={() => applyImageZoom(stepZoomPercent(effectiveZoomPct, "in"))}
+                  title="Zoom in (+)"
+                >
+                  +
+                </button>
               </div>
             </div>
             <div
-              className={`file-pane-media-stage file-media-bg-${backdrop}`}
+              ref={mediaStageRef}
+              tabIndex={0}
+              className={`file-pane-media-stage file-media-bg-${backdrop} ${canPan ? "file-pane-media-stage-pannable" : ""} ${isPanning ? "file-pane-media-stage-panning" : ""}`}
               data-media-preview-stage={ext.kind}
+              title={
+                canPan
+                  ? "Drag to pan · Ctrl/Cmd + scroll to zoom · Double-click to fit"
+                  : "Double-click or Ctrl/Cmd + scroll to zoom"
+              }
+              onPointerDown={handleMediaPointerDown}
+              onPointerMove={handleMediaPointerMove}
+              onPointerUp={handleMediaPointerEnd}
+              onPointerCancel={handleMediaPointerEnd}
+              onDoubleClick={handleMediaDoubleClick}
+              onKeyDown={handleMediaKeyDown}
             >
               {mediaErr || !imageSrc ? (
                 <div className="plane-chat-empty">
                   Unable to render preview for {file.path}.
                 </div>
               ) : (
-                <img
-                  className={`file-pane-media-img ${zoom === "fit" ? "file-pane-media-fit" : ""}`}
-                  data-media-preview-img={ext.kind}
-                  src={imageSrc}
-                  alt={file.path}
-                  style={
-                    zoom === "fit"
-                      ? undefined
-                      : {
-                          width: naturalDims
-                            ? `${Math.round((naturalDims.w * zoom) / 100)}px`
-                            : `${zoom}%`,
-                          maxWidth: "none",
-                          maxHeight: "none",
-                        }
-                  }
-                  onLoad={(e) => {
-                    const img = e.currentTarget;
-                    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                      setNaturalDims({ w: img.naturalWidth, h: img.naturalHeight });
+                <div
+                  className={`file-pane-media-canvas ${zoom === "fit" ? "file-pane-media-canvas-fit" : ""}`}
+                >
+                  <img
+                    ref={mediaImgRef}
+                    className={`file-pane-media-img ${zoom === "fit" ? "file-pane-media-fit" : ""}`}
+                    data-media-preview-img={ext.kind}
+                    src={imageSrc}
+                    alt={file.path}
+                    draggable={false}
+                    style={
+                      zoom === "fit"
+                        ? undefined
+                        : naturalDims
+                          ? {
+                              width: `${Math.max(1, Math.round((naturalDims.w * zoom) / 100))}px`,
+                              height: `${Math.max(1, Math.round((naturalDims.h * zoom) / 100))}px`,
+                              maxWidth: "none",
+                              maxHeight: "none",
+                            }
+                          : {
+                              width: `${zoom}%`,
+                              maxWidth: "none",
+                              maxHeight: "none",
+                            }
                     }
-                  }}
-                  onError={() => setMediaErr(true)}
-                />
+                    onLoad={(e) => {
+                      const img = e.currentTarget;
+                      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                        const dims = { w: img.naturalWidth, h: img.naturalHeight };
+                        naturalDimsRef.current = dims;
+                        setNaturalDims(dims);
+                      }
+                      updateStageMetrics();
+                    }}
+                    onError={() => setMediaErr(true)}
+                  />
+                </div>
               )}
             </div>
           </div>

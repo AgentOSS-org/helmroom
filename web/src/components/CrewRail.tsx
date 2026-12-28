@@ -996,10 +996,8 @@ export const CrewRail = memo(function CrewRail({
                   <span className="crew-past-chev" aria-hidden="true">
                     {inactiveOpen ? "▾" : "▸"}
                   </span>
-                  <span>
-                    Inactive{" "}
-                    <span className="crew-inactive-paren mono">({inactiveWorkers.length})</span>
-                  </span>
+                  <span>Inactive</span>
+                  <span className="crew-past-count mono">{inactiveWorkers.length}</span>
                 </button>
                 {inactiveOpen && (
                   <div className="crew-past-list" data-crew-inactive-list="true">
