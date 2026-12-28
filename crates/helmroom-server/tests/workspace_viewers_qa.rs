@@ -593,3 +593,165 @@ async fn inline_workspace_files_never_run_scripts_on_the_console_origin() {
     }
     let _ = tx.send(true);
 }
+
+#[tokio::test]
+async fn workspace_streaming_download_has_no_legacy_64mb_or_256mb_limit() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let (url, state, tx, _tmp) = spawn_test_server().await.expect("spawn server");
+    let client = reqwest::Client::new();
+    let mission = create_mission(&client, &url, "StreamDownloadSmith")
+        .await
+        .expect("create mission");
+    let mid = mission.id.as_str().to_string();
+    let shared_dir = state.store.shared_workspace_dir(&mission.id);
+    fs::create_dir_all(shared_dir.join("exports")).expect("mkdir exports");
+
+    // 1. 70 MiB file (exceeds legacy 50 MiB desktop cap and 64 MiB server non-range cap):
+    //    verify full streaming GET ?download=1 delivers exact length and head/mid/tail markers.
+    const SEVENTY_MIB: u64 = 70 * 1024 * 1024;
+    let large_path = shared_dir.join("exports/bundle-70mb.bin");
+    {
+        let mut f = fs::File::create(&large_path).expect("create 70mb");
+        f.set_len(SEVENTY_MIB).expect("set_len 70mb");
+        f.seek(SeekFrom::Start(0)).expect("seek start");
+        f.write_all(b"HELMROOM-START70").expect("write start");
+        f.seek(SeekFrom::Start(35 * 1024 * 1024)).expect("seek mid");
+        f.write_all(b"HELMROOM-MIDDL70").expect("write mid");
+        f.seek(SeekFrom::Start(SEVENTY_MIB - 16)).expect("seek end");
+        f.write_all(b"HELMROOM-ENDED70").expect("write end");
+        f.flush().expect("flush 70mb");
+    }
+
+    let mut dl_resp = client
+        .get(format!(
+            "{url}/v1/missions/{mid}/workspace/raw?path=exports/bundle-70mb.bin&download=1"
+        ))
+        .send()
+        .await
+        .expect("download 70mb");
+    assert_eq!(dl_resp.status(), 200);
+    assert_eq!(
+        dl_resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("73400320")
+    );
+    assert_eq!(
+        dl_resp
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"bundle-70mb.bin\"; filename*=UTF-8''bundle-70mb.bin")
+    );
+    let mut received: u64 = 0;
+    let mut head = Vec::with_capacity(16);
+    let mut mid_bytes = Vec::with_capacity(16);
+    let mut tail = Vec::with_capacity(16);
+    let mid_start: u64 = 35 * 1024 * 1024;
+    let tail_start: u64 = SEVENTY_MIB - 16;
+    while let Some(chunk) = dl_resp.chunk().await.expect("read download chunk") {
+        let chunk_start = received;
+        let chunk_end = received + chunk.len() as u64;
+        for (target_start, out) in [
+            (0u64, &mut head),
+            (mid_start, &mut mid_bytes),
+            (tail_start, &mut tail),
+        ] {
+            let target_end = target_start + 16;
+            let overlap_start = chunk_start.max(target_start);
+            let overlap_end = chunk_end.min(target_end);
+            if overlap_start < overlap_end {
+                let s = usize::try_from(overlap_start - chunk_start).expect("slice start");
+                let e = usize::try_from(overlap_end - chunk_start).expect("slice end");
+                out.extend_from_slice(&chunk[s..e]);
+            }
+        }
+        received = chunk_end;
+    }
+    assert_eq!(received, SEVENTY_MIB);
+    assert_eq!(head.as_slice(), b"HELMROOM-START70");
+    assert_eq!(mid_bytes.as_slice(), b"HELMROOM-MIDDL70");
+    assert_eq!(tail.as_slice(), b"HELMROOM-ENDED70");
+
+    // 2. 300 MiB sparse binary archive (exceeds legacy 256 MiB cap):
+    //    verify metadata inspection, HEAD preflight Content-Length, and tail Range streaming all succeed.
+    const THREE_HUNDRED_MIB: u64 = 300 * 1024 * 1024;
+    let huge_path = shared_dir.join("exports/recording-300mb.mp4");
+    {
+        let mut f = fs::File::create(&huge_path).expect("create 300mb");
+        f.set_len(THREE_HUNDRED_MIB).expect("set_len 300mb");
+        f.seek(SeekFrom::Start(THREE_HUNDRED_MIB - 16))
+            .expect("seek 300mb end");
+        f.write_all(b"HELMROOM-TAIL300").expect("write 300mb end");
+        f.flush().expect("flush 300mb");
+    }
+
+    let meta_resp = client
+        .get(format!(
+            "{url}/v1/missions/{mid}/workspace/file?path=exports/recording-300mb.mp4"
+        ))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("read 300mb metadata");
+    assert_eq!(meta_resp.status(), 200);
+    let meta: Value = meta_resp.json().await.expect("parse 300mb metadata");
+    assert_eq!(meta["is_binary"], true);
+    assert_eq!(meta["size_bytes"], THREE_HUNDRED_MIB);
+
+    let head_resp = client
+        .head(format!(
+            "{url}/v1/missions/{mid}/workspace/raw?path=exports/recording-300mb.mp4&download=1"
+        ))
+        .send()
+        .await
+        .expect("head 300mb");
+    assert_eq!(head_resp.status(), 200);
+    assert_eq!(
+        head_resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("314572800")
+    );
+
+    let range_resp = client
+        .get(format!(
+            "{url}/v1/missions/{mid}/workspace/raw?path=exports/recording-300mb.mp4"
+        ))
+        .header(
+            "Range",
+            format!("bytes={}-{}", THREE_HUNDRED_MIB - 16, THREE_HUNDRED_MIB - 1),
+        )
+        .send()
+        .await
+        .expect("range 300mb");
+    assert_eq!(range_resp.status(), 206);
+    assert_eq!(
+        range_resp.bytes().await.expect("range tail bytes").as_ref(),
+        b"HELMROOM-TAIL300"
+    );
+
+    // 3. Empty 0-byte download returns 200 with Content-Length: 0.
+    fs::write(shared_dir.join("exports/empty.bin"), b"").expect("write empty");
+    let empty_resp = client
+        .get(format!(
+            "{url}/v1/missions/{mid}/workspace/raw?path=exports/empty.bin&download=1"
+        ))
+        .send()
+        .await
+        .expect("download empty");
+    assert_eq!(empty_resp.status(), 200);
+    assert_eq!(
+        empty_resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert!(empty_resp.bytes().await.expect("empty bytes").is_empty());
+
+    let _ = tx.send(true);
+}

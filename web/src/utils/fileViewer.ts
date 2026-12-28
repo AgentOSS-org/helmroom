@@ -2,6 +2,9 @@ export const IMAGE_ZOOM_PRESETS = [25, 50, 75, 100, 125, 150, 200, 300, 400] as 
 export const IMAGE_ZOOM_MIN = 25;
 export const IMAGE_ZOOM_MAX = 400;
 export const MEDIA_STAGE_PADDING_PX = 20;
+export const TAURI_DOWNLOAD_CHUNK_BYTES = 2 * 1024 * 1024;
+
+export type TauriInvokeFn = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 
 export type ImageZoom = "fit" | number;
 
@@ -53,6 +56,152 @@ export function classifyTauriDownloadError(err: unknown): {
     isShellMismatch: false,
     message: raw,
   };
+}
+
+export function encodeBytesToBase64(bytes: Uint8Array): string {
+  // why: chunk uint8-to-binary-string conversion so large chunks never overflow call stack limits before base64 encoding
+  const sliceSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.byteLength; i += sliceSize) {
+    const slice = bytes.subarray(i, Math.min(i + sliceSize, bytes.byteLength));
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(""));
+}
+
+export async function streamResponseToTauriDownloads(
+  res: Response,
+  filename: string,
+  tauriInvoke: TauriInvokeFn,
+  chunkBytes = TAURI_DOWNLOAD_CHUNK_BYTES,
+): Promise<{ readonly savedPath: string | null; readonly bytes: number }> {
+  const safeChunkBytes = Math.max(1, Math.floor(chunkBytes));
+  let downloadId: string | null = null;
+  let useLegacySingleShot = false;
+
+  try {
+    const started = await tauriInvoke("begin_download_to_downloads", { filename });
+    if (typeof started !== "string" || started.length === 0) {
+      throw new Error("Desktop shell returned an invalid download session id.");
+    }
+    downloadId = started;
+  } catch (err) {
+    const classified = classifyTauriDownloadError(err);
+    if (classified.isShellMismatch) {
+      // why: older helmroom-desktop binaries (<= v1.0.9) only expose save_download_to_downloads
+      useLegacySingleShot = true;
+    } else {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(classified.message);
+    }
+  }
+
+  if (useLegacySingleShot) {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    try {
+      const saved = await tauriInvoke("save_download_to_downloads", {
+        filename,
+        bytesBase64: encodeBytesToBase64(bytes),
+      });
+      return {
+        savedPath: typeof saved === "string" ? saved : null,
+        bytes: bytes.byteLength,
+      };
+    } catch (err) {
+      const classified = classifyTauriDownloadError(err);
+      if (!classified.isShellMismatch && /50\s*MiB/i.test(classified.message)) {
+        throw new Error(
+          `${classified.message} Update helmroom-desktop for unlimited streaming downloads, or download in your browser.`,
+        );
+      }
+      throw new Error(classified.message);
+    }
+  }
+
+  const activeId = downloadId;
+  if (activeId === null) {
+    throw new Error("Desktop download session failed to initialize.");
+  }
+
+  const sendSlice = async (slice: Uint8Array): Promise<void> => {
+    for (let offset = 0; offset < slice.byteLength; offset += safeChunkBytes) {
+      const part = slice.subarray(offset, Math.min(offset + safeChunkBytes, slice.byteLength));
+      await tauriInvoke("append_download_chunk", {
+        downloadId: activeId,
+        bytesBase64: encodeBytesToBase64(part),
+      });
+    }
+  };
+
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let totalBytes = 0;
+  try {
+    if (res.body && typeof res.body.getReader === "function") {
+      reader = res.body.getReader();
+      let pending: Uint8Array[] = [];
+      let pendingLen = 0;
+
+      const flushPending = async (): Promise<void> => {
+        if (pendingLen === 0) {
+          return;
+        }
+        let merged: Uint8Array;
+        if (pending.length === 1 && pending[0] !== undefined) {
+          merged = pending[0];
+        } else {
+          merged = new Uint8Array(pendingLen);
+          let cursor = 0;
+          for (const piece of pending) {
+            merged.set(piece, cursor);
+            cursor += piece.byteLength;
+          }
+        }
+        pending = [];
+        pendingLen = 0;
+        await sendSlice(merged);
+      };
+
+      let reading = true;
+      while (reading) {
+        const { done, value } = await reader.read();
+        if (done) {
+          reading = false;
+        } else if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          if (pendingLen === 0 && value.byteLength >= safeChunkBytes) {
+            await sendSlice(value);
+          } else {
+            pending.push(value);
+            pendingLen += value.byteLength;
+            if (pendingLen >= safeChunkBytes) {
+              await flushPending();
+            }
+          }
+        }
+      }
+      await flushPending();
+    } else {
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      totalBytes = bytes.byteLength;
+      await sendSlice(bytes);
+    }
+
+    const saved = await tauriInvoke("finish_download_to_downloads", {
+      downloadId: activeId,
+    });
+    return {
+      savedPath: typeof saved === "string" ? saved : null,
+      bytes: totalBytes,
+    };
+  } catch (err) {
+    if (reader) {
+      await reader.cancel().catch(() => undefined);
+    }
+    await tauriInvoke("abort_download_to_downloads", {
+      downloadId: activeId,
+    }).catch(() => undefined);
+    throw new Error(classifyTauriDownloadError(err).message);
+  }
 }
 
 export function clampZoomPercent(pct: number): number {

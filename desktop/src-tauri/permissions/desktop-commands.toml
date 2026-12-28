@@ -15,5 +15,11 @@ commands.allow = ["read_clipboard_image"]
 
 [[permission]]
 identifier = "allow-save-download-to-downloads"
-description = "Allows saving a downloaded workspace file into the user's Downloads folder."
-commands.allow = ["save_download_to_downloads"]
+description = "Allows saving or streaming a downloaded workspace file into the user's Downloads folder."
+commands.allow = [
+  "save_download_to_downloads",
+  "begin_download_to_downloads",
+  "append_download_chunk",
+  "finish_download_to_downloads",
+  "abort_download_to_downloads",
+]
