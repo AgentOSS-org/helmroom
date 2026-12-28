@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.8] - 2026-12-28
+
+### Added
+- **Pan, Zoom & Expandable Workspace File Inspector:** Added 4-way click-and-drag panning, cursor-anchored `25%–400%` zoom (`Fit`, `−`, `%`/`100%`, `+`, `Ctrl/Cmd + scroll` / pinch, double-click toggle, keyboard shortcuts) for PNGs/SVGs without top/left flexbox clipping, click-and-drag panning for unclipped zoomed PDFs, an Expand / Restore full-width button, uncapped pane resizing, and horizontal scrolling on wide Markdown blocks.
+- **Free macOS & Windows CI + Desktop Gate:** Added `Tests on macOS` (`macos-15`), `desktop/src-tauri` `clippy -D warnings` & unit tests, and live `helmroom demo --once` smoke checks on both macOS and Windows in `release-desktop.yml`.
+- **Standalone Verification & Benchmark Suites:** Added standalone `loom/` (32 exhaustive concurrency tests for the 4-reader WAL pool and turn inbox), `fuzz/` (5 libFuzzer targets + seed tests), `kani/` proof harnesses, `benches/` (Criterion benchmarks), `.config/mutants.toml`, and `docs/VERIFICATION.md`.
+- **Property-Based & Web Unit Test Suites:** Added a 343-test `proptest` Rust suite (catching and fixing 6 edge-case bugs in `helmroom-core`) and 164 zero-dependency `node:test` frontend unit tests wired directly into `tests/web-gate.sh`.
+
+### Changed
+- **Wave 2 Console Responsiveness (~1,300× Faster Typing Under Load):** Eliminated content-sized grid double-layouts (`.app-columns`), added 80 ms SSE frame batching, Markdown parse caching, `content-visibility`, GPU-only animations, and debounced draft persistence — cutting keystroke latency during 300 events/s storms on 25-Captain / 538-crewmate fleets from `30,348 ms` p50 to `23.2 ms` with zero >50 ms long tasks.
+- **Wave 2 Backend & SQLite Performance:** Added migration `028_large_db_indexes.sql`, bounded `shared_files` to 2,000 rows per mission, made `/v1/models` and `/v1/accounts` non-blocking, halved `/v1/topology` and `/v1/workers?lite=1` latencies, and sped up 20k-file run recording by 23×.
+- **Directory-Capability Filesystem Hardening (`cap-std`):** Replaced raw path operations across workspaces, attachments, and skills with open-handle `ScopedDir` resolution (`cap-std` + `cap-fs-ext`), eliminating symlink/TOCTOU escapes and resolving OS root aliases (`/var` → `/private/var`, `\\?\C:\`) across Linux, macOS, and Windows.
+- **Consistent Crew Drawer Alignment:** Right-aligned the `Inactive` drawer count to match `Past crew` without parentheses.
+
+### Fixed
+- **Windows & macOS CLI, Desktop & Runtime Fixes:** Resolved Windows npm `.cmd` shims directly to `node.exe` (fixing multiline/long prompts), added native Windows process stop/cancel and exited-agent detection, switched to `CREATE_NO_WINDOW` and `%SystemRoot%\System32\tar.exe`, added missing `desktop/src-tauri/icons/icon.ico`, sanitized Windows device-name downloads, appended `nvm`/`fnm`/`volta`/Homebrew directories to every spawned CLI's `PATH`, fixed stock macOS clipboard image paste without `pngpaste`, allowed Windows CLI paths with backslashes, and added bounded RFC 9112 §9.6 body draining before JSON `413` responses to prevent Winsock `WSAECONNABORTED`.
+- **Base Web, Desktop & Download Errors:** Added daemon-restart reconnect banner & offline boot recovery, clean recovery on external Captain/crewmate deletion, `dragDropEnabled: false` for Windows HTML5 drag-and-drop, CJK IME `Enter` guard, draft/attachment preservation across rapid sends and Map popups, unclipped controls on short viewports, desktop double link-open fix, and actionable Tauri desktop download error surfacing.
+- **CLI, Auth, Uninstall & Security:** Fixed `helmroom uninstall --purge-data` to stop the daemon and remove data/config/state directories cleanly, returned structured JSON `413`/`404` API errors, enforced Captain-scoped cancel/compact/clear isolation, added live SSE updates on account mutations, and capped `models.dev` catalog waits.
+- **Supervisor Turn Lifecycle, Scheduler & Providers:** Fixed Grok sign-in CPU spin, Codex/Grok/Pi leading `-`/`@` prompt escaping, Claude subagent premature 25s turn timeout, Stop/cancel races while starting/queued, one-shot timer drops when busy, orphan pin cleanup on Captain/crewmate delete, `[SILENT]` persistence across restarts, and 0% 5h auto-routing / disabled seat fallback.
+
 ## [1.0.7] - 2026-12-24
 
 ### Added
