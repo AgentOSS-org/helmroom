@@ -29,6 +29,13 @@ import {
 import { InlineConnectDrawer } from "./InlineConnectDrawer";
 import { Modal } from "./Modal";
 import {
+  DEFAULT_UPDATE_WAIT_TIMEOUT_MS,
+  probeUiRootReady,
+  resolveLiveDaemonConsoleUrl,
+  waitForVerifiedDaemonVerdict,
+  writeReloadGuardVersion,
+} from "../utils/daemonSync";
+import {
   INACTIVITY_PRESETS,
   setInactiveThresholdMins,
   useInactiveThresholdMins,
@@ -431,57 +438,80 @@ export function SettingsPage({
     if (!mountedRef.current) {
       return;
     }
+    const expectedTag = expectedVersion ? formatVersionTag(expectedVersion) : null;
+    const liveConsoleUrl = resolveLiveDaemonConsoleUrl(daemonConfig, window.location);
+    const uiProbeUrl = liveConsoleUrl ?? "/";
     setUpdateBanner({
       tone: "info",
-      text: expectedVersion
-        ? `Daemon restarting. Waiting for ${expectedVersion} to come back online...`
-        : "Daemon restarting. Waiting for health check...",
+      text: expectedTag
+        ? `Daemon restarting. Waiting for ${expectedTag} to finish startup and serve the new console...`
+        : "Daemon restarting. Waiting for health check and console readiness...",
     });
-    await sleepMs(500);
-    let sawOffline = false;
-    const expectedTag = expectedVersion ? formatVersionTag(expectedVersion) : null;
 
-    for (let attempt = 0; attempt < 60; attempt += 1) {
+    const verdict = await waitForVerifiedDaemonVerdict({
+      probeHealthz: () => client.healthz(),
+      probeUiRoot: () => probeUiRootReady(uiProbeUrl),
+      ...(expectedVersion ? { expectedVersion } : {}),
+      timeoutMs: DEFAULT_UPDATE_WAIT_TIMEOUT_MS,
+      isCancelled: () => !mountedRef.current,
+      onProgress: ({ elapsedMs, observedVersion }) => {
+        if (!mountedRef.current) {
+          return;
+        }
+        const secs = Math.floor(elapsedMs / 1000);
+        if (secs < 2) {
+          return;
+        }
+        if (expectedTag) {
+          const detail =
+            observedVersion && observedVersion !== expectedTag
+              ? ` (still seeing ${observedVersion}, waiting for ${expectedTag}… ${secs}s)`
+              : ` (${secs}s)`;
+          setUpdateBanner({
+            tone: "info",
+            text: `Waiting for ${expectedTag} to come online and serve the new console${detail}`,
+          });
+        } else {
+          setUpdateBanner({
+            tone: "info",
+            text: `Daemon restarting. Verifying live console readiness (${secs}s)...`,
+          });
+        }
+      },
+    });
+
+    if (!mountedRef.current) {
+      return;
+    }
+    if (verdict.ok) {
+      if (verdict.version) {
+        setLocalDaemonVersion(verdict.version);
+        writeReloadGuardVersion(verdict.version);
+      }
+      setUpdateBanner({
+        tone: "ok",
+        text: `Verified ${verdict.version || "daemon"} online. Loading updated console...`,
+      });
+      await sleepMs(350);
       if (!mountedRef.current) {
         return;
       }
-      try {
-        const health = await client.healthz();
-        if (health.ok) {
-          const liveTag = formatVersionTag(health.version);
-          if (expectedTag) {
-            if (liveTag === expectedTag) {
-              setLocalDaemonVersion(liveTag);
-              setUpdateBanner({
-                tone: "ok",
-                text: `Daemon online (${liveTag}). Reloading console...`,
-              });
-              await sleepMs(350);
-              window.location.reload();
-              return;
-            }
-          } else if (sawOffline || attempt >= 3) {
-            setLocalDaemonVersion(liveTag);
-            setUpdateBanner({
-              tone: "ok",
-              text: `Daemon online (${liveTag}). Reloading console...`,
-            });
-            await sleepMs(350);
-            window.location.reload();
-            return;
-          }
-        }
-      } catch {
-        sawOffline = true;
+      if (liveConsoleUrl) {
+        // why: if the desktop shell opened on its embedded tauri:// bundle, switch straight to live helmroomd instead of reloading stale bundled assets
+        window.location.replace(liveConsoleUrl);
+      } else {
+        window.location.reload();
       }
-      await sleepMs(400);
+      return;
     }
 
-    if (mountedRef.current) {
+    if (verdict.reason === "timeout") {
       setUpdateBusy(null);
       setUpdateBanner({
         tone: "err",
-        text: "Daemon did not respond within 25s after restart. Check helmroomd.log or test connection below.",
+        text: expectedTag
+          ? `Did not confirm ${expectedTag} serving the updated console within ${Math.round(DEFAULT_UPDATE_WAIT_TIMEOUT_MS / 1000)}s${verdict.lastVersion ? ` (last saw ${verdict.lastVersion})` : ""}. Check helmroomd.log or test connection below.`
+          : `Daemon did not respond within ${Math.round(DEFAULT_UPDATE_WAIT_TIMEOUT_MS / 1000)}s after restart. Check helmroomd.log or test connection below.`,
       });
     }
   }

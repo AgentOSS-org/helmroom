@@ -14,6 +14,9 @@ use tauri::webview::{DownloadEvent, WebviewWindowBuilder};
 const DEFAULT_LOCAL_ADDR: &str = "127.0.0.1:7710";
 const DEFAULT_LOCAL_URL: &str = "http://127.0.0.1:7710/";
 const DAEMON_START_TIMEOUT_SECS: u64 = 12;
+const DAEMON_BG_HANDOFF_TIMEOUT_SECS: u64 = 120;
+const HEALTHZ_CONNECT_TIMEOUT_MS: u64 = 500;
+const HEALTHZ_IO_TIMEOUT_MS: u64 = 2_000;
 const HEALTHZ_READ_LIMIT: u64 = 8192;
 const MAX_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
 // why: Linux and macOS limit a name to 255 bytes, which must also fit the " (n)" suffix for duplicates
@@ -154,11 +157,14 @@ fn parse_healthz_http_response(raw: &[u8]) -> bool {
 }
 
 fn daemon_healthz_ok_at(addr: SocketAddr) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
+    let Ok(mut stream) =
+        TcpStream::connect_timeout(&addr, Duration::from_millis(HEALTHZ_CONNECT_TIMEOUT_MS))
+    else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    // why: allow 2s read/write so a busy host or WAL checkpoint does not misclassify a live daemon as offline
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(HEALTHZ_IO_TIMEOUT_MS)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(HEALTHZ_IO_TIMEOUT_MS)));
 
     let request = format!(
         "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
@@ -172,6 +178,13 @@ fn daemon_healthz_ok_at(addr: SocketAddr) -> bool {
         return false;
     }
     parse_healthz_http_response(&buf)
+}
+
+fn is_embedded_tauri_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("tauri://")
+        || lower.starts_with("http://tauri.localhost")
+        || lower.starts_with("https://tauri.localhost")
 }
 
 fn local_daemon_healthz_ok() -> bool {
@@ -880,12 +893,32 @@ pub fn run() {
             } else {
                 None
             };
-            if healthy
-                && let Some(window) = main_window
+            if let Some(window) = main_window
                 && let Ok(url) = tauri::Url::parse(local_daemon_url())
             {
-                // why: serve the live UI from local helmroomd so one-click Update & Restart reloads directly into the new console without reinstalling helmroom-desktop
-                let _ = window.navigate(url);
+                if healthy {
+                    // why: serve the live UI from local helmroomd so one-click Update & Restart reloads directly into the new console without reinstalling helmroom-desktop
+                    let _ = window.navigate(url);
+                } else {
+                    // why: if startup migrations or WAL recovery take longer than 12s, keep watching in the background and hand off to live helmroomd the instant it becomes healthy
+                    std::thread::spawn(move || {
+                        let deadline =
+                            Instant::now() + Duration::from_secs(DAEMON_BG_HANDOFF_TIMEOUT_SECS);
+                        while Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(400));
+                            if local_daemon_healthz_ok() {
+                                let still_embedded = window
+                                    .url()
+                                    .ok()
+                                    .is_some_and(|u| is_embedded_tauri_url(u.as_str()));
+                                if still_embedded {
+                                    let _ = window.navigate(url);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
             }
             Ok(())
         });
@@ -907,10 +940,10 @@ mod tests {
     #[cfg(unix)]
     use super::capture_child_stdout;
     use super::{
-        daemon_healthz_ok_at, decode_base64, encode_base64, helmroomd_bin_name, local_daemon_url,
-        parse_healthz_http_response, png_prefix, preferred_clipboard_image_mime,
-        resolve_helmroomd_binary_from, sanitize_download_filename, save_bytes_to_dir,
-        unique_download_path, validate_external_url,
+        daemon_healthz_ok_at, decode_base64, encode_base64, helmroomd_bin_name,
+        is_embedded_tauri_url, local_daemon_url, parse_healthz_http_response, png_prefix,
+        preferred_clipboard_image_mime, resolve_helmroomd_binary_from, sanitize_download_filename,
+        save_bytes_to_dir, unique_download_path, validate_external_url,
     };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1297,5 +1330,16 @@ mod tests {
             assert!(started.elapsed() < std::time::Duration::from_secs(5));
         }
         Ok(())
+    }
+
+    #[test]
+    fn embedded_tauri_url_detection_matches_only_bundled_shell_origins() {
+        assert!(is_embedded_tauri_url("tauri://localhost/"));
+        assert!(is_embedded_tauri_url("TAURI://localhost/index.html"));
+        assert!(is_embedded_tauri_url("http://tauri.localhost/"));
+        assert!(is_embedded_tauri_url("https://tauri.localhost/settings"));
+        assert!(!is_embedded_tauri_url("http://127.0.0.1:7710/"));
+        assert!(!is_embedded_tauri_url("http://localhost:7710/"));
+        assert!(!is_embedded_tauri_url("https://helmroom.example.com/"));
     }
 }

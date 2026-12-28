@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.9] - 2026-12-28
+
+### Added
+- **Update Release Notes Link:** `helmroom update` and `helmroom update --check` now print a direct link to the release notes for the new version, and `README.md` links `CHANGELOG.md`.
+
+### Fixed
+- **Verified Update Verdict & Desktop Boot Handoff:** Prevents users from ever landing on a stale embedded `tauri://localhost` bundle or a half-restarted UI after updating or starting Helmroom:
+  - Raised the desktop shell's `/healthz` read/write timeout from `500 ms` to `2,000 ms` and added a 120 s background readiness watcher that transitions the desktop window from `tauri://` to `http://127.0.0.1:7710/` as soon as a migrating or slow-starting daemon comes online.
+  - Extended the post-update/restart wait budget from 25 s to 90 s and required **both** `/healthz` (matching the exact target version) **and** a `no-store` `GET /` console HTML check before reloading or navigating directly to `http://127.0.0.1:7710/`.
+  - Added an embedded-shell `"Starting Helmroom daemon…"` boot gate (with a remote-daemon Settings escape hatch) and a loop-guarded live UI-vs-daemon version check (`__HELMROOM_UI_VERSION__`) on connect and SSE reconnect so CLI `helmroom update` also reloads cleanly into the matching console.
+
 ## [1.0.8] - 2026-12-28
 
 ### Added
