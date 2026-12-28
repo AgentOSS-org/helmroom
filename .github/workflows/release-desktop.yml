@@ -35,6 +35,8 @@ jobs:
             target: aarch64-apple-darwin
             packages: "-p helmroom -p helmroom-server"
             bins: "helmroom helmroomd"
+            desktop_bin: "helmroom-desktop"
+            bin_ext: ""
             artifact: "helmroom-aarch64-apple-darwin.tar.gz"
             archive: tar
             run_version_check: true
@@ -42,6 +44,8 @@ jobs:
             target: x86_64-apple-darwin
             packages: "-p helmroom -p helmroom-server"
             bins: "helmroom helmroomd"
+            desktop_bin: "helmroom-desktop"
+            bin_ext: ""
             artifact: "helmroom-x86_64-apple-darwin.tar.gz"
             archive: tar
             run_version_check: false
@@ -49,6 +53,8 @@ jobs:
             target: x86_64-pc-windows-msvc
             packages: "-p helmroom -p helmroom-server"
             bins: "helmroom.exe helmroomd.exe"
+            desktop_bin: "helmroom-desktop.exe"
+            bin_ext: ".exe"
             artifact: "helmroom-x86_64-pc-windows-msvc.zip"
             archive: zip
             run_version_check: true
@@ -84,24 +90,43 @@ jobs:
               exit 1
             fi
           done
+      - name: Build desktop shell binary
+        run: |
+          mkdir -p desktop/src-tauri/binaries
+          cleanup_sidecars() {
+            rm -f \
+              "desktop/src-tauri/binaries/helmroom-${{ matrix.target }}${{ matrix.bin_ext }}" \
+              "desktop/src-tauri/binaries/helmroomd-${{ matrix.target }}${{ matrix.bin_ext }}"
+          }
+          trap cleanup_sidecars EXIT
+          cp "target/${{ matrix.target }}/release/helmroom${{ matrix.bin_ext }}" \
+            "desktop/src-tauri/binaries/helmroom-${{ matrix.target }}${{ matrix.bin_ext }}"
+          cp "target/${{ matrix.target }}/release/helmroomd${{ matrix.bin_ext }}" \
+            "desktop/src-tauri/binaries/helmroomd-${{ matrix.target }}${{ matrix.bin_ext }}"
+          cargo build --manifest-path desktop/src-tauri/Cargo.toml --locked --release --features custom-protocol --target "${{ matrix.target }}"
       - name: Stage binaries and licenses
         run: |
           mkdir -p dist/stage
           for b in ${{ matrix.bins }}; do
             cp "target/${{ matrix.target }}/release/${b}" dist/stage/
           done
+          cp "desktop/src-tauri/target/${{ matrix.target }}/release/${{ matrix.desktop_bin }}" dist/stage/
+          test -s "dist/stage/${{ matrix.desktop_bin }}"
+          ls -lh dist/stage
           cp LICENSE NOTICE dist/stage/
           find web site -maxdepth 4 -type f -name '*OFL*.txt' -exec cp {} dist/stage/ \; 2>/dev/null || true
           cargo metadata --format-version 1 --locked > dist/metadata.json
+          cargo metadata --manifest-path desktop/src-tauri/Cargo.toml --format-version 1 --locked > dist/desktop-metadata.json
           cat > dist/licenses.py <<'PY'
           import json, pathlib
 
-          meta = json.loads(pathlib.Path("dist/metadata.json").read_text(encoding="utf-8"))
           lines = set()
-          for p in meta["packages"]:
-              licence = p.get("license") or "UNSPECIFIED"
-              repo = p.get("repository") or ""
-              lines.add(f"{p['name']} {p['version']} ({licence}) {repo}".rstrip())
+          for meta_path in ("dist/metadata.json", "dist/desktop-metadata.json"):
+              meta = json.loads(pathlib.Path(meta_path).read_text(encoding="utf-8"))
+              for p in meta["packages"]:
+                  licence = p.get("license") or "UNSPECIFIED"
+                  repo = p.get("repository") or ""
+                  lines.add(f"{p['name']} {p['version']} ({licence}) {repo}".rstrip())
           out = pathlib.Path("dist/stage/THIRD_PARTY_LICENSES")
           out.write_text("\n".join(sorted(lines)) + "\n", encoding="utf-8", newline="\n")
           PY
