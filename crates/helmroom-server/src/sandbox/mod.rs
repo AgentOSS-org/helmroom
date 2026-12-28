@@ -525,6 +525,14 @@ pub fn sh_join(argv: &[String]) -> String {
         .join(" ")
 }
 
+/// Shell lines that put a launcher in front of the positional parameters, so the command they hold starts as the leader of a new session.
+// why: a session leader also leads a process group, so one signal to that group reaches the command and everything it started. `setsid` is missing on macOS and on some small images, where perl or python does the same; with none of them the command still runs, and stopping it relies on walking its children
+pub const LEAD_SESSION_SH: &str = "if command -v setsid >/dev/null 2>&1; then set -- setsid \"$@\"\nelif command -v perl >/dev/null 2>&1; then set -- perl -e 'eval { require POSIX; POSIX::setsid() }; exec { $ARGV[0] } @ARGV; exit 127' \"$@\"\nelif command -v python3 >/dev/null 2>&1; then set -- python3 -c 'import os, sys\ntry:\n    os.setsid()\nexcept OSError:\n    pass\nos.execvp(sys.argv[1], sys.argv[1:])' \"$@\"\nfi\n";
+
+/// Shell lines that stop the process whose id is in `$p`, its process group, and every process it started.
+// why: the children are collected before the first signal, while their parents are still there to find them through, and at most 32 generations deep so a command that keeps forking cannot keep the walk going. The group is addressed as `-PID` with no `--` before it, because the `kill` built into dash, the `sh` of Debian and Ubuntu images, rejects `--`
+pub const STOP_TREE_SH: &str = "all=$p; q=$p; j=0\nif command -v pgrep >/dev/null 2>&1; then\n  while [ -n \"$q\" ] && [ \"$j\" -lt 32 ]; do\n    n=; for x in $q; do n=\"$n $(pgrep -P \"$x\" 2>/dev/null)\"; done\n    q=$(echo $n); all=\"$all $q\"; j=$((j+1))\n  done\nfi\nkill -TERM \"-$p\" 2>/dev/null\nkill -TERM $all 2>/dev/null\ni=0; while [ \"$i\" -lt 2 ] && kill -0 \"$p\" 2>/dev/null; do sleep 1; i=$((i+1)); done\nkill -KILL \"-$p\" 2>/dev/null\nkill -KILL $all 2>/dev/null\n";
+
 /// True for a name a shell accepts as an environment variable.
 #[must_use]
 pub fn is_env_name(name: &str) -> bool {

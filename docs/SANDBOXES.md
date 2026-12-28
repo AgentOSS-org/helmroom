@@ -127,7 +127,7 @@ Rules that keep an agent where it was put:
 4. **Copy out.** Files that are new or changed in the guest are downloaded into the shared workspace. This also happens when the turn was stopped or failed, so no work is lost. A file deleted in the guest is deleted on the host only if the host copy is unchanged since the last copy. If more than half of the tracked files (and more than 25) are missing in the guest at once, none are deleted, because that looks like a broken guest and not like an agent's work.
 5. **Finish.** The exit code is written and the turn ends like any other. Exit code `70` means the sandbox itself failed, `130` that the turn was stopped, `124` that the command ran out of time.
 
-**Stopping** a turn (stop, cancel, spin-down, destroy) kills the command's whole process group in the guest and waits up to 30 seconds for it to be gone before the stop is reported. Output that arrives after a stop is ignored.
+**Stopping** a turn (stop, cancel, spin-down, destroy) kills the command in the guest together with everything it started, and waits up to 30 seconds for it to be gone before the stop is reported. Output that arrives after a stop is ignored.
 
 **Backends without a streaming exec** (Rackbay, Daytona, Fly Sprites) start the command detached in the guest under `/tmp/.helmroom-run-<random>/` and poll its output files. The folder is removed when the command ends.
 
@@ -138,8 +138,8 @@ Rules that keep an agent where it was put:
 The image a profile points at must provide:
 
 - the provider CLI the agent uses (`claude`, `codex`, `gemini`, …) on `PATH`, already able to run without interactive setup;
-- a POSIX `sh`, `base64`, `find`, and `stat -c` (GNU coreutils or BusyBox);
-- optionally `setsid` and `nohup`, used to detach long commands, and `pkill`.
+- a POSIX `sh`, `base64`, `find`, and a `stat` that takes a format: GNU coreutils or BusyBox (`stat -c`), or BSD (`stat -f`);
+- optionally `setsid` and `nohup`, used to detach a long command into a session of its own, and `pgrep`, used to find what the command started when it has to be stopped. Where `setsid` is missing, `perl` or `python3` starts the session instead. A guest with none of `setsid`, `perl`, `python3` and `pgrep` still runs turns, but stopping one may leave programs it started in the background running.
 
 Default folders (change them with `workspace_dir` and `state_dir`):
 

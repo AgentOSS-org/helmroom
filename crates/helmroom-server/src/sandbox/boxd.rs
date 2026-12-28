@@ -16,8 +16,8 @@ use super::custom_cli::cli_proc::{
 };
 use super::{
     CancelToken, CreateSpec, DriverContext, DriverFuture, ExecEvent, ExecOutcome, ExecSink,
-    ExecSpec, ExposedPort, ProbeReport, SandboxDriver, SnapshotInfo, VmInfo, is_env_name, sh_join,
-    sh_quote,
+    ExecSpec, ExposedPort, LEAD_SESSION_SH, ProbeReport, STOP_TREE_SH, SandboxDriver, SnapshotInfo,
+    VmInfo, is_env_name, sh_join, sh_quote,
 };
 
 const DEFAULT_PROGRAM: &str = "boxd";
@@ -169,7 +169,7 @@ fn nonce() -> Result<String, CaptainError> {
 }
 
 /// The script a guest shell reads from stdin to run one command.
-// why: the command starts in its own session where `setsid` exists and records its pid, so a cancel can stop it and everything it started even when the connection that carried it is already gone
+// why: the command starts in its own session where the guest can start one and records its pid, so a cancel can stop it and everything it started even when the connection that carried it is already gone
 fn exec_script(pid_file: &str, spec: &ExecSpec) -> Result<String, CaptainError> {
     if spec.argv.is_empty() {
         return Err(invalid(
@@ -194,7 +194,7 @@ fn exec_script(pid_file: &str, spec: &ExecSpec) -> Result<String, CaptainError> 
         ));
     }
     script.push_str(&format!(
-        "s=; command -v setsid >/dev/null 2>&1 && s=setsid\n$s sh -c 'echo $$ > \"$0\"; exec \"$@\"' \"$f\" {} </dev/null\nc=$?\nrm -f \"$f\"\nexit $c\n",
+        "set -- sh -c 'echo $$ > \"$0\"; exec \"$@\"' \"$f\" {}\n{LEAD_SESSION_SH}\"$@\" </dev/null\nc=$?\nrm -f \"$f\"\nexit $c\n",
         sh_join(&spec.argv)
     ));
     Ok(script)
@@ -202,7 +202,7 @@ fn exec_script(pid_file: &str, spec: &ExecSpec) -> Result<String, CaptainError> 
 
 fn stop_script(pid_file: &str) -> String {
     format!(
-        "f={pid_file}\np=$(cat \"$f\" 2>/dev/null)\nif [ -n \"$p\" ]; then\n  kill -TERM \"-$p\" 2>/dev/null || kill -TERM \"$p\" 2>/dev/null\n  i=0; while [ \"$i\" -lt 2 ] && kill -0 \"$p\" 2>/dev/null; do sleep 1; i=$((i+1)); done\n  kill -KILL \"-$p\" 2>/dev/null; kill -KILL \"$p\" 2>/dev/null\nfi\nrm -f \"$f\"\n"
+        "f={pid_file}\np=$(cat \"$f\" 2>/dev/null)\nif [ -n \"$p\" ]; then\n{STOP_TREE_SH}fi\nrm -f \"$f\"\n"
     )
 }
 

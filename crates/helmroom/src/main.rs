@@ -930,8 +930,46 @@ fn use_color(mode: ColorMode) -> bool {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+/// Stack size of the thread the CLI runs on.
+// why: building the command tree takes about 1 MiB of stack in an unoptimized build, which is all the main thread of a Windows program gets, so `helmroom completions` overflowed there. Linux and macOS give their main thread 8 MiB; running on a thread of that size gives the CLI the same room on every platform, whatever the linker's default
+const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() -> ExitCode {
+    let started = std::thread::Builder::new()
+        .name("helmroom".to_string())
+        .stack_size(CLI_STACK_BYTES)
+        .spawn(|| {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(cli_main()),
+                Err(err) => could_not_start(&err),
+            }
+        });
+    match started.map(std::thread::JoinHandle::join) {
+        Ok(Ok(code)) => code,
+        // why: a panic has already printed its message; 101 is the exit code Rust itself uses for one
+        Ok(Err(_)) => ExitCode::from(101),
+        Err(err) => could_not_start(&err),
+    }
+}
+
+fn could_not_start(err: &io::Error) -> ExitCode {
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "error [{}]: Helmroom could not start: {err}",
+        ErrorCode::Internal.as_str()
+    );
+    let _ = writeln!(
+        stderr,
+        "hint: Free some memory or close other programs, then try again."
+    );
+    ExitCode::from(ErrorCode::Internal.cli_exit_code())
+}
+
+async fn cli_main() -> ExitCode {
     let mut cli = Cli::parse();
     if cli.command.is_none() {
         if io::stdin().is_terminal() && io::stdout().is_terminal() {

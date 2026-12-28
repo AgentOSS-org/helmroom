@@ -2,7 +2,7 @@
 // why: the stand-in Rackbay runs "guest" commands on this machine in temp folders, so these tests cover the real driver, the polling exec, the workspace sync and the supervisor seam together, without a hypervisor
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use helmroom_server::RuntimeMode;
@@ -180,11 +180,17 @@ fn env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
+/// Whether a process still runs. One that has ended and only waits to be collected does not count.
+// why: `ps` and not `/proc`, which macOS does not have
 fn pid_alive(pid: &str) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
-        && std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .map(|stat| !stat.contains(") Z "))
-            .unwrap_or(false)
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .is_ok_and(|ps| {
+            let state = String::from_utf8_lossy(&ps.stdout);
+            let state = state.trim();
+            !state.is_empty() && !state.contains('Z')
+        })
 }
 
 #[tokio::test]

@@ -277,6 +277,27 @@ fn parse_stat_lines(text: &str) -> BTreeMap<String, FileSig> {
 const LIST_END: &str = "::helmroom-list-end";
 const LIST_NO_STAT: &str = "::helmroom-no-stat";
 
+/// Shell lines that find out which `stat` the guest has and leave its flag in `$sf` and its format in `$sx`; `$sf` stays empty when neither works. Both formats print `size mtime mode name`.
+// why: GNU and BusyBox take `-c`, the BSDs and macOS take `-f`. A reply only counts when it is a number, because GNU's `-f` means something else (file system status) and would otherwise pass for the BSD one
+const PICK_STAT: &str = "if [ \"$(stat -c %s . 2>/dev/null)\" -ge 0 ] 2>/dev/null; then sf=-c; sx='%s %Y %a %n'\nelif [ \"$(stat -f %z . 2>/dev/null)\" -ge 0 ] 2>/dev/null; then sf=-f; sx='%z %m %Lp %N'\nelse sf=; fi\n";
+
+/// The script that lists every file below `root` (already quoted) that may be copied.
+fn list_script(root: &str) -> String {
+    // why: without `stat` every file would look deleted, so its absence is reported instead of an empty list
+    format!(
+        "mkdir -p {root} && cd {root} || exit 3\n{PICK_STAT}[ -n \"$sf\" ] || {{ echo {LIST_NO_STAT}; exit 0; }}\nfind . \\( {prune} \\) -prune -o -type f -exec stat \"$sf\" \"$sx\" {{}} + 2>/dev/null\necho {LIST_END}\n",
+        prune = prune_expr(),
+    )
+}
+
+/// The script that reads size, time and mode of the named files (already quoted) below `root`.
+fn stat_script(root: &str, names: &[String]) -> String {
+    format!(
+        "cd {root} || exit 3\n{PICK_STAT}[ -n \"$sf\" ] && stat \"$sf\" \"$sx\" -- {} 2>/dev/null\ntrue\n",
+        names.join(" ")
+    )
+}
+
 async fn guest_shell(
     target: &SyncTarget,
     script: String,
@@ -317,15 +338,11 @@ async fn guest_list(
     cancel: &CancelToken,
 ) -> Result<BTreeMap<String, FileSig>, CaptainError> {
     let root = sh_quote(validate_guest_path(guest_root)?);
-    // why: without `stat` every file would look deleted, so its absence is reported instead of an empty list
-    let script = format!(
-        "mkdir -p {root} && cd {root} || exit 3\nstat -c %s . >/dev/null 2>&1 || {{ echo {LIST_NO_STAT}; exit 0; }}\nfind . \\( {prune} \\) -prune -o -type f -exec stat -c '%s %Y %a %n' {{}} + 2>/dev/null\necho {LIST_END}\n",
-        prune = prune_expr(),
-    );
+    let script = list_script(&root);
     let text = guest_shell(target, script, cancel, "Listing the sandbox workspace").await?;
     if text.lines().any(|line| line.trim() == LIST_NO_STAT) {
         return Err(sync_error(
-            "The sandbox image has no `stat -c`, which workspace sync needs.",
+            "The sandbox image has no `stat` that prints a file's size, time and mode (GNU, BusyBox or BSD), which workspace sync needs.",
         ));
     }
     if text.lines().last().map(str::trim) != Some(LIST_END) {
@@ -365,10 +382,7 @@ async fn guest_stat(
         batches.push(batch);
     }
     for names in batches {
-        let script = format!(
-            "cd {root} || exit 3\nstat -c '%s %Y %a %n' -- {} 2>/dev/null\ntrue\n",
-            names.join(" ")
-        );
+        let script = stat_script(&root, &names);
         let text = guest_shell(target, script, cancel, "Reading sandbox file times").await?;
         found.extend(parse_stat_lines(&text));
     }
@@ -762,6 +776,121 @@ mod tests {
         );
         assert_eq!(files["notes.md"], (12, 1_700_000_000, false));
         assert_eq!(files["bin/run me.sh"], (0, 1_700_000_001, true));
+    }
+
+    /// Runs a guest script on this machine, optionally with a folder of stand-in tools in front of `PATH`.
+    #[cfg(unix)]
+    fn run_guest_script(script: &str, tools: Option<&Path>) -> String {
+        let mut path = std::env::var("PATH").unwrap_or_default();
+        if let Some(tools) = tools {
+            path = format!("{}:{path}", tools.display());
+        }
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .env("PATH", path)
+            .output()
+            .expect("sh");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("utf8")
+    }
+
+    /// Writes an executable stand-in for `stat` into a new folder and returns the folder.
+    #[cfg(unix)]
+    fn stand_in_stat(body: &str) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let tools = tempfile::tempdir().expect("tools");
+        let stat = tools.path().join("stat");
+        std::fs::write(&stat, body).expect("stat");
+        std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        tools
+    }
+
+    /// A guest workspace with a plain file, a program, a link and folders that are never copied.
+    #[cfg(unix)]
+    fn guest_workspace() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("bin")).expect("bin");
+        std::fs::create_dir_all(root.join("node_modules/x")).expect("nm");
+        std::fs::create_dir_all(root.join(".git")).expect("git");
+        std::fs::write(root.join("notes.md"), "twelve bytes").expect("notes");
+        std::fs::write(root.join("bin/run me.sh"), "#!/bin/sh\n").expect("program");
+        std::fs::set_permissions(
+            root.join("bin/run me.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod");
+        std::fs::write(root.join("node_modules/x/i.js"), "x").expect("js");
+        std::fs::write(root.join(".git/config"), "x").expect("config");
+        std::os::unix::fs::symlink("/etc/passwd", root.join("link")).expect("link");
+        dir
+    }
+
+    #[cfg(unix)]
+    fn assert_listed_and_read(dir: &Path, tools: Option<&Path>) {
+        let root = sh_quote(&dir.display().to_string());
+        let listing = run_guest_script(&list_script(&root), tools);
+        assert_eq!(listing.lines().last(), Some(LIST_END), "{listing}");
+        let files = parse_stat_lines(&listing);
+        assert_eq!(
+            files.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["bin/run me.sh", "notes.md"],
+            "{listing}"
+        );
+        let (size, mtime, executable) = files["notes.md"];
+        assert_eq!((size, executable), (12, false));
+        assert!(mtime > 1_600_000_000, "a time in seconds: {mtime}");
+        assert!(
+            files["bin/run me.sh"].2,
+            "the program keeps its execute bit"
+        );
+
+        let names = [sh_quote("./notes.md"), sh_quote("./gone.txt")];
+        let read = parse_stat_lines(&run_guest_script(&stat_script(&root, &names), tools));
+        assert_eq!(read.len(), 1, "a missing file is left out: {read:?}");
+        assert_eq!(read["notes.md"], files["notes.md"]);
+    }
+
+    // why: on Linux this is GNU `stat -c`, on macOS it is BSD `stat -f`; a guest may have either
+    #[cfg(unix)]
+    #[test]
+    fn a_guest_workspace_is_listed_with_the_stat_this_machine_has() {
+        let dir = guest_workspace();
+        assert_listed_and_read(dir.path(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_guest_workspace_is_listed_with_a_bsd_stat() {
+        let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|folder| folder.join("stat"))
+            .find(|candidate| candidate.is_file())
+            .expect("this machine has stat");
+        // The stand-in refuses `-c`, as BSD does, and answers the two `-f` formats Helmroom sends.
+        let tools = stand_in_stat(&format!(
+            "#!/bin/sh\n[ \"$1\" = -f ] || {{ echo 'stat: illegal option -- c' >&2; exit 1; }}\ncase \"$2\" in\n  %z) fmt=%s ;;\n  '%z %m %Lp %N') fmt='%s %Y %a %n' ;;\n  *) echo \"stat: unexpected format $2\" >&2; exit 1 ;;\nesac\nshift 2\nexec {} -c \"$fmt\" \"$@\"\n",
+            sh_quote(&real.display().to_string())
+        ));
+        let dir = guest_workspace();
+        assert_listed_and_read(dir.path(), Some(tools.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guest_without_a_usable_stat_is_reported_and_not_listed_as_empty() {
+        let dir = guest_workspace();
+        let root = sh_quote(&dir.path().display().to_string());
+        // One that fails, and one that succeeds without printing a size, as GNU's `-f` does for a BSD format.
+        for body in ["#!/bin/sh\nexit 1\n", "#!/bin/sh\necho '  File: \".\"'\n"] {
+            let tools = stand_in_stat(body);
+            let listing = run_guest_script(&list_script(&root), Some(tools.path()));
+            assert_eq!(listing.trim(), LIST_NO_STAT, "{body}");
+            let names = [sh_quote("./notes.md")];
+            let read = run_guest_script(&stat_script(&root, &names), Some(tools.path()));
+            assert!(parse_stat_lines(&read).is_empty(), "{body}");
+        }
     }
 
     #[cfg(unix)]

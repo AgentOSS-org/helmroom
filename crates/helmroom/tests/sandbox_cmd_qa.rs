@@ -1098,3 +1098,31 @@ fn bad_ids_are_refused_before_any_request() {
         daemon.lines()
     );
 }
+
+/// The widest walks of the command tree, with the main thread held to half the stack a Windows program gets.
+// why: Windows gives a main thread 1 MiB where Linux and macOS give 8 MiB, and Windows tests are not part of pull-request CI, so an overflow there would otherwise first show up in a release build
+#[cfg(unix)]
+#[test]
+fn the_cli_does_not_depend_on_the_size_of_the_main_threads_stack() {
+    let home = TempHome::new();
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["completions", "bash"],
+        vec!["completions", "powershell"],
+        vec!["--help"],
+        vec!["sandbox", "profile", "update", "--help"],
+    ];
+    for case in cases {
+        let mut limited = Command::new("sh");
+        limited
+            .arg("-c")
+            .arg("ulimit -s 512 && exec \"$0\" \"$@\"")
+            .arg(env!("CARGO_BIN_EXE_helmroom"))
+            .args(&case)
+            .env("HOME", &home.path)
+            .env("XDG_CONFIG_HOME", home.path.join("cfg"))
+            .stdin(Stdio::null());
+        let output = run(&mut limited);
+        assert!(output.status.success(), "{case:?}: {}", stderr(&output));
+        assert!(!output.stdout.is_empty(), "{case:?}");
+    }
+}

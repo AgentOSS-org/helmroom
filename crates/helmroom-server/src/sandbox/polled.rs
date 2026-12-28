@@ -7,7 +7,8 @@ use base64::Engine as _;
 use helmroom_core::{CaptainError, ErrorCode};
 
 use super::{
-    CancelToken, DriverFuture, ExecEvent, ExecOutcome, ExecSink, ExecSpec, sh_join, sh_quote,
+    CancelToken, DriverFuture, ExecEvent, ExecOutcome, ExecSink, ExecSpec, LEAD_SESSION_SH,
+    STOP_TREE_SH, sh_join, sh_quote,
 };
 
 /// The complete result of one short command.
@@ -78,9 +79,9 @@ fn launch_script(dir: &str, spec: &ExecSpec) -> String {
         // why: the run folder is removed again when the working folder is missing, so a refused command leaves nothing behind in the guest
         .map(|cwd| format!("cd {} || {{ rm -rf \"$d\"; exit 96; }}\n", sh_quote(cwd)))
         .unwrap_or_default();
-    // why: the inner shell is the leader of its own session where setsid exists, so one signal to its group stops the command and everything it started
+    // why: the inner shell leads its own session where the guest can start one, so one signal to its group stops the command and everything it started
     format!(
-        "d={dir}\numask 077\nmkdir -p \"$d\" || exit 97\n{cd}s=; command -v setsid >/dev/null 2>&1 && s=setsid\nn=; command -v nohup >/dev/null 2>&1 && n=nohup\n$n $s sh -c 'echo $$ > \"$0/pid\"; \"$@\" > \"$0/out\" 2> \"$0/err\" < /dev/null; echo $? > \"$0/exit.tmp\"; mv \"$0/exit.tmp\" \"$0/exit\"' \"$d\" {argv} > /dev/null 2>&1 &\necho launched\n",
+        "d={dir}\numask 077\nmkdir -p \"$d\" || exit 97\n{cd}set -- sh -c 'echo $$ > \"$0/pid\"; \"$@\" > \"$0/out\" 2> \"$0/err\" < /dev/null; echo $? > \"$0/exit.tmp\"; mv \"$0/exit.tmp\" \"$0/exit\"' \"$d\" {argv}\n{LEAD_SESSION_SH}command -v nohup >/dev/null 2>&1 && set -- nohup \"$@\"\n\"$@\" > /dev/null 2>&1 &\necho launched\n",
         argv = sh_join(&spec.argv),
     )
 }
@@ -95,9 +96,8 @@ fn poll_script(dir: &str, out_offset: u64, err_offset: u64, chunk: usize) -> Str
 }
 
 fn kill_script(dir: &str) -> String {
-    // why: the group is addressed as `-PID` with no `--` before it, because the `kill` built into dash, the `sh` of Debian and Ubuntu images, rejects `--`
     format!(
-        "d={dir}\np=$(cat \"$d/pid\" 2>/dev/null)\nif [ -n \"$p\" ]; then\n  command -v pkill >/dev/null 2>&1 && pkill -TERM -P \"$p\" 2>/dev/null\n  kill -TERM \"-$p\" 2>/dev/null || kill -TERM \"$p\" 2>/dev/null\n  i=0; while [ \"$i\" -lt 2 ] && kill -0 \"$p\" 2>/dev/null; do sleep 1; i=$((i+1)); done\n  kill -KILL \"-$p\" 2>/dev/null; kill -KILL \"$p\" 2>/dev/null\nfi\nrm -rf \"$d\"\necho stopped\n"
+        "d={dir}\np=$(cat \"$d/pid\" 2>/dev/null)\nif [ -n \"$p\" ]; then\n{STOP_TREE_SH}fi\nrm -rf \"$d\"\necho stopped\n"
     )
 }
 
@@ -272,7 +272,9 @@ pub async fn run_polled(
     }
 }
 
-#[cfg(all(test, unix))]
+// why: two attributes and not `cfg(all(test, unix))`, because clippy only treats a module under a plain `cfg(test)` as test code, where helpers may stop at a broken fixture with `expect`
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
@@ -331,7 +333,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(16);
         let reader = tokio::spawn(collect(rx));
         let mut spec = ExecSpec::shell(
-            "i=0; while [ $i -lt 400 ]; do echo \"line $i $GREETING\"; i=$((i+1)); done; echo oops >&2; pwd; exit 7",
+            "i=0; while [ $i -lt 400 ]; do echo \"line $i $GREETING\"; i=$((i+1)); done; echo oops >&2; pwd -P; exit 7",
         )
         .with_cwd(dir.path().display().to_string());
         spec.env = vec![("GREETING".into(), "it's \"quoted\"".into())];
@@ -349,29 +351,55 @@ mod tests {
         );
         assert!(text.starts_with("line 0 it's \"quoted\"\n"));
         assert!(text.contains("line 399 it's \"quoted\"\n"));
+        // why: `pwd -P`, because a temp folder is reached through a link on macOS and a plain `pwd` would print the link
         let real = std::fs::canonicalize(dir.path()).expect("canonical");
         assert!(text.trim_end().ends_with(&real.display().to_string()));
         assert_eq!(String::from_utf8_lossy(&err), "oops\n");
     }
 
-    #[tokio::test]
-    async fn cancelling_stops_the_command_inside_the_guest() {
+    /// Where this machine keeps a program, if it has it.
+    fn find_tool(name: &str) -> Option<std::path::PathBuf> {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|folder| folder.join(name))
+            .find(|candidate| candidate.is_file())
+    }
+
+    /// A folder to use as the whole `PATH` of a guest that has only the named programs.
+    fn guest_with_only(tools: &[&str]) -> tempfile::TempDir {
+        let bin = tempfile::tempdir().expect("tools");
+        for name in tools {
+            let real = find_tool(name).unwrap_or_else(|| panic!("this machine has no {name}"));
+            std::os::unix::fs::symlink(real, bin.path().join(name)).expect("link");
+        }
+        bin
+    }
+
+    /// What every guest in these tests has, apart from a way to start a session.
+    const BASE_TOOLS: [&str; 9] = [
+        "sh", "mkdir", "rm", "mv", "nohup", "sleep", "touch", "ps", "tr",
+    ];
+
+    /// Starts a command that works in the foreground and in the background, cancels it, and checks that nothing of it is left. Returns `led` when the command ran in a session of its own and `plain` when it did not.
+    async fn cancel_a_busy_command(guest_path: Option<&std::path::Path>) -> String {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join("still-running");
         let background_marker = dir.path().join("background-still-running");
         let (tx, rx) = mpsc::channel(16);
         let reader = tokio::spawn(collect(rx));
-        // why: the background part is a grandchild, which only a signal to the whole process group reaches
-        let spec = ExecSpec::shell(format!(
-            "(sleep 2; touch {}) & echo started; sleep 2; touch {}; sleep 30",
+        // why: the background part is a grandchild, which a signal to the command alone does not reach
+        let mut spec = ExecSpec::shell(format!(
+            "[ \"$(ps -o pgid= -p $$ | tr -d ' ')\" = \"$PPID\" ] && echo led || echo plain; (sleep 2; touch {}) & sleep 2; touch {}; sleep 30",
             sh_quote(&background_marker.display().to_string()),
             sh_quote(&marker.display().to_string())
         ));
+        if let Some(path) = guest_path {
+            spec.env = vec![("PATH".into(), path.display().to_string())];
+        }
         let cancel = CancelToken::new();
         let stopper = {
             let cancel = cancel.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(Duration::from_millis(700)).await;
                 cancel.cancel();
             })
         };
@@ -383,7 +411,6 @@ mod tests {
         stopper.await.expect("stopper");
         let (out, _) = reader.await.expect("reader");
         assert!(outcome.canceled);
-        assert_eq!(String::from_utf8_lossy(&out), "started\n");
         assert!(begun.elapsed() < Duration::from_secs(10));
         tokio::time::sleep(Duration::from_millis(2_300)).await;
         assert!(
@@ -394,6 +421,46 @@ mod tests {
             !background_marker.exists(),
             "what the command started in the background was killed with it"
         );
+        String::from_utf8_lossy(&out).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn cancelling_stops_the_command_inside_the_guest() {
+        // why: Linux has `setsid`; macOS does not and takes the perl way, so both lead a session
+        assert_eq!(cancel_a_busy_command(None).await, "led");
+    }
+
+    #[tokio::test]
+    async fn a_guest_without_setsid_starts_the_session_through_perl_or_python() {
+        // why: python is only tried on Linux, where `python3` is a real interpreter and not a stub that may ask to install developer tools
+        let stand_ins: &[&str] = if cfg!(target_os = "linux") {
+            &["perl", "python3"]
+        } else {
+            &["perl"]
+        };
+        for stand_in in stand_ins {
+            if find_tool(stand_in).is_none() {
+                continue;
+            }
+            let mut tools = BASE_TOOLS.to_vec();
+            tools.push(stand_in);
+            let guest = guest_with_only(&tools);
+            assert_eq!(
+                cancel_a_busy_command(Some(guest.path())).await,
+                "led",
+                "{stand_in}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_cannot_start_a_session_has_the_whole_process_tree_stopped() {
+        // why: the stop script finds the children with `pgrep`, which a machine without procps does not have
+        if find_tool("pgrep").is_none() {
+            return;
+        }
+        let guest = guest_with_only(&BASE_TOOLS);
+        assert_eq!(cancel_a_busy_command(Some(guest.path())).await, "plain");
     }
 
     #[tokio::test]
