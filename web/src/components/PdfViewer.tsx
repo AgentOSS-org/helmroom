@@ -1,4 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import type { CaptainClient } from "../api/client";
 import type { WorkspacePdfInfo } from "../api/types";
 
@@ -86,7 +91,7 @@ function PdfPageCard({
   return (
     <div
       ref={(el) => registerRef(pageNumber, el)}
-      className="pdf-page-card"
+      className={`pdf-page-card ${zoom === "fit" ? "pdf-page-card-fit" : ""}`}
       data-pdf-page={pageNumber}
     >
       <div className="pdf-page-sheet">
@@ -104,6 +109,7 @@ function PdfPageCard({
               data-pdf-page-img={pageNumber}
               src={imgSrc}
               alt={`Page ${pageNumber} of ${totalPages}`}
+              draggable={false}
               loading="lazy"
               style={imgStyle}
               onLoad={() => setLoaded(true)}
@@ -139,9 +145,101 @@ export function PdfViewer({
   const [visiblePages, setVisiblePages] = useState<ReadonlySet<number>>(() => new Set([1, 2]));
   const [nativeBlobUrl, setNativeBlobUrl] = useState<string | null>(null);
   const [nativeErr, setNativeErr] = useState<string | null>(null);
+  const [canPan, setCanPan] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const panDragRef = useRef<{
+    readonly pointerId: number;
+    readonly startX: number;
+    readonly startY: number;
+    readonly startScrollLeft: number;
+    readonly startScrollTop: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || viewMode !== "rendered") {
+      setCanPan(false);
+      return;
+    }
+    const update = () => {
+      setCanPan(
+        stage.scrollWidth > stage.clientWidth + 1 ||
+          stage.scrollHeight > stage.clientHeight + 1,
+      );
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const ro = new ResizeObserver(update);
+    ro.observe(stage);
+    return () => ro.disconnect();
+  }, [viewMode, zoom, info, visiblePages]);
+
+  function handleStagePointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+    if (e.button !== 0 && e.button !== 1) {
+      return;
+    }
+    if ((e.target as HTMLElement | null)?.closest("button, a, input")) {
+      return;
+    }
+    const stage = stageRef.current;
+    if (!stage) {
+      return;
+    }
+    const scrollable =
+      stage.scrollWidth > stage.clientWidth + 1 ||
+      stage.scrollHeight > stage.clientHeight + 1;
+    if (!scrollable) {
+      return;
+    }
+    e.preventDefault();
+    panDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startScrollLeft: stage.scrollLeft,
+      startScrollTop: stage.scrollTop,
+    };
+    setIsPanning(true);
+    try {
+      stage.setPointerCapture(e.pointerId);
+    } catch {
+      return;
+    }
+  }
+
+  function handleStagePointerMove(e: ReactPointerEvent<HTMLDivElement>) {
+    const drag = panDragRef.current;
+    const stage = stageRef.current;
+    if (!drag || !stage || drag.pointerId !== e.pointerId) {
+      return;
+    }
+    stage.scrollLeft = drag.startScrollLeft - (e.clientX - drag.startX);
+    stage.scrollTop = drag.startScrollTop - (e.clientY - drag.startY);
+  }
+
+  function handleStagePointerEnd(e: ReactPointerEvent<HTMLDivElement>) {
+    const drag = panDragRef.current;
+    const stage = stageRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) {
+      return;
+    }
+    panDragRef.current = null;
+    setIsPanning(false);
+    if (stage) {
+      try {
+        if (stage.hasPointerCapture(e.pointerId)) {
+          stage.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        return;
+      }
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -452,7 +550,15 @@ export function PdfViewer({
       </div>
 
       {viewMode === "rendered" ? (
-        <div ref={stageRef} className="pdf-viewer-stage" data-pdf-stage="rendered">
+        <div
+          ref={stageRef}
+          className={`pdf-viewer-stage ${canPan ? "pdf-viewer-stage-pannable" : ""} ${isPanning ? "pdf-viewer-stage-panning" : ""}`}
+          data-pdf-stage="rendered"
+          onPointerDown={handleStagePointerDown}
+          onPointerMove={handleStagePointerMove}
+          onPointerUp={handleStagePointerEnd}
+          onPointerCancel={handleStagePointerEnd}
+        >
           <div className="pdf-pages-column">
             {Array.from({ length: renderedCount }, (_, idx) => idx + 1).map((pageNum) => (
               <PdfPageCard

@@ -43,6 +43,7 @@ import { CaptainSidebar } from "./components/CaptainSidebar";
 import { ChatRoom } from "./components/ChatRoom";
 import { revokeAllPendingAttachments } from "./lib/chatComposerStore";
 import { createFrameBatcher } from "./lib/frameBatcher";
+import { extractErrorMessage } from "./utils/fileViewer";
 import {
   foldCaptainRunStates,
   foldTopologyRunStates,
@@ -2694,7 +2695,7 @@ export function App() {
   const handleDownloadFileForMission = useCallback(
     (missionId: string, path: string) => {
       void client.downloadWorkspaceFile(missionId, path).catch((eObj: unknown) => {
-        setLoadErr(eObj instanceof Error ? eObj.message : "Could not download file.");
+        setLoadErr(extractErrorMessage(eObj, "Could not download file."));
       });
     },
     [client],
