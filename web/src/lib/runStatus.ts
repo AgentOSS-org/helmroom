@@ -1,4 +1,5 @@
 import type { AgentRunStatus, PromptCacheTelemetry, TopologyResponse } from "../api/types";
+import { isRunStateBusy } from "../utils/workerActivity";
 
 export type RunStateMap = Readonly<Record<string, AgentRunStatus>>;
 
@@ -149,4 +150,33 @@ export function reconcileRunStates(prev: RunStateMap, next: RunStateMap): RunSta
     }
   }
   return changed ? out : prev;
+}
+
+export interface TurnEndWatch {
+  /**
+   * Notes one status report and says whether it ends a turn: the agent was busy and no longer is.
+   * `held` is the status the console holds for the agent, used the first time the agent reports.
+   */
+  readonly note: (ev: RunStateEvent, held: AgentRunStatus | null | undefined) => boolean;
+  readonly clear: () => void;
+}
+
+/**
+ * Watches every status report as it arrives, before reports are batched for drawing.
+ * why: a batch keeps only an agent's newest report, so a turn that ends and the next that starts within one batch would look like one unbroken turn
+ */
+export function createTurnEndWatch(): TurnEndWatch {
+  const busyByAgent = new Map<string, boolean>();
+  return {
+    note(ev, held) {
+      const key = runStateEventKey(ev);
+      const wasBusy = busyByAgent.get(key) ?? isRunStateBusy(held);
+      const busy = isRunStateBusy(ev.status);
+      busyByAgent.set(key, busy);
+      return wasBusy && !busy;
+    },
+    clear() {
+      busyByAgent.clear();
+    },
+  };
 }

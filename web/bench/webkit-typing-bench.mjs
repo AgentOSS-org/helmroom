@@ -5,7 +5,15 @@
 //   node web/bench/webkit-typing-bench.mjs --helmroomd <path-to-helmroomd> [--assets web/dist]
 //     [--label after] [--out result.json] [--captains 32] [--workers 956]
 //     [--events-per-sec 300] [--busy-captains 6] [--scenarios quiet,busyCaptains,wholeFleet]
-//     [--minibrowser <path-to-MiniBrowser>]
+//     [--minibrowser <path-to-MiniBrowser>] [--count-rows 1] [--still 1]
+//
+// A fourth scenario, `watching`, sends the busy Captains' events with no key pressed: what the console
+// costs while its user only looks at a busy fleet. Ask for it by name with `--scenarios`.
+// `--still 1` stops every CSS animation, which tells the cost of the console's own work from the cost
+// of the busy indicators it shows; they are stopped while a key is pressed anyway.
+//
+// `--count-rows 1` also counts how many Captain rows and crew rows are drawn again in each scenario.
+// Counting looks at every row after every commit, so compare latency and CPU from runs without it.
 //
 // Needs Linux with WebKitGTK's MiniBrowser and `xvfb-run`. It starts its own simulated daemon
 // (`helmroomd demo`) on a free loopback port with a throwaway home and data directory, shows the
@@ -45,6 +53,8 @@ function parseArgs(argv) {
     eventsPerSec: 300,
     busyCaptains: 6,
     titleWords: 16,
+    countRows: 0,
+    still: 0,
     scenarios: "quiet,busyCaptains,wholeFleet",
     minibrowser: process.env.MINIBROWSER_BIN ?? MINIBROWSER_PATHS.find((p) => existsSync(p)) ?? "",
   };
@@ -54,6 +64,8 @@ function parseArgs(argv) {
     "--events-per-sec": "eventsPerSec",
     "--busy-captains": "busyCaptains",
     "--title-words": "titleWords",
+    "--count-rows": "countRows",
+    "--still": "still",
   };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
@@ -140,6 +152,11 @@ function pageDriver(cfg) {
     await B.waitQuiet(400, 10000);
     await B.switchCaptain(cfg.heavy.id, cfg.heavy.name, true);
     await B.waitQuiet(400, 10000);
+    if (cfg.still) {
+      const style = document.createElement("style");
+      style.textContent = "*, *::before, *::after { animation: none !important; }";
+      document.head.appendChild(style);
+    }
     const out = {
       userAgent: navigator.userAgent,
       viewport: [window.innerWidth, window.innerHeight],
@@ -160,7 +177,7 @@ function pageDriver(cfg) {
       if (sc.storm) {
         B.startStorm(sc.storm);
       }
-      const samples = await typeSteps(cfg.steps, cfg.gapMs);
+      const samples = sc.keys === false ? [] : await typeSteps(cfg.steps, cfg.gapMs);
       if (sc.storm) {
         await until(() => B.stormDoneAt !== null, 300000, "the event storm to end");
       }
@@ -170,10 +187,12 @@ function pageDriver(cfg) {
       out.scenarios[sc.name] = {
         wallMs,
         samples,
+        runningAnimations: document.getAnimations().length,
         draft: box().value,
         eventsDispatched: sc.storm ? B.stormDispatched : 0,
         commits: B.commits - commitsBefore,
         reactRenders: { ...B.renderCounts },
+        rowDraws: B.countRows ? { ...B.rowDraws } : null,
         composerRendersByCause: { ...B.composerRenders },
         textareaScrollHeightReads: B.textareaScrollHeightReads,
         textareaInlineStyleWrites: B.textareaStyleWrites,
@@ -424,7 +443,13 @@ async function main() {
   const root = mkdtempSync(join(tmpdir(), "helmroom-webkit-bench-"));
   const began = Date.now();
   const stage = (what) => console.error(`[${((Date.now() - began) / 1000).toFixed(1)}s] ${what}`);
-  const result = { label: opts.label, engine: "WebKitGTK", eventsPerSec: opts.eventsPerSec, startedAt: new Date().toISOString() };
+  const result = {
+    label: opts.label,
+    engine: "WebKitGTK",
+    eventsPerSec: opts.eventsPerSec,
+    animationsStopped: opts.still > 0,
+    startedAt: new Date().toISOString(),
+  };
   let daemon = null;
   let relay = null;
   let browser = null;
@@ -457,10 +482,12 @@ async function main() {
       heavy: { id: fleet.heavy.id, name: fleet.heavy.name },
       steps,
       gapMs,
+      still: opts.still > 0,
       scenarios: [
         { name: "quiet", storm: null },
         { name: "busyCaptains", storm: storm(busy) },
         { name: "wholeFleet", storm: storm(fleet.missions) },
+        { name: "watching", storm: storm(busy), keys: false },
       ].filter((sc) => opts.scenarios.split(",").includes(sc.name)),
     };
     // why: a console that finds a daemon of another version reloads itself once; the benchmark needs a single load
@@ -469,6 +496,7 @@ async function main() {
       `(${pageProbe.toString()})();`,
       `__bench.expectedCaptains = ${fleet.missions.length};`,
       "__bench.timersOnly = true;",
+      `__bench.countRows = ${opts.countRows > 0};`,
       `(${pageDriver.toString()})(${JSON.stringify(cfg)});`,
     ].join("\n");
 
@@ -545,11 +573,14 @@ async function main() {
         eventsDispatched: sc.eventsDispatched,
         keystrokes: sc.samples.filter((s) => s.kind === "insert").length,
         backspaces: sc.samples.filter((s) => s.kind === "delete").length,
-        draftIntact: sc.draft === expectedDraft(steps),
+        // no key is pressed while watching, so there is no draft to check
+        draftIntact: sc.samples.length === 0 ? null : sc.draft === expectedDraft(steps),
+        runningAnimations: sc.runningAnimations,
         typing: summarizeKeys(sc.samples, "insert"),
         backspacing: summarizeKeys(sc.samples, "delete"),
         commits: sc.commits,
         reactRenders: sc.reactRenders,
+        ...(sc.rowDraws ? { rowDraws: sc.rowDraws } : {}),
         composerRendersByCause: sc.composerRendersByCause,
         forcedLayout: {
           textareaScrollHeightReads: sc.textareaScrollHeightReads,

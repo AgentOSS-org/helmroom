@@ -123,13 +123,94 @@ export function applyMissionWorkers(
 }
 
 /**
+ * How many finished crewmates a read of the whole fleet asks for: the most recently updated ones.
+ *
+ * The rule this number lives by: a fleet read is the truth about every crewmate still at work, and
+ * about the finished crewmates it names; it says nothing about the finished crewmates it leaves out.
+ * So a held finished crewmate that such a read does not name is kept, and "Past crew" is counted
+ * only for a Captain whose crew has been read whole (`GET /v1/workers?mission_id=`, the Captain's
+ * detail, or a fleet read without the limit). Nothing the console shows for a Captain whose room is
+ * closed counts finished crewmates, so those Captains need no more than this.
+ */
+export const FLEET_FINISHED_CREW_LIMIT = 48;
+
+/** Whether a crewmate is finished: merged, spun down or failed. The crew rail lists these as "Past crew". */
+export function isFinishedWorker(worker: Worker): boolean {
+  return worker.state === "merged" || worker.state === "aborted" || worker.state === "failed";
+}
+
+/**
+ * Whether a fleet read that asked for at most `limit` finished crewmates left none out. The daemon
+ * keeps the `limit` most recent, so fewer means there were no more, and more means the daemon is an
+ * older one that does not know the limit and sent every crewmate.
+ */
+export function fleetReadIsWhole(workers: readonly Worker[], limit: number): boolean {
+  let finished = 0;
+  for (const w of workers) {
+    if (isFinishedWorker(w)) {
+      finished += 1;
+    }
+  }
+  return finished !== limit;
+}
+
+/**
+ * The crew a Captain has after a fleet read that may have left finished crewmates out: the rows the
+ * read names, the held finished crewmates it does not name, and nobody else. A held crewmate still
+ * at work that the read does not name is gone. Held order is kept, so a read that changed nothing
+ * gives back the same order.
+ */
+export function expandLimitedCrew(
+  prevList: readonly Worker[] | undefined,
+  incoming: readonly Worker[],
+): readonly Worker[] {
+  if (!prevList || prevList.length === 0) {
+    return incoming;
+  }
+  const incomingById = new Map<string, Worker>();
+  for (const w of incoming) {
+    incomingById.set(w.id, w);
+  }
+  const out: Worker[] = [];
+  const placed = new Set<string>();
+  let kept = 0;
+  for (const held of prevList) {
+    const fresh = incomingById.get(held.id);
+    if (fresh) {
+      out.push(fresh);
+      placed.add(held.id);
+    } else if (isFinishedWorker(held)) {
+      out.push(held);
+      kept += 1;
+    }
+  }
+  if (kept === 0) {
+    return incoming;
+  }
+  for (const w of incoming) {
+    if (!placed.has(w.id)) {
+      out.push(w);
+    }
+  }
+  return out;
+}
+
+/** Says a fleet read may have left finished crewmates out, and how to treat the crews it does not name. */
+export interface LimitedFleetRead {
+  /** Whether a Captain still exists. The crew of a Captain that does not is dropped. */
+  readonly isLiveMission: (missionId: string) => boolean;
+}
+
+/**
  * Applies a read of every crewmate in the fleet. `keepMission` names Captains whose crew was read on
- * its own after this read began, so the older answer does not replace the newer one.
+ * its own after this read began, so the older answer does not replace the newer one. Pass `limited`
+ * when the read asked for only the most recent finished crewmates; see `FLEET_FINISHED_CREW_LIMIT`.
  */
 export function applyFleetWorkers(
   prev: WorkersByMission,
   allWorkers: readonly Worker[],
   keepMission?: (missionId: string) => boolean,
+  limited?: LimitedFleetRead,
 ): WorkersByMission {
   const grouped = new Map<string, Worker[]>();
   for (const w of allWorkers) {
@@ -142,7 +223,23 @@ export function applyFleetWorkers(
   }
   const next = new Map<string, readonly Worker[]>();
   for (const [mid, list] of grouped) {
-    next.set(mid, mergeWorkersPreservingPrompt(prev.get(mid), list));
+    const prevList = prev.get(mid);
+    next.set(
+      mid,
+      mergeWorkersPreservingPrompt(prevList, limited ? expandLimitedCrew(prevList, list) : list),
+    );
+  }
+  if (limited) {
+    // why: a Captain whose crew has all finished is not named by a limited read, and its past crew must not vanish
+    for (const [mid, prevList] of prev) {
+      if (next.has(mid) || !limited.isLiveMission(mid)) {
+        continue;
+      }
+      const merged = mergeWorkersPreservingPrompt(prevList, expandLimitedCrew(prevList, []));
+      if (merged.length > 0) {
+        next.set(mid, merged);
+      }
+    }
   }
   if (keepMission) {
     for (const [mid, prevList] of prev) {
@@ -152,6 +249,32 @@ export function applyFleetWorkers(
     }
   }
   return sameMapEntries(prev, next) ? prev : next;
+}
+
+/**
+ * Adds to the crews held the finished crewmates that an older whole read of those crews has and the
+ * held crews lack. Nothing held is changed or removed.
+ * why: a limited fleet read that began after the whole read is newer for every crewmate it names, but it left finished crewmates out, and only the older read has them
+ */
+export function addMissingFinishedWorkers(
+  prev: WorkersByMission,
+  reads: Iterable<readonly [string, readonly Worker[]]>,
+): WorkersByMission {
+  let next: Map<string, readonly Worker[]> | null = null;
+  for (const [missionId, workers] of reads) {
+    const held = (next ?? prev).get(missionId) ?? [];
+    const heldIds = new Set<string>();
+    for (const w of held) {
+      heldIds.add(w.id);
+    }
+    const missing = workers.filter((w) => isFinishedWorker(w) && !heldIds.has(w.id));
+    if (missing.length === 0) {
+      continue;
+    }
+    next ??= new Map(prev);
+    next.set(missionId, [...held, ...missing]);
+  }
+  return next ?? prev;
 }
 
 function sameJson(a: unknown, b: unknown): boolean {
