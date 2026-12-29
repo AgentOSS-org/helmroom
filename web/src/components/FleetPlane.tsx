@@ -57,6 +57,7 @@ import {
 } from "../lib/chatComposerStore";
 import { draftAfterSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
 import { formatClockTime } from "../lib/timeFormat";
+import { isSilentReplyBody, SILENT_RECEIPT_SHORT_LABEL } from "../lib/silentReply";
 import { MarkdownBody } from "./MarkdownBody";
 import { WorkspaceFilePane, fileExtTag } from "./WorkspaceFilePane";
 import {
@@ -3134,24 +3135,33 @@ export function FleetPlane({
                         )}
                       </div>
                       <div className="plane-msg-body">
-                        {m.body.trim().length > 0 && (
-                          <MarkdownBody
-                            text={m.body}
-                            missionId={poppedMission.id}
-                            sharedDir={
-                              layout.zones.find((z) => z.mission.id === poppedMission.id)?.sharedDir
-                            }
-                            resolveWorkspaceRawUrl={(relPath) =>
-                              client.workspaceFileRawUrl(poppedMission.id, relPath)
-                            }
-                            onOpenWorkspaceFile={(relPath) =>
-                              void openMapFilePane(
-                                poppedMission.id,
-                                relPath,
-                                `${poppedMission.id}:${relPath}`,
-                              )
-                            }
-                          />
+                        {!isHuman &&
+                        (!m.attachments || m.attachments.length === 0) &&
+                        isSilentReplyBody(m.body) ? (
+                          <span className="msg-silent-inline" data-silent-receipt="true">
+                            ✓ {SILENT_RECEIPT_SHORT_LABEL}
+                          </span>
+                        ) : (
+                          m.body.trim().length > 0 && (
+                            <MarkdownBody
+                              text={m.body}
+                              missionId={poppedMission.id}
+                              sharedDir={
+                                layout.zones.find((z) => z.mission.id === poppedMission.id)
+                                  ?.sharedDir
+                              }
+                              resolveWorkspaceRawUrl={(relPath) =>
+                                client.workspaceFileRawUrl(poppedMission.id, relPath)
+                              }
+                              onOpenWorkspaceFile={(relPath) =>
+                                void openMapFilePane(
+                                  poppedMission.id,
+                                  relPath,
+                                  `${poppedMission.id}:${relPath}`,
+                                )
+                              }
+                            />
+                          )
                         )}
                         <MessageAttachmentGrid
                           attachments={m.attachments}
