@@ -41,7 +41,9 @@ impl ObservedPaths {
         {
             let mut root = path.to_string_lossy().replace('\\', "/");
             // why: Windows spells a resolved path with a `\\?\` prefix that no tool prints
-            if let Some(stripped) = root.strip_prefix("//?/") {
+            if let Some(share) = root.strip_prefix("//?/UNC/") {
+                root = format!("//{share}");
+            } else if let Some(stripped) = root.strip_prefix("//?/") {
                 root = stripped.to_string();
             }
             while root.ends_with('/') {
@@ -51,8 +53,26 @@ impl ObservedPaths {
                 continue;
             }
             root.push('/');
-            if !roots.contains(&root) {
-                roots.push(root);
+            // why: tools on Windows spell one drive as `C:/`, as `c:/` and, in Git Bash, as `/c/`
+            let spellings = match root.as_bytes() {
+                [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => {
+                    let (upper, lower) = (
+                        drive.to_ascii_uppercase() as char,
+                        drive.to_ascii_lowercase() as char,
+                    );
+                    let rest = &root[3..];
+                    vec![
+                        format!("{upper}:/{rest}"),
+                        format!("{lower}:/{rest}"),
+                        format!("/{lower}/{rest}"),
+                    ]
+                }
+                _ => vec![root],
+            };
+            for spelling in spellings {
+                if !roots.contains(&spelling) {
+                    roots.push(spelling);
+                }
             }
         }
         // why: agents are told the folder through these variables and often spell paths with them
@@ -143,41 +163,73 @@ impl ObservedPaths {
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        let text: Cow<'_, str> = if text[..end].contains('\\') {
+        let mut text: Cow<'_, str> = if text[..end].contains('\\') {
             Cow::Owned(text[..end].replace('\\', "/"))
         } else {
             Cow::Borrowed(&text[..end])
         };
-        // why: a workspace folder with a space or a drive letter in its path is not one run of path characters, so it is looked for by name first
+        // why: a workspace folder with a space, a drive letter or a variable in its spelling is not one run of path characters, so it is looked for by name first. Each path found that way is then taken out of the text, or the pieces of the folder's own name would be read again as relative paths
         for root in &self.roots {
             if root.bytes().all(is_path_byte) {
                 continue;
             }
+            let mut spans: Vec<(usize, usize)> = Vec::new();
             for (at, _) in text.match_indices(root.as_str()) {
                 let rest = &text[at + root.len()..];
-                let len = rest.bytes().take_while(|b| is_path_byte(*b)).count();
-                push_candidate(&rest[..len], found);
+                let (plain, word) = path_extent(rest);
+                if plain == word {
+                    push_candidate(&rest[..plain], found);
+                }
+                spans.push((at, at + root.len() + word));
             }
-        }
-        for token in text.split(|c: char| !c.is_ascii() || !is_path_byte(c as u8)) {
-            if token.is_empty() {
+            if spans.is_empty() {
                 continue;
             }
-            if token.starts_with('/') {
-                if let Some(rel) = self
-                    .roots
-                    .iter()
-                    .find_map(|root| token.strip_prefix(root.as_str()))
+            let mut bytes = std::mem::take(&mut text).into_owned().into_bytes();
+            for (from, to) in spans {
+                let to = to.min(bytes.len());
+                bytes[from.min(to)..to].fill(b' ');
+            }
+            // why: each span starts and ends between characters, so the text is still valid
+            text = Cow::Owned(String::from_utf8(bytes).unwrap_or_default());
+        }
+        for word in text.split(is_delimiter) {
+            if word.starts_with('/') {
+                // why: an absolute path is one word. Cut at a character no workspace file can have, such as the `~` of a Windows short name, its tail would read as a relative path
+                if word.bytes().all(is_path_byte)
+                    && let Some(rel) = self
+                        .roots
+                        .iter()
+                        .find_map(|root| word.strip_prefix(root.as_str()))
                 {
                     push_candidate(rel, found);
                 }
                 continue;
             }
-            // why: a lowercase word with no dot or slash is a program name or an option value far more often than a file
-            if !token.contains(['/', '.']) && !looks_like_bare_file_name(token) {
+            // why: a path that starts at a variable or at the home folder is not relative to the workspace
+            if word.is_empty() || word.starts_with(['$', '~']) {
                 continue;
             }
-            push_candidate(token, found);
+            for token in word.split(|c: char| !c.is_ascii() || !is_path_byte(c as u8)) {
+                if token.is_empty() {
+                    continue;
+                }
+                if token.starts_with('/') {
+                    if let Some(rel) = self
+                        .roots
+                        .iter()
+                        .find_map(|root| token.strip_prefix(root.as_str()))
+                    {
+                        push_candidate(rel, found);
+                    }
+                    continue;
+                }
+                // why: a lowercase word with no dot or slash is a program name or an option value far more often than a file
+                if !token.contains(['/', '.']) && !looks_like_bare_file_name(token) {
+                    continue;
+                }
+                push_candidate(token, found);
+            }
         }
     }
 }
@@ -242,6 +294,38 @@ fn may_name_a_path(line: &str) -> bool {
 
 const fn is_path_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/')
+}
+
+/// Characters that end a path in a command line, an argument list or a patch.
+fn is_delimiter(c: char) -> bool {
+    c.is_ascii_whitespace()
+        || matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | ';'
+                | ','
+                | ':'
+                | '|'
+                | '&'
+                | '<'
+                | '>'
+                | '='
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+        )
+}
+
+/// How far a path runs from the start of `text`: first the bytes a workspace path can be made of, then the
+/// bytes up to the next delimiter. The two differ when the path holds a character no workspace file can have.
+fn path_extent(text: &str) -> (usize, usize) {
+    let plain = text.bytes().take_while(|b| is_path_byte(*b)).count();
+    let word = text.find(is_delimiter).unwrap_or(text.len());
+    (plain, word)
 }
 
 fn looks_like_bare_file_name(token: &str) -> bool {

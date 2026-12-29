@@ -141,6 +141,164 @@ fn a_flood_of_paths_stays_within_the_per_line_and_per_run_limits() {
     );
 }
 
+fn read_of(file_path: &str) -> String {
+    serde_json::json!({ "type": "tool_use", "name": "Read", "input": { "file_path": file_path } })
+        .to_string()
+}
+
+fn command_of(command: &str) -> String {
+    serde_json::json!({ "type": "tool_use", "name": "Bash", "input": { "command": command } })
+        .to_string()
+}
+
+fn observed_in(workdir: &str, line: &str) -> Vec<String> {
+    let mut paths = ObservedPaths::new(Path::new(workdir));
+    paths.observe_line(line);
+    paths.candidates().map(str::to_string).collect()
+}
+
+#[test]
+fn a_windows_workspace_path_names_one_file_however_it_is_spelled() {
+    // why: the folder is spelled as Windows gives it, short `RUNNER~1` name included, so this runs the same on every system
+    let ws = r"C:\Users\RUNNER~1\AppData\Local\Temp\ws";
+    let cases = [
+        (
+            "backslashes",
+            read_of(r"C:\Users\RUNNER~1\AppData\Local\Temp\ws\src\file_7.rs"),
+            vec!["src/file_7.rs"],
+        ),
+        (
+            "forward slashes",
+            read_of("C:/Users/RUNNER~1/AppData/Local/Temp/ws/src/file_7.rs"),
+            vec!["src/file_7.rs"],
+        ),
+        (
+            "a lowercase drive letter",
+            read_of(r"c:\Users\RUNNER~1\AppData\Local\Temp\ws\docs\plan.md"),
+            vec!["docs/plan.md"],
+        ),
+        (
+            "the Git Bash spelling in a command",
+            command_of("cat /c/Users/RUNNER~1/AppData/Local/Temp/ws/notes.md | head -n 5"),
+            vec!["notes.md"],
+        ),
+        (
+            "a file URI",
+            read_of("file:///C:/Users/RUNNER~1/AppData/Local/Temp/ws/docs/a.md"),
+            vec!["docs/a.md"],
+        ),
+        (
+            "an absolute and a relative path in one command",
+            command_of(r"type C:\Users\RUNNER~1\AppData\Local\Temp\ws\a.md && type src\b.rs"),
+            vec!["a.md", "src/b.rs"],
+        ),
+        (
+            "a file with a line number after it",
+            command_of(r"code C:\Users\RUNNER~1\AppData\Local\Temp\ws\src\lib.rs:42"),
+            vec!["src/lib.rs"],
+        ),
+        (
+            "the workspace folder itself",
+            read_of(r"C:\Users\RUNNER~1\AppData\Local\Temp\ws"),
+            vec![],
+        ),
+        (
+            "a file elsewhere under a short name",
+            read_of(r"C:\Users\RUNNER~1\Documents\secret.txt"),
+            vec![],
+        ),
+        (
+            "a file elsewhere on another drive",
+            read_of(r"D:\work\other\a.rs"),
+            vec![],
+        ),
+        (
+            "a sibling folder whose name starts the same",
+            read_of(r"C:\Users\RUNNER~1\AppData\Local\Temp\ws-old\docs\plan.md"),
+            vec![],
+        ),
+        (
+            "a name no workspace file can have",
+            read_of(r"C:\Users\RUNNER~1\AppData\Local\Temp\ws\docs\my~draft.md"),
+            vec![],
+        ),
+    ];
+    for (what, line, expected) in cases {
+        assert_eq!(observed_in(ws, &line), expected, "{what}");
+    }
+
+    let plain = r"C:\work\ws";
+    assert_eq!(
+        observed_in(plain, &read_of(r"C:\work\ws\src\main.rs")),
+        ["src/main.rs"]
+    );
+    assert_eq!(
+        observed_in(
+            plain,
+            &command_of("cat /c/work/ws/src/main.rs c:/work/ws/b.md")
+        ),
+        ["b.md", "src/main.rs"]
+    );
+    assert_eq!(
+        observed_in(plain, &read_of(r"C:\work\other\src\main.rs")),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn an_absolute_path_is_never_also_read_as_a_relative_one() {
+    // why: macOS keeps the data folder under "Application Support", so every absolute path there has a space in it
+    let mac = "/Users/dev/Library/Application Support/org.agentoss.helmroom/shared/m-1";
+    let cases = [
+        (
+            mac,
+            read_of(
+                "/Users/dev/Library/Application Support/org.agentoss.helmroom/shared/m-1/docs/plan.md",
+            ),
+            vec!["docs/plan.md"],
+        ),
+        (
+            mac,
+            command_of(
+                "cat '/Users/dev/Library/Application Support/org.agentoss.helmroom/shared/m-1/a.md' b.md",
+            ),
+            vec!["a.md", "b.md"],
+        ),
+        (
+            ROOT,
+            command_of(
+                "cat \"$HELMROOM_SHARED_DIR/handoff/status.md\" ${CAPTAIN_SHARED_DIR}/next.md",
+            ),
+            vec!["handoff/status.md", "next.md"],
+        ),
+        (
+            ROOT,
+            command_of("cat /data/helmroom/shared/m-0123456789/docs/plan.md:12"),
+            vec!["docs/plan.md"],
+        ),
+        // why: each of these is cut by a character no workspace path has, and its tail is not a file of its own
+        (ROOT, read_of("/home/dev/My~Backups/notes/plan.md"), vec![]),
+        (
+            ROOT,
+            read_of("/data/helmroom/shared/m-0123456789/docs/my+draft.md"),
+            vec![],
+        ),
+        (
+            ROOT,
+            command_of("cat ~/notes/plan.md $HOME/notes/todo.md"),
+            vec![],
+        ),
+        (
+            ROOT,
+            command_of("curl https://example.com/docs/plan.md"),
+            vec![],
+        ),
+    ];
+    for (workdir, line, expected) in cases {
+        assert_eq!(observed_in(workdir, &line), expected, "{line}");
+    }
+}
+
 #[test]
 fn the_work_for_a_line_does_not_depend_on_the_workspace() {
     let tmp = tempfile::tempdir().expect("tempdir");
