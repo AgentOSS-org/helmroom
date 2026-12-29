@@ -47,15 +47,22 @@ import { ChatRoom } from "./components/ChatRoom";
 import { revokeAllPendingAttachments } from "./lib/chatComposerStore";
 import { createFrameBatcher } from "./lib/frameBatcher";
 import {
+  clearManualDesktopRestartVersion,
   clearReloadGuardVersion,
   decideUiVersionSync,
+  evaluateDesktopShellSync,
   formatVersionTag,
+  isRunningInTauriShell,
   isTauriEmbeddedLocation,
   normalizeVersionTag,
+  probeDesktopShellInfo,
   probeUiRootReady,
+  readManualDesktopRestartVersion,
   readReloadGuardVersion,
+  relaunchDesktopApp,
   resolveLiveDaemonConsoleUrl,
   writeReloadGuardVersion,
+  type DesktopShellSyncState,
 } from "./utils/daemonSync";
 import { extractErrorMessage } from "./utils/fileViewer";
 import {
@@ -733,6 +740,9 @@ export function App() {
   }, [client]);
 
   const [versionSyncNotice, setVersionSyncNotice] = useState<string | null>(null);
+  const [desktopShellBanner, setDesktopShellBanner] = useState<DesktopShellSyncState | null>(null);
+  const [desktopRelaunching, setDesktopRelaunching] = useState(false);
+  const [desktopRelaunchErr, setDesktopRelaunchErr] = useState<string | null>(null);
   const [embeddedHandoffBypassed, setEmbeddedHandoffBypassed] = useState(false);
   const [embeddedHandoffSecs, setEmbeddedHandoffSecs] = useState(0);
   const versionSyncInFlightRef = useRef(false);
@@ -774,6 +784,22 @@ export function App() {
         if (normalizeVersionTag(uiVersion) === normalizeVersionTag(h.version)) {
           clearReloadGuardVersion();
         }
+        if (isRunningInTauriShell()) {
+          const shellInfo = await probeDesktopShellInfo();
+          if (shellInfo !== null) {
+            clearManualDesktopRestartVersion();
+          }
+          const shellSync = evaluateDesktopShellSync({
+            shellInfo,
+            inTauriShell: true,
+            daemonVersion: h.version,
+            isLocalDaemon: daemonConfig.kind === "local",
+            manualRestartFallbackVersion: readManualDesktopRestartVersion(),
+          });
+          setDesktopShellBanner(shellSync.kind === "current" ? null : shellSync);
+        } else {
+          setDesktopShellBanner(null);
+        }
         return;
       }
       const probeUrl = decision.action === "navigate" ? decision.targetUrl : "/";
@@ -799,7 +825,7 @@ export function App() {
     } finally {
       versionSyncInFlightRef.current = false;
     }
-  }, [client, isEmbeddedTauriLocal, liveLocalConsoleUrl]);
+  }, [client, daemonConfig.kind, isEmbeddedTauriLocal, liveLocalConsoleUrl]);
 
   useEffect(() => {
     if (!isEmbeddedTauriLocal || !liveLocalConsoleUrl || embeddedHandoffBypassed) {
@@ -3328,6 +3354,50 @@ export function App() {
         {versionSyncNotice && (
           <div className="top-toast top-toast-connecting" role="status" data-version-sync="true">
             <span>{versionSyncNotice}</span>
+          </div>
+        )}
+        {!versionSyncNotice && desktopShellBanner && desktopShellBanner.kind !== "current" && (
+          <div
+            className="top-toast top-toast-connecting"
+            role="status"
+            data-desktop-shell-sync={desktopShellBanner.kind}
+          >
+            <span>{desktopRelaunchErr ?? desktopShellBanner.message}</span>
+            <div className="top-toast-actions">
+              {desktopShellBanner.kind === "relaunch-available" && (
+                <button
+                  type="button"
+                  className="btn-primary btn-xs"
+                  disabled={desktopRelaunching}
+                  onClick={() => {
+                    setDesktopRelaunchErr(null);
+                    setDesktopRelaunching(true);
+                    void relaunchDesktopApp().then((res) => {
+                      if (!res.ok) {
+                        setDesktopRelaunching(false);
+                        setDesktopRelaunchErr(
+                          `${res.reason} Quit and reopen Helmroom to finish updating.`,
+                        );
+                      }
+                    });
+                  }}
+                >
+                  {desktopRelaunching ? "Relaunching..." : "Relaunch Desktop"}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                disabled={desktopRelaunching}
+                onClick={() => {
+                  clearManualDesktopRestartVersion();
+                  setDesktopRelaunchErr(null);
+                  setDesktopShellBanner(null);
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         )}
         {connectingDaemon && !auth && !loadErr && !versionSyncNotice && (

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.11] - 2026-12-29
+
+### Added
+- **Automatic Desktop App Relaunch on Update & Restart:** `helmroom-desktop` now tracks its startup binary fingerprint (`dev`/`ino`/`len`/`mtime` on Unix, `.old` / `len`/`mtime` on Windows, `" (deleted)"` on Linux) and exposes `desktop_shell_info` and `relaunch_desktop_app` Tauri lifecycle commands. Clicking **Update & Restart** inside the desktop app automatically relaunches the newly installed `helmroom-desktop` executable once the updated daemon and console verify online, and updating externally via CLI (`helmroom update`) displays a 1-click **Relaunch Desktop** banner in any open window.
+
 ## [1.0.10] - 2026-12-28
 
 ### Added
