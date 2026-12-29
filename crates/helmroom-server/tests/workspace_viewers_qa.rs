@@ -756,3 +756,157 @@ async fn workspace_streaming_download_has_no_legacy_64mb_or_256mb_limit() {
 
     let _ = tx.send(true);
 }
+
+#[tokio::test]
+async fn open_ended_media_range_requests_stream_past_legacy_4mb_chunk_cap() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let (url, state, tx, _tmp) = spawn_test_server().await.expect("spawn server");
+    let client = reqwest::Client::new();
+    let mission = create_mission(&client, &url, "MediaRangeSmith")
+        .await
+        .expect("create mission");
+    let mid = mission.id.as_str().to_string();
+    let shared_dir = state.store.shared_workspace_dir(&mission.id);
+    fs::create_dir_all(shared_dir.join("media")).expect("mkdir media");
+
+    const TWELVE_MIB: u64 = 12 * 1024 * 1024;
+    const FIVE_MIB: u64 = 5 * 1024 * 1024;
+    let video_path = shared_dir.join("media/clip-12mb.webm");
+    {
+        let mut f = fs::File::create(&video_path).expect("create 12mb webm");
+        f.set_len(TWELVE_MIB).expect("set_len 12mb");
+        f.seek(SeekFrom::Start(0)).expect("seek start");
+        f.write_all(b"WEBM-HEAD-MARKER").expect("write head");
+        f.seek(SeekFrom::Start(FIVE_MIB)).expect("seek 5mb");
+        f.write_all(b"WEBM-PAST4M-MARK").expect("write 5mb");
+        f.seek(SeekFrom::Start(TWELVE_MIB - 16)).expect("seek end");
+        f.write_all(b"WEBM-TAIL-MARKER").expect("write tail");
+        f.flush().expect("flush 12mb");
+    }
+
+    let raw_url = format!("{url}/v1/missions/{mid}/workspace/raw?path=media/clip-12mb.webm");
+
+    // 1. Open-ended `Range: bytes=0-` (exact request WebKitGTK/GStreamer sends for <video>)
+    //    must stream the entire 12 MiB file without truncating at 4 MiB.
+    let mut full_range = client
+        .get(&raw_url)
+        .header("Range", "bytes=0-")
+        .send()
+        .await
+        .expect("open-ended range 0-");
+    assert_eq!(full_range.status(), 206);
+    assert_eq!(
+        full_range
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 0-12582911/12582912")
+    );
+    assert_eq!(
+        full_range
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("12582912")
+    );
+    let mut received: u64 = 0;
+    let mut head = Vec::with_capacity(16);
+    let mut past_4m = Vec::with_capacity(16);
+    let mut tail = Vec::with_capacity(16);
+    while let Some(chunk) = full_range.chunk().await.expect("read open-ended chunk") {
+        let s_pos = received;
+        let e_pos = received + chunk.len() as u64;
+        for (target_start, out) in [
+            (0u64, &mut head),
+            (FIVE_MIB, &mut past_4m),
+            (TWELVE_MIB - 16, &mut tail),
+        ] {
+            let target_end = target_start + 16;
+            let ov_s = s_pos.max(target_start);
+            let ov_e = e_pos.min(target_end);
+            if ov_s < ov_e {
+                let a = usize::try_from(ov_s - s_pos).expect("slice start");
+                let b = usize::try_from(ov_e - s_pos).expect("slice end");
+                out.extend_from_slice(&chunk[a..b]);
+            }
+        }
+        received = e_pos;
+    }
+    assert_eq!(received, TWELVE_MIB);
+    assert_eq!(head.as_slice(), b"WEBM-HEAD-MARKER");
+    assert_eq!(past_4m.as_slice(), b"WEBM-PAST4M-MARK");
+    assert_eq!(tail.as_slice(), b"WEBM-TAIL-MARKER");
+
+    // 2. Mid-video seek `Range: bytes=5242880-` streams exact remaining 7 MiB through EOF.
+    let mut seek_resp = client
+        .get(&raw_url)
+        .header("Range", format!("bytes={FIVE_MIB}-"))
+        .send()
+        .await
+        .expect("seek range");
+    assert_eq!(seek_resp.status(), 206);
+    assert_eq!(
+        seek_resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 5242880-12582911/12582912")
+    );
+    let mut seek_received: u64 = 0;
+    let mut seek_head = Vec::with_capacity(16);
+    let mut seek_tail = Vec::with_capacity(16);
+    let expected_seek_len = TWELVE_MIB - FIVE_MIB;
+    while let Some(chunk) = seek_resp.chunk().await.expect("read seek chunk") {
+        let s_pos = seek_received;
+        let e_pos = seek_received + chunk.len() as u64;
+        for (target_start, out) in [
+            (0u64, &mut seek_head),
+            (expected_seek_len - 16, &mut seek_tail),
+        ] {
+            let target_end = target_start + 16;
+            let ov_s = s_pos.max(target_start);
+            let ov_e = e_pos.min(target_end);
+            if ov_s < ov_e {
+                let a = usize::try_from(ov_s - s_pos).expect("slice start");
+                let b = usize::try_from(ov_e - s_pos).expect("slice end");
+                out.extend_from_slice(&chunk[a..b]);
+            }
+        }
+        seek_received = e_pos;
+    }
+    assert_eq!(seek_received, expected_seek_len);
+    assert_eq!(seek_head.as_slice(), b"WEBM-PAST4M-MARK");
+    assert_eq!(seek_tail.as_slice(), b"WEBM-TAIL-MARKER");
+
+    // 3. Suffix range `Range: bytes=-16` returns exact tail marker.
+    let suffix_resp = client
+        .get(&raw_url)
+        .header("Range", "bytes=-16")
+        .send()
+        .await
+        .expect("suffix range");
+    assert_eq!(suffix_resp.status(), 206);
+    assert_eq!(
+        suffix_resp.bytes().await.expect("suffix bytes").as_ref(),
+        b"WEBM-TAIL-MARKER"
+    );
+
+    // 4. Out-of-bounds range returns 416 with total length.
+    let oob_resp = client
+        .get(&raw_url)
+        .header("Range", format!("bytes={TWELVE_MIB}-"))
+        .send()
+        .await
+        .expect("oob range");
+    assert_eq!(oob_resp.status(), 416);
+    assert_eq!(
+        oob_resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes */12582912")
+    );
+
+    let _ = tx.send(true);
+}

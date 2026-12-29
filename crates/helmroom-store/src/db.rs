@@ -10198,6 +10198,27 @@ pub struct SharedFileRangeChunk {
     pub unsatisfiable: bool,
 }
 
+pub fn open_disk_file_for_stream(
+    canon_file: &Path,
+    display_name: &str,
+    mime_type: &str,
+) -> Result<OpenSharedFileDownload, CaptainError> {
+    let not_found = |err: std::io::Error| {
+        CaptainError::new(
+            ErrorCode::NotFound,
+            format!("File '{display_name}' not found: {err}"),
+            "Verify the file still exists on disk.",
+        )
+    };
+    let file = fs::File::open(canon_file).map_err(not_found)?;
+    let total_len = file.metadata().map_err(not_found)?.len();
+    Ok(OpenSharedFileDownload::Disk {
+        file,
+        total_len,
+        mime_type: mime_type.to_string(),
+    })
+}
+
 pub fn read_disk_file_range(
     canon_file: &Path,
     display_name: &str,
@@ -10310,7 +10331,7 @@ fn open_shared_disk_file(disk_root: &Path, rel: &str) -> Option<OpenedFile> {
     ScopedDir::open(disk_root).ok()?.open_regular(rel).ok()
 }
 
-fn parse_http_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
+pub fn parse_http_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
     if total_len == 0 {
         return None;
     }
