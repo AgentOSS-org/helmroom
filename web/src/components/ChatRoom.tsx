@@ -47,6 +47,11 @@ import {
   type CaptainRef,
   type CrewRef,
 } from "../lib/roomDirectory";
+import {
+  isSilentReplyBody,
+  SILENT_RECEIPT_LABEL,
+  SILENT_RECEIPT_SHORT_LABEL,
+} from "../lib/silentReply";
 import { useStableCallback } from "../lib/stableCallback";
 import { formatClockTime, formatFullDateTime } from "../lib/timeFormat";
 import { CrewDefaultsPopover } from "./CrewDefaultsPopover";
@@ -371,7 +376,7 @@ interface MessageBubbleRowProps {
   readonly onPinMessage?: ((msg: ChatMessage) => void) | undefined;
 }
 
-const MessageBubbleRow = memo(function MessageBubbleRow({
+export const MessageBubbleRow = memo(function MessageBubbleRow({
   message: m,
   missionId,
   sharedDir,
@@ -385,6 +390,31 @@ const MessageBubbleRow = memo(function MessageBubbleRow({
 }: MessageBubbleRowProps) {
   const isHuman = m.sender_role === "human";
   const timeLabel = formatClockTime(m.created_at);
+  if (!isHuman && (!m.attachments || m.attachments.length === 0) && isSilentReplyBody(m.body)) {
+    return (
+      <div className="msg-row msg-row-silent" data-silent-receipt="true">
+        <span
+          className="msg-silent-receipt"
+          title={`${m.sender_name} ${SILENT_RECEIPT_LABEL}`}
+        >
+          <span className="msg-silent-check" aria-hidden="true">
+            ✓
+          </span>
+          <span className="msg-silent-sender">{m.sender_name}</span>
+          <span>{SILENT_RECEIPT_LABEL}</span>
+          {timeLabel && (
+            <time
+              className="msg-time"
+              dateTime={new Date(m.created_at * 1000).toISOString()}
+              title={formatFullDateTime(m.created_at)}
+            >
+              {timeLabel}
+            </time>
+          )}
+        </span>
+      </div>
+    );
+  }
   return (
     <div className={`msg-row ${isHuman ? "msg-row-human" : "msg-row-agent"}`}>
       {!isHuman && (
@@ -3507,14 +3537,21 @@ export const ChatRoom = memo(function ChatRoom({
                       )}
                     </div>
                     <div className="chatter-item-body">
-                      {m.body.trim().length > 0 && (
-                        <MarkdownBody
-                          text={m.body}
-                          missionId={activeMission.id}
-                          sharedDir={sharedDir}
-                          resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
-                          onOpenWorkspaceFile={onOpenWorkspaceFile}
-                        />
+                      {(!m.attachments || m.attachments.length === 0) &&
+                      isSilentReplyBody(m.body) ? (
+                        <span className="msg-silent-inline" data-silent-receipt="true">
+                          ✓ {SILENT_RECEIPT_SHORT_LABEL}
+                        </span>
+                      ) : (
+                        m.body.trim().length > 0 && (
+                          <MarkdownBody
+                            text={m.body}
+                            missionId={activeMission.id}
+                            sharedDir={sharedDir}
+                            resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
+                            onOpenWorkspaceFile={onOpenWorkspaceFile}
+                          />
+                        )
                       )}
                       <MessageAttachmentGrid
                         attachments={m.attachments}

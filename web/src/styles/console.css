@@ -1785,6 +1785,43 @@ textarea:focus-visible {
   justify-content: flex-end;
 }
 
+.msg-row-silent {
+  align-items: center;
+  padding-left: 36px;
+}
+
+.msg-silent-receipt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-muted);
+}
+
+.msg-silent-check {
+  color: var(--ok, var(--ink-secondary));
+  font-weight: 600;
+}
+
+.msg-silent-sender {
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.msg-silent-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-style: italic;
+}
+
 /* why: opening a room would otherwise lay out every loaded message, megabytes of Markdown included, before showing the last few.
    Only where the browser keeps the reader's place when a skipped message above gets its real height. */
 @supports (overflow-anchor: auto) {
@@ -1799,6 +1836,10 @@ textarea:focus-visible {
   /* a route card is shorter than a message; a closer guess keeps the scrollbar steadier while scrolling up */
   .chat-thread > .msg-route-card {
     contain-intrinsic-size: auto 62px;
+  }
+
+  .chat-thread > .msg-row-silent {
+    contain-intrinsic-size: auto 28px;
   }
 
   .md-chunk {

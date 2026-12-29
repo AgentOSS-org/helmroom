@@ -14,6 +14,7 @@ import { MessageAttachmentGrid } from "./ChatAttachments";
 import { MarkdownBody } from "./MarkdownBody";
 import { draftAfterSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
 import { formatClockTime } from "../lib/timeFormat";
+import { isSilentReplyBody, SILENT_RECEIPT_SHORT_LABEL } from "../lib/silentReply";
 
 const PEER_WINDOW_STEP = 25;
 
@@ -413,14 +414,21 @@ export const PeerConvoView = memo(function PeerConvoView({
                         {timeLabel && <span className="peer-msg-time">{timeLabel}</span>}
                       </div>
                       <div className="msg-text">
-                        {m.body.trim().length > 0 && (
-                          <MarkdownBody
-                            text={m.body}
-                            missionId={target.receiver.missionId}
-                            sharedDir={sharedDir}
-                            resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
-                            onOpenWorkspaceFile={onOpenWorkspaceFile}
-                          />
+                        {(!m.attachments || m.attachments.length === 0) &&
+                        isSilentReplyBody(m.body) ? (
+                          <span className="msg-silent-inline" data-silent-receipt="true">
+                            ✓ {SILENT_RECEIPT_SHORT_LABEL}
+                          </span>
+                        ) : (
+                          m.body.trim().length > 0 && (
+                            <MarkdownBody
+                              text={m.body}
+                              missionId={target.receiver.missionId}
+                              sharedDir={sharedDir}
+                              resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
+                              onOpenWorkspaceFile={onOpenWorkspaceFile}
+                            />
+                          )
                         )}
                         <MessageAttachmentGrid
                           attachments={m.attachments}
