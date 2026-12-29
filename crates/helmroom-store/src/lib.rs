@@ -18,7 +18,8 @@ pub use auth::{
 pub use db::{
     AccountProbeUpdate, CaptainStore, MetricsSnapshot, NewAgentRun, OpenSharedFileDownload,
     OperatorRecord, PersistentAgentRun, SharedFileRangeChunk, TokenMetadata, extract_workspace_ref,
-    maybe_migrate_legacy_captain_data_dir, read_disk_file_range, scan_shared_workspace_disk,
+    maybe_migrate_legacy_captain_data_dir, open_disk_file_for_stream, parse_http_byte_range,
+    read_disk_file_range, scan_shared_workspace_disk,
 };
 pub use hygiene::{
     ChangedSharedFile, MAX_NEW_AUTHOR_ROWS_PER_RUN, RunDiskActivitySummary, SharedFilePruneSummary,
