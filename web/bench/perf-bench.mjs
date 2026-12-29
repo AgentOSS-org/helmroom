@@ -8,13 +8,25 @@
 // It starts its own simulated daemon (`helmroomd demo`) on a free loopback port with a
 // throwaway home and data directory, and removes both when it finishes. It never touches
 // the installed daemon, its data directory, or port 7710.
-import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { launchChrome } from "./cdp.mjs";
+import {
+  frameStats,
+  percentile,
+  perfMetrics,
+  pinConsoleToDaemonVersion,
+  round,
+  screenshot,
+  sleep,
+  startDaemon,
+  stopDaemon,
+  summarize,
+  waitFor,
+  windowStats,
+} from "./harness.mjs";
 import { pageProbe } from "./page-probe.mjs";
 import { seedFleet, sendChat } from "./seed.mjs";
 
@@ -53,171 +65,6 @@ function parseArgs(argv) {
     throw new Error("Pass --helmroomd <path> or set HELMROOMD_BIN to a helmroomd executable.");
   }
   return out;
-}
-
-function freePort() {
-  return new Promise((resolvePort, reject) => {
-    const srv = createServer();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const { port } = srv.address();
-      srv.close(() => resolvePort(port));
-    });
-  });
-}
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function startDaemon(helmroomd, assets, root) {
-  const port = await freePort();
-  if (port === 7710) {
-    throw new Error("Refusing to use port 7710, which belongs to the installed daemon.");
-  }
-  const home = join(root, "home");
-  const tmp = join(root, "tmp");
-  mkdirSync(home, { recursive: true });
-  mkdirSync(tmp, { recursive: true });
-  // why: a scrubbed environment keeps the bench daemon away from the real home, data directory, and any live daemon address
-  const proc = spawn(
-    helmroomd,
-    ["demo", "--listen", `127.0.0.1:${port}`, "--assets-dir", assets],
-    {
-      cwd: root,
-      env: { PATH: "/usr/bin:/bin", HOME: home, TMPDIR: tmp, HELMROOM_DATA_DIR: join(root, "data") },
-      stdio: ["ignore", "ignore", "pipe"],
-    },
-  );
-  let log = "";
-  proc.stderr.on("data", (chunk) => {
-    log += String(chunk);
-  });
-  const baseUrl = `http://127.0.0.1:${port}`;
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (proc.exitCode !== null) {
-      throw new Error(`helmroomd exited early with code ${proc.exitCode}: ${log}`);
-    }
-    try {
-      const res = await fetch(`${baseUrl}/healthz`);
-      if (res.ok) {
-        return { proc, baseUrl };
-      }
-    } catch {
-      // not listening yet
-    }
-    await sleep(100);
-  }
-  proc.kill("SIGKILL");
-  throw new Error(`helmroomd did not become healthy: ${log}`);
-}
-
-async function stopDaemon(proc) {
-  if (proc.exitCode !== null) {
-    return;
-  }
-  proc.kill("SIGTERM");
-  await Promise.race([new Promise((r) => proc.on("exit", r)), sleep(4000)]);
-  if (proc.exitCode === null) {
-    proc.kill("SIGKILL");
-    await new Promise((r) => proc.on("exit", r));
-  }
-}
-
-function percentile(values, p) {
-  if (values.length === 0) {
-    return null;
-  }
-  const sorted = [...values].sort((a, b) => a - b);
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
-  return sorted[idx];
-}
-
-const round = (n, digits = 1) => (n === null ? null : Number(n.toFixed(digits)));
-
-function summarize(values) {
-  return {
-    n: values.length,
-    p50: round(percentile(values, 50)),
-    p95: round(percentile(values, 95)),
-    max: round(values.length > 0 ? Math.max(...values) : null),
-  };
-}
-
-function frameStats(times) {
-  const gaps = [];
-  for (let i = 1; i < times.length; i += 1) {
-    gaps.push(times[i] - times[i - 1]);
-  }
-  return {
-    frames: times.length,
-    gapP95: round(percentile(gaps, 95)),
-    gapMax: round(gaps.length > 0 ? Math.max(...gaps) : null),
-    over33ms: gaps.filter((g) => g > 33.4).length,
-    over100ms: gaps.filter((g) => g > 100).length,
-  };
-}
-
-async function waitFor(page, expression, timeoutMs, what) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await page.evaluate(expression)) {
-      return;
-    }
-    await sleep(50);
-  }
-  throw new Error(`Timed out waiting for ${what}`);
-}
-
-async function perfMetrics(page) {
-  const { metrics } = await page.send("Performance.getMetrics");
-  const pick = (name) => metrics.find((m) => m.name === name)?.value ?? 0;
-  return {
-    script: pick("ScriptDuration"),
-    layout: pick("LayoutDuration"),
-    style: pick("RecalcStyleDuration"),
-    task: pick("TaskDuration"),
-    heapMb: pick("JSHeapUsedSize") / 1_048_576,
-    nodes: pick("Nodes"),
-  };
-}
-
-/** Main-thread CPU time by kind. CPU time, unlike elapsed time, does not grow when other programs keep the machine busy. */
-function metricsDelta(a, b) {
-  return {
-    scriptCpuMs: round((b.script - a.script) * 1000),
-    layoutCpuMs: round((b.layout - a.layout) * 1000),
-    styleCpuMs: round((b.style - a.style) * 1000),
-    mainThreadCpuMs: round((b.task - a.task) * 1000),
-  };
-}
-
-async function windowStats(page, fn) {
-  const before = await perfMetrics(page);
-  const mark = await page.evaluate(
-    "({ commits: __bench.commits, long: __bench.longTasks.length, t: performance.now() })",
-  );
-  const extra = await fn();
-  const after = await perfMetrics(page);
-  const end = await page.evaluate(
-    `({ commits: __bench.commits, t: performance.now(), long: __bench.longTasks.slice(${mark.long}) })`,
-  );
-  return {
-    ...extra,
-    wallMs: round(end.t - mark.t),
-    commits: end.commits - mark.commits,
-    longTasks: end.long.length,
-    longTaskTotalMs: round(end.long.reduce((sum, e) => sum + e.dur, 0)),
-    longTaskMaxMs: round(end.long.reduce((max, e) => Math.max(max, e.dur), 0)),
-    ...metricsDelta(before, after),
-  };
-}
-
-async function screenshot(page, dir, name) {
-  if (!dir) {
-    return;
-  }
-  mkdirSync(dir, { recursive: true });
-  const { data } = await page.send("Page.captureScreenshot", { format: "png" });
-  writeFileSync(join(dir, `${name}.png`), Buffer.from(data, "base64"));
 }
 
 async function typeText(page, text, gapMs) {
@@ -298,6 +145,7 @@ async function main() {
     await page.send("Page.addScriptToEvaluateOnNewDocument", {
       source: `(${pageProbe.toString()})(); __bench.expectedCaptains = ${fleet.missions.length};`,
     });
+    await pinConsoleToDaemonVersion(page, baseUrl);
     if (opts.cpuThrottle > 1) {
       await page.send("Emulation.setCPUThrottlingRate", { rate: opts.cpuThrottle });
     }

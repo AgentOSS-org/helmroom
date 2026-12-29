@@ -104,6 +104,7 @@ export async function seedFleet(baseUrl, opts = {}) {
   const workerTarget = opts.workers ?? 520;
   const heavyMessages = opts.heavyMessages ?? 230;
   const largeBytes = opts.largeBytes ?? [220_000, 260_000, 240_000, 1_000_000];
+  const titleWords = opts.titleWords ?? 5;
   const rng = makeRng(0x5eed);
 
   const missions = [];
@@ -139,7 +140,7 @@ export async function seedFleet(baseUrl, opts = {}) {
         parent_worker_id: parent,
         name: `${mission.captain_name}-W${String(n + 1).padStart(3, "0")}`,
         avatar: AVATARS[n % AVATARS.length],
-        title: sentence(rng, 5),
+        title: sentence(rng, titleWords),
         prompt: sentence(rng, 60),
       });
     const top = await inBatches(
@@ -187,6 +188,10 @@ export async function seedFleet(baseUrl, opts = {}) {
     missions: missions.map((m) => ({ id: m.id, name: m.captain_name })),
     heavy: { id: heavy.id, name: heavy.captain_name },
     heavyWorkerIds: workers.filter((w) => w.mission_id === heavy.id).map((w) => w.id),
+    workerIdsByMission: Object.fromEntries(
+      missions.map((m) => [m.id, workers.filter((w) => w.mission_id === m.id).map((w) => w.id)]),
+    ),
+    stoppedWorkerIds: toStop.map((w) => w.id),
     workerCount: workers.length,
     stoppedCount: toStop.length,
   };

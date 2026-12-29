@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import type { ChatMessage, PeerConvoTarget, PeerParticipant } from "../api/types";
+import { AutoGrowTextarea } from "./AutoGrowTextarea";
 import { AvatarPortrait, PanelLeftIcon, PanelRightIcon } from "./Avatars";
 import { MessageAttachmentGrid } from "./ChatAttachments";
 import { MarkdownBody } from "./MarkdownBody";
@@ -66,7 +67,6 @@ export const PeerConvoView = memo(function PeerConvoView({
   const [windowStartId, setWindowStartId] = useState<string | null>(null);
   const [scrolledUp, setScrolledUp] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const forceScrollBottomRef = useRef(true);
   const isAtBottomRef = useRef(true);
   const programmaticScrollRef = useRef(false);
@@ -118,18 +118,6 @@ export const PeerConvoView = memo(function PeerConvoView({
     setWindowStartId(messages[nextStartIdx]?.id ?? null);
     setVisibleCount(messages.length - nextStartIdx);
   }
-
-  useLayoutEffect(() => {
-    const el = composerInputRef.current;
-    if (!el) {
-      return;
-    }
-    el.style.height = "auto";
-    const maxPx = 220;
-    const nextPx = Math.min(maxPx, Math.max(40, el.scrollHeight));
-    el.style.height = `${nextPx}px`;
-    el.style.overflowY = el.scrollHeight > maxPx ? "auto" : "hidden";
-  }, [text]);
 
   useLayoutEffect(() => {
     const anchor = pendingAnchorRef.current;
@@ -494,11 +482,9 @@ export const PeerConvoView = memo(function PeerConvoView({
             <span className="composer-admin-pill" aria-hidden="true">
               ★ ADMIN
             </span>
-            <textarea
-              ref={composerInputRef}
+            <AutoGrowTextarea
               aria-label={`Interject as Admin to ${sender.name} and ${receiver.name}`}
               className="composer-input"
-              rows={1}
               value={text}
               onChange={(e) => setText(e.target.value)}
               onKeyDown={handleKeyDown}

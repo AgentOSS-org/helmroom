@@ -45,7 +45,19 @@ import { BroadcastModal } from "./components/BroadcastModal";
 import { CaptainSidebar } from "./components/CaptainSidebar";
 import { ChatRoom } from "./components/ChatRoom";
 import { revokeAllPendingAttachments } from "./lib/chatComposerStore";
+import {
+  applyFleetWorkers,
+  applyMissionWorkers,
+  createFleetSyncScheduler,
+  keepIfSameJson,
+  readMissionCrews,
+  reconcileRowsById,
+  replaceMission,
+  type WorkersByMission,
+} from "./lib/fleetSync";
 import { createFrameBatcher } from "./lib/frameBatcher";
+import { isTyping } from "./lib/typingPause";
+import { useRoomPeople } from "./lib/useRoomPeople";
 import {
   clearManualDesktopRestartVersion,
   clearReloadGuardVersion,
@@ -80,7 +92,6 @@ import {
   foldWorkerRunStates,
   reconcileRunStates,
   runStateEventKey,
-  sameCacheTelemetry,
   sameRunStatus,
   type RunStateEvent,
 } from "./lib/runStatus";
@@ -129,30 +140,6 @@ function resolveInitialTheme(): "dark" | "light" {
   return "dark";
 }
 
-function buildBreadcrumbs(workers: readonly Worker[], activeId: string | null): Worker[] {
-  if (!activeId) {
-    return [];
-  }
-  const byId = new Map<string, Worker>();
-  for (const w of workers) {
-    byId.set(w.id, w);
-  }
-  const chain: Worker[] = [];
-  const seen = new Set<string>();
-  let cur: string | null = activeId;
-  while (cur && !seen.has(cur)) {
-    seen.add(cur);
-    const node = byId.get(cur);
-    if (!node) {
-      break;
-    }
-    chain.push(node);
-    cur = node.parent_worker_id;
-  }
-  chain.reverse();
-  return chain;
-}
-
 function mergeChatPages(
   existing: readonly ChatMessage[],
   incoming: readonly ChatMessage[],
@@ -171,7 +158,6 @@ function mergeChatPages(
   return [...existing.filter((m) => !incomingIds.has(m.id)), ...incoming];
 }
 
-const EMPTY_WORKERS: readonly Worker[] = [];
 const EMPTY_SANDBOX_PROFILES: readonly SandboxProfile[] = [];
 const EMPTY_SANDBOX_KINDS: readonly SandboxKindInfo[] = [];
 const EMPTY_SANDBOX_INSTANCES: readonly SandboxInstance[] = [];
@@ -257,72 +243,14 @@ function reconcileChatMessages(
   return changed ? reconciled : prev;
 }
 
-function sameWorkerSummary(a: Worker, b: Worker): boolean {
-  if (a === b) {
-    return true;
-  }
-  return (
-    a.id === b.id &&
-    a.parent_worker_id === b.parent_worker_id &&
-    a.account_id === b.account_id &&
-    a.depth === b.depth &&
-    a.name === b.name &&
-    a.avatar === b.avatar &&
-    a.title === b.title &&
-    a.prompt === b.prompt &&
-    a.provider === b.provider &&
-    a.model === b.model &&
-    a.reasoning_effort === b.reasoning_effort &&
-    a.session_id === b.session_id &&
-    a.state === b.state &&
-    a.last_summary === b.last_summary &&
-    a.updated_at === b.updated_at &&
-    (a.sandbox_profile_id ?? null) === (b.sandbox_profile_id ?? null) &&
-    a.usage.input_tokens === b.usage.input_tokens &&
-    a.usage.output_tokens === b.usage.output_tokens &&
-    a.usage.reasoning_tokens === b.usage.reasoning_tokens &&
-    a.usage.cache_read_tokens === b.usage.cache_read_tokens &&
-    a.usage.cache_write_tokens === b.usage.cache_write_tokens &&
-    a.usage.context_tokens === b.usage.context_tokens &&
-    sameCacheTelemetry(a, b)
-  );
-}
-
-function mergeWorkersPreservingPrompt(
-  prevList: readonly Worker[] | undefined,
-  nextList: readonly Worker[],
-): readonly Worker[] {
-  if (!prevList || prevList.length === 0) {
-    return nextList;
-  }
-  const prevById = new Map<string, Worker>();
-  for (const w of prevList) {
-    prevById.set(w.id, w);
-  }
-  let changed = prevList.length !== nextList.length;
-  const merged: Worker[] = [];
-  for (let i = 0; i < nextList.length; i += 1) {
-    const incoming = nextList[i]!;
-    const existing = prevById.get(incoming.id);
-    const hydrated =
-      incoming.prompt.length === 0 && existing && existing.prompt.length > 0
-        ? { ...incoming, prompt: existing.prompt }
-        : incoming;
-    if (existing && sameWorkerSummary(existing, hydrated)) {
-      merged.push(existing);
-      if (!changed && prevList[i] !== existing) {
-        changed = true;
-      }
-    } else {
-      merged.push(hydrated);
-      changed = true;
-    }
-  }
-  return changed ? merged : prevList;
-}
-
 /** Longest a live status report waits behind an earlier one during a burst; a lone report is shown at once. */
 const RUN_STATE_BATCH_INTERVAL_MS = 80;
+
+/**
+ * The same wait while the user is typing.
+ * why: every status redraw repaints the Captain list and crew rail on the thread that handles keystrokes, so they come less often while keys are going down
+ */
+const RUN_STATE_TYPING_BATCH_INTERVAL_MS = 320;
 
 function sameCounts(
   a: Readonly<Record<string, number>>,
@@ -375,9 +303,7 @@ export function App() {
 
   const [projects, setProjects] = useState<readonly Project[]>([]);
   const [missions, setMissions] = useState<readonly Mission[]>([]);
-  const [workersByMission, setWorkersByMission] = useState<Map<string, readonly Worker[]>>(
-    () => new Map(),
-  );
+  const [workersByMission, setWorkersByMission] = useState<WorkersByMission>(() => new Map());
   const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
   const [activeWorkerId, setActiveWorkerId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"chat" | "map">("chat");
@@ -420,6 +346,9 @@ export function App() {
   const roomChatSeqCounterRef = useRef(0);
   const missionDetailSeqMapRef = useRef<Map<string, number>>(new Map());
   const missionDetailSeqCounterRef = useRef(0);
+  // why: a Captain's crew is read by its room, by crewmate events, and with the whole fleet; the read that began last must win
+  const missionCrewSeqMapRef = useRef<Map<string, number>>(new Map());
+  const fleetWorkersAppliedSeqRef = useRef(0);
   const reorderSeqRef = useRef(0);
   const projectReorderSeqRef = useRef(0);
   const missionInFlightRef = useRef<Set<string>>(new Set());
@@ -661,6 +590,7 @@ export function App() {
   const fleetCoreInFlightRef = useRef(false);
   const fleetCorePendingRef = useRef<{ promise: Promise<void>; resolve: () => void } | null>(null);
   const fleetCorePendingProjectsRef = useRef(false);
+  const fleetCorePendingWorkersRef = useRef(false);
   const topologyInFlightRef = useRef(false);
   const topologyPendingRef = useRef<{ promise: Promise<void>; resolve: () => void } | null>(null);
 
@@ -682,7 +612,7 @@ export function App() {
   const refreshPins = useCallback(async () => {
     try {
       const res = await client.listPins();
-      setPins(res.pins);
+      setPins((prev) => keepIfSameJson(prev, res.pins));
     } catch {
       return;
     }
@@ -887,8 +817,9 @@ export function App() {
     }
     planUsageAppliedSeqRef.current = seq;
     lastPlanUsageFetchAtRef.current = Date.now();
-    setPlanUsage(res.plans);
-    setWorkerDefaults(res.worker_defaults);
+    // why: usage is re-read after every turn in the fleet, and most reads carry the numbers already shown
+    setPlanUsage((prev) => keepIfSameJson(prev, res.plans));
+    setWorkerDefaults((prev) => keepIfSameJson(prev, res.worker_defaults));
   }, []);
 
   const refreshPlanUsage = useCallback(async () => {
@@ -899,6 +830,28 @@ export function App() {
       return;
     }
   }, [client, applyPlanUsage]);
+
+  /** Applies a read of every crewmate in the fleet that began when the crew counter stood at `crewSeqAtStart`. */
+  const applyFleetWorkerRead = useCallback(
+    (workers: readonly Worker[], liveMissions: readonly Mission[], crewSeqAtStart: number) => {
+      const liveMissionIds = new Set(liveMissions.map((m) => m.id));
+      fleetWorkersAppliedSeqRef.current = Math.max(
+        fleetWorkersAppliedSeqRef.current,
+        crewSeqAtStart,
+      );
+      setWorkersByMission((prev) =>
+        applyFleetWorkers(
+          prev,
+          workers,
+          // why: a crew read on its own after this read began is newer than this answer
+          (mid) =>
+            liveMissionIds.has(mid) &&
+            (missionCrewSeqMapRef.current.get(mid) ?? 0) > crewSeqAtStart,
+        ),
+      );
+    },
+    [],
+  );
 
   const refreshWorkspace = useCallback(async () => {
     if (workspaceInFlightRef.current) {
@@ -928,7 +881,7 @@ export function App() {
           const usageSeq = ++planUsageSeqRef.current;
           const missionReorderSeqAtStart = reorderSeqRef.current;
           const projectReorderSeqAtStart = projectReorderSeqRef.current;
-          const missionDetailSeqAtStart = missionDetailSeqCounterRef.current;
+          const crewSeqAtStart = missionDetailSeqCounterRef.current;
           const [projRes, mRes, pRes, allWorkersRes, usageRes, pinsRes, schedRes, skillsRes] =
             await Promise.all([
               client.listProjects(),
@@ -945,14 +898,14 @@ export function App() {
                 .catch(() => ({ skills: [] as readonly SkillSummary[], skills_dir: "" })),
             ]);
           if (projectReorderSeqAtStart === projectReorderSeqRef.current) {
-            setProjects(projRes.projects);
+            setProjects((prev) => reconcileRowsById(prev, projRes.projects));
           }
           if (missionReorderSeqAtStart === reorderSeqRef.current) {
-            setMissions(mRes.missions);
+            setMissions((prev) => reconcileRowsById(prev, mRes.missions));
           }
-          setPins(pinsRes.pins);
-          setSchedules(schedRes.schedules);
-          setSkills(skillsRes.skills);
+          setPins((prev) => keepIfSameJson(prev, pinsRes.pins));
+          setSchedules((prev) => keepIfSameJson(prev, schedRes.schedules));
+          setSkills((prev) => keepIfSameJson(prev, skillsRes.skills));
           setSkillsDir(skillsRes.skills_dir);
           if (mRes.run_states) {
             const snapshot = mRes.run_states;
@@ -966,29 +919,7 @@ export function App() {
           setProviderStatuses(pRes.providers);
           applyPlanUsage(usageSeq, usageRes);
 
-          const grouped = new Map<string, Worker[]>();
-          for (const w of allWorkersRes.workers) {
-            const list = grouped.get(w.mission_id) ?? [];
-            list.push(w);
-            grouped.set(w.mission_id, list);
-          }
-          const activeMissionIds = new Set(mRes.missions.map((m) => m.id));
-          setWorkersByMission((prev) => {
-            const next = new Map<string, readonly Worker[]>();
-            for (const [mid, list] of grouped.entries()) {
-              next.set(mid, mergeWorkersPreservingPrompt(prev.get(mid), list));
-            }
-            for (const [mid, prevList] of prev.entries()) {
-              if (!activeMissionIds.has(mid)) {
-                continue;
-              }
-              const detailSeq = missionDetailSeqMapRef.current.get(mid) ?? 0;
-              if (detailSeq > missionDetailSeqAtStart) {
-                next.set(mid, prevList);
-              }
-            }
-            return next;
-          });
+          applyFleetWorkerRead(allWorkersRes.workers, mRes.missions, crewSeqAtStart);
 
           setSelectedMissionId((prev) => {
             if (prev && mRes.missions.some((m) => m.id === prev)) {
@@ -1016,15 +947,19 @@ export function App() {
         void refreshWorkspace().finally(() => pending.resolve());
       }
     }
-  }, [client, applyPlanUsage]);
+  }, [client, applyPlanUsage, applyFleetWorkerRead]);
 
   // why: lightweight fleet sync for SSE mission/worker events avoids refetching auth, providers, pins, schedules, skills, and plan usage
   const refreshFleetCore = useCallback(
-    async (opts?: { readonly includeProjects?: boolean }) => {
+    async (opts?: { readonly includeProjects?: boolean; readonly includeWorkers?: boolean }) => {
       const wantProjects = Boolean(opts?.includeProjects);
+      const wantWorkers = opts?.includeWorkers !== false;
       if (fleetCoreInFlightRef.current) {
         if (wantProjects) {
           fleetCorePendingProjectsRef.current = true;
+        }
+        if (wantWorkers) {
+          fleetCorePendingWorkersRef.current = true;
         }
         if (!fleetCorePendingRef.current) {
           let resolve = () => {};
@@ -1039,17 +974,17 @@ export function App() {
       try {
         const missionReorderSeqAtStart = reorderSeqRef.current;
         const projectReorderSeqAtStart = projectReorderSeqRef.current;
-        const missionDetailSeqAtStart = missionDetailSeqCounterRef.current;
+        const crewSeqAtStart = missionDetailSeqCounterRef.current;
         const [mRes, allWorkersRes, projRes] = await Promise.all([
           client.listMissions(),
-          client.listWorkers(undefined, { lite: true }),
+          wantWorkers ? client.listWorkers(undefined, { lite: true }) : Promise.resolve(null),
           wantProjects ? client.listProjects() : Promise.resolve(null),
         ]);
         if (projRes && projectReorderSeqAtStart === projectReorderSeqRef.current) {
-          setProjects(projRes.projects);
+          setProjects((prev) => reconcileRowsById(prev, projRes.projects));
         }
         if (missionReorderSeqAtStart === reorderSeqRef.current) {
-          setMissions(mRes.missions);
+          setMissions((prev) => reconcileRowsById(prev, mRes.missions));
         }
         if (mRes.run_states) {
           const snapshot = mRes.run_states;
@@ -1059,29 +994,9 @@ export function App() {
           const counts = mRes.open_inbox_counts;
           setOpenInboxCounts((prev) => (sameCounts(prev, counts) ? prev : counts));
         }
-        const grouped = new Map<string, Worker[]>();
-        for (const w of allWorkersRes.workers) {
-          const list = grouped.get(w.mission_id) ?? [];
-          list.push(w);
-          grouped.set(w.mission_id, list);
+        if (allWorkersRes) {
+          applyFleetWorkerRead(allWorkersRes.workers, mRes.missions, crewSeqAtStart);
         }
-        const activeMissionIds = new Set(mRes.missions.map((m) => m.id));
-        setWorkersByMission((prev) => {
-          const next = new Map<string, readonly Worker[]>();
-          for (const [mid, list] of grouped.entries()) {
-            next.set(mid, mergeWorkersPreservingPrompt(prev.get(mid), list));
-          }
-          for (const [mid, prevList] of prev.entries()) {
-            if (!activeMissionIds.has(mid)) {
-              continue;
-            }
-            const detailSeq = missionDetailSeqMapRef.current.get(mid) ?? 0;
-            if (detailSeq > missionDetailSeqAtStart) {
-              next.set(mid, prevList);
-            }
-          }
-          return next;
-        });
         setSelectedMissionId((prev) => {
           if (prev && mRes.missions.some((m) => m.id === prev)) {
             return prev;
@@ -1095,12 +1010,44 @@ export function App() {
         const pending = fleetCorePendingRef.current;
         if (pending) {
           const nextProjects = fleetCorePendingProjectsRef.current;
+          const nextWorkers = fleetCorePendingWorkersRef.current;
           fleetCorePendingProjectsRef.current = false;
+          fleetCorePendingWorkersRef.current = false;
           fleetCorePendingRef.current = null;
-          void refreshFleetCore({ includeProjects: nextProjects }).finally(() =>
-            pending.resolve(),
-          );
+          void refreshFleetCore({
+            includeProjects: nextProjects,
+            includeWorkers: nextWorkers,
+          }).finally(() => pending.resolve());
         }
+      }
+    },
+    [client, applyFleetWorkerRead],
+  );
+
+  // why: a crewmate event names its Captain, so only that Captain's crew is read; reading every crewmate in the fleet for each one costs a megabyte a time on a large fleet
+  const refreshMissionWorkers = useCallback(
+    async (missionIds: readonly string[]) => {
+      const reads = missionIds.map((missionId) => {
+        const seq = ++missionDetailSeqCounterRef.current;
+        missionCrewSeqMapRef.current.set(missionId, seq);
+        return { missionId, seq };
+      });
+      const results = await readMissionCrews(client, missionIds);
+      const updates: (readonly [string, readonly Worker[]])[] = [];
+      for (let i = 0; i < reads.length; i += 1) {
+        const read = reads[i]!;
+        const result = results[i];
+        if (
+          result?.status === "fulfilled" &&
+          read.seq >= (missionCrewSeqMapRef.current.get(read.missionId) ?? 0) &&
+          read.seq > fleetWorkersAppliedSeqRef.current
+        ) {
+          updates.push([read.missionId, result.value.workers]);
+        }
+      }
+      if (updates.length > 0) {
+        // why: one update for the whole batch, so several Captains' crews changing costs one redraw
+        setWorkersByMission((prev) => applyMissionWorkers(prev, updates));
       }
     },
     [client],
@@ -1109,7 +1056,7 @@ export function App() {
   const refreshSchedules = useCallback(async () => {
     try {
       const res = await client.listSchedules();
-      setSchedules(res.schedules);
+      setSchedules((prev) => keepIfSameJson(prev, res.schedules));
     } catch {
       return;
     }
@@ -1118,7 +1065,7 @@ export function App() {
   const refreshSkills = useCallback(async () => {
     try {
       const res = await client.listSkills();
-      setSkills(res.skills);
+      setSkills((prev) => keepIfSameJson(prev, res.skills));
       setSkillsDir(res.skills_dir);
       setSkillsRevision((n) => n + 1);
     } catch {
@@ -1205,24 +1152,20 @@ export function App() {
       missionInFlightRef.current.add(missionId);
       const seq = ++missionDetailSeqCounterRef.current;
       missionDetailSeqMapRef.current.set(missionId, seq);
+      missionCrewSeqMapRef.current.set(missionId, seq);
       try {
         const detail = await client.getMission(missionId, { lite: true });
         if (seq < (missionDetailSeqMapRef.current.get(missionId) ?? 0)) {
           return;
         }
-        setMissions((prev) =>
-          prev.map((m) => (m.id === detail.mission.id ? detail.mission : m)),
-        );
-        setWorkersByMission((prev) => {
-          const prevList = prev.get(missionId);
-          const merged = mergeWorkersPreservingPrompt(prevList, detail.workers);
-          if (merged === prevList) {
-            return prev;
-          }
-          const next = new Map(prev);
-          next.set(missionId, merged);
-          return next;
-        });
+        // why: the room is read again after every event in it, and most reads carry the row already shown
+        setMissions((prev) => replaceMission(prev, detail.mission));
+        if (
+          seq >= (missionCrewSeqMapRef.current.get(missionId) ?? 0) &&
+          seq > fleetWorkersAppliedSeqRef.current
+        ) {
+          setWorkersByMission((prev) => applyMissionWorkers(prev, [[missionId, detail.workers]]));
+        }
         if (detail.captain_run_state) {
           const capSt = detail.captain_run_state;
           setCaptainRunStatesByMission((prev) =>
@@ -1632,8 +1575,6 @@ export function App() {
       return;
     }
     const es = new EventSource(client.eventsUrl(), { withCredentials: true });
-    let fleetSyncTimer: number | null = null;
-    let fleetNeedsProjects = false;
     let chatTimer: number | null = null;
     let detailTimer: number | null = null;
     let wsTimer: number | null = null;
@@ -1646,7 +1587,6 @@ export function App() {
     let sandboxProfilesTimer: number | null = null;
     let sandboxInstancesTimer: number | null = null;
     let lastSandboxInstancesSyncAt = 0;
-    let lastFleetSyncAt = 0;
     let lastTopologySyncAt = 0;
     let lostBannerTimer: number | null = null;
     let reopenTimer: number | null = null;
@@ -1654,7 +1594,8 @@ export function App() {
     // why: thirty busy agents can report state hundreds of times a second; redrawing for each report leaves no time for typing
     const runStateBatcher = createFrameBatcher<RunStateEvent>({
       keyOf: runStateEventKey,
-      minIntervalMs: RUN_STATE_BATCH_INTERVAL_MS,
+      minIntervalMs: () =>
+        isTyping() ? RUN_STATE_TYPING_BATCH_INTERVAL_MS : RUN_STATE_BATCH_INTERVAL_MS,
       apply: (batch) => {
         setCaptainRunStatesByMission((prev) => foldCaptainRunStates(prev, batch));
         const activeMissionId = desiredMissionIdRef.current;
@@ -1717,25 +1658,11 @@ export function App() {
       }
     };
 
-    // why: throttle fleet-core fetches under 200-agent SSE bursts without touching auth/providers/pins/schedules/skills/usage
-    const scheduleFleetSync = (includeProjects = false) => {
-      if (includeProjects) {
-        fleetNeedsProjects = true;
-      }
-      if (fleetSyncTimer !== null) {
-        return;
-      }
-      const now = Date.now();
-      const elapsed = now - lastFleetSyncAt;
-      const delay = elapsed >= 2000 ? 300 : Math.max(300, 2000 - elapsed);
-      fleetSyncTimer = window.setTimeout(() => {
-        fleetSyncTimer = null;
-        lastFleetSyncAt = Date.now();
-        const withProjects = fleetNeedsProjects;
-        fleetNeedsProjects = false;
-        void refreshFleetCore({ includeProjects: withProjects });
-      }, delay);
-    };
+    // why: throttle fleet reads under 200-agent SSE bursts without touching auth/providers/pins/schedules/skills/usage, and read only the crews that changed
+    const fleetSync = createFleetSyncScheduler({
+      syncFleet: (req) => void refreshFleetCore(req),
+      syncMissionWorkers: (missionIds) => void refreshMissionWorkers(missionIds),
+    });
 
     const scheduleTopologyRefresh = () => {
       if (viewModeRef.current !== "map") {
@@ -1797,21 +1724,22 @@ export function App() {
     };
 
     const onProjectEvent = () => {
-      scheduleFleetSync(true);
+      fleetSync.requestFleet(true);
       scheduleTopologyRefresh();
     };
 
     const onMissionOrWorkerEvent = (e: Event) => {
       const ev = parseSsePayload(e);
-      scheduleFleetSync(false);
+      fleetSync.noteMissionOrWorkerEvent(e.type, ev?.mission_id);
       if (!ev?.mission_id || ev.mission_id === desiredMissionIdRef.current) {
         scheduleActiveDetailRefresh(350);
       }
       scheduleTopologyRefresh();
     };
 
+    // why: an open question changes only the counts the Captain list carries, never a crew
     const onInboxEvent = () => {
-      scheduleFleetSync(false);
+      fleetSync.requestMissions();
     };
 
     const onChatEvent = (e: Event) => {
@@ -2000,9 +1928,7 @@ export function App() {
       if (reopenTimer !== null) {
         window.clearTimeout(reopenTimer);
       }
-      if (fleetSyncTimer !== null) {
-        window.clearTimeout(fleetSyncTimer);
-      }
+      fleetSync.dispose();
       if (chatTimer !== null) {
         window.clearTimeout(chatTimer);
       }
@@ -2048,6 +1974,7 @@ export function App() {
     refreshWorkspace,
     refreshActiveRoom,
     refreshFleetCore,
+    refreshMissionWorkers,
     refreshSchedules,
     refreshSkills,
     refreshActiveChatOnly,
@@ -2075,15 +2002,13 @@ export function App() {
     [projects, selectedMission],
   );
 
-  const missionWorkers = useMemo(
-    () => (selectedMissionId ? workersByMission.get(selectedMissionId) ?? EMPTY_WORKERS : EMPTY_WORKERS),
-    [workersByMission, selectedMissionId],
-  );
-
-  const activeWorker = useMemo(
-    () => (activeWorkerId ? missionWorkers.find((w) => w.id === activeWorkerId) ?? null : null),
-    [missionWorkers, activeWorkerId],
-  );
+  const {
+    missionWorkers,
+    activeWorker,
+    captains: captainRefs,
+    missionCrew,
+    breadcrumbs,
+  } = useRoomPeople(missions, workersByMission, selectedMissionId, activeWorkerId);
 
   // why: another tab, the CLI, or an agent can remove the open crewmate, and its room id must not leak into the Captain room
   const lastActiveWorkerRef = useRef<Worker | null>(null);
@@ -2120,16 +2045,7 @@ export function App() {
         if (cancelled) {
           return;
         }
-        setWorkersByMission((prev) => {
-          const prevList = prev.get(targetMissionId);
-          const merged = mergeWorkersPreservingPrompt(prevList, res.workers);
-          if (merged === prevList) {
-            return prev;
-          }
-          const next = new Map(prev);
-          next.set(targetMissionId, merged);
-          return next;
-        });
+        setWorkersByMission((prev) => applyMissionWorkers(prev, [[targetMissionId, res.workers]]));
       })
       .catch(() => {
         return;
@@ -2138,11 +2054,6 @@ export function App() {
       cancelled = true;
     };
   }, [auth?.authenticated, selectedMissionId, activeWorker, client]);
-
-  const breadcrumbs = useMemo(
-    () => buildBreadcrumbs(missionWorkers, activeWorkerId),
-    [missionWorkers, activeWorkerId],
-  );
 
   const selectedCaptainRunState = selectedMissionId
     ? (captainRunStatesByMission[selectedMissionId] ?? null)
@@ -3629,8 +3540,8 @@ export function App() {
                     mission={selectedMission}
                     project={selectedProject}
                     activeWorker={activeWorker}
-                    allMissions={missions}
-                    allWorkers={missionWorkers}
+                    captains={captainRefs}
+                    missionCrew={missionCrew}
                     breadcrumbs={breadcrumbs}
                     messages={chatMessages}
                     messagesRoomKey={loadedRoomKey}
