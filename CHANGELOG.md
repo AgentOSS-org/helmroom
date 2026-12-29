@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.10] - 2026-12-28
+
+### Added
+- **MicroVM Agent Sandboxes (Backend, 7 Drivers & Web Console):** Captains and crewmates can now run their provider CLIs inside isolated MicroVMs instead of on the Helmroom host (agents without a sandbox profile continue running on the host unchanged):
+  - Built-in drivers for **Rackbay**, **boxd.sh**, **boat.dev**, **E2B**, **Daytona**, **Fly Sprites**, and extensible **`custom_cli`** drivers, supporting `shared_captain` (one VM per Captain) and `isolated_per_agent` (fork-per-crewmate) topologies.
+  - Migration `029_microvm_sandboxes.sql` with ChaCha20-Poly1305 encrypted write-only credentials (`aws-lc-rs`, key stored outside SQLite with `0600` permissions), strict zero-host-fallback enforcement, `helmroom sandbox` CLI commands and `--sandbox` / `--no-sandbox` assignment flags, read-only `sandbox_status` MCP tool, and full documentation in [`docs/SANDBOXES.md`](docs/SANDBOXES.md).
+  - Full Web Console screens: **Settings → Sandboxes** (profile CRUD, capability badges, write-only secret keep/replace/clear, live Probe, active VM overview), Project/Captain/Crewmate inheritance pickers, and a room header MicroVM status pill with capability-gated **Pause**, **Resume**, **Fork**, **Snapshot**, **Restore**, **Expose Port**, and **Destroy** controls plus SSE live refresh.
+- **Bundled `helmroom-desktop` in Signed Releases:** Release archives for Linux `x86_64`, macOS ARM64, macOS Intel, and Windows `x64` now bundle `helmroom-desktop` (`.exe` on Windows) alongside `helmroom` and `helmroomd` so `helmroom update` and the installers upgrade the desktop app automatically.
+- **Actionable Harness Error Diagnostics:** Provider CLI failures (including Gemini `agy` exit-0 empty runs on resumed sessions, stale sessions, context limits, auth/quota errors, missing binaries, and network timeouts) now append targeted `Suggested fix:` guidance directly in the failure message.
+
+### Changed
+- **Unlimited Constant-Memory Streaming Workspace Downloads:** Removed the legacy `50 MiB` desktop download cap, `64 MiB` server non-range cap, and `256 MiB` binary file inspection/streaming cap across `helmroom-store`, `helmroom-server`, `helmroom-desktop`, and the web console via off-main-thread chunked Tauri download commands (`.part` temp files with atomic placement and abort cleanup) and native same-origin browser attachment streaming.
+
+### Fixed
+- **Video Player Early Stop & Scrubber Jump (`>4 MiB` Videos):** Unified raw media, transcoded WebM/Ogg, asset, and download serving onto O(1)-memory `64 KiB` streaming for exact RFC 9110 byte ranges (including open-ended `Range: bytes=0-` and mid-video seeks) without truncating responses at `4 MiB`, fixing WebKitGTK/GStreamer hitting early EOS partway through videos and snapping the scrubber to the end. Added `-reserve_index_space 200k` to transcoded WebM files for instant seeking.
+- **Cross-Platform CLI Stack & Guest Process Portability:** Moved CLI execution onto an explicit `8 MiB` thread stack (fixing Windows `1 MiB` stack overflows on `helmroom completions`), added BSD `stat -f` fallback for sandbox workspace sync, and added portable session-leader and recursive process-tree stop fallbacks when `setsid` is absent.
+
 ## [1.0.9] - 2026-12-28
 
 ### Added
