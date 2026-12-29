@@ -44,6 +44,8 @@ import { CrewDefaultsPopover } from "./CrewDefaultsPopover";
 import { MarkdownBody } from "./MarkdownBody";
 import { Modal } from "./Modal";
 import { PinIcon } from "./PinsPanel";
+import { SandboxIcon, SandboxStateDot } from "./SandboxPicker";
+import type { SandboxTone } from "../utils/sandboxes";
 import {
   classifyWorkerActivity,
   formatIdleDuration,
@@ -158,6 +160,11 @@ interface Props {
   readonly onOpenRoomPins?: (() => void) | undefined;
   readonly onOpenRoomTimers?: (() => void) | undefined;
   readonly onOpenRoomSkills?: (() => void) | undefined;
+  /** The room's sandbox status, such as `Rackbay · Running`. Empty hides the pill. */
+  readonly sandboxPillLabel?: string | undefined;
+  readonly sandboxPillTone?: SandboxTone | undefined;
+  readonly sandboxPillTitle?: string | undefined;
+  readonly onOpenSandboxControls?: (() => void) | undefined;
 }
 
 const GAP_DIVIDER_SECS = 45 * 60;
@@ -1774,6 +1781,10 @@ export const ChatRoom = memo(function ChatRoom({
   onOpenRoomPins,
   onOpenRoomTimers,
   onOpenRoomSkills,
+  sandboxPillLabel = "",
+  sandboxPillTone = "muted",
+  sandboxPillTitle,
+  onOpenSandboxControls,
 }: Props) {
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const dragDepthRef = useRef(0);
@@ -2912,7 +2923,10 @@ export const ChatRoom = memo(function ChatRoom({
     }
   }
 
-  const hasRoomMetaStrip = Boolean(onOpenRoomPins || onOpenRoomTimers || onOpenRoomSkills);
+  const showSandboxPill = Boolean(onOpenSandboxControls) && sandboxPillLabel.length > 0;
+  const hasRoomMetaStrip = Boolean(
+    onOpenRoomPins || onOpenRoomTimers || onOpenRoomSkills || showSandboxPill,
+  );
 
   return (
     <main
@@ -3093,6 +3107,20 @@ export const ChatRoom = memo(function ChatRoom({
                         <span>
                           {roomSkillCount === 1 ? "1 skill" : `${roomSkillCount} skills`}
                         </span>
+                      </button>
+                    )}
+                    {showSandboxPill && (
+                      <button
+                        type="button"
+                        className={`chat-meta-pill sbx-meta-pill sbx-meta-pill-${sandboxPillTone}`}
+                        data-meta-pill="sandbox"
+                        data-sandbox-tone={sandboxPillTone}
+                        onClick={onOpenSandboxControls}
+                        title={sandboxPillTitle || `Sandbox of ${activeName}`}
+                      >
+                        <SandboxIcon size={11} className="chat-meta-pill-icon" />
+                        <SandboxStateDot tone={sandboxPillTone} />
+                        <span>{sandboxPillLabel}</span>
                       </button>
                     )}
                   </div>

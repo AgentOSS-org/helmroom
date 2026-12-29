@@ -516,14 +516,26 @@ export interface Project {
   readonly parent_project_id?: string | null;
   readonly sort_order?: number;
   readonly worker_defaults?: WorkerDefaults | null;
+  /** Default sandbox profile for the project's Captains; null or absent means the Helmroom host. */
+  readonly sandbox_profile_id?: string | null;
   readonly created_at: number;
   readonly updated_at: number;
+}
+
+export interface CreateProjectRequest {
+  readonly name: string;
+  readonly description?: string;
+  readonly workspace_dir?: string;
+  readonly parent_project_id?: string | null;
+  readonly sandbox_profile_id?: string | null;
 }
 
 export interface UpdateProjectRequest {
   readonly name?: string;
   readonly description?: string;
   readonly parent_project_id?: string | null;
+  /** Left out keeps the current profile; null clears it. */
+  readonly sandbox_profile_id?: string | null;
 }
 
 export interface ReorderProjectsResponse {
@@ -1010,15 +1022,31 @@ export interface Mission extends PromptCacheTelemetry {
   readonly usage: TokenUsage;
   readonly captain_session_id: string | null;
   readonly sort_order?: number;
+  /** The Captain's own sandbox profile; null or absent inherits the project default. */
+  readonly sandbox_profile_id?: string | null;
   readonly status: "active" | "completed" | "archived";
   readonly created_at: number;
   readonly updated_at: number;
+}
+
+export interface CreateMissionRequest {
+  readonly captain_name: string;
+  readonly captain_avatar: string;
+  readonly project_id?: string | null;
+  readonly title?: string;
+  readonly goal?: string;
+  readonly captain_provider?: ProviderPlan;
+  readonly captain_model?: string;
+  readonly captain_reasoning?: ReasoningEffort;
+  readonly sandbox_profile_id?: string | null;
 }
 
 export interface UpdateMissionRequest {
   readonly project_id?: string | null;
   readonly captain_name?: string;
   readonly captain_avatar?: string;
+  /** Left out keeps the current profile; null clears it. */
+  readonly sandbox_profile_id?: string | null;
 }
 
 export interface ReorderMissionsResponse {
@@ -1045,8 +1073,25 @@ export interface Worker extends PromptCacheTelemetry {
   readonly session_id: string | null;
   readonly state: WorkerState;
   readonly last_summary: string;
+  /** The crewmate's own sandbox profile; null or absent inherits its Captain's. */
+  readonly sandbox_profile_id?: string | null;
   readonly created_at: number;
   readonly updated_at: number;
+}
+
+export interface SpawnWorkerRequest {
+  readonly mission_id: string;
+  readonly parent_worker_id?: string | null;
+  readonly name: string;
+  readonly avatar: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly provider?: ProviderPlan;
+  readonly model?: string;
+  readonly reasoning_effort?: ReasoningEffort;
+  readonly account_id?: string | null;
+  /** Left out, a crewmate spawned by another crewmate starts with its parent's own profile. */
+  readonly sandbox_profile_id?: string | null;
 }
 
 export interface WorkerHandoffSummary {
@@ -1748,4 +1793,201 @@ export interface BroadcastChatResponse {
   readonly delivered_count: number;
   readonly failed_count: number;
   readonly results: readonly BroadcastDeliveryResult[];
+}
+
+export type SandboxKind =
+  | "local"
+  | "rackbay"
+  | "boxd"
+  | "boat"
+  | "e2b"
+  | "daytona"
+  | "fly_sprites"
+  | "custom_cli";
+
+export type SandboxTopology = "shared_captain" | "isolated_per_agent";
+
+export type SandboxState =
+  | "starting"
+  | "running"
+  | "paused"
+  | "hibernated"
+  | "stopped"
+  | "destroying"
+  | "destroyed"
+  | "failed";
+
+export interface SandboxCapabilities {
+  readonly pause_resume: boolean;
+  readonly fork: boolean;
+  /** A snapshot can be saved. */
+  readonly snapshot: boolean;
+  /** A snapshot can also be put back into the VM it was taken from. */
+  readonly snapshot_restore: boolean;
+  readonly expose_port: boolean;
+  readonly host_bound_secrets: boolean;
+  readonly desktop_stream: boolean;
+}
+
+export interface SandboxProfile {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly name: string;
+  /** Cannot be changed after the profile is created. */
+  readonly kind: SandboxKind;
+  /** The credential itself is never returned. */
+  readonly has_secret: boolean;
+  readonly endpoint_url: string;
+  /** Empty means the kind's default variable. */
+  readonly auth_env_var: string;
+  readonly cli_command: string;
+  readonly default_image: string;
+  readonly default_vcpu: number | null;
+  readonly default_memory_mib: number | null;
+  readonly default_disk_gib: number | null;
+  readonly idle_pause_secs: number | null;
+  readonly ttl_secs: number | null;
+  readonly topology: SandboxTopology;
+  readonly network_isolated: boolean;
+  readonly callback_url: string;
+  /** Empty, or one JSON object as text. */
+  readonly extra_config_json: string;
+  readonly enabled: boolean;
+  readonly is_default: boolean;
+  readonly capabilities: SandboxCapabilities;
+  /** null means the profile was never probed. */
+  readonly last_probe_ok: boolean | null;
+  readonly last_probe_detail: string;
+  readonly last_probed_at: number | null;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export interface CreateSandboxProfileRequest {
+  readonly name: string;
+  readonly kind: SandboxKind;
+  /** Write-only. */
+  readonly secret_value?: string;
+  readonly endpoint_url?: string;
+  readonly auth_env_var?: string;
+  readonly cli_command?: string;
+  readonly default_image?: string;
+  readonly default_vcpu?: number | null;
+  readonly default_memory_mib?: number | null;
+  readonly default_disk_gib?: number | null;
+  readonly idle_pause_secs?: number | null;
+  readonly ttl_secs?: number | null;
+  readonly topology?: SandboxTopology;
+  readonly network_isolated?: boolean;
+  readonly callback_url?: string;
+  readonly extra_config_json?: string;
+  readonly enabled?: boolean;
+  readonly is_default?: boolean;
+}
+
+/** Every field is optional; a field left out is not changed. */
+export interface UpdateSandboxProfileRequest {
+  readonly name?: string;
+  /** An empty string removes the stored credential. */
+  readonly secret_value?: string;
+  readonly endpoint_url?: string;
+  readonly auth_env_var?: string;
+  readonly cli_command?: string;
+  readonly default_image?: string;
+  readonly default_vcpu?: number | null;
+  readonly default_memory_mib?: number | null;
+  readonly default_disk_gib?: number | null;
+  readonly idle_pause_secs?: number | null;
+  readonly ttl_secs?: number | null;
+  readonly topology?: SandboxTopology;
+  readonly network_isolated?: boolean;
+  readonly callback_url?: string;
+  readonly extra_config_json?: string;
+  readonly enabled?: boolean;
+  readonly is_default?: boolean;
+}
+
+export interface SandboxProbeResponse {
+  readonly profile_id: string;
+  readonly kind: SandboxKind;
+  readonly ok: boolean;
+  readonly detail: string;
+  readonly version: string | null;
+  readonly capabilities: SandboxCapabilities;
+  readonly probed_at: number;
+}
+
+export interface SandboxKindInfo {
+  readonly kind: SandboxKind;
+  readonly display_name: string;
+  readonly capabilities: SandboxCapabilities;
+  /** The kind is driven through a program on the Helmroom host, so it takes a cli_command. */
+  readonly uses_cli: boolean;
+  readonly default_endpoint_url: string | null;
+  readonly default_auth_env_var: string;
+  readonly default_workspace_dir: string;
+}
+
+export interface SandboxInstance {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly profile_id: string;
+  readonly mission_id: string;
+  /** null: the VM serves the Captain, and its whole crew when the topology is shared_captain. */
+  readonly worker_id: string | null;
+  readonly provider_kind: SandboxKind;
+  readonly provider_vm_id: string;
+  readonly provider_vm_name: string;
+  readonly state: SandboxState;
+  readonly preview_url: string | null;
+  readonly vcpu: number | null;
+  readonly memory_mib: number | null;
+  readonly disk_gib: number | null;
+  readonly last_error: string | null;
+  readonly last_active_at: number | null;
+  /** The instance this one was copied from. */
+  readonly forked_from: string | null;
+  /** A manual copy no agent runs in. */
+  readonly detached: boolean;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export interface SandboxSnapshotResponse {
+  readonly instance_id: string;
+  readonly snapshot_id: string;
+  readonly name: string;
+}
+
+export interface SandboxExposedPortResponse {
+  readonly instance_id: string;
+  readonly port: number;
+  readonly url: string;
+  readonly public: boolean;
+}
+
+export interface UpdateWorkerSandboxRequest {
+  readonly sandbox_profile_id: string | null;
+}
+
+export interface ListSandboxKindsResponse {
+  readonly kinds: readonly SandboxKindInfo[];
+}
+
+export interface ListSandboxProfilesResponse {
+  readonly profiles: readonly SandboxProfile[];
+}
+
+export interface ListSandboxInstancesResponse {
+  readonly instances: readonly SandboxInstance[];
+}
+
+export interface DeleteSandboxProfileResponse {
+  readonly deleted: boolean;
+  readonly id: string;
+}
+
+export interface DestroySandboxResponse {
+  readonly destroyed: boolean;
+  readonly id: string;
 }
