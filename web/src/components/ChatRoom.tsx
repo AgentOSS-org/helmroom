@@ -14,6 +14,7 @@ import {
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import { AutoGrowTextarea } from "./AutoGrowTextarea";
 import { AvatarPortrait, PanelLeftIcon, PanelRightIcon } from "./Avatars";
 import {
   DropzoneOverlay,
@@ -38,7 +39,15 @@ import {
   updateRoomAttachments,
   useRoomComposerState,
 } from "../lib/chatComposerStore";
+import { CHAT_WINDOW_STEP, tailCountAtBottom } from "../lib/chatWindow";
 import { draftAfterSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
+import {
+  collectCrewDescendants,
+  countOpenCrew,
+  type CaptainRef,
+  type CrewRef,
+} from "../lib/roomDirectory";
+import { useStableCallback } from "../lib/stableCallback";
 import { formatClockTime, formatFullDateTime } from "../lib/timeFormat";
 import { CrewDefaultsPopover } from "./CrewDefaultsPopover";
 import { MarkdownBody } from "./MarkdownBody";
@@ -88,9 +97,11 @@ interface Props {
   readonly mission: Mission | null;
   readonly project: Project | null;
   readonly activeWorker: Worker | null;
-  readonly allMissions: readonly Mission[];
-  readonly allWorkers: readonly Worker[];
-  readonly breadcrumbs: readonly Worker[];
+  /** Every Captain, by name and portrait only, for messages that cross between Captains. */
+  readonly captains: readonly CaptainRef[];
+  /** The open Captain's own crew, by name, portrait, parent, and state only. */
+  readonly missionCrew: readonly CrewRef[];
+  readonly breadcrumbs: readonly CrewRef[];
   readonly messages: readonly ChatMessage[];
   readonly messagesRoomKey?: string;
   readonly hasMoreMessages?: boolean;
@@ -168,8 +179,20 @@ interface Props {
 }
 
 const GAP_DIVIDER_SECS = 45 * 60;
-const CHAT_WINDOW_STEP = 25;
 const CHATTER_WINDOW_STEP = 20;
+
+/** Captains and the open Captain's crew, each by id. */
+interface RoomDirectory {
+  readonly captains: ReadonlyMap<string, CaptainRef>;
+  readonly crew: ReadonlyMap<string, CrewRef>;
+}
+
+/** The Captain a room belongs to, as far as naming its messages goes. */
+interface RoomCaptain {
+  readonly id: string;
+  readonly captain_name: string;
+  readonly captain_avatar: string;
+}
 
 function sameCalendarDay(a: Date, b: Date): boolean {
   return (
@@ -473,10 +496,10 @@ function ProviderMark({ plan }: { readonly plan: ProviderPlan }) {
 
 function isOutboundMessageFromAgent(
   m: ChatMessage,
-  mission: Mission | null,
-  activeWorker: Worker | null,
+  missionId: string | null,
+  activeWorkerId: string | null,
 ): boolean {
-  if (!mission) {
+  if (!missionId) {
     return false;
   }
   if (
@@ -486,57 +509,53 @@ function isOutboundMessageFromAgent(
   ) {
     return false;
   }
-  if (activeWorker) {
-    if (m.from_worker_id !== activeWorker.id) {
+  if (activeWorkerId) {
+    if (m.from_worker_id !== activeWorkerId) {
       return false;
     }
     const targetWid = m.to_worker_id ?? null;
     const targetMid = m.to_mission_id ?? m.mission_id;
-    return targetWid !== activeWorker.id || targetMid !== activeWorker.mission_id;
+    return targetWid !== activeWorkerId || targetMid !== missionId;
   }
   if (m.from_worker_id !== null || m.sender_role !== "captain") {
     return false;
   }
-  if (m.from_mission_id && m.from_mission_id !== mission.id) {
+  if (m.from_mission_id && m.from_mission_id !== missionId) {
     return false;
   }
   const targetWid = m.to_worker_id ?? null;
   const targetMid = m.to_mission_id ?? m.mission_id;
-  return targetWid !== null || targetMid !== mission.id;
+  return targetWid !== null || targetMid !== missionId;
 }
 
 function resolveMessageRecipientLabel(
   m: ChatMessage,
-  mission: Mission | null,
-  allMissions: readonly Mission[],
-  allWorkers: readonly Worker[],
+  captain: RoomCaptain | null,
+  directory: RoomDirectory,
 ): string {
   if (m.recipient_name && m.recipient_name.trim().length > 0) {
     return m.recipient_name;
   }
   if (m.to_worker_id) {
-    return allWorkers.find((w) => w.id === m.to_worker_id)?.name ?? "Crewmate";
+    return directory.crew.get(m.to_worker_id)?.name ?? "Crewmate";
   }
   if (m.to_mission_id) {
     return (
-      allMissions.find((ms) => ms.id === m.to_mission_id)?.captain_name ??
-      mission?.captain_name ??
-      "Captain"
+      directory.captains.get(m.to_mission_id)?.captain_name ?? captain?.captain_name ?? "Captain"
     );
   }
-  return mission?.captain_name ?? "Agent";
+  return captain?.captain_name ?? "Agent";
 }
 
 function resolveMessageParticipant(
   missionId: string,
   workerId: string | null,
   fallbackName: string,
-  activeMission: Mission,
-  allMissions: readonly Mission[],
-  allWorkers: readonly Worker[],
+  captain: RoomCaptain,
+  directory: RoomDirectory,
 ): PeerParticipant {
   if (workerId) {
-    const w = allWorkers.find((x) => x.id === workerId);
+    const w = directory.crew.get(workerId);
     return {
       missionId: w?.mission_id ?? missionId,
       workerId,
@@ -545,7 +564,7 @@ function resolveMessageParticipant(
       isCaptain: false,
     };
   }
-  const mObj = allMissions.find((x) => x.id === missionId) ?? activeMission;
+  const mObj = directory.captains.get(missionId) ?? captain;
   return {
     missionId: mObj.id,
     workerId: null,
@@ -557,9 +576,8 @@ function resolveMessageParticipant(
 
 function buildPeerTargetForMessage(
   m: ChatMessage,
-  activeMission: Mission,
-  allMissions: readonly Mission[],
-  allWorkers: readonly Worker[],
+  captain: RoomCaptain,
+  directory: RoomDirectory,
 ): PeerConvoTarget | null {
   const srcMid = m.from_mission_id ?? m.mission_id;
   const srcWid = m.from_worker_id ?? null;
@@ -567,29 +585,21 @@ function buildPeerTargetForMessage(
   const dstWid = m.to_worker_id !== undefined ? m.to_worker_id : m.room_worker_id;
 
   if (m.relation === "admin_interject") {
-    const a = resolveMessageParticipant(srcMid, srcWid, "Agent", activeMission, allMissions, allWorkers);
-    const b = resolveMessageParticipant(dstMid, dstWid, "Agent", activeMission, allMissions, allWorkers);
+    const a = resolveMessageParticipant(srcMid, srcWid, "Agent", captain, directory);
+    const b = resolveMessageParticipant(dstMid, dstWid, "Agent", captain, directory);
     if (a.missionId === b.missionId && a.workerId === b.workerId) {
       return null;
     }
     return { sender: a, receiver: b };
   }
 
-  const sender = resolveMessageParticipant(
-    srcMid,
-    srcWid,
-    m.sender_name,
-    activeMission,
-    allMissions,
-    allWorkers,
-  );
+  const sender = resolveMessageParticipant(srcMid, srcWid, m.sender_name, captain, directory);
   const receiver = resolveMessageParticipant(
     dstMid,
     dstWid,
-    resolveMessageRecipientLabel(m, activeMission, allMissions, allWorkers),
-    activeMission,
-    allMissions,
-    allWorkers,
+    resolveMessageRecipientLabel(m, captain, directory),
+    captain,
+    directory,
   );
   if (sender.missionId === receiver.missionId && sender.workerId === receiver.workerId) {
     return null;
@@ -1290,11 +1300,14 @@ const LiveThinkingCard = memo(function LiveThinkingCard({
 
 interface ChatMessageFeedProps {
   readonly items: readonly ChatMessage[];
-  readonly activeMission: Mission;
-  readonly activeWorker: Worker | null;
+  readonly missionId: string;
+  readonly captainName: string;
+  readonly captainAvatar: string;
+  readonly activeWorkerId: string | null;
+  readonly activeWorkerName: string | null;
+  readonly activeWorkerAvatar: string | null;
   readonly activeAvatar: string;
-  readonly allMissions: readonly Mission[];
-  readonly allWorkers: readonly Worker[];
+  readonly directory: RoomDirectory;
   readonly sharedDir?: string | undefined;
   readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
   readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
@@ -1303,13 +1316,17 @@ interface ChatMessageFeedProps {
   readonly onOpenPeerConvo: (target: PeerConvoTarget) => void;
 }
 
+// why: the feed takes names and ids, not whole rows, so token counts ticking on the open Captain or crewmate do not walk every message again
 const ChatMessageFeed = memo(function ChatMessageFeed({
   items,
-  activeMission,
-  activeWorker,
+  missionId,
+  captainName,
+  captainAvatar,
+  activeWorkerId,
+  activeWorkerName,
+  activeWorkerAvatar,
   activeAvatar,
-  allMissions,
-  allWorkers,
+  directory,
   sharedDir,
   resolveWorkspaceRawUrl,
   onOpenWorkspaceFile,
@@ -1317,6 +1334,10 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
   onPinMessage,
   onOpenPeerConvo,
 }: ChatMessageFeedProps) {
+  const roomCaptain = useMemo<RoomCaptain>(
+    () => ({ id: missionId, captain_name: captainName, captain_avatar: captainAvatar }),
+    [missionId, captainName, captainAvatar],
+  );
   const [expandedCheckpoints, setExpandedCheckpoints] = useState<Readonly<Record<string, boolean>>>(
     {},
   );
@@ -1327,9 +1348,9 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
         const prev = idx > 0 ? items[idx - 1] ?? null : null;
         const divider = dividerLabelBefore(prev, m);
         const timeLabel = formatClockTime(m.created_at);
-        if (isOutboundMessageFromAgent(m, activeMission, activeWorker)) {
-          const targetName = resolveMessageRecipientLabel(m, activeMission, allMissions, allWorkers);
-          const peerTarget = buildPeerTargetForMessage(m, activeMission, allMissions, allWorkers);
+        if (isOutboundMessageFromAgent(m, missionId, activeWorkerId)) {
+          const targetName = resolveMessageRecipientLabel(m, roomCaptain, directory);
+          const peerTarget = buildPeerTargetForMessage(m, roomCaptain, directory);
           return (
             <Fragment key={m.id}>
               {divider && (
@@ -1444,13 +1465,13 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
             )}
             <MessageBubbleRow
               message={m}
-              missionId={activeMission.id}
+              missionId={missionId}
               sharedDir={sharedDir}
               resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
               onOpenWorkspaceFile={onOpenWorkspaceFile}
-              captainAvatar={activeMission.captain_avatar}
-              activeWorkerName={activeWorker?.name ?? null}
-              activeWorkerAvatar={activeWorker?.avatar ?? null}
+              captainAvatar={captainAvatar}
+              activeWorkerName={activeWorkerName}
+              activeWorkerAvatar={activeWorkerAvatar}
               isPinned={Boolean(pinnedMessageIds?.has(m.id))}
               onPinMessage={onPinMessage}
             />
@@ -1480,14 +1501,16 @@ interface ChatComposerProps {
     readonly body: string;
     readonly attachments?: readonly string[];
   }) => Promise<void>;
-  readonly onCancelTurn?: ((mode?: CancelTurnMode) => Promise<void>) | undefined;
+  /** Only called when `hasCancelTurn` is set. */
+  readonly onCancelTurn: (mode?: CancelTurnMode) => Promise<void>;
   readonly onAfterSend: (roomKey: string) => void;
   readonly onComposerError: (msg: string | null, needsPlan: boolean) => void;
   readonly onClipboardPaste: (e: ClipboardEvent<HTMLTextAreaElement>) => void;
   readonly onClipboardKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
 }
 
-const ChatComposer = memo(function ChatComposer({
+// why: every function passed in keeps one identity for the life of the room, so live status reports and incoming messages redraw the composer only when one of its own flags changes
+export const ChatComposer = memo(function ChatComposer({
   roomKey,
   missionId,
   activeWorkerId,
@@ -1509,7 +1532,6 @@ const ChatComposer = memo(function ChatComposer({
 }: ChatComposerProps) {
   const { draft: text, sending, attachments: pendingAttachments } = useRoomComposerState(roomKey);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   const readyAttachments = useMemo(
     () => pendingAttachments.filter((item) => item.status === "ready" && item.uploaded !== null),
@@ -1519,47 +1541,6 @@ const ChatComposer = memo(function ChatComposer({
     () => pendingAttachments.some((item) => item.status === "uploading"),
     [pendingAttachments],
   );
-
-  const sizedComposerRef = useRef<{
-    readonly roomKey: string;
-    readonly text: string;
-    readonly widthPx: number;
-    readonly heightPx: number;
-  } | null>(null);
-
-  useLayoutEffect(() => {
-    const el = composerInputRef.current;
-    if (!el) {
-      return;
-    }
-    const maxPx = 220;
-    const sized = sizedComposerRef.current;
-    const widthPx = el.clientWidth;
-    // why: text typed at the end can only make the box taller, so measure it as it stands; collapsing it first re-lays out the whole chat on every keystroke
-    if (
-      sized &&
-      sized.roomKey === roomKey &&
-      sized.widthPx === widthPx &&
-      text.length > sized.text.length &&
-      text.startsWith(sized.text)
-    ) {
-      const contentPx = el.scrollHeight;
-      let heightPx = sized.heightPx;
-      if (contentPx > sized.heightPx) {
-        heightPx = Math.min(maxPx, Math.max(40, contentPx));
-        el.style.height = `${heightPx}px`;
-        el.style.overflowY = contentPx > maxPx ? "auto" : "hidden";
-      }
-      sizedComposerRef.current = { roomKey, text, widthPx, heightPx };
-      return;
-    }
-    el.style.height = "auto";
-    const contentPx = el.scrollHeight;
-    const heightPx = Math.min(maxPx, Math.max(40, contentPx));
-    el.style.height = `${heightPx}px`;
-    el.style.overflowY = contentPx > maxPx ? "auto" : "hidden";
-    sizedComposerRef.current = { roomKey, text, widthPx, heightPx };
-  }, [text, roomKey]);
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files ? Array.from(e.target.files) : [];
@@ -1600,7 +1581,7 @@ const ChatComposer = memo(function ChatComposer({
       for (const item of sentAttachments) {
         removeRoomAttachment(targetRoomKey, item.localId);
       }
-      if (interruptActive && onCancelTurn) {
+      if (interruptActive && hasCancelTurn) {
         await onCancelTurn("deliver_queued");
       }
       onAfterSend(targetRoomKey);
@@ -1662,11 +1643,9 @@ const ChatComposer = memo(function ChatComposer({
             <PaperclipIcon size={15} />
           </button>
         )}
-        <textarea
-          ref={composerInputRef}
+        <AutoGrowTextarea
           aria-label={`Message ${activeName}`}
           className="composer-input"
-          rows={1}
           value={text}
           disabled={isTerminalWorker}
           onChange={(e) => setRoomDraft(roomKey, e.target.value)}
@@ -1729,8 +1708,8 @@ export const ChatRoom = memo(function ChatRoom({
   mission,
   project,
   activeWorker,
-  allMissions,
-  allWorkers,
+  captains,
+  missionCrew,
   breadcrumbs,
   messages,
   messagesRoomKey,
@@ -1848,7 +1827,9 @@ export const ChatRoom = memo(function ChatRoom({
   const lastChatterSignalRef = useRef(0);
   const prevRoomRef = useRef("");
 
-  const currentRoomKey = `${mission?.id ?? ""}:${activeWorker?.id ?? "captain"}`;
+  const missionId = mission?.id ?? null;
+  const activeWorkerId = activeWorker?.id ?? null;
+  const currentRoomKey = `${missionId ?? ""}:${activeWorkerId ?? "captain"}`;
   // why: never render previous room messages while the newly selected room is loading
   const roomMessagesReady =
     messagesRoomKey === undefined || messagesRoomKey === currentRoomKey;
@@ -1901,9 +1882,9 @@ export const ChatRoom = memo(function ChatRoom({
         ) {
           return true;
         }
-        return isOutboundMessageFromAgent(m, mission, activeWorker);
+        return isOutboundMessageFromAgent(m, missionId, activeWorkerId);
       }),
-    [roomMessages, mission, activeWorker],
+    [roomMessages, missionId, activeWorkerId],
   );
   const isTerminalWorker =
     activeWorker !== null &&
@@ -1918,11 +1899,11 @@ export const ChatRoom = memo(function ChatRoom({
 
   const handleAttachFiles = useCallback(
     (incoming: readonly File[]) => {
-      if (!mission || !onUploadAttachment || isTerminalWorker || incoming.length === 0) {
+      if (!missionId || !onUploadAttachment || isTerminalWorker || incoming.length === 0) {
         return;
       }
       const targetRoomKey = currentRoomKey;
-      const targetMissionId = mission.id;
+      const targetMissionId = missionId;
       const existingCount = getRoomAttachments(targetRoomKey).length;
       const remainingSlots = Math.max(0, MAX_CHAT_ATTACHMENTS - existingCount);
       if (remainingSlots === 0) {
@@ -2002,7 +1983,7 @@ export const ChatRoom = memo(function ChatRoom({
           });
       }
     },
-    [mission, onUploadAttachment, isTerminalWorker, currentRoomKey],
+    [missionId, onUploadAttachment, isTerminalWorker, currentRoomKey],
   );
 
   function handlePaneDragEnter(e: DragEvent<HTMLElement>) {
@@ -2047,7 +2028,7 @@ export const ChatRoom = memo(function ChatRoom({
   }
 
   const clipboardPaste = useClipboardImagePaste(
-    mission && onUploadAttachment && !isTerminalWorker ? handleAttachFiles : null,
+    missionId && onUploadAttachment && !isTerminalWorker ? handleAttachFiles : null,
   );
 
   const agentReplyCount = useMemo(
@@ -2061,34 +2042,18 @@ export const ChatRoom = memo(function ChatRoom({
     awaitingReply.roomKey === currentRoomKey &&
     agentReplyCount <= awaitingReply.replyCount;
 
-  const activeWorkerDescendants = useMemo(() => {
-    if (!activeWorker) {
-      return [];
-    }
-    const byParent = new Map<string, Worker[]>();
-    for (const w of allWorkers) {
-      if (w.parent_worker_id) {
-        const list = byParent.get(w.parent_worker_id) ?? [];
-        list.push(w);
-        byParent.set(w.parent_worker_id, list);
-      }
-    }
-    const out: Worker[] = [];
-    const queue: Worker[] = [...(byParent.get(activeWorker.id) ?? [])];
-    const seen = new Set<string>([activeWorker.id]);
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
-      if (seen.has(cur.id)) {
-        continue;
-      }
-      seen.add(cur.id);
-      out.push(cur);
-      for (const child of byParent.get(cur.id) ?? []) {
-        queue.push(child);
-      }
-    }
-    return out;
-  }, [activeWorker, allWorkers]);
+  const activeWorkerDescendants = useMemo(
+    () => (activeWorkerId ? collectCrewDescendants(missionCrew, activeWorkerId) : []),
+    [activeWorkerId, missionCrew],
+  );
+  const openCrewCount = useMemo(() => countOpenCrew(missionCrew), [missionCrew]);
+  const directory = useMemo<RoomDirectory>(
+    () => ({
+      captains: new Map(captains.map((c) => [c.id, c])),
+      crew: new Map(missionCrew.map((w) => [w.id, w])),
+    }),
+    [captains, missionCrew],
+  );
 
   useEffect(() => {
     const roomKey = `${mission?.id ?? ""}:${activeWorker?.id ?? "captain"}`;
@@ -2506,6 +2471,14 @@ export const ChatRoom = memo(function ChatRoom({
     setErr(msg);
     setErrNeedsPlan(needsPlan);
   }, []);
+
+  // why: the composer must not redraw mid-keystroke because a parent handed down a new function for the same job
+  const stableAttachFiles = useStableCallback(handleAttachFiles);
+  const stableSendChat = useStableCallback(onSendChat);
+  const stableCancelTurn = useStableCallback(
+    (mode?: CancelTurnMode): Promise<void> => (onCancelTurn ? onCancelTurn(mode) : Promise.resolve()),
+  );
+  const stableAfterSend = useStableCallback(handleAfterSend);
 
   const runPhase = runStatus?.phase ?? "idle";
   const isLiveQueued = runPhase === "queued";
@@ -3265,16 +3238,8 @@ export const ChatRoom = memo(function ChatRoom({
               title="Expand Crew & Workspace panel (Ctrl+Shift+B)"
             >
               <PanelRightIcon size={15} />
-              {allWorkers.filter(
-                (w) => w.state !== "aborted" && w.state !== "failed" && w.state !== "merged",
-              ).length > 0 && (
-                <span className="rail-toggle-count mono">
-                  {
-                    allWorkers.filter(
-                      (w) => w.state !== "aborted" && w.state !== "failed" && w.state !== "merged",
-                    ).length
-                  }
-                </span>
+              {openCrewCount > 0 && (
+                <span className="rail-toggle-count mono">{openCrewCount}</span>
               )}
             </button>
           )}
@@ -3303,8 +3268,22 @@ export const ChatRoom = memo(function ChatRoom({
               if (atBottom) {
                 setScrolledUp(false);
                 setHasUnreadBelow(false);
-                if (windowStartId !== null && threadItems.length <= visibleCount) {
-                  setWindowStartId(null);
+                const sel = window.getSelection();
+                const selecting =
+                  draggingSelectRef.current || (sel !== null && !sel.isCollapsed);
+                // why: a room left open while its first drawn message was held in place kept every later message drawn, so typing slowed as the day went on; back at the latest message only the recent ones are needed
+                if (!selecting && !pendingScrollAnchorRef.current) {
+                  const tailCount = tailCountAtBottom(
+                    visibleThreadItems.length,
+                    visibleCount,
+                    windowStartId !== null,
+                  );
+                  if (windowStartId !== null) {
+                    setWindowStartId(null);
+                  }
+                  if (tailCount !== visibleCount) {
+                    setVisibleCount(tailCount);
+                  }
                 }
               } else {
                 if (windowStartId === null && visibleThreadItems.length > 0) {
@@ -3374,11 +3353,14 @@ export const ChatRoom = memo(function ChatRoom({
             ) : (
               <ChatMessageFeed
                 items={visibleThreadItems}
-                activeMission={activeMission}
-                activeWorker={activeWorker}
+                missionId={activeMission.id}
+                captainName={activeMission.captain_name}
+                captainAvatar={activeMission.captain_avatar}
+                activeWorkerId={activeWorkerId}
+                activeWorkerName={activeWorker ? activeWorker.name : null}
+                activeWorkerAvatar={activeWorker ? activeWorker.avatar : null}
                 activeAvatar={activeAvatar}
-                allMissions={allMissions}
-                allWorkers={allWorkers}
+                directory={directory}
                 sharedDir={sharedDir}
                 resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
                 onOpenWorkspaceFile={onOpenWorkspaceFile}
@@ -3497,12 +3479,7 @@ export const ChatRoom = memo(function ChatRoom({
               )}
               {visibleChatter.map((m) => {
                 const relTag = relationLabel(m.relation);
-                const peerTarget = buildPeerTargetForMessage(
-                  m,
-                  activeMission,
-                  allMissions,
-                  allWorkers,
-                );
+                const peerTarget = buildPeerTargetForMessage(m, activeMission, directory);
                 return (
                   <div key={m.id} className="chatter-item">
                     <div className="chatter-item-head">
@@ -3600,10 +3577,10 @@ export const ChatRoom = memo(function ChatRoom({
             cancellingTurn={cancellingTurn}
             hasUploadAttachment={Boolean(onUploadAttachment)}
             hasCancelTurn={Boolean(onCancelTurn)}
-            onAttachFiles={handleAttachFiles}
-            onSendChat={onSendChat}
-            onCancelTurn={onCancelTurn}
-            onAfterSend={handleAfterSend}
+            onAttachFiles={stableAttachFiles}
+            onSendChat={stableSendChat}
+            onCancelTurn={stableCancelTurn}
+            onAfterSend={stableAfterSend}
             onComposerError={handleComposerError}
             onClipboardPaste={clipboardPaste.onPaste}
             onClipboardKeyDown={clipboardPaste.onKeyDown}

@@ -1470,8 +1470,8 @@ textarea:focus-visible {
   padding: 0 12px 0 10px;
   border-radius: 999px;
   border: 1px solid var(--line-strong);
-  background: color-mix(in srgb, var(--surface-elevated, var(--surface)) 92%, transparent);
-  backdrop-filter: blur(8px);
+  /* why: a blurred backdrop over the scrolling chat makes WebKitGTK re-blur the pixels behind it on every scrolled frame */
+  background: var(--surface-elevated, var(--surface));
   color: var(--ink);
   font-size: 11.5px;
   font-weight: 600;
@@ -2026,24 +2026,65 @@ textarea:focus-visible {
   box-shadow: 0 0 0 2px var(--accent-subtle);
 }
 
-.composer-input {
+/* why: the message box grows and shrinks with its text without any script measuring it. A hidden copy of
+   the text and the text box share one grid cell; the copy sets the cell's height in the browser's normal
+   layout pass and the text box stretches to fill it. Both must wrap text identically, so every property
+   that affects wrapping is set on both here. */
+.composer-grow {
+  --composer-min-h: 40px;
+  --composer-max-h: 220px;
   flex: 1;
-  min-height: 40px;
-  max-height: 220px;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.plane-chat-popover .composer-grow {
+  --composer-min-h: 36px;
+  --composer-max-h: 168px;
+}
+
+.composer-grow > .composer-input,
+.composer-grow > .composer-grow-mirror {
+  grid-area: 1 / 1 / 2 / 2;
+  min-width: 0;
+  min-height: var(--composer-min-h);
+  max-height: var(--composer-max-h);
+  margin: 0;
+  padding: 2px;
   border: none;
+  box-sizing: border-box;
+  font: inherit;
+  font-size: 13.5px;
+  line-height: 1.48;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-indent: 0;
+  text-transform: none;
+  text-align: start;
+  text-rendering: auto;
+  tab-size: 8;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.composer-grow > .composer-grow-mirror {
+  visibility: hidden;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.composer-input {
+  width: 100%;
   background: transparent;
   resize: none;
   outline: none;
-  overflow-y: hidden;
-  box-sizing: border-box;
-  font-size: 13.5px;
-  line-height: 1.48;
+  /* a draft taller than the box scrolls inside it; a shorter one never overflows, so no bar shows */
+  overflow-x: hidden;
+  overflow-y: auto;
   color: var(--ink);
-}
-
-.plane-chat-popover .composer-input {
-  min-height: 36px;
-  max-height: 168px;
 }
 
 .composer-input:focus,
@@ -10435,4 +10476,38 @@ textarea:focus-visible {
 .live-wave-bars span {
   position: relative;
   z-index: 1;
+}
+
+/* why: the desktop app's WebKitGTK view paints every animation frame on the main thread, the one that also handles
+   keystrokes, and a busy fleet keeps dozens of these small indicators moving. They hold still while the user types
+   (the page root carries data-typing from the first keystroke until shortly after the last) and move again right after.
+   Spinners are left out: they are short-lived, and a spinner that stops reads as a hang. */
+:root[data-typing] .captain-status-busy .captain-status-dot,
+:root[data-typing] .captain-status-working .captain-status-dot,
+:root[data-typing] .rail-status-dot-checking,
+:root[data-typing] .icd-pulse,
+:root[data-typing] .thinking-dots span,
+:root[data-typing] .model-state-busy .model-state-dot,
+:root[data-typing] .model-state-queued .model-state-dot,
+:root[data-typing] .model-state-stalled .model-state-dot,
+:root[data-typing] .plane-vis-tether,
+:root[data-typing] .plane-status-busy .plane-status-dot,
+:root[data-typing] .plane-status-queued .plane-status-dot,
+:root[data-typing] .header-progress-bar::after,
+:root[data-typing] .live-wave-bars span,
+:root[data-typing] .thinking-queued-dot,
+:root[data-typing] .thinking-avatar-halo::before,
+:root[data-typing] .thinking-avatar-halo::after,
+:root[data-typing] .thinking-health-dot-stalled,
+:root[data-typing] .plane-node-shimmer::after,
+:root[data-typing] .plane-node-orb.plane-node-thinking::before,
+:root[data-typing] .plane-node-orb.plane-node-queued::before,
+:root[data-typing] .cache-ttl-urgent::after {
+  animation-play-state: paused;
+}
+
+/* why: a crew row fades its background each time its agent starts or stops thinking; with a busy crew those fades
+   overlap into one continuous repaint, so while the user types the row changes colour at once */
+:root[data-typing] .crew-tree-item {
+  transition: none;
 }

@@ -19,7 +19,104 @@ export function pageProbe() {
     stormTotal: 0,
     stormDispatched: 0,
     stormDoneAt: null,
+    keySamples: [],
+    renderCounts: {},
+    composerRenders: { keystroke: 0, busyFlag: 0, other: 0 },
+    textareaScrollHeightReads: 0,
+    textareaStyleWrites: 0,
+    // why: WebKit carries every MessageChannel message through its network process, which would add that process's load to each measurement; a run sets this to use timers instead
+    timersOnly: false,
   });
+
+  // why: React hands a component's outermost element a new props object each time that component draws, and leaves it alone when the component is skipped
+  const WATCHED = {
+    ChatComposer: "form.composer-box",
+    ChatRoom: "main.chat-pane",
+    ChatMessageFeed: ".chat-thread > .chat-divider",
+    CaptainSidebar: "aside.left-rail",
+    CrewRail: "aside.right-rail",
+  };
+  let propsKey = null;
+  const lastProps = {};
+  let inputSinceCommit = false;
+  let lastPlaceholder = null;
+  // why: the message box may draw for a keystroke or because its room turned busy or idle (the hint text says which); any other draw is one a live report or a parent forced on it
+  const noteComposerRender = () => {
+    const placeholder = document.querySelector("textarea.composer-input")?.placeholder ?? null;
+    const why = placeholder !== lastPlaceholder ? "busyFlag" : inputSinceCommit ? "keystroke" : "other";
+    lastPlaceholder = placeholder;
+    B.composerRenders[why] += 1;
+  };
+  const readProps = (selector) => {
+    const el = document.querySelector(selector);
+    if (!el) {
+      return null;
+    }
+    if (propsKey === null) {
+      propsKey = Object.keys(el).find((k) => k.startsWith("__reactProps$")) ?? null;
+    }
+    return propsKey === null ? null : (el[propsKey] ?? null);
+  };
+  const noteRenders = () => {
+    for (const name of Object.keys(WATCHED)) {
+      const props = readProps(WATCHED[name]);
+      if (props !== null && props !== lastProps[name]) {
+        if (lastProps[name] !== undefined) {
+          B.renderCounts[name] = (B.renderCounts[name] ?? 0) + 1;
+          if (name === "ChatComposer") {
+            noteComposerRender();
+          }
+        }
+        lastProps[name] = props;
+      }
+    }
+    inputSinceCommit = false;
+  };
+  /** Starts a fresh count of how often each watched component draws. */
+  B.resetRenderCounts = () => {
+    for (const name of Object.keys(WATCHED)) {
+      B.renderCounts[name] = 0;
+      const props = readProps(WATCHED[name]);
+      if (props !== null) {
+        lastProps[name] = props;
+      }
+    }
+    B.composerRenders = { keystroke: 0, busyFlag: 0, other: 0 };
+    lastPlaceholder = document.querySelector("textarea.composer-input")?.placeholder ?? null;
+    inputSinceCommit = false;
+  };
+
+  // why: reading a text box's content height, or writing its inline height, is how a script-sized box forces layout mid-keystroke
+  const scrollHeightDesc = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight");
+  if (scrollHeightDesc?.get) {
+    Object.defineProperty(Element.prototype, "scrollHeight", {
+      configurable: true,
+      enumerable: scrollHeightDesc.enumerable,
+      get() {
+        if (this.tagName === "TEXTAREA") {
+          B.textareaScrollHeightReads += 1;
+        }
+        return scrollHeightDesc.get.call(this);
+      },
+    });
+  }
+  new MutationObserver((records) => {
+    for (const rec of records) {
+      if (rec.target.tagName === "TEXTAREA") {
+        B.textareaStyleWrites += 1;
+      }
+    }
+  }).observe(document, { attributes: true, attributeFilter: ["style"], subtree: true });
+
+  // why: in WebKit every saved value crosses to another process, so saving on a hot path costs more than it looks
+  B.storageWrites = {};
+  const nativeSetItem = Storage.prototype.setItem;
+  Storage.prototype.setItem = function setItem(key, value) {
+    const row = (B.storageWrites[key] ??= { writes: 0, chars: 0 });
+    row.writes += 1;
+    row.chars += String(value).length;
+    return nativeSetItem.call(this, key, value);
+  };
 
   // why: React reports every commit to a DevTools hook when one exists, in production builds too
   const hook = {
@@ -33,6 +130,7 @@ export function pageProbe() {
     },
     onCommitFiberRoot() {
       B.commits += 1;
+      noteRenders();
     },
     onCommitFiberUnmount() {},
     onPostCommitFiberRoot() {},
@@ -62,6 +160,10 @@ export function pageProbe() {
 
   const afterPaint = (fn) => {
     requestAnimationFrame(() => {
+      if (B.timersOnly) {
+        setTimeout(() => fn(performance.now()), 0);
+        return;
+      }
       const ch = new MessageChannel();
       ch.port1.onmessage = () => fn(performance.now());
       ch.port2.postMessage(0);
@@ -83,15 +185,33 @@ export function pageProbe() {
     }
   }).observe(document, { childList: true, subtree: true });
 
-  const frameLoop = (ts) => {
-    if (B.recordFrames) {
-      B.frameTimes.push(ts);
-    }
-    requestAnimationFrame(frameLoop);
-  };
-  requestAnimationFrame(frameLoop);
+  // why: a callback on every frame makes the browser draw frames it would otherwise skip, so frames are watched only while a run asks for them
+  let frameWatch = 0;
+  Object.defineProperty(B, "recordFrames", {
+    get: () => frameWatch !== 0,
+    set(on) {
+      if (!on) {
+        frameWatch = 0;
+        return;
+      }
+      if (frameWatch !== 0) {
+        return;
+      }
+      const mine = (frameWatch = performance.now() || 1);
+      const frameLoop = (ts) => {
+        if (frameWatch !== mine) {
+          return;
+        }
+        B.frameTimes.push(ts);
+        requestAnimationFrame(frameLoop);
+      };
+      requestAnimationFrame(frameLoop);
+    },
+  });
 
   let pendingKeyTs = null;
+  let inputStartedAt = null;
+  let pendingSample = null;
   window.addEventListener(
     "keydown",
     (e) => {
@@ -103,16 +223,36 @@ export function pageProbe() {
   );
   window.addEventListener(
     "input",
-    () => {
+    (e) => {
+      inputSinceCommit = true;
       if (pendingKeyTs === null) {
         return;
       }
       const ts = pendingKeyTs;
       pendingKeyTs = null;
-      afterPaint((now) => B.keyLatencies.push(now - ts));
+      inputStartedAt = performance.now();
+      const sample = {
+        kind: String(e.inputType ?? "").startsWith("delete") ? "delete" : "insert",
+        handlerMs: null,
+        paintMs: null,
+      };
+      pendingSample = sample;
+      B.keySamples.push(sample);
+      afterPaint((now) => {
+        sample.paintMs = now - ts;
+        B.keyLatencies.push(now - ts);
+      });
     },
     true,
   );
+  // why: this listener runs after React has handled the keystroke and drawn the result, so the gap is the work one keystroke costs the page
+  window.addEventListener("input", () => {
+    if (pendingSample !== null && inputStartedAt !== null) {
+      pendingSample.handlerMs = performance.now() - inputStartedAt;
+    }
+    pendingSample = null;
+    inputStartedAt = null;
+  });
 
   /** Clicks a Captain in the sidebar and resolves once its room has painted. */
   B.switchCaptain = (missionId, expectTitle, expectRows) =>
@@ -155,7 +295,7 @@ export function pageProbe() {
       }, 15000);
     });
 
-  /** Replays `eventsPerSec` server events for `durationMs` through the app's own EventSource, one task each. */
+  /** Replays `eventsPerSec` server events for `durationMs` through the app's own EventSource, one task each (or, with `timersOnly`, a few per timer). */
   B.startStorm = (cfg) => {
     const es = B.sources[B.sources.length - 1];
     if (!es) {
@@ -166,16 +306,18 @@ export function pageProbe() {
     B.stormDispatched = 0;
     B.stormDoneAt = null;
     const queue = [];
-    const ch = new MessageChannel();
-    ch.port1.onmessage = () => {
-      const ev = queue.shift();
-      if (!ev) {
-        return;
-      }
+    const deliver = (ev) => {
       es.dispatchEvent(ev);
       B.stormDispatched += 1;
       if (B.stormDispatched === total) {
         B.stormDoneAt = performance.now();
+      }
+    };
+    const ch = new MessageChannel();
+    ch.port1.onmessage = () => {
+      const ev = queue.shift();
+      if (ev) {
+        deliver(ev);
       }
     };
     const phases = ["thinking", "tool", "streaming"];
@@ -222,7 +364,18 @@ export function pageProbe() {
         kind = n % 2 === 0 ? "chat.message" : "chat.reply";
       } else if (pick < cfg.mix.agentState + cfg.mix.chat + cfg.mix.worker) {
         kind = "worker.running";
-        payload = { ...payload, worker_id: cfg.workerIds[(h >>> 12) % cfg.workerIds.length] ?? null };
+        if (cfg.workerMissions) {
+          // why: in a real fleet a crewmate event names its own Captain, and only some Captains are busy at once
+          kind = n % 3 === 0 ? "worker.ready_for_review" : "worker.running";
+          const target = cfg.workerMissions[(h >>> 8) % cfg.workerMissions.length];
+          payload = {
+            ...payload,
+            mission_id: target.mission_id,
+            worker_id: target.worker_ids[(h >>> 12) % target.worker_ids.length] ?? null,
+          };
+        } else {
+          payload = { ...payload, worker_id: cfg.workerIds[(h >>> 12) % cfg.workerIds.length] ?? null };
+        }
       }
       return new MessageEvent(kind, { data: JSON.stringify({ ...payload, kind }) });
     };
@@ -234,9 +387,14 @@ export function pageProbe() {
           ? total
           : Math.min(total, Math.ceil(((performance.now() - t0) / 1000) * cfg.eventsPerSec));
       while (sent < due) {
-        queue.push(make(sent));
+        if (B.timersOnly) {
+          // every event that is due is delivered from this timer, as when one network read carries several
+          deliver(make(sent));
+        } else {
+          queue.push(make(sent));
+          ch.port2.postMessage(0);
+        }
         sent += 1;
-        ch.port2.postMessage(0);
       }
       if (sent < total) {
         setTimeout(pump, 4);

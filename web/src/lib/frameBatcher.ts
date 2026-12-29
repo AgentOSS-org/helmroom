@@ -12,8 +12,9 @@ export interface FrameBatcherOptions<T> {
   /**
    * Shortest time between two batches while items keep arriving.
    * Zero, the default, paces batches by animation frame.
+   * A function is asked each time a batch is scheduled, so the pace can follow what the user is doing.
    */
-  readonly minIntervalMs?: number;
+  readonly minIntervalMs?: number | (() => number);
   /** Overrides the pacing above; mainly for tests. */
   readonly schedule?: BatchScheduler;
   /** The queue is applied at once when it reaches this many items. */
@@ -76,8 +77,11 @@ export function intervalScheduler(intervalMs: number): BatchScheduler {
  */
 export function createFrameBatcher<T>(opts: FrameBatcherOptions<T>): FrameBatcher<T> {
   const minIntervalMs = opts.minIntervalMs ?? 0;
-  const schedule =
-    opts.schedule ?? (minIntervalMs > 0 ? intervalScheduler(minIntervalMs) : frameScheduler);
+  const paced: BatchScheduler = (run) => {
+    const ms = typeof minIntervalMs === "function" ? minIntervalMs() : minIntervalMs;
+    return ms > 0 ? intervalScheduler(ms)(run) : frameScheduler(run);
+  };
+  const schedule = opts.schedule ?? paced;
   const maxPending = Math.max(1, opts.maxPending ?? 5000);
   const keyOf = opts.keyOf;
   // why: a Map keeps insertion order, so deleting then setting a key moves it to the newest position
