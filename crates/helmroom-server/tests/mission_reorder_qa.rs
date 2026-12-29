@@ -84,6 +84,7 @@ async fn create_test_mission(
             captain_avatar: Some("nova".to_string()),
             project_id: project_id.cloned(),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await?
@@ -116,6 +117,7 @@ async fn reorder_captains_intra_project_cross_project_cli_and_fail_closed() -> T
             workspace_dir: String::new(),
 
             parent_project_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await?
@@ -132,6 +134,7 @@ async fn reorder_captains_intra_project_cross_project_cli_and_fail_closed() -> T
             workspace_dir: String::new(),
 
             parent_project_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await?
@@ -173,6 +176,7 @@ async fn reorder_captains_intra_project_cross_project_cli_and_fail_closed() -> T
             model: None,
             reasoning_effort: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await?
@@ -540,6 +544,7 @@ async fn projects_rename_reorder_nested_tree_cli_and_fail_closed() -> TestResult
                     description: String::new(),
                     workspace_dir: String::new(),
                     parent_project_id,
+                    sandbox_profile_id: None,
                 })
                 .send()
                 .await?
@@ -567,6 +572,7 @@ async fn projects_rename_reorder_nested_tree_cli_and_fail_closed() -> TestResult
             description: String::new(),
             workspace_dir: String::new(),
             parent_project_id: Some(p_level4.id.clone()),
+            sandbox_profile_id: None,
         })
         .send()
         .await?;
@@ -711,6 +717,7 @@ async fn projects_rename_reorder_nested_tree_cli_and_fail_closed() -> TestResult
             description: String::new(),
             workspace_dir: String::new(),
             parent_project_id: None,
+            sandbox_profile_id: None,
         },
     )?;
     let cross_ws_proj = client

@@ -20,11 +20,13 @@ name = "helmroomd"
 path = "src/main.rs"
 
 [dependencies]
+# why: the TLS stack already builds this library, so sealing sandbox credentials with it adds no new package
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 axum = "0.8.9"
 base64 = "0.23.1"
 blake3 = "1.8.9"
-helmroom-core = { version = "1.0.9", path = "../helmroom-core" }
-helmroom-store = { version = "1.0.9", path = "../helmroom-store" }
+helmroom-core = { version = "1.0.10", path = "../helmroom-core" }
+helmroom-store = { version = "1.0.10", path = "../helmroom-store" }
 clap = { version = "4.6.10", features = ["derive"] }
 futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4.4"
@@ -41,6 +43,7 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "p
 tracing = "=0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
 url = "2.5.9"
+zeroize = "1.9.2"
 
 [dev-dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }

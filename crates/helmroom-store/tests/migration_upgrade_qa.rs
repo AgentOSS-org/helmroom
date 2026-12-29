@@ -245,6 +245,7 @@ fn migration_018_repairs_corrupt_codex_context_tokens_and_delete_project_preserv
                 workspace_dir: String::new(),
 
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )
         .expect("create project");
@@ -351,6 +352,7 @@ fn migration_019_pins_upgrade_idempotency_crud_search_and_context_order() {
                 workspace_dir: String::new(),
 
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )
         .expect("create project");
@@ -1382,6 +1384,7 @@ fn pre_v24_db_upgrades_cleanly_backfills_sort_order_and_is_idempotent() {
                 parent_project_id: Some(Some(
                     helmroom_core::types::ProjectId::parse("p-third").expect("pid"),
                 )),
+                sandbox_profile_id: None,
             },
         )
         .expect("nest upgraded project");
@@ -1854,7 +1857,7 @@ fn migration_028_swaps_the_indexes_keeps_every_row_and_is_idempotent() -> Upgrad
     assert!(!upgraded.contains(&"idx_shared_files_mission".to_string()));
     assert!(!upgraded.contains(&"idx_shared_file_reads_mission".to_string()));
     assert!(upgraded.contains(&"idx_chat_workspace_recent".to_string()));
-    assert_eq!(schema_version(&db_path)?, 28);
+    assert_eq!(schema_version(&db_path)?, 29);
     let recorded: i64 = Connection::open(&db_path)
         .expect("raw sqlite")
         .query_row(
@@ -1878,11 +1881,11 @@ fn migration_028_swaps_the_indexes_keeps_every_row_and_is_idempotent() -> Upgrad
     // why: a daemon stopped after the indexes changed but before the version was recorded runs the step again
     Connection::open(&db_path)
         .expect("raw sqlite")
-        .execute("DELETE FROM schema_migrations WHERE version = 28", [])
+        .execute("DELETE FROM schema_migrations WHERE version >= 28", [])
         .expect("forget v28");
     drop(CaptainStore::open(&db_path).expect("apply v28 a second time"));
     assert_eq!(index_names(&db_path)?, upgraded);
-    assert_eq!(schema_version(&db_path)?, 28);
+    assert_eq!(schema_version(&db_path)?, 29);
     assert_eq!(table_rows(&db_path, "shared_files")?, 40);
     assert_eq!(table_rows(&db_path, "shared_file_reads")?, 40);
     assert_eq!(table_rows(&db_path, "chat_messages")?, 40);
@@ -1928,11 +1931,109 @@ fn an_upgrade_over_several_versions_takes_one_backup() -> UpgradeResult<()> {
         mission.id
     );
     drop(store);
-    assert_eq!(schema_version(&db_path)?, 28);
+    assert_eq!(schema_version(&db_path)?, 29);
     assert_eq!(backup_names(dir.path())?, vec!["captain.db.pre-v27.bak"]);
     assert_eq!(
         schema_version(&dir.path().join("captain.db.pre-v27.bak"))?,
         26
     );
+    Ok(())
+}
+
+fn table_names(db_path: &std::path::Path) -> UpgradeResult<Vec<String>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt =
+        conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(names)
+}
+
+fn column_names(db_path: &std::path::Path, table: &str) -> UpgradeResult<Vec<String>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(names)
+}
+
+#[test]
+fn migration_029_adds_sandboxes_keeps_every_row_and_is_idempotent() -> UpgradeResult<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("captain.db");
+    let ws = WorkspaceId::default_workspace();
+    let op = Principal::operator(ws.clone(), "dub");
+    let store = CaptainStore::open(&db_path).expect("open store");
+    let mission = store
+        .create_mission(&op, "Nova", "Ship", "", "main", ProviderPlan::Claude)
+        .expect("create mission");
+    drop(store);
+
+    {
+        let raw = Connection::open(&db_path).expect("raw sqlite");
+        raw.execute_batch(
+            "DROP TABLE sandbox_instances;
+             ALTER TABLE projects DROP COLUMN sandbox_profile_id;
+             ALTER TABLE missions DROP COLUMN sandbox_profile_id;
+             ALTER TABLE workers DROP COLUMN sandbox_profile_id;
+             DROP TABLE sandbox_profiles;
+             DELETE FROM schema_migrations WHERE version >= 29;",
+        )
+        .expect("rewind to v28");
+    }
+    assert_eq!(schema_version(&db_path)?, 28);
+    assert!(!table_names(&db_path)?.contains(&"sandbox_profiles".to_string()));
+
+    let store = CaptainStore::open(&db_path).expect("upgrade v28 database");
+    let upgraded_mission = store.get_mission(&op, &mission.id).expect("mission");
+    assert_eq!(upgraded_mission.id, mission.id);
+    assert!(
+        upgraded_mission.sandbox_profile_id.is_none(),
+        "an upgraded Captain keeps running on the host"
+    );
+    assert!(
+        store
+            .resolve_effective_sandbox_profile(&ws, &mission.id, None)
+            .expect("resolve")
+            .is_none()
+    );
+    assert!(!store.has_any_sandbox_profile());
+    drop(store);
+
+    assert_eq!(schema_version(&db_path)?, 29);
+    let tables = table_names(&db_path)?;
+    assert!(tables.contains(&"sandbox_profiles".to_string()));
+    assert!(tables.contains(&"sandbox_instances".to_string()));
+    for table in ["projects", "missions", "workers"] {
+        assert!(
+            column_names(&db_path, table)?.contains(&"sandbox_profile_id".to_string()),
+            "{table} gains sandbox_profile_id"
+        );
+    }
+    let indexes = index_names(&db_path)?;
+    for index in [
+        "idx_sandbox_profiles_workspace",
+        "idx_sandbox_instances_owner",
+        "idx_sandbox_instances_profile",
+        "idx_sandbox_instances_one_per_owner",
+    ] {
+        assert!(indexes.contains(&index.to_string()), "{index} exists");
+    }
+    assert_eq!(backup_names(dir.path())?, vec!["captain.db.pre-v29.bak"]);
+    let backup = dir.path().join("captain.db.pre-v29.bak");
+    assert_eq!(schema_version(&backup)?, 28);
+    assert_eq!(table_rows(&backup, "missions")?, 1);
+
+    // why: a daemon stopped after the tables were added but before the version was recorded runs the step again
+    Connection::open(&db_path)
+        .expect("raw sqlite")
+        .execute("DELETE FROM schema_migrations WHERE version = 29", [])
+        .expect("forget v29");
+    drop(CaptainStore::open(&db_path).expect("apply v29 a second time"));
+    assert_eq!(schema_version(&db_path)?, 29);
+    assert_eq!(table_rows(&db_path, "missions")?, 1);
+    assert_eq!(table_rows(&db_path, "sandbox_profiles")?, 0);
     Ok(())
 }

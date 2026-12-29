@@ -51,8 +51,8 @@ use helmroom_core::types::{
     WorkspaceId,
 };
 use helmroom_store::{
-    AccountProbeUpdate, CaptainStore, SharedFileRangeChunk, read_disk_file_range,
-    verify_decoy_password, verify_password,
+    AccountProbeUpdate, CaptainStore, OpenSharedFileDownload, open_disk_file_for_stream,
+    parse_http_byte_range, verify_decoy_password, verify_password,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -63,6 +63,7 @@ use tokio::time::{MissedTickBehavior, interval};
 use crate::auth_flows::{AuthFlowManager, extract_claude_setup_token};
 use crate::live_probe::{LiveModelCache, LiveUsageRefresher};
 use crate::mcp::handle_mcp;
+use crate::sandbox::SandboxManager;
 use crate::supervisor::{CrewReportKind, RuntimeMode, Supervisor, WorkerReplyDestination};
 use crate::updater::UpdaterConfig;
 
@@ -98,6 +99,8 @@ pub struct AppState {
     pub auth_flows: Arc<AuthFlowManager>,
     pub model_cache: Arc<LiveModelCache>,
     pub usage_refresher: Arc<LiveUsageRefresher>,
+    /// Sandbox profiles and the VMs agents run in. Shared with the supervisor.
+    pub sandboxes: Arc<SandboxManager>,
     pub config: AppConfig,
     pub mcp_hmac_key: [u8; 32],
     pub inflight: Arc<Semaphore>,
@@ -143,10 +146,13 @@ impl AppState {
             )
         })?;
         let usage_refresher = Arc::clone(supervisor.usage_refresher());
+        let sandboxes = Arc::new(SandboxManager::new(Arc::clone(&store), &config.data_dir));
+        supervisor.attach_sandboxes(Arc::clone(&sandboxes));
         Ok(Self {
             store,
             supervisor,
             usage_refresher,
+            sandboxes,
             auth_flows: Arc::new(AuthFlowManager::new()),
             model_cache: Arc::new(LiveModelCache::new()),
             config,
@@ -350,6 +356,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/events/recent", get(events_recent))
         .route("/v1/audit", get(list_audit))
         .merge(crate::skills_api::skills_routes())
+        .merge(crate::sandbox_api::sandbox_routes())
         .route("/mcp", post(handle_mcp))
         .route("/", get(serve_console_index))
         .route("/assets/{*path}", get(serve_console_asset))
@@ -1081,6 +1088,9 @@ async fn openapi_json() -> Response {
         paths.insert((*k).to_string(), v.clone());
     }
     for (k, v) in crate::skills_api::skills_openapi_entries() {
+        paths.insert(k.to_string(), v);
+    }
+    for (k, v) in crate::sandbox_api::sandbox_openapi_entries() {
         paths.insert(k.to_string(), v);
     }
     ok_json(json!({
@@ -2497,6 +2507,13 @@ async fn create_mission(
             Err(err) => return err_response(err),
         }
     }
+    if let Some(profile_id) = req.sandbox_profile_id.as_ref()
+        && let Err(err) = state
+            .store
+            .check_sandbox_assignment(&principal, Some(profile_id), false)
+    {
+        return err_response(err);
+    }
     let branch = req.target_branch.as_deref().unwrap_or("");
     match state.store.create_mission_full(
         &principal,
@@ -2513,6 +2530,17 @@ async fn create_mission(
         req.captain_reasoning,
     ) {
         Ok(mission) => {
+            let mission = match req.sandbox_profile_id.as_ref() {
+                Some(profile_id) => match state
+                    .store
+                    .set_mission_sandbox_profile(&principal, &mission.id, Some(profile_id), false)
+                    .and_then(|()| state.store.get_mission(&principal, &mission.id))
+                {
+                    Ok(updated) => updated,
+                    Err(err) => return err_response(err),
+                },
+                None => mission,
+            };
             let intro = if mission.title == mission.captain_name {
                 format!(
                     "Hi, I am {}. Ready to coordinate and spin up specialist crewmates whenever you are.",
@@ -2586,6 +2614,13 @@ async fn update_mission(
         Err(err) => return err_response(err),
     };
     let project_ref = req.project_id.as_ref().map(|inner| inner.as_ref());
+    if let Some(change) = req.sandbox_profile_id.as_ref()
+        && let Err(err) = state
+            .store
+            .check_sandbox_assignment(&principal, change.as_ref(), true)
+    {
+        return err_response(err);
+    }
     match state.store.update_mission(
         &principal,
         &mid,
@@ -2594,6 +2629,17 @@ async fn update_mission(
         req.captain_avatar.as_deref(),
     ) {
         Ok(mission) => {
+            let mission = match req.sandbox_profile_id.as_ref() {
+                Some(change) => match state
+                    .store
+                    .set_mission_sandbox_profile(&principal, &mid, change.as_ref(), true)
+                    .and_then(|()| state.store.get_mission(&principal, &mid))
+                {
+                    Ok(updated) => updated,
+                    Err(err) => return err_response(err),
+                },
+                None => mission,
+            };
             state.supervisor.publish_latest_events(&principal, 0);
             ok_json(mission)
         }
@@ -4161,13 +4207,30 @@ fn is_passive_media(mime_type: &str) -> bool {
             .any(|kind| mime_type.starts_with(kind))
 }
 
-fn build_range_chunk_response(
-    mut chunk: SharedFileRangeChunk,
+fn build_streaming_file_response(
+    opened: OpenSharedFileDownload,
+    range_header: Option<&str>,
     download: bool,
     rel_path: &str,
 ) -> Response {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+    const MAX_INLINE_SVG_NORMALIZE_BYTES: u64 = 16 * 1024 * 1024;
+
+    let (mime_type, total_len) = match &opened {
+        OpenSharedFileDownload::Disk {
+            total_len,
+            mime_type,
+            ..
+        } => (mime_type.clone(), *total_len),
+        OpenSharedFileDownload::Memory { bytes, mime_type } => {
+            (mime_type.clone(), u64::try_from(bytes.len()).unwrap_or(0))
+        }
+    };
+
     let mut resp_headers = HeaderMap::new();
-    let ct = HeaderValue::from_str(&chunk.mime_type)
+    let ct = HeaderValue::from_str(&mime_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     resp_headers.insert(header::CONTENT_TYPE, ct);
     resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -4183,51 +4246,136 @@ fn build_range_chunk_response(
         header::HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static("cross-origin"),
     );
-    if chunk.unsatisfiable {
-        if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{}", chunk.total_len)) {
-            resp_headers.insert(header::CONTENT_RANGE, hv);
-        }
-        return (StatusCode::RANGE_NOT_SATISFIABLE, resp_headers).into_response();
-    }
+
+    let byte_range = if let Some(raw_range) = range_header {
+        let Some((start, end)) = parse_http_byte_range(raw_range, total_len) else {
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                resp_headers.insert(header::CONTENT_RANGE, hv);
+            }
+            return (StatusCode::RANGE_NOT_SATISFIABLE, resp_headers).into_response();
+        };
+        Some((start, end))
+    } else {
+        None
+    };
+
     if download {
         let (safe_ascii, rfc5987) = sanitize_content_disposition_filename(rel_path);
         let disp = format!("attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{rfc5987}");
         if let Ok(hv) = HeaderValue::from_str(&disp) {
             resp_headers.insert(header::CONTENT_DISPOSITION, hv);
         }
-    } else {
-        if chunk.mime_type == "image/svg+xml" && chunk.range.is_none() {
-            chunk.bytes = normalize_svg_xmlns(chunk.bytes);
+    } else if mime_type.starts_with("text/html") {
+        resp_headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(HTML_PREVIEW_CSP),
+        );
+    } else if mime_type == "application/pdf" {
+        let (safe_ascii, _) = sanitize_content_disposition_filename(rel_path);
+        let disp = format!("inline; filename=\"{safe_ascii}\"");
+        if let Ok(hv) = HeaderValue::from_str(&disp) {
+            resp_headers.insert(header::CONTENT_DISPOSITION, hv);
         }
-        if chunk.mime_type.starts_with("text/html") {
-            resp_headers.insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(HTML_PREVIEW_CSP),
-            );
-        } else if chunk.mime_type == "application/pdf" {
-            let (safe_ascii, _) = sanitize_content_disposition_filename(rel_path);
-            let disp = format!("inline; filename=\"{safe_ascii}\"");
-            if let Ok(hv) = HeaderValue::from_str(&disp) {
-                resp_headers.insert(header::CONTENT_DISPOSITION, hv);
-            }
-        } else if !is_passive_media(&chunk.mime_type) {
-            // why: a browser runs scripts in any XML it opens, and an agent can write these files on the operator's own origin
-            resp_headers.insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(INERT_FILE_CSP),
-            );
-        }
+    } else if !is_passive_media(&mime_type) {
+        // why: a browser runs scripts in any XML it opens, and an agent can write these files on the operator's own origin
+        resp_headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(INERT_FILE_CSP),
+        );
     }
-    if let Ok(hv) = HeaderValue::from_str(&chunk.bytes.len().to_string()) {
+
+    if !download
+        && mime_type == "image/svg+xml"
+        && byte_range.is_none()
+        && total_len <= MAX_INLINE_SVG_NORMALIZE_BYTES
+    {
+        let raw_bytes = match opened {
+            OpenSharedFileDownload::Disk { file, .. } => {
+                let mut buf = Vec::with_capacity(usize::try_from(total_len).unwrap_or(0));
+                if let Err(err) = file.take(total_len).read_to_end(&mut buf) {
+                    return err_response(CaptainError::new(
+                        ErrorCode::Internal,
+                        format!("Failed reading '{rel_path}': {err}"),
+                        "Verify permissions on the shared workspace directory.",
+                    ));
+                }
+                buf
+            }
+            OpenSharedFileDownload::Memory { bytes, .. } => bytes,
+        };
+        let normalized = normalize_svg_xmlns(raw_bytes);
+        if let Ok(hv) = HeaderValue::from_str(&normalized.len().to_string()) {
+            resp_headers.insert(header::CONTENT_LENGTH, hv);
+        }
+        return (StatusCode::OK, resp_headers, normalized).into_response();
+    }
+
+    let (status, start, length) = match byte_range {
+        Some((start, end)) => {
+            let length = end.saturating_sub(start).saturating_add(1);
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+                resp_headers.insert(header::CONTENT_RANGE, hv);
+            }
+            (StatusCode::PARTIAL_CONTENT, start, length)
+        }
+        None => (StatusCode::OK, 0, total_len),
+    };
+    if let Ok(hv) = HeaderValue::from_str(&length.to_string()) {
         resp_headers.insert(header::CONTENT_LENGTH, hv);
     }
-    if let Some((start, end)) = chunk.range {
-        if let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{end}/{}", chunk.total_len)) {
-            resp_headers.insert(header::CONTENT_RANGE, hv);
+
+    match opened {
+        OpenSharedFileDownload::Disk { mut file, .. } => {
+            if start > 0
+                && let Err(err) = file.seek(SeekFrom::Start(start))
+            {
+                return err_response(CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("Failed seeking '{rel_path}': {err}"),
+                    "Verify permissions on the shared workspace directory.",
+                ));
+            }
+            let async_file = tokio::fs::File::from_std(file);
+            // why: stream exact byte ranges (including open-ended `Range: bytes=0-` for HTML5 video/audio)
+            // in 64 KiB chunks so WebKitGTK/GStreamer never hits early EOS at 4 MiB while memory stays O(1)
+            let stream = futures_util::stream::unfold(
+                (async_file, length),
+                |(mut f, remaining)| async move {
+                    if remaining == 0 {
+                        return None;
+                    }
+                    let to_read = usize::try_from(remaining.min(STREAM_CHUNK_BYTES as u64))
+                        .unwrap_or(STREAM_CHUNK_BYTES);
+                    let mut buf = vec![0u8; to_read];
+                    match tokio::io::AsyncReadExt::read(&mut f, &mut buf).await {
+                        Ok(0) => None,
+                        Ok(n) => {
+                            buf.truncate(n);
+                            let next_remaining = remaining.saturating_sub(n as u64);
+                            Some((
+                                Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                                (f, next_remaining),
+                            ))
+                        }
+                        Err(err) => Some((Err(err), (f, 0))),
+                    }
+                },
+            );
+            (status, resp_headers, axum::body::Body::from_stream(stream)).into_response()
         }
-        return (StatusCode::PARTIAL_CONTENT, resp_headers, chunk.bytes).into_response();
+        OpenSharedFileDownload::Memory { bytes, .. } => {
+            let body = if let Some((s_u64, e_u64)) = byte_range {
+                let s = usize::try_from(s_u64).unwrap_or(0);
+                let e = usize::try_from(e_u64).unwrap_or(0);
+                bytes
+                    .get(s..=e)
+                    .map_or_else(Vec::new, |slice| slice.to_vec())
+            } else {
+                bytes
+            };
+            (status, resp_headers, body).into_response()
+        }
     }
-    (StatusCode::OK, resp_headers, chunk.bytes).into_response()
 }
 
 fn serve_workspace_asset_bytes(
@@ -4240,9 +4388,9 @@ fn serve_workspace_asset_bytes(
 ) -> Response {
     match state
         .store
-        .read_shared_file_range(principal, mid, raw_path, range_header)
+        .open_shared_file_for_download(principal, mid, raw_path)
     {
-        Ok(chunk) => build_range_chunk_response(chunk, download, raw_path),
+        Ok(opened) => build_streaming_file_response(opened, range_header, download, raw_path),
         Err(err) => err_response(err),
     }
 }
@@ -4293,7 +4441,7 @@ async fn ensure_transcoded_media_cache(
         }
     };
     let key_input = format!(
-        "v1|{}|{rel}|{size_bytes}|{mtime_nanos}|{target}",
+        "v2|{}|{rel}|{size_bytes}|{mtime_nanos}|{target}",
         mid.as_str()
     );
     let cache_key = blake3::hash(key_input.as_bytes()).to_hex().to_string();
@@ -4368,6 +4516,8 @@ async fn ensure_transcoded_media_cache(
             "48000",
             "-b:a",
             "96k",
+            "-reserve_index_space",
+            "200k",
             "-f",
             "webm",
         ]);
@@ -4473,8 +4623,8 @@ async fn raw_workspace_file(
             Ok(v) => v,
             Err(err) => return err_response(err),
         };
-        return match read_disk_file_range(&cached_path, &rel, mime_type, range_hdr) {
-            Ok(chunk) => build_range_chunk_response(chunk, false, &rel),
+        return match open_disk_file_for_stream(&cached_path, &rel, mime_type) {
+            Ok(opened) => build_streaming_file_response(opened, range_hdr, false, &rel),
             Err(err) => err_response(err),
         };
     }
@@ -5175,6 +5325,13 @@ async fn spawn_worker(
     {
         return err_response(err);
     }
+    if let Some(profile_id) = req.sandbox_profile_id.as_ref()
+        && let Err(err) = state
+            .store
+            .check_sandbox_assignment(&principal, Some(profile_id), false)
+    {
+        return err_response(err);
+    }
     let spawn_provider = req.provider.or(Some(effective_provider));
     let worker = match state.store.spawn_worker_with_profile(
         &principal,
@@ -5191,6 +5348,23 @@ async fn spawn_worker(
     ) {
         Ok(w) => w,
         Err(err) => return err_response(err),
+    };
+    let worker = match req.sandbox_profile_id.as_ref() {
+        Some(profile_id) => match state.store.set_worker_sandbox_profile(
+            &principal,
+            &worker.id,
+            Some(profile_id),
+            false,
+        ) {
+            Ok(updated) => updated,
+            Err(err) => {
+                // why: a crewmate whose sandbox could not be recorded would run somewhere it was not meant to
+                let sys = Principal::operator(worker.workspace_id.clone(), "system:supervisor");
+                let _ = state.store.destroy_worker_subtree(&sys, &worker.id);
+                return err_response(err);
+            }
+        },
+        None => worker,
     };
     match state
         .supervisor

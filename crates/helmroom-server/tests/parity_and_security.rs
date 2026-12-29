@@ -163,6 +163,7 @@ async fn three_surface_parity_and_blue_team_controls() {
             captain_avatar: None,
             project_id: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -223,6 +224,7 @@ async fn three_surface_parity_and_blue_team_controls() {
             captain_avatar: Some("nova".to_string()),
             project_id: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -262,6 +264,7 @@ async fn three_surface_parity_and_blue_team_controls() {
             model: Some("deepseek/deepseek-r1".to_string()),
             reasoning_effort: Some(ReasoningEffort::High),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -319,6 +322,7 @@ async fn three_surface_parity_and_blue_team_controls() {
             model: None,
             reasoning_effort: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -343,6 +347,7 @@ async fn three_surface_parity_and_blue_team_controls() {
             model: Some("gpt-5.4".to_string()),
             reasoning_effort: Some(ReasoningEffort::Xhigh),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -386,6 +391,7 @@ async fn three_surface_parity_and_blue_team_controls() {
             model: Some("claude-opus-4-6".to_string()),
             reasoning_effort: Some(ReasoningEffort::Max),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -638,6 +644,7 @@ async fn three_surface_parity_and_blue_team_controls() {
             captain_avatar: Some("atlas".to_string()),
             project_id: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -781,6 +788,7 @@ async fn three_surface_parity_and_blue_team_controls() {
             workspace_dir: String::new(),
 
             parent_project_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -1243,6 +1251,7 @@ async fn live_mode_blocks_unconnected_models_and_chat_until_plan_connected() {
             captain_provider: ProviderPlan::Claude,
             captain_model: None,
             captain_reasoning: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -1400,6 +1409,7 @@ async fn large_workspace_html_and_media_preview_limits() {
             captain_model: None,
             captain_reasoning: Some(ReasoningEffort::Medium),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -1569,6 +1579,7 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
             workspace_dir: String::new(),
 
             parent_project_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -1587,6 +1598,7 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
             workspace_dir: String::new(),
 
             parent_project_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -1611,6 +1623,7 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
             captain_avatar: Some("nova".to_string()),
             project_id: Some(proj_a.id.clone()),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -1635,6 +1648,7 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
             captain_avatar: Some("atlas".to_string()),
             project_id: Some(proj_b.id.clone()),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -1658,6 +1672,7 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
             model: Some("gpt-5.4".to_string()),
             reasoning_effort: Some(ReasoningEffort::Medium),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -1681,6 +1696,7 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
             model: Some("gpt-5.4".to_string()),
             reasoning_effort: Some(ReasoningEffort::Medium),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -2456,6 +2472,7 @@ async fn captain_only_pins_are_hidden_from_crewmates_in_api_mcp_events_and_promp
                 description: String::new(),
                 workspace_dir: String::new(),
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )
         .expect("project");

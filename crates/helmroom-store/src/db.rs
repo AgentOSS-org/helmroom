@@ -16,6 +16,7 @@ use helmroom_core::provider::{
     ProviderPlan, ProviderStatus, ReasoningEffort, default_model_for, estimate_cost_micros,
     lookup_model,
 };
+use helmroom_core::sandbox::SandboxProfileId;
 use helmroom_core::security::{
     MAX_ATTACHMENT_UPLOAD_BYTES, MAX_CHAT_ATTACHMENTS, MAX_MESSAGE_BODY_BYTES,
     extract_attachment_display_name, sanitize_attachment_filename, sanitize_chat_body,
@@ -118,16 +119,17 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (26, include_str!("../migrations/026_skill_pulls.sql")),
     (27, include_str!("../migrations/027_prompt_cache_ttl.sql")),
     (28, include_str!("../migrations/028_large_db_indexes.sql")),
+    (29, include_str!("../migrations/029_microvm_sandboxes.sql")),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
 
-const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens";
+const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id";
 
-const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens";
+const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id";
 
 // why: list views never render full prompts, summaries, or touched files, which are nearly all of the bytes in a large fleet
-const WORKER_LITE_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, '' AS prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, '[]' AS touched_files_json, overlap_with_json, substr(last_summary, 1, 240) AS last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens";
+const WORKER_LITE_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, '' AS prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, '[]' AS touched_files_json, overlap_with_json, substr(last_summary, 1, 240) AS last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id";
 
 const ACCOUNT_SELECT_COLS: &str = "id, workspace_id, provider, label, config_dir, env_var_name, secret_value, enabled, is_default, five_hour_left_pct, five_hour_resets_at, weekly_left_pct, weekly_resets_at, credit_balance_micros, local_tokens_5h, local_tokens_7d, cache_hit_pct, estimated_cost_micros, status_note, last_probed_at, created_at, updated_at, auth_method, workspace_ref, usage_buckets_json, cli_command";
 
@@ -432,6 +434,7 @@ impl CaptainStore {
                     22 => table_has_column(&tx, "chat_messages", "attachments_json")?,
                     25 => table_has_column(&tx, "pins", "visible_to_crewmates")?,
                     27 => table_has_column(&tx, "missions", "cache_ttl_secs")?,
+                    29 => table_has_column(&tx, "missions", "sandbox_profile_id")?,
                     _ => false,
                 };
                 if !skip_sql {
@@ -1342,6 +1345,7 @@ impl CaptainStore {
             status: MissionStatus::Active,
             created_at: now,
             updated_at: now,
+            sandbox_profile_id: None,
         })
     }
 
@@ -2475,7 +2479,8 @@ impl CaptainStore {
         };
 
         tx.execute(
-            "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, last_summary, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'queued', 'ready in chatroom', ?16, ?16)",
+            // why: a crewmate starts in the sandbox its parent crewmate was put into, so one that was moved into a VM cannot spawn its way back out
+            "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, last_summary, created_at, updated_at, sandbox_profile_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'queued', 'ready in chatroom', ?16, ?16, (SELECT sandbox_profile_id FROM workers WHERE workspace_id = ?2 AND id = ?4))",
             params![
                 worker_id.as_str(),
                 principal.workspace_id.as_str(),
@@ -2540,6 +2545,13 @@ impl CaptainStore {
             ),
             now,
         )?;
+        let inherited_sandbox: Option<String> = tx
+            .query_row(
+                "SELECT sandbox_profile_id FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), worker_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
         tx.commit().map_err(map_sql_err)?;
 
         Ok(Worker {
@@ -2578,6 +2590,7 @@ impl CaptainStore {
             last_summary: "ready in chatroom".to_string(),
             created_at: now,
             updated_at: now,
+            sandbox_profile_id: parse_stored_sandbox_profile_id(inherited_sandbox.as_deref()),
         })
     }
 
@@ -3358,6 +3371,12 @@ impl CaptainStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
         verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        crate::sandbox::authorize_sandbox_assignment(
+            &tx,
+            principal,
+            req.sandbox_profile_id.as_ref(),
+            false,
+        )?;
         if let Some(ref pid) = clean_parent_id {
             let mut parent_map = load_project_parent_map_tx(&tx, &principal.workspace_id)?;
             if !parent_map.contains_key(pid.as_str()) {
@@ -3378,7 +3397,7 @@ impl CaptainStore {
             )
             .map_err(map_sql_err)?;
         tx.execute(
-            "INSERT INTO projects (id, workspace_id, name, slug, description, workspace_dir, parent_project_id, sort_order, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            "INSERT INTO projects (id, workspace_id, name, slug, description, workspace_dir, parent_project_id, sort_order, created_at, updated_at, sandbox_profile_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
             params![
                 id.as_str(),
                 principal.workspace_id.as_str(),
@@ -3389,6 +3408,7 @@ impl CaptainStore {
                 clean_parent_id.as_ref().map(ProjectId::as_str),
                 next_sort_order,
                 now.unix_secs(),
+                req.sandbox_profile_id.as_ref().map(SandboxProfileId::as_str),
             ],
         )
         .map_err(map_sql_err)?;
@@ -3424,6 +3444,7 @@ impl CaptainStore {
             parent_project_id: clean_parent_id,
             sort_order: next_sort_order,
             worker_defaults: None,
+            sandbox_profile_id: req.sandbox_profile_id.clone(),
             created_at: now,
             updated_at: now,
         })
@@ -3438,7 +3459,7 @@ impl CaptainStore {
         let global = load_worker_defaults_tx(&tx, &principal.workspace_id)?;
         let mut stmt = tx
             .prepare(
-                "SELECT id, workspace_id, name, slug, description, workspace_dir, default_provider, default_model, default_reasoning, allow_agent_override, max_concurrent_workers, created_at, updated_at, parent_project_id, sort_order FROM projects WHERE workspace_id = ?1 ORDER BY sort_order ASC, created_at ASC, rowid ASC LIMIT 200",
+                "SELECT id, workspace_id, name, slug, description, workspace_dir, default_provider, default_model, default_reasoning, allow_agent_override, max_concurrent_workers, created_at, updated_at, parent_project_id, sort_order, sandbox_profile_id FROM projects WHERE workspace_id = ?1 ORDER BY sort_order ASC, created_at ASC, rowid ASC LIMIT 200",
             )
             .map_err(map_sql_err)?;
         let rows = stmt
@@ -3459,6 +3480,7 @@ impl CaptainStore {
                     r.get::<_, i64>(12)?,
                     r.get::<_, Option<String>>(13)?,
                     r.get::<_, i64>(14).unwrap_or(0),
+                    r.get::<_, Option<String>>(15).unwrap_or(None),
                 ))
             })
             .map_err(map_sql_err)?;
@@ -3480,6 +3502,7 @@ impl CaptainStore {
                 updated,
                 parent_s,
                 sort_order,
+                sandbox_s,
             ) = row.map_err(map_sql_err)?;
             let workspace_id = WorkspaceId::parse(&ws_s)?;
             let worker_defaults = parse_project_worker_defaults(
@@ -3501,6 +3524,7 @@ impl CaptainStore {
                 parent_project_id: parent_s.as_deref().map(ProjectId::parse).transpose()?,
                 sort_order,
                 worker_defaults,
+                sandbox_profile_id: parse_stored_sandbox_profile_id(sandbox_s.as_deref()),
                 created_at: Timestamp::from_unix_secs(created),
                 updated_at: Timestamp::from_unix_secs(updated),
             });
@@ -3615,6 +3639,24 @@ impl CaptainStore {
                     &next_slug,
                     &next_desc,
                     now.unix_secs(),
+                    principal.workspace_id.as_str(),
+                    project_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        if let Some(next_sandbox) = &req.sandbox_profile_id {
+            crate::sandbox::authorize_sandbox_assignment(
+                &tx,
+                principal,
+                next_sandbox.as_ref(),
+                true,
+            )?;
+            tx.execute(
+                "UPDATE projects SET sandbox_profile_id = ?1 WHERE workspace_id = ?2 AND id = ?3",
+                params![
+                    next_sandbox.as_ref().map(SandboxProfileId::as_str),
                     principal.workspace_id.as_str(),
                     project_id.as_str(),
                 ],
@@ -6812,7 +6854,6 @@ impl CaptainStore {
         let is_binary_ext = is_binary_shared_extension(&rel);
         let disk_root = self.shared_workspace_dir(mission_id);
         if let Some(opened) = open_shared_disk_file(&disk_root, &rel) {
-            const MAX_BINARY_ASSET_BYTES: u64 = 256 * 1024 * 1024;
             const MAX_INLINE_TEXT_BYTES: u64 = 4 * 1024 * 1024;
             const MAX_TRUNCATED_TEXT_PREFIX_BYTES: u64 = 256 * 1024;
             let disk_len = opened.len;
@@ -6830,13 +6871,6 @@ impl CaptainStore {
             };
             read_by.dedup();
             if is_binary_ext {
-                if disk_len > MAX_BINARY_ASSET_BYTES {
-                    return Err(CaptainError::new(
-                        ErrorCode::InvalidInput,
-                        format!("Shared file '{rel}' exceeds 256 MB media streaming limit."),
-                        "Open very large artifacts directly from the shared workspace folder.",
-                    ));
-                }
                 return Ok(SharedFile {
                     mission_id: mission_id.clone(),
                     path: rel,
@@ -7030,6 +7064,33 @@ impl CaptainStore {
             }
         })?;
         Ok((real_file, rel, opened.len, opened.mtime_nanos()))
+    }
+
+    pub fn open_shared_file_for_download(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        raw_path: &str,
+    ) -> Result<OpenSharedFileDownload, CaptainError> {
+        principal.require_scope(Scope::WorkspaceRead)?;
+        principal.require_mission_access(mission_id)?;
+        let rel = validate_shared_rel_path(raw_path)?;
+        let mime_type = infer_shared_file_mime(&rel).to_string();
+
+        let disk_root = self.shared_workspace_dir(mission_id);
+        if let Some(opened) = open_shared_disk_file(&disk_root, &rel) {
+            return Ok(OpenSharedFileDownload::Disk {
+                file: opened.file,
+                total_len: opened.len,
+                mime_type,
+            });
+        }
+
+        let (bytes, mime) = self.read_shared_file_bytes(principal, mission_id, raw_path)?;
+        Ok(OpenSharedFileDownload::Memory {
+            bytes,
+            mime_type: mime,
+        })
     }
 
     pub fn read_shared_file_range(
@@ -8996,7 +9057,7 @@ fn load_project_by_id_tx(
     let global = load_worker_defaults_tx(tx, workspace_id)?;
     let row = tx
         .query_row(
-            "SELECT id, workspace_id, name, slug, description, workspace_dir, default_provider, default_model, default_reasoning, allow_agent_override, max_concurrent_workers, created_at, updated_at, parent_project_id, sort_order FROM projects WHERE workspace_id = ?1 AND id = ?2",
+            "SELECT id, workspace_id, name, slug, description, workspace_dir, default_provider, default_model, default_reasoning, allow_agent_override, max_concurrent_workers, created_at, updated_at, parent_project_id, sort_order, sandbox_profile_id FROM projects WHERE workspace_id = ?1 AND id = ?2",
             params![workspace_id.as_str(), project_id.as_str()],
             |r| {
                 Ok((
@@ -9015,6 +9076,7 @@ fn load_project_by_id_tx(
                     r.get::<_, i64>(12)?,
                     r.get::<_, Option<String>>(13)?,
                     r.get::<_, i64>(14).unwrap_or(0),
+ r.get::<_, Option<String>>(15).unwrap_or(None),
                 ))
             },
         )
@@ -9036,6 +9098,7 @@ fn load_project_by_id_tx(
         updated,
         parent_s,
         sort_order,
+        sandbox_s,
     )) = row
     else {
         return Err(CaptainError::new(
@@ -9064,6 +9127,7 @@ fn load_project_by_id_tx(
         parent_project_id: parent_s.as_deref().map(ProjectId::parse).transpose()?,
         sort_order,
         worker_defaults,
+        sandbox_profile_id: parse_stored_sandbox_profile_id(sandbox_s.as_deref()),
         created_at: Timestamp::from_unix_secs(created),
         updated_at: Timestamp::from_unix_secs(updated),
     })
@@ -9557,6 +9621,7 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
     let context_tokens: i64 = r.get(24).unwrap_or(0);
     let sort_order: i64 = r.get(25).unwrap_or(0);
     let cache = read_cache_telemetry(r, 26)?;
+    let sandbox_s: Option<String> = r.get(31).unwrap_or(None);
     Ok((|| {
         let captain_provider = ProviderPlan::parse(&prov_s)?;
         let captain_model = if raw_model.trim().is_empty() {
@@ -9599,6 +9664,7 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
             last_turn_cache_read_tokens: cache.read_tokens,
             last_turn_cache_write_tokens: cache.write_tokens,
             last_turn_input_tokens: cache.input_tokens,
+            sandbox_profile_id: parse_stored_sandbox_profile_id(sandbox_s.as_deref()),
             status: MissionStatus::parse(&status_s)?,
             created_at: Timestamp::from_unix_secs(created),
             updated_at: Timestamp::from_unix_secs(updated),
@@ -9672,6 +9738,7 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Capt
     let briefing_version: i64 = r.get(31).unwrap_or(0);
     let context_tokens: i64 = r.get(32).unwrap_or(0);
     let cache = read_cache_telemetry(r, 33)?;
+    let sandbox_s: Option<String> = r.get(38).unwrap_or(None);
     Ok((|| {
         let touched_files: Vec<String> = serde_json::from_str(&touched_json).unwrap_or_default();
         let overlap_with: Vec<WorkerId> = serde_json::from_str(&overlap_json).unwrap_or_default();
@@ -9722,6 +9789,7 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Capt
             last_turn_cache_read_tokens: cache.read_tokens,
             last_turn_cache_write_tokens: cache.write_tokens,
             last_turn_input_tokens: cache.input_tokens,
+            sandbox_profile_id: parse_stored_sandbox_profile_id(sandbox_s.as_deref()),
             state: WorkerState::parse(&state_s)?,
             files_changed: u32::try_from(files_changed.max(0)).unwrap_or(0),
             lines_added: u32::try_from(lines_added.max(0)).unwrap_or(0),
@@ -9827,6 +9895,11 @@ pub(crate) fn is_unique_violation(err: &rusqlite::Error) -> bool {
         rusqlite::Error::SqliteFailure(code, _)
             if code.code == rusqlite::ErrorCode::ConstraintViolation
     )
+}
+
+/// Reads a stored sandbox assignment; a value that no longer parses counts as none.
+pub(crate) fn parse_stored_sandbox_profile_id(raw: Option<&str>) -> Option<SandboxProfileId> {
+    raw.and_then(|value| SandboxProfileId::parse(value).ok())
 }
 
 pub(crate) fn map_sql_err(err: impl std::fmt::Display) -> CaptainError {
@@ -10103,6 +10176,19 @@ fn resolve_principal_display_name(
     principal.actor_id.clone()
 }
 
+#[derive(Debug)]
+pub enum OpenSharedFileDownload {
+    Disk {
+        file: fs::File,
+        total_len: u64,
+        mime_type: String,
+    },
+    Memory {
+        bytes: Vec<u8>,
+        mime_type: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct SharedFileRangeChunk {
     pub bytes: Vec<u8>,
@@ -10110,6 +10196,27 @@ pub struct SharedFileRangeChunk {
     pub total_len: u64,
     pub range: Option<(u64, u64)>,
     pub unsatisfiable: bool,
+}
+
+pub fn open_disk_file_for_stream(
+    canon_file: &Path,
+    display_name: &str,
+    mime_type: &str,
+) -> Result<OpenSharedFileDownload, CaptainError> {
+    let not_found = |err: std::io::Error| {
+        CaptainError::new(
+            ErrorCode::NotFound,
+            format!("File '{display_name}' not found: {err}"),
+            "Verify the file still exists on disk.",
+        )
+    };
+    let file = fs::File::open(canon_file).map_err(not_found)?;
+    let total_len = file.metadata().map_err(not_found)?.len();
+    Ok(OpenSharedFileDownload::Disk {
+        file,
+        total_len,
+        mime_type: mime_type.to_string(),
+    })
 }
 
 pub fn read_disk_file_range(
@@ -10141,7 +10248,6 @@ fn read_open_file_range(
 ) -> Result<SharedFileRangeChunk, CaptainError> {
     use std::io::{Read, Seek, SeekFrom};
 
-    const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024;
     const MAX_NON_RANGE_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -10152,13 +10258,6 @@ fn read_open_file_range(
             "Verify permissions on the shared workspace directory.",
         )
     };
-    if total_len > MAX_STREAM_BYTES {
-        return Err(CaptainError::new(
-            ErrorCode::InvalidInput,
-            format!("File '{display_name}' exceeds 256 MB media streaming limit."),
-            "Open very large artifacts directly from the shared workspace folder.",
-        ));
-    }
     if let Some(raw_range) = range_header {
         if total_len == 0 {
             return Ok(SharedFileRangeChunk {
@@ -10232,7 +10331,7 @@ fn open_shared_disk_file(disk_root: &Path, rel: &str) -> Option<OpenedFile> {
     ScopedDir::open(disk_root).ok()?.open_regular(rel).ok()
 }
 
-fn parse_http_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
+pub fn parse_http_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
     if total_len == 0 {
         return None;
     }
@@ -10625,6 +10724,7 @@ mod mission_update_tests {
                 workspace_dir: String::new(),
 
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )?;
         let proj_b = store.create_project(
@@ -10635,6 +10735,7 @@ mod mission_update_tests {
                 workspace_dir: String::new(),
 
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )?;
 
@@ -10714,6 +10815,7 @@ mod mission_update_tests {
                 workspace_dir: String::new(),
 
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )?;
         let proj_b = store.create_project(
@@ -10724,6 +10826,7 @@ mod mission_update_tests {
                 workspace_dir: String::new(),
 
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )?;
 
@@ -10934,6 +11037,7 @@ mod mission_update_tests {
                 description: String::new(),
                 workspace_dir: String::new(),
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )?;
         let p2 = store.create_project(
@@ -10943,6 +11047,7 @@ mod mission_update_tests {
                 description: String::new(),
                 workspace_dir: String::new(),
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )?;
         let c1 = store.create_project(
@@ -10952,6 +11057,7 @@ mod mission_update_tests {
                 description: String::new(),
                 workspace_dir: String::new(),
                 parent_project_id: Some(p1.id.clone()),
+                sandbox_profile_id: None,
             },
         )?;
         let c2 = store.create_project(
@@ -10961,6 +11067,7 @@ mod mission_update_tests {
                 description: String::new(),
                 workspace_dir: String::new(),
                 parent_project_id: Some(c1.id.clone()),
+                sandbox_profile_id: None,
             },
         )?;
         let c3 = store.create_project(
@@ -10970,6 +11077,7 @@ mod mission_update_tests {
                 description: String::new(),
                 workspace_dir: String::new(),
                 parent_project_id: Some(c2.id.clone()),
+                sandbox_profile_id: None,
             },
         )?;
 
@@ -10980,6 +11088,7 @@ mod mission_update_tests {
                 description: String::new(),
                 workspace_dir: String::new(),
                 parent_project_id: Some(c3.id),
+                sandbox_profile_id: None,
             },
         );
         assert!(matches!(depth5_err, Err(e) if e.code == ErrorCode::InvalidInput));
@@ -10991,6 +11100,7 @@ mod mission_update_tests {
                 name: None,
                 description: None,
                 parent_project_id: Some(Some(p1.id.clone())),
+                sandbox_profile_id: None,
             },
         );
         assert!(matches!(self_cycle, Err(e) if e.code == ErrorCode::InvalidInput));
@@ -11002,6 +11112,7 @@ mod mission_update_tests {
                 name: None,
                 description: None,
                 parent_project_id: Some(Some(c2.id.clone())),
+                sandbox_profile_id: None,
             },
         );
         assert!(matches!(desc_cycle, Err(e) if e.code == ErrorCode::InvalidInput));
@@ -11022,6 +11133,7 @@ mod mission_update_tests {
                 name: Some("Bad\nName".to_string()),
                 description: None,
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         );
         assert!(matches!(ctrl_name_err, Err(e) if e.code == ErrorCode::InvalidInput));
@@ -11033,6 +11145,7 @@ mod mission_update_tests {
                 name: Some("Root Alpha Renamed".to_string()),
                 description: Some("Updated desc".to_string()),
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )?;
         assert_eq!(renamed.name, "Root Alpha Renamed");
@@ -11088,6 +11201,7 @@ mod mission_update_tests {
                 description: String::new(),
                 workspace_dir: String::new(),
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )?;
         let m_a = store.create_mission_full(
@@ -11190,6 +11304,7 @@ mod mission_update_tests {
                 description: String::new(),
                 workspace_dir: String::new(),
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )?;
         let mission = store.create_mission_full(

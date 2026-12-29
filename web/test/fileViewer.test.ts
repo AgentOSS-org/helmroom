@@ -9,8 +9,10 @@ import {
   computeFitZoomPercent,
   computeWheelZoomPercent,
   computeZoomScrollPosition,
+  encodeBytesToBase64,
   extractErrorMessage,
   stepZoomPercent,
+  streamResponseToTauriDownloads,
 } from "../src/utils/fileViewer";
 
 describe("extractErrorMessage", () => {
@@ -51,6 +53,112 @@ describe("classifyTauriDownloadError", () => {
       assert.equal(res.isShellMismatch, false, raw);
       assert.equal(res.message, raw);
     }
+  });
+});
+
+describe("streamResponseToTauriDownloads", () => {
+  it("streams response chunks in bounded IPC slices and reassembles exact bytes", async () => {
+    const input = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(input.subarray(0, 3));
+        controller.enqueue(input.subarray(3, 5));
+        controller.enqueue(input.subarray(5, 13));
+        controller.close();
+      },
+    });
+    const calls: string[] = [];
+    const writtenChunks: Uint8Array[] = [];
+
+    const result = await streamResponseToTauriDownloads(
+      new Response(stream),
+      "big-archive.tar.gz",
+      async (cmd, args) => {
+        calls.push(cmd);
+        if (cmd === "begin_download_to_downloads") {
+          assert.equal(args?.filename, "big-archive.tar.gz");
+          return "dl-test-1";
+        }
+        if (cmd === "append_download_chunk") {
+          assert.equal(args?.downloadId, "dl-test-1");
+          const decoded = Buffer.from(String(args?.bytesBase64 ?? ""), "base64");
+          assert.ok(decoded.byteLength <= 4, `expected <= 4 byte chunk, got ${decoded.byteLength}`);
+          writtenChunks.push(new Uint8Array(decoded));
+          return decoded.byteLength;
+        }
+        if (cmd === "finish_download_to_downloads") {
+          assert.equal(args?.downloadId, "dl-test-1");
+          return "/Downloads/big-archive.tar.gz";
+        }
+        throw new Error(`unexpected cmd ${cmd}`);
+      },
+      4,
+    );
+
+    assert.equal(result.savedPath, "/Downloads/big-archive.tar.gz");
+    assert.equal(result.bytes, input.byteLength);
+    assert.equal(calls[0], "begin_download_to_downloads");
+    assert.equal(calls[calls.length - 1], "finish_download_to_downloads");
+    assert.ok(writtenChunks.length >= 3);
+    assert.deepEqual(new Uint8Array(Buffer.concat(writtenChunks)), input);
+  });
+
+  it("aborts the active download session cleanly when a chunk write fails", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3, 4, 5, 6]));
+        controller.close();
+      },
+    });
+    let abortedId: unknown = null;
+
+    await assert.rejects(
+      () =>
+        streamResponseToTauriDownloads(
+          new Response(stream),
+          "disk-full.bin",
+          async (cmd, args) => {
+            if (cmd === "begin_download_to_downloads") {
+              return "dl-test-abort";
+            }
+            if (cmd === "append_download_chunk") {
+              throw "Failed writing downloaded file: No space left on device";
+            }
+            if (cmd === "abort_download_to_downloads") {
+              abortedId = args?.downloadId;
+              return undefined;
+            }
+            throw new Error(`unexpected cmd ${cmd}`);
+          },
+          4,
+        ),
+      /No space left on device/,
+    );
+    assert.equal(abortedId, "dl-test-abort");
+  });
+
+  it("falls back to legacy save_download_to_downloads on older desktop shells", async () => {
+    const payload = new TextEncoder().encode("hello legacy shell");
+    let legacyBase64 = "";
+
+    const result = await streamResponseToTauriDownloads(
+      new Response(payload),
+      "report.txt",
+      async (cmd, args) => {
+        if (cmd === "begin_download_to_downloads") {
+          throw "Command begin_download_to_downloads not found";
+        }
+        if (cmd === "save_download_to_downloads") {
+          legacyBase64 = String(args?.bytesBase64 ?? "");
+          return "/Downloads/report.txt";
+        }
+        throw new Error(`unexpected cmd ${cmd}`);
+      },
+    );
+
+    assert.equal(result.savedPath, "/Downloads/report.txt");
+    assert.equal(result.bytes, payload.byteLength);
+    assert.equal(legacyBase64, encodeBytesToBase64(payload));
   });
 });
 

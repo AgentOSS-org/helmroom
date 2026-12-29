@@ -114,6 +114,7 @@ async fn skills_http_mcp_cli_parity_auth_events_and_symlink_safety() {
             workspace_dir: String::new(),
 
             parent_project_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -138,6 +139,7 @@ async fn skills_http_mcp_cli_parity_auth_events_and_symlink_safety() {
             captain_avatar: None,
             project_id: Some(proj.id.clone()),
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -162,6 +164,7 @@ async fn skills_http_mcp_cli_parity_auth_events_and_symlink_safety() {
             captain_avatar: None,
             project_id: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -185,6 +188,7 @@ async fn skills_http_mcp_cli_parity_auth_events_and_symlink_safety() {
             model: None,
             reasoning_effort: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -937,6 +941,7 @@ async fn skills_auto_slug_and_agent_proposals_http_qa() {
             captain_avatar: None,
             project_id: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -960,6 +965,7 @@ async fn skills_auto_slug_and_agent_proposals_http_qa() {
             model: None,
             reasoning_effort: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -1415,6 +1421,7 @@ async fn skill_pull_tracking_is_deterministic_and_deduplicated_per_run() {
             captain_avatar: None,
             project_id: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await
@@ -1438,6 +1445,7 @@ async fn skill_pull_tracking_is_deterministic_and_deduplicated_per_run() {
             model: None,
             reasoning_effort: None,
             account_id: None,
+            sandbox_profile_id: None,
         })
         .send()
         .await

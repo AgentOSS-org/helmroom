@@ -22,6 +22,14 @@ cargo_packages = ["helmroom", "helmroom-server"]
 web_dir = "web"
 demo_cmd = "helmroom demo --once"
 
+[artifacts.desktop]
+manifest_path = "desktop/src-tauri/Cargo.toml"
+tauri_conf = "desktop/src-tauri/tauri.conf.json"
+bin = "helmroom-desktop"
+features = ["custom-protocol"]
+linux_targets = ["x86_64-unknown-linux-gnu"]
+sidecars = ["helmroom", "helmroomd"]
+
 [channels]
 r2 = true
 github_release = true

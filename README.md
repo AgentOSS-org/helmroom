@@ -74,6 +74,7 @@ Already have Helmroom open? Add `--port 7711` so the demo gets its own port.
 - **Keep what matters close.** Pin key notes per room, project, or globally; schedule one-time or recurring timers; and save reusable instructions as folder-based skills. Captains and crewmates can also propose new skills or updates for your one-click review and approval.
 - **Pool your accounts.** Connect several accounts per provider and see how much quota each has left. New work goes to the account with the most headroom unless you choose one.
 - **Run it here or there.** Use Helmroom on your laptop, or connect over HTTPS to one running on a remote Linux devbox.
+- **Isolate crews in MicroVMs.** Optionally run Captains and crewmates inside MicroVM sandboxes on Rackbay, boxd.sh, boat.dev, E2B, Daytona, Fly Sprites, or your own `custom_cli` driver, with per-Captain or fork-per-crewmate VMs and live Pause/Fork/Snapshot/Preview controls ([`docs/SANDBOXES.md`](docs/SANDBOXES.md)).
 - **Update without reinstalling.** The bottom-left status bar shows when a new release is ready. Click it, then choose **Update & Restart**, or run `helmroom update`. Every update is signature-checked, and downgrades are refused.
 
 ## Bring Your Own Plans
@@ -125,6 +126,15 @@ helmroom schedule create --mission <mission_id> --name "Follow up" --in 30m --pr
 helmroom skill create --name "Release QA" --description "Steps to check a release"
 helmroom skill attach release-qa --mission <mission_id>
 helmroom skill propose --name "API Lint" --description "Validate OpenAPI specs" --rationale "Catch schema drift early"
+```
+
+**MicroVM sandboxes**
+
+```bash
+helmroom sandbox profile add --name "Rackbay" --kind rackbay --endpoint https://rack.example.com --secret-stdin
+helmroom sandbox profile probe <profile_id>
+helmroom mission create --name Nova --title "Sandboxed Crew" --goal "Run tests" --sandbox <profile_id>
+helmroom sandbox list --mission <mission_id>
 ```
 
 **Update, restart, or connect to a remote machine**

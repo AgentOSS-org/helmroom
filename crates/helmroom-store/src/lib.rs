@@ -5,6 +5,7 @@ mod auth;
 mod db;
 mod hygiene;
 mod pins;
+mod sandbox;
 mod schedules;
 mod scoped_fs;
 mod skills;
@@ -15,12 +16,17 @@ pub use auth::{
     verify_password,
 };
 pub use db::{
-    AccountProbeUpdate, CaptainStore, MetricsSnapshot, NewAgentRun, OperatorRecord,
-    PersistentAgentRun, SharedFileRangeChunk, TokenMetadata, extract_workspace_ref,
-    maybe_migrate_legacy_captain_data_dir, read_disk_file_range, scan_shared_workspace_disk,
+    AccountProbeUpdate, CaptainStore, MetricsSnapshot, NewAgentRun, OpenSharedFileDownload,
+    OperatorRecord, PersistentAgentRun, SharedFileRangeChunk, TokenMetadata, extract_workspace_ref,
+    maybe_migrate_legacy_captain_data_dir, open_disk_file_for_stream, parse_http_byte_range,
+    read_disk_file_range, scan_shared_workspace_disk,
 };
 pub use hygiene::{
     ChangedSharedFile, MAX_NEW_AUTHOR_ROWS_PER_RUN, RunDiskActivitySummary, SharedFilePruneSummary,
+};
+pub use sandbox::{
+    NewSandboxInstance, SandboxArtifactDir, SandboxInstanceUpdate, SandboxSecretChange,
+    require_sandbox_admin,
 };
 pub use schedules::ClaimedScheduleFiring;
 pub use skills::{MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES};

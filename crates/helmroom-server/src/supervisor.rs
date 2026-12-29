@@ -44,6 +44,11 @@ use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 
 use crate::live_probe::LiveUsageRefresher;
+use crate::sandbox::SandboxManager;
+
+#[path = "supervisor_sandbox.rs"]
+mod sandbox_seam;
+use sandbox_seam::{RemoteRun, launch_harness};
 
 const CURRENT_BRIEFING_VERSION: i64 = 13;
 
@@ -208,6 +213,10 @@ pub struct Supervisor {
     bg_idle_timeout_secs: AtomicU64,
     post_result_grace_secs: AtomicU64,
     post_end_turn_grace_secs: AtomicU64,
+    /// Set once at startup. Unset, or with no profile configured, every turn runs on this machine.
+    sandbox_manager: std::sync::OnceLock<Arc<SandboxManager>>,
+    /// Turns that currently run inside a sandbox VM, by run id, so a stop can reach them.
+    sandbox_runs: Arc<Mutex<HashMap<String, Arc<RemoteRun>>>>,
 }
 
 struct WorkerSlotGuard {
@@ -267,6 +276,8 @@ impl Supervisor {
             active_worker_slots: Arc::new(Mutex::new(0)),
             slot_notify: Arc::new(Notify::new()),
             last_published_seq: AtomicI64::new(initial_seq),
+            sandbox_manager: std::sync::OnceLock::new(),
+            sandbox_runs: Arc::new(Mutex::new(HashMap::new())),
             bg_queued_timeout_secs: AtomicU64::new(
                 env_var_compat(
                     "HELMROOM_BG_IDLE_TIMEOUT_QUEUED_SECS",
@@ -1138,6 +1149,9 @@ impl Supervisor {
         );
         if self.store.is_agent_run_cancelled(run_id) {
             kill_process_tree(handle.pid, true).await;
+            if let Some(remote) = self.sandbox_run(run_id) {
+                remote.cancel.cancel();
+            }
         }
     }
 
@@ -1281,6 +1295,7 @@ impl Supervisor {
             inboxes.remove(&key);
         }
         self.clear_run_state(mission_id, None);
+        self.stop_sandbox_runs(mission_id, &[], true).await;
         let mut pids: Vec<u32> = self
             .captain_pids
             .lock()
@@ -1334,6 +1349,10 @@ impl Supervisor {
                 .collect();
             this.terminate_worker_pids(&mid, &worker_ids, true).await;
             this.terminate_captain(&mid).await;
+            if let Some(manager) = this.sandboxes().filter(|manager| manager.has_profiles()) {
+                // why: an archived Captain runs nothing, so its VMs would only cost money; its files are already on this machine
+                manager.teardown_mission(&sys.workspace_id, &mid).await;
+            }
         });
         let _ = stop.await;
         Ok(archived)
@@ -1341,6 +1360,60 @@ impl Supervisor {
 
     pub fn notify_worker_slot_available(&self) {
         self.slot_notify.notify_waiters();
+    }
+
+    /// Hands the supervisor the sandbox manager. Only the first call has an effect.
+    pub fn attach_sandboxes(&self, manager: Arc<SandboxManager>) {
+        let _ = self.sandbox_manager.set(manager);
+    }
+
+    /// The sandbox manager, when one was attached.
+    #[must_use]
+    pub fn sandboxes(&self) -> Option<&Arc<SandboxManager>> {
+        self.sandbox_manager.get()
+    }
+
+    fn sandbox_run(&self, run_id: &str) -> Option<Arc<RemoteRun>> {
+        self.sandbox_runs.lock().get(run_id).cloned()
+    }
+
+    /// Stops what these agents run inside sandbox VMs and waits a bounded time until the commands are gone and their files are back.
+    // why: a stop on this machine returns once the process is dead, and a stop in a VM has to mean the same, or late output would mark a stopped agent as busy again; with no sandboxed turn running this returns at once
+    async fn stop_sandbox_runs(
+        &self,
+        mission_id: &MissionId,
+        worker_ids: &[WorkerId],
+        with_captain: bool,
+    ) {
+        let pending: Vec<Arc<RemoteRun>> = {
+            let runs = self.sandbox_runs.lock();
+            if runs.is_empty() {
+                return;
+            }
+            let mut keys: Vec<String> = worker_ids
+                .iter()
+                .map(|wid| run_state_key(mission_id, Some(wid)))
+                .collect();
+            if with_captain {
+                keys.push(run_state_key(mission_id, None));
+            }
+            runs.values()
+                .filter(|run| keys.contains(&run.state_key))
+                .cloned()
+                .collect()
+        };
+        if pending.is_empty() {
+            return;
+        }
+        for run in &pending {
+            run.cancel.cancel();
+        }
+        let _ = tokio::time::timeout(sandbox_seam::REMOTE_STOP_WAIT, async {
+            for run in &pending {
+                run.done.cancelled().await;
+            }
+        })
+        .await;
     }
 
     fn agent_turn_lock(
@@ -2358,6 +2431,7 @@ impl Supervisor {
                 workspace_dir: String::new(),
 
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )?;
         let proj_docs = self.store.create_project(
@@ -2368,6 +2442,7 @@ impl Supervisor {
                 workspace_dir: String::new(),
 
                 parent_project_id: None,
+                sandbox_profile_id: None,
             },
         )?;
 
@@ -3849,6 +3924,7 @@ impl Supervisor {
             self.clear_worker_explicit_reported(wid);
             self.clear_run_state(mission_id, Some(wid));
         }
+        self.stop_sandbox_runs(mission_id, worker_ids, false).await;
         for pid in &pids {
             kill_process_tree(*pid, hard).await;
         }
@@ -3952,6 +4028,7 @@ impl Supervisor {
                 }
             }
         }
+        self.stop_sandbox_runs(&mission.id, &[], true).await;
         for pid in &pids {
             kill_process_tree(*pid, true).await;
         }
@@ -4108,6 +4185,8 @@ impl Supervisor {
                 }
             }
         }
+        self.stop_sandbox_runs(&worker.mission_id, std::slice::from_ref(&worker.id), false)
+            .await;
         for pid in &pids {
             kill_process_tree(*pid, true).await;
         }
@@ -4228,7 +4307,19 @@ impl Supervisor {
         }
         self.terminate_captain(&mission.id).await;
 
+        // why: the instance rows go away with the Captain, so they are read first; the VMs are destroyed only once the store allowed the delete
+        let sandboxes = self
+            .sandboxes()
+            .filter(|manager| manager.has_profiles())
+            .cloned();
+        let owned_vms = sandboxes
+            .as_ref()
+            .map(|manager| manager.instances_of_mission(&mission.workspace_id, &mission.id))
+            .unwrap_or_default();
         let deleted = self.store.delete_mission(principal, &mission.id)?;
+        if let Some(manager) = sandboxes {
+            manager.destroy_collected(owned_vms).await;
+        }
         self.slot_notify.notify_waiters();
         self.publish_latest_events(principal, 0);
         Ok(deleted)
@@ -4336,6 +4427,8 @@ impl Supervisor {
                     }
                 }
             }
+            self.stop_sandbox_runs(&mission.id, std::slice::from_ref(&node.id), false)
+                .await;
             for pid_val in kill_pids {
                 kill_process_tree(pid_val, false).await;
             }
@@ -4465,6 +4558,7 @@ impl Supervisor {
                             &out.stderr_raw,
                             &out.raw_error_json,
                             out.exit_code,
+                            state_target.session_active,
                         );
                         if txt.trim().is_empty() {
                             format!("Spun down cleanly (last summary: {}).", node.last_summary)
@@ -4543,9 +4637,21 @@ impl Supervisor {
         let subtree_ids: Vec<WorkerId> = subtree.iter().map(|w| w.id.clone()).collect();
         self.terminate_worker_pids(&worker.mission_id, &subtree_ids, true)
             .await;
+        // why: the instance rows go away with the crewmates, so they are read first; the VMs are destroyed only once the store allowed the removal
+        let sandboxes = self
+            .sandboxes()
+            .filter(|manager| manager.has_profiles())
+            .cloned();
+        let owned_vms = sandboxes
+            .as_ref()
+            .map(|manager| manager.instances_of_workers(&worker.workspace_id, &subtree_ids))
+            .unwrap_or_default();
         let (_, deleted_ids) = self.store.destroy_worker_subtree(principal, &worker.id)?;
         self.terminate_worker_pids(&worker.mission_id, &deleted_ids, true)
             .await;
+        if let Some(manager) = sandboxes {
+            manager.destroy_collected(owned_vms).await;
+        }
         self.publish_latest_events(principal, 0);
         Ok(DestroyWorkerResponse {
             count: deleted_ids.len(),
@@ -4794,6 +4900,7 @@ impl Supervisor {
             &outcome.stderr_raw,
             &outcome.raw_error_json,
             outcome.exit_code,
+            state_target.session_active,
         );
         if !outcome.succeeded_cleanly() || summary_text.trim().is_empty() {
             state_target.set(
@@ -5239,7 +5346,8 @@ impl Supervisor {
         };
         let runs_dir = self.store.runs_dir();
         let (pre_files, _) = scan_shared_dir(&shared_dir);
-        let handle = match spawn_detached_harness(
+        let handle = match launch_harness(
+            &state_target,
             &runs_dir,
             &run_id,
             0,
@@ -5347,7 +5455,8 @@ impl Supervisor {
                 return;
             }
             let (lock_retry_pre, _) = scan_shared_dir(&shared_dir);
-            if let Ok(lock_retry_handle) = spawn_detached_harness(
+            if let Ok(lock_retry_handle) = launch_harness(
+                &state_target,
                 &runs_dir,
                 &run_id,
                 2,
@@ -5398,7 +5507,8 @@ impl Supervisor {
             state_target.session_active = false;
             state_target.set("retrying", "Resetting stale session...");
             let (retry_pre, _) = scan_shared_dir(&shared_dir);
-            if let Ok(retry_handle) = spawn_detached_harness(
+            if let Ok(retry_handle) = launch_harness(
+                &state_target,
                 &runs_dir,
                 &run_id,
                 1,
@@ -5814,7 +5924,8 @@ impl Supervisor {
         };
         let runs_dir = self.store.runs_dir();
         let (pre_files, _) = scan_shared_dir(&shared_dir);
-        let handle = match spawn_detached_harness(
+        let handle = match launch_harness(
+            &state_target,
             &runs_dir,
             &run_id,
             0,
@@ -5932,7 +6043,8 @@ impl Supervisor {
                 return;
             }
             let (lock_retry_pre, _) = scan_shared_dir(&shared_dir);
-            if let Ok(lock_retry_handle) = spawn_detached_harness(
+            if let Ok(lock_retry_handle) = launch_harness(
+                &state_target,
                 &runs_dir,
                 &run_id,
                 2,
@@ -5979,7 +6091,8 @@ impl Supervisor {
             state_target.session_active = false;
             state_target.set("retrying", "Resetting stale session...");
             let (retry_pre, _) = scan_shared_dir(&shared_dir);
-            if let Ok(retry_handle) = spawn_detached_harness(
+            if let Ok(retry_handle) = launch_harness(
+                &state_target,
                 &runs_dir,
                 &run_id,
                 1,
@@ -6219,6 +6332,7 @@ impl Supervisor {
         if self.store.is_agent_run_cancelled(run_id) {
             return;
         }
+        let had_resumed_session = active_session;
         let final_status = if outcome.succeeded_cleanly() {
             "completed"
         } else {
@@ -6262,6 +6376,7 @@ impl Supervisor {
             &outcome.stderr_raw,
             &outcome.raw_error_json,
             outcome.exit_code,
+            had_resumed_session,
         );
         if !replaced {
             self.record_harness_outcome_usage(
@@ -6593,7 +6708,8 @@ impl Supervisor {
             };
             let runs_dir = sup.store.runs_dir();
             let (pre_files, _) = scan_shared_dir(&workdir);
-            let handle = match spawn_detached_harness(
+            let handle = match launch_harness(
+                &state_target,
                 &runs_dir,
                 &run_id,
                 0,
@@ -6731,7 +6847,8 @@ impl Supervisor {
                     return;
                 }
                 let (lock_retry_pre, _) = scan_shared_dir(&workdir);
-                if let Ok(lock_retry_handle) = spawn_detached_harness(
+                if let Ok(lock_retry_handle) = launch_harness(
+                    &state_target,
                     &runs_dir,
                     &run_id,
                     2,
@@ -6778,7 +6895,8 @@ impl Supervisor {
                 state_target.session_active = false;
                 state_target.set("retrying", "Resetting stale session...");
                 let (retry_pre, _) = scan_shared_dir(&workdir);
-                if let Ok(retry_handle) = spawn_detached_harness(
+                if let Ok(retry_handle) = launch_harness(
+                    &state_target,
                     &runs_dir,
                     &run_id,
                     1,
@@ -6849,6 +6967,7 @@ impl Supervisor {
         if self.store.is_agent_run_cancelled(run_id) {
             return;
         }
+        let had_resumed_session = active_session;
         let final_status = if outcome.succeeded_cleanly() {
             "completed"
         } else {
@@ -6873,6 +6992,7 @@ impl Supervisor {
             &outcome.stderr_raw,
             &outcome.raw_error_json,
             outcome.exit_code,
+            had_resumed_session,
         );
         let session_to_save = if replaced {
             active_session = false;
@@ -8331,6 +8451,11 @@ impl RunStateTarget<'_> {
     }
 }
 
+/// The `helmroom` CLI that belongs to this daemon, for copying into a sandbox.
+pub(crate) fn helmroom_cli_binary() -> Option<PathBuf> {
+    resolve_helmroom_cli_binary()
+}
+
 fn resolve_helmroom_cli_binary() -> Option<PathBuf> {
     if let Some(raw) = env_var_compat("HELMROOM_BIN", "CAPTAIN_BIN") {
         let candidate = PathBuf::from(raw.trim());
@@ -9243,7 +9368,12 @@ async fn tail_detached_harness(
     state_target: &mut RunStateTarget<'_>,
 ) -> DetachedTailOutcome {
     let owned_child = child.is_some();
-    let skills_dir = state_target.sup.store.skills_dir().display().to_string();
+    // why: a turn that runs in a sandbox VM has no process on this machine; its output reaches the same run files through a task this handle stops
+    let remote = state_target.sup.sandbox_run(run_id);
+    let skills_dir = match remote.as_ref() {
+        Some(remote) => remote.guest_skills_dir.clone(),
+        None => state_target.sup.store.skills_dir().display().to_string(),
+    };
     let attached_skills = resolve_attached_skills_for_target(state_target);
     let mut observed_pulled_skills: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
@@ -9261,6 +9391,11 @@ async fn tail_detached_harness(
     }
     if owned_child {
         state_target.set("thinking", format!("Thinking ({})...", state_target.model));
+    } else if remote.is_some() {
+        state_target.set(
+            "thinking",
+            format!("Starting in sandbox ({})...", state_target.model),
+        );
     }
 
     let mut out = HarnessRunOutcome::default();
@@ -9291,7 +9426,25 @@ async fn tail_detached_harness(
         .post_end_turn_grace_secs
         .load(Ordering::Relaxed);
 
+    // why: a stop reaches a VM turn through its cancel signal while output may still be on its way; once stopped from outside, nothing more is read, so late output cannot mark the agent as busy again
+    let mut stopped_from_outside = false;
     loop {
+        if let Some(remote) = remote.as_ref()
+            && remote.cancel.is_cancelled()
+        {
+            stopped_from_outside = true;
+            if let Some(code) = read_exit_code(exit_path) {
+                out.exit_code = Some(code);
+                break;
+            }
+            if remote.done.is_cancelled() {
+                out.exit_code = read_exit_code(exit_path);
+                lost_process = out.exit_code.is_none();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            continue;
+        }
         let out_active = drain_stdout_file(
             &mut stdout_file,
             stdout_path,
@@ -9368,6 +9521,9 @@ async fn tail_detached_harness(
             if pid > 0 {
                 kill_process_tree(pid, true).await;
             }
+            if let Some(remote) = remote.as_ref() {
+                remote.cancel.cancel();
+            }
             out.exit_code = Some(
                 if out.had_error_frame || !out.failure_reason.trim().is_empty() {
                     1
@@ -9410,6 +9566,9 @@ async fn tail_detached_harness(
                 if pid > 0 {
                     kill_process_tree(pid, true).await;
                 }
+                if let Some(remote) = remote.as_ref() {
+                    remote.cancel.cancel();
+                }
                 if out.final_reply.trim().is_empty()
                     && out.delta_buf.trim().is_empty()
                     && out.plain_lines.is_empty()
@@ -9449,8 +9608,13 @@ async fn tail_detached_harness(
             break;
         }
 
-        // why: try_wait above already answers for a child this daemon started
-        if child.is_none() && (pid == 0 || !is_os_pid_or_group_alive(pid)) {
+        // why: try_wait above already answers for a child this daemon started, and a sandboxed turn is alive until its task says it is done
+        if child.is_none()
+            && remote
+                .as_ref()
+                .is_none_or(|remote| remote.done.is_cancelled())
+            && (pid == 0 || !is_os_pid_or_group_alive(pid))
+        {
             tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             if let Some(code) = read_exit_code(exit_path) {
                 out.exit_code = Some(code);
@@ -9467,22 +9631,33 @@ async fn tail_detached_harness(
         tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
     }
 
-    drain_stdout_file(
-        &mut stdout_file,
-        stdout_path,
-        &mut pending,
-        provider,
-        Some(run_id),
-        &skills_dir,
-        &attached_skills,
-        &mut observed_pulled_skills,
-        &pre_paths,
-        &mut observed_read_paths,
-        &mut out,
-        &mut emitted_streaming,
-        state_target,
-        true,
-    );
+    if let Some(remote) = remote.as_ref()
+        && !remote.done.is_cancelled()
+    {
+        // why: the turn is over for this side, so the command in the VM is stopped and its files are copied back before anything reads the workspace or starts the next turn
+        remote.cancel.cancel();
+        let _ =
+            tokio::time::timeout(sandbox_seam::REMOTE_FINISH_WAIT, remote.done.cancelled()).await;
+    }
+
+    if !stopped_from_outside {
+        drain_stdout_file(
+            &mut stdout_file,
+            stdout_path,
+            &mut pending,
+            provider,
+            Some(run_id),
+            &skills_dir,
+            &attached_skills,
+            &mut observed_pulled_skills,
+            &pre_paths,
+            &mut observed_read_paths,
+            &mut out,
+            &mut emitted_streaming,
+            state_target,
+            true,
+        );
+    }
     state_target.set_pid(None);
     if let Some((pids, wid)) = pid_slot {
         pids.lock().remove(wid);
@@ -9529,6 +9704,20 @@ async fn run_harness_once(
     pid_slot: Option<(&Mutex<HashMap<WorkerId, u32>>, &WorkerId)>,
     state_target: &mut RunStateTarget<'_>,
 ) -> Result<HarnessRunOutcome, std::io::Error> {
+    if let Some((manager, profile)) = sandbox_seam::sandbox_profile_for(state_target)? {
+        // why: the agent's session lives in its VM, so a one-off run for it has to happen there too
+        return run_harness_once_in_sandbox(
+            manager,
+            profile,
+            args,
+            workdir,
+            provider,
+            base_envs,
+            account_envs,
+            state_target,
+        )
+        .await;
+    }
     let (pre_files, _) = scan_shared_dir(workdir);
     let pre_paths: Vec<String> = pre_files.keys().cloned().collect();
     let skills_dir = state_target.sup.store.skills_dir().display().to_string();
@@ -9614,6 +9803,88 @@ async fn run_harness_once(
         Some(t) => t.await.unwrap_or_default(),
         None => String::new(),
     };
+    record_post_run_disk_activity(
+        workdir,
+        Some(&pre_files),
+        &observed_read_paths,
+        state_target,
+    );
+    Ok(out)
+}
+
+/// The one-off run of an agent that lives in a sandbox: same parsing, with the command running in the agent's VM.
+#[allow(clippy::too_many_arguments)]
+async fn run_harness_once_in_sandbox(
+    manager: Arc<SandboxManager>,
+    profile: helmroom_core::sandbox::SandboxProfile,
+    args: &[String],
+    workdir: &Path,
+    provider: ProviderPlan,
+    base_envs: &[(String, String)],
+    account_envs: &[(String, String)],
+    state_target: &mut RunStateTarget<'_>,
+) -> Result<HarnessRunOutcome, std::io::Error> {
+    let (pre_files, _) = scan_shared_dir(workdir);
+    let pre_paths: Vec<String> = pre_files.keys().cloned().collect();
+    let attached_skills = resolve_attached_skills_for_target(state_target);
+    let mut observed_pulled_skills: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut observed_read_paths: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let run_files = tempfile::Builder::new()
+        .prefix("helmroom-sandbox-once-")
+        .tempdir()?;
+    let run_id = run_files
+        .path()
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "helmroom-sandbox-once".to_string());
+    let (handle, remote) = sandbox_seam::spawn_sandboxed(
+        state_target,
+        manager,
+        profile,
+        run_files.path(),
+        &run_id,
+        0,
+        provider,
+        args,
+        workdir,
+        base_envs,
+        account_envs,
+    )?;
+    // why: callers put a timeout on this future or drop it when the client goes away, and the command in the VM must not outlive it
+    let _stop = sandbox_seam::CancelOnDrop(remote.cancel.clone());
+    state_target.set("thinking", format!("Thinking ({})...", state_target.model));
+
+    let mut out = HarnessRunOutcome::default();
+    let mut emitted_streaming = false;
+    let mut stdout_file: Option<std::fs::File> = None;
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let done = remote.done.is_cancelled();
+        drain_stdout_file(
+            &mut stdout_file,
+            &handle.stdout_path,
+            &mut pending,
+            provider,
+            None,
+            &remote.guest_skills_dir,
+            &attached_skills,
+            &mut observed_pulled_skills,
+            &pre_paths,
+            &mut observed_read_paths,
+            &mut out,
+            &mut emitted_streaming,
+            state_target,
+            done,
+        );
+        if done {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+    out.exit_code = read_exit_code(&handle.exit_path);
+    out.stderr_raw = read_stderr_capped(&handle.stderr_path);
     record_post_run_disk_activity(
         workdir,
         Some(&pre_files),
@@ -9965,6 +10236,142 @@ fn strip_host_provider_envs_std(cmd: &mut std::process::Command) {
     }
 }
 
+/// Maps known provider CLI failure text to a concrete user-actionable recovery hint.
+fn diagnose_harness_failure(
+    resumed_session: bool,
+    exit_code: Option<i32>,
+    combined_error: &str,
+) -> Option<&'static str> {
+    let lower = combined_error.to_ascii_lowercase();
+
+    if lower.contains("no conversation found")
+        || lower.contains("session not found")
+        || lower.contains("invalid session")
+        || lower.contains("conversation not found")
+        || lower.contains("thread not found")
+        || lower.contains("unknown session")
+        || lower.contains("session expired")
+        || (lower.contains("session") && lower.contains("not found"))
+    {
+        return Some(
+            "The saved provider session is no longer valid. Use Clear context in the room header and resend your message.",
+        );
+    }
+
+    if lower.contains("context length exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("too many tokens")
+        || lower.contains("token limit")
+    {
+        return Some(
+            "Conversation context is full. Use Compact context (to carry over a summary) or Clear context to start fresh.",
+        );
+    }
+
+    if lower.contains("run ended with no output")
+        || lower.contains("no output and no recorded error")
+        || lower.contains("finished without returning a text reply")
+    {
+        if resumed_session {
+            return Some(
+                "Likely a stale, corrupted, or full resumed session. Try Clear context (or Compact context first to keep a summary), then resend.",
+            );
+        }
+        return Some(
+            "The provider CLI exited without producing a reply. Retry your message; if it repeats, verify account credentials and headroom in Settings -> Plans & Usage.",
+        );
+    }
+
+    if lower.contains("unauthorized")
+        || lower.contains("unauthenticated")
+        || lower.contains("invalid api key")
+        || lower.contains("invalid_api_key")
+        || lower.contains("authentication failed")
+        || lower.contains("auth failed")
+        || lower.contains("not logged in")
+        || lower.contains("login required")
+        || lower.contains("token expired")
+        || lower.contains("re-authenticate")
+        || lower.contains("status 401")
+        || lower.contains("http 401")
+        || lower.contains("error 401")
+    {
+        return Some(
+            "Account credentials are missing or expired. Reconnect this seat in Settings -> Plans & Usage.",
+        );
+    }
+
+    if lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("quota exceeded")
+        || lower.contains("insufficient_quota")
+        || lower.contains("usage limit")
+        || lower.contains("credit balance")
+        || lower.contains("overloaded")
+        || lower.contains("capacity")
+        || lower.contains("status 429")
+        || lower.contains("http 429")
+        || lower.contains("error 429")
+        || lower.contains("status 529")
+    {
+        return Some(
+            "This seat hit a rate limit, quota, or provider capacity cap. Wait for reset, switch to another connected account or model in the room header, or check Settings -> Plans & Usage.",
+        );
+    }
+
+    if lower.contains("model not found")
+        || lower.contains("model_not_found")
+        || lower.contains("unknown model")
+        || lower.contains("invalid model")
+        || lower.contains("unsupported model")
+        || lower.contains("unsupported reasoning")
+        || lower.contains("invalid effort")
+        || lower.contains("invalid reasoning")
+    {
+        return Some(
+            "The selected model or reasoning effort is not supported on this seat. Choose another model or effort level from the room header.",
+        );
+    }
+
+    if lower.contains("command not found")
+        || lower.contains("enoent")
+        || lower.contains("not recognized as an internal or external command")
+        || (lower.contains("binary not found") && lower.contains("shim"))
+    {
+        return Some(
+            "The provider CLI could not be launched. Check that the CLI is installed and verify its CLI command path in Settings -> Plans & Usage.",
+        );
+    }
+
+    if lower.contains("timed out")
+        || lower.contains("etimedout")
+        || lower.contains("econnrefused")
+        || lower.contains("econnreset")
+        || lower.contains("enotfound")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("failed to lookup address")
+        || lower.contains("network is unreachable")
+    {
+        return Some(
+            "Could not reach the provider API or the turn timed out. Check network connectivity and retry.",
+        );
+    }
+
+    if resumed_session && exit_code.is_some_and(|c| c != 0) {
+        return Some(
+            "If this repeats, try Clear context in the room header or verify account status in Settings -> Plans & Usage.",
+        );
+    }
+
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_harness_reply(
     provider: ProviderPlan,
@@ -9976,6 +10383,7 @@ fn resolve_harness_reply(
     stderr_raw: &str,
     raw_error_json: &str,
     exit_code: Option<i32>,
+    resumed_session: bool,
 ) -> String {
     let stderr_filtered = strip_benign_shim_stderr(stderr_raw);
     let stderr_clean = stderr_filtered.trim();
@@ -9983,42 +10391,62 @@ fn resolve_harness_reply(
         || "unknown status".to_string(),
         |c| format!("exit code {c}"),
     );
-    let candidate = if !failure_reason.trim().is_empty() {
-        if !stderr_clean.is_empty() && !failure_reason.contains(stderr_clean) {
+    let (mut candidate, is_failure_or_empty) = if !failure_reason.trim().is_empty() {
+        let base = if !stderr_clean.is_empty() && !failure_reason.contains(stderr_clean) {
             let preview: String = stderr_clean.chars().take(400).collect();
             format!("{}\n{preview}", failure_reason.trim())
         } else {
             failure_reason.trim().to_string()
-        }
+        };
+        (base, true)
     } else if !final_reply.trim().is_empty() {
-        final_reply.trim().to_string()
+        (final_reply.trim().to_string(), false)
     } else if !delta_buf.trim().is_empty() {
-        delta_buf.trim().to_string()
+        (delta_buf.trim().to_string(), false)
     } else if !plain_lines.is_empty() {
-        plain_lines.join("\n")
+        (plain_lines.join("\n"), false)
     } else if !stderr_clean.is_empty() {
         let preview: String = stderr_clean.chars().take(600).collect();
-        format!(
-            "{} (`{program}`, {exit_detail}) returned an error:\n{preview}",
-            provider.display_name()
+        (
+            format!(
+                "{} (`{program}`, {exit_detail}) returned an error:\n{preview}",
+                provider.display_name()
+            ),
+            true,
         )
     } else if !raw_error_json.trim().is_empty() {
-        format!(
-            "{} (`{program}`, {exit_detail}) returned an error:\n{}",
-            provider.display_name(),
-            raw_error_json.trim()
+        (
+            format!(
+                "{} (`{program}`, {exit_detail}) returned an error:\n{}",
+                provider.display_name(),
+                raw_error_json.trim()
+            ),
+            true,
         )
     } else if exit_code.is_some_and(|c| c != 0) {
-        format!(
-            "{} (`{program}`) exited with {exit_detail} without returning output. Verify your connected account credentials in Settings -> Plans & Usage.",
-            provider.display_name()
+        (
+            format!(
+                "{} (`{program}`) exited with {exit_detail} without returning output. Verify your connected account credentials in Settings -> Plans & Usage.",
+                provider.display_name()
+            ),
+            true,
         )
     } else {
-        format!(
-            "{} finished without returning a text reply.",
-            provider.display_name()
+        (
+            format!(
+                "{} finished without returning a text reply.",
+                provider.display_name()
+            ),
+            true,
         )
     };
+    if is_failure_or_empty
+        && !candidate.contains("Suggested fix:")
+        && let Some(hint) = diagnose_harness_failure(resumed_session, exit_code, &candidate)
+    {
+        candidate.push_str("\n\nSuggested fix: ");
+        candidate.push_str(hint);
+    }
     clamp_reply_to_message_limit(redact_secrets(&candidate))
 }
 
@@ -11776,6 +12204,118 @@ mod tests {
         let entries = &pending[&mission.id].entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].kind, CrewReportKind::Failed);
+    }
+
+    #[test]
+    fn resolve_harness_reply_diagnoses_empty_agy_resumed_session_and_common_failures() {
+        // Exact reported Gemini agy exit-0 empty-run warning on a resumed session -> Clear context hint
+        let agy_resumed = resolve_harness_reply(
+            ProviderPlan::Gemini,
+            "agy",
+            "",
+            "",
+            "",
+            &[],
+            "warning: run ended with no output and no recorded error",
+            "",
+            Some(0),
+            true,
+        );
+        assert!(agy_resumed.contains("Suggested fix:"));
+        assert!(agy_resumed.contains("Clear context"));
+
+        // Same empty exit-0 on a fresh (non-resumed) session -> retry/credentials hint, not stale session
+        let agy_fresh = resolve_harness_reply(
+            ProviderPlan::Gemini,
+            "agy",
+            "",
+            "",
+            "",
+            &[],
+            "warning: run ended with no output and no recorded error",
+            "",
+            Some(0),
+            false,
+        );
+        assert!(agy_fresh.contains("Suggested fix:"));
+        assert!(agy_fresh.contains("Plans & Usage"));
+
+        // Context limit -> Compact or Clear context
+        let ctx_full = resolve_harness_reply(
+            ProviderPlan::Claude,
+            "claude",
+            "",
+            "prompt is too long: 210000 tokens > 200000 maximum",
+            "",
+            &[],
+            "",
+            "",
+            Some(1),
+            true,
+        );
+        assert!(ctx_full.contains("Compact context"));
+        assert!(ctx_full.contains("Clear context"));
+
+        // Auth failure -> reconnect in Settings
+        let auth = resolve_harness_reply(
+            ProviderPlan::Codex,
+            "codex",
+            "",
+            "",
+            "",
+            &[],
+            "HTTP 401 Unauthorized: token expired",
+            "",
+            Some(1),
+            false,
+        );
+        assert!(auth.contains("Reconnect this seat"));
+
+        // Rate limit -> wait or switch account/model
+        let rate = resolve_harness_reply(
+            ProviderPlan::Claude,
+            "claude",
+            "",
+            "HTTP 429 rate limit exceeded",
+            "",
+            &[],
+            "",
+            "",
+            Some(1),
+            true,
+        );
+        assert!(rate.contains("rate limit"));
+        assert!(rate.contains("switch to another connected account"));
+
+        // Unsupported model -> pick another model
+        let model = resolve_harness_reply(
+            ProviderPlan::OpenCode,
+            "opencode",
+            "",
+            "model not found: foo/bar",
+            "",
+            &[],
+            "",
+            "",
+            Some(1),
+            false,
+        );
+        assert!(model.contains("Choose another model"));
+
+        // Normal successful reply mentioning error keywords in prose must NEVER get a bogus Suggested fix
+        let prose = resolve_harness_reply(
+            ProviderPlan::Gemini,
+            "agy",
+            "I fixed the HTTP 401 unauthorized and rate limit error handling.",
+            "",
+            "",
+            &[],
+            "",
+            "",
+            Some(0),
+            true,
+        );
+        assert!(!prose.contains("Suggested fix:"));
     }
 }
 
