@@ -253,6 +253,28 @@ impl ScopedDir {
         }
     }
 
+    /// Says whether a regular file is at the path with only real folders, no links, on the way to it.
+    pub(crate) fn is_plain_file(&self, rel: &str) -> bool {
+        let Ok(path) = plain_rel(rel) else {
+            return false;
+        };
+        let mut prefix = PathBuf::new();
+        let mut parts = path.components().peekable();
+        while let Some(part) = parts.next() {
+            prefix.push(part);
+            let Ok(meta) = self.dir.symlink_metadata(&prefix) else {
+                return false;
+            };
+            if parts.peek().is_none() {
+                return meta.is_file();
+            }
+            if !meta.is_dir() {
+                return false;
+            }
+        }
+        false
+    }
+
     /// Lists a folder (`""` for this directory itself), leaving out links and names that are not UTF-8.
     pub(crate) fn list(&self, rel_dir: &str) -> Result<Vec<ScopedEntry>, ScopedFsError> {
         let path = if rel_dir.is_empty() {

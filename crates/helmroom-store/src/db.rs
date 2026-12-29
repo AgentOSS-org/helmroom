@@ -226,11 +226,21 @@ const BUSY_TIMEOUT_MS: i64 = 5_000;
 const PAGE_CACHE_KIB: i64 = 32_768;
 const MMAP_BYTES: i64 = 268_435_456;
 const WAL_KEEP_BYTES: i64 = 33_554_432;
+// why: the daemon copies the log into the database from its own connection every few seconds, so a commit only does that copy itself, with the writer held, once the log is four times its usual size
+const WAL_AUTOCHECKPOINT_PAGES: i64 = 4_000;
+/// The most files one full listing of a mission's shared workspace returns.
+pub const MAX_LISTED_WORKSPACE_FILES: usize = 50_000;
+/// The most folders one full listing of a mission's shared workspace returns.
+pub const MAX_LISTED_WORKSPACE_FOLDERS: usize = 20_000;
 
 pub struct CaptainStore {
     // why: fields drop in order, and only a writable last connection can checkpoint and remove the WAL, so readers must close before `conn`
     pub(crate) read_pool: Vec<Mutex<Connection>>,
     read_cursor: AtomicUsize,
+    /// Opened on first use and only ever used for passive checkpoints.
+    pub(crate) checkpoint_conn: Mutex<Option<Connection>>,
+    /// Held by one bulk writer at a time while it waits for and uses the writer, so a request waits behind one of them, not all.
+    pub(crate) bulk_lane: Mutex<()>,
     pub(crate) conn: Mutex<Connection>,
     pub(crate) db_path: PathBuf,
     pub(crate) clock: Arc<dyn Clock>,
@@ -279,11 +289,15 @@ impl CaptainStore {
         // why: without a limit the write-ahead log stays as large as the biggest burst of writes it ever held
         conn.pragma_update(None, "journal_size_limit", WAL_KEEP_BYTES)
             .map_err(map_sql_err)?;
+        conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES)
+            .map_err(map_sql_err)?;
         set_file_mode_0600(&db_path)?;
 
         let mut store = Self {
             read_pool: Vec::new(),
             read_cursor: AtomicUsize::new(0),
+            checkpoint_conn: Mutex::new(None),
+            bulk_lane: Mutex::new(()),
             conn: Mutex::new(conn),
             db_path,
             clock,
@@ -318,6 +332,23 @@ impl CaptainStore {
         .map_err(map_sql_err)?;
         apply_speed_pragmas(&conn)?;
         conn.pragma_update(None, "query_only", "ON")
+            .map_err(map_sql_err)?;
+        Ok(conn)
+    }
+
+    /// Opens the connection that copies the write-ahead log into the database beside the main writer.
+    pub(crate) fn open_checkpointer(&self) -> Result<Connection, CaptainError> {
+        let conn = Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(map_sql_err)?;
+        conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)
+            .map_err(map_sql_err)?;
+        // why: this connection never commits, so it must not start a checkpoint of its own either
+        conn.pragma_update(None, "wal_autocheckpoint", 0)
             .map_err(map_sql_err)?;
         Ok(conn)
     }
@@ -6650,16 +6681,35 @@ impl CaptainStore {
         Ok((files, folders.into_iter().collect(), truncated))
     }
 
+    /// Lists a mission's shared workspace in full, up to `MAX_LISTED_WORKSPACE_FILES` files. A larger workspace
+    /// comes back marked as truncated, nearest files first, and is browsed a folder at a time or searched.
     pub fn list_shared_workspace_with_stats(
         &self,
         principal: &Principal,
         mission_id: &MissionId,
     ) -> Result<(Vec<SharedFileMeta>, Vec<String>, usize, bool), CaptainError> {
+        self.list_shared_workspace_capped(
+            principal,
+            mission_id,
+            MAX_LISTED_WORKSPACE_FILES,
+            MAX_LISTED_WORKSPACE_FOLDERS,
+        )
+    }
+
+    pub(crate) fn list_shared_workspace_capped(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        max_files: usize,
+        max_folders: usize,
+    ) -> Result<(Vec<SharedFileMeta>, Vec<String>, usize, bool), CaptainError> {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
         let (files, folders, truncated) = if disk_root.is_dir() {
-            let (disk_map, folders, truncated) = scan_shared_workspace_disk_stats(&disk_root);
+            // why: an agent's checkout can hold hundreds of thousands of files, and one listing of all of them took hundreds of megabytes that the process then kept
+            let (disk_map, folders, truncated) =
+                scan_shared_workspace_disk_bounded(&disk_root, max_files, max_folders);
             let files = self.attach_shared_file_metadata(principal, mission_id, disk_map)?;
             (files, folders, truncated)
         } else {
@@ -10549,7 +10599,7 @@ fn is_binary_shared_extension(rel_path: &str) -> bool {
         || lower.ends_with(".zip")
 }
 
-fn is_ignored_workspace_dir(name: &str) -> bool {
+pub(crate) fn is_ignored_workspace_dir(name: &str) -> bool {
     matches!(
         name,
         "target"
