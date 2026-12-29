@@ -4,6 +4,7 @@ import type {
   AgentRunStatus,
   ApplySystemUpdateRequest,
   ApplySystemUpdateResponse,
+  ApproveSkillProposalPayload,
   ApproveSkillProposalResponse,
   AuthFlowStatus,
   AuthStatus,
@@ -1428,11 +1429,20 @@ export class CaptainClient {
     return this.request("POST", "/v1/skills/proposals", payload);
   }
 
-  approveSkillProposal(id: string, note?: string): Promise<ApproveSkillProposalResponse> {
+  /** Applies a pending proposal. `force` replaces a skill that changed after the proposal was written; without it the daemon answers 409. */
+  approveSkillProposal(
+    id: string,
+    note?: string,
+    options?: { readonly force?: boolean },
+  ): Promise<ApproveSkillProposalResponse> {
+    const payload: ApproveSkillProposalPayload = {
+      ...(note && note.trim().length > 0 ? { note: note.trim() } : {}),
+      ...(options?.force === true ? { force: true } : {}),
+    };
     return this.request(
       "POST",
       `/v1/skills/proposals/${encodeURIComponent(id)}/approve`,
-      note && note.trim().length > 0 ? { note: note.trim() } : {},
+      payload,
     );
   }
 

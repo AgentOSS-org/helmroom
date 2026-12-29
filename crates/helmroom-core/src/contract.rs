@@ -711,12 +711,13 @@ pub struct ReassignWorkerResponse {
 }
 
 pub use crate::skills::{
-    ApproveSkillProposalResponse, CreateSkillProposalRequest, CreateSkillRequest,
-    DeleteSkillFileResponse, DeleteSkillResponse, DiscoverSkillsResponse, ImportSkillRequest,
-    InitialSkillFile, ListSkillFilesResponse, ListSkillProposalsResponse, ListSkillsResponse,
-    ReviewSkillProposalRequest, SkillAttachmentRequest, SkillAttachmentResponse,
-    SkillDetailResponse, SkillProposalFileChange, SkillProposalId, SkillProposalKind,
-    SkillProposalStatus, SkillProposalSummary, UpdateSkillRequest, WriteSkillFileRequest,
+    ApproveSkillProposalRequest, ApproveSkillProposalResponse, CreateSkillProposalRequest,
+    CreateSkillRequest, DeleteSkillFileResponse, DeleteSkillResponse, DiscoverSkillsResponse,
+    ImportSkillRequest, InitialSkillFile, ListSkillFilesResponse, ListSkillProposalsResponse,
+    ListSkillsResponse, ReviewSkillProposalRequest, SkillAttachmentRequest,
+    SkillAttachmentResponse, SkillDetailResponse, SkillProposalFileChange, SkillProposalId,
+    SkillProposalKind, SkillProposalStatus, SkillProposalSummary, UpdateSkillRequest,
+    WriteSkillFileRequest,
 };
 
 pub use crate::update::{

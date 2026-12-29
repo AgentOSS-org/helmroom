@@ -1857,7 +1857,7 @@ fn migration_028_swaps_the_indexes_keeps_every_row_and_is_idempotent() -> Upgrad
     assert!(!upgraded.contains(&"idx_shared_files_mission".to_string()));
     assert!(!upgraded.contains(&"idx_shared_file_reads_mission".to_string()));
     assert!(upgraded.contains(&"idx_chat_workspace_recent".to_string()));
-    assert_eq!(schema_version(&db_path)?, 29);
+    assert_eq!(schema_version(&db_path)?, 30);
     let recorded: i64 = Connection::open(&db_path)
         .expect("raw sqlite")
         .query_row(
@@ -1885,7 +1885,7 @@ fn migration_028_swaps_the_indexes_keeps_every_row_and_is_idempotent() -> Upgrad
         .expect("forget v28");
     drop(CaptainStore::open(&db_path).expect("apply v28 a second time"));
     assert_eq!(index_names(&db_path)?, upgraded);
-    assert_eq!(schema_version(&db_path)?, 29);
+    assert_eq!(schema_version(&db_path)?, 30);
     assert_eq!(table_rows(&db_path, "shared_files")?, 40);
     assert_eq!(table_rows(&db_path, "shared_file_reads")?, 40);
     assert_eq!(table_rows(&db_path, "chat_messages")?, 40);
@@ -1931,7 +1931,7 @@ fn an_upgrade_over_several_versions_takes_one_backup() -> UpgradeResult<()> {
         mission.id
     );
     drop(store);
-    assert_eq!(schema_version(&db_path)?, 29);
+    assert_eq!(schema_version(&db_path)?, 30);
     assert_eq!(backup_names(dir.path())?, vec!["captain.db.pre-v27.bak"]);
     assert_eq!(
         schema_version(&dir.path().join("captain.db.pre-v27.bak"))?,
@@ -2002,7 +2002,7 @@ fn migration_029_adds_sandboxes_keeps_every_row_and_is_idempotent() -> UpgradeRe
     assert!(!store.has_any_sandbox_profile());
     drop(store);
 
-    assert_eq!(schema_version(&db_path)?, 29);
+    assert_eq!(schema_version(&db_path)?, 30);
     let tables = table_names(&db_path)?;
     assert!(tables.contains(&"sandbox_profiles".to_string()));
     assert!(tables.contains(&"sandbox_instances".to_string()));
@@ -2032,8 +2032,283 @@ fn migration_029_adds_sandboxes_keeps_every_row_and_is_idempotent() -> UpgradeRe
         .execute("DELETE FROM schema_migrations WHERE version = 29", [])
         .expect("forget v29");
     drop(CaptainStore::open(&db_path).expect("apply v29 a second time"));
-    assert_eq!(schema_version(&db_path)?, 29);
+    assert_eq!(schema_version(&db_path)?, 30);
     assert_eq!(table_rows(&db_path, "missions")?, 1);
     assert_eq!(table_rows(&db_path, "sandbox_profiles")?, 0);
+    Ok(())
+}
+
+fn skill_proposal_rows(db_path: &std::path::Path, columns: &str) -> UpgradeResult<Vec<String>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT json_array({columns}) FROM skill_proposals ORDER BY id"
+    ))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+const PRE_V30_PROPOSAL_COLUMNS: &str = "id, workspace_id, kind, target_skill_id, slug, name, description, default_global, files_json, rationale, proposed_by, mission_id, worker_id, status, reviewed_by, review_note, created_at, updated_at";
+
+#[test]
+fn migration_030_rebuilds_skill_proposals_keeps_every_row_and_is_idempotent() -> UpgradeResult<()> {
+    use helmroom_core::error::ErrorCode;
+    use helmroom_core::skills::{
+        CreateSkillProposalRequest, CreateSkillRequest, SkillProposalFileChange, SkillProposalKind,
+        SkillProposalStatus,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("captain.db");
+    let ws = WorkspaceId::default_workspace();
+    let op = Principal::operator(ws.clone(), "dub");
+    let other_author = Principal::operator(ws, "ana");
+    let propose =
+        |kind: SkillProposalKind, target: Option<&str>, name: Option<&str>, body: &str| {
+            CreateSkillProposalRequest {
+                kind,
+                target_skill_id: target.map(String::from),
+                slug: None,
+                name: name.map(String::from),
+                description: None,
+                default_global: None,
+                files: vec![SkillProposalFileChange {
+                    path: "notes.md".to_string(),
+                    content: Some(body.to_string()),
+                    executable: false,
+                    delete: false,
+                }],
+                rationale: Some("Seeded before v30".to_string()),
+                mission_id: None,
+                worker_id: None,
+            }
+        };
+
+    let store = CaptainStore::open(&db_path).expect("open store");
+    store
+        .create_skill(
+            &op,
+            &CreateSkillRequest {
+                slug: Some("legacy-skill".to_string()),
+                name: Some("Legacy Skill".to_string()),
+                description: Some("Seeded before v30".to_string()),
+                skill_md: None,
+                default_global: false,
+                files: vec![],
+            },
+        )
+        .expect("seed skill");
+    let pending = store
+        .create_skill_proposal(
+            &op,
+            &propose(
+                SkillProposalKind::UpdateSkill,
+                Some("legacy-skill"),
+                None,
+                "- legacy pending edit\n",
+            ),
+        )
+        .expect("seed pending update");
+    let approved = store
+        .create_skill_proposal(
+            &op,
+            &propose(
+                SkillProposalKind::CreateSkill,
+                None,
+                Some("Made By Proposal"),
+                "- created\n",
+            ),
+        )
+        .expect("seed create proposal");
+    store
+        .approve_skill_proposal(&op, approved.id.as_str(), Some("ship it"), false)
+        .expect("approve seeded create");
+    let rejected = store
+        .create_skill_proposal(
+            &op,
+            &propose(
+                SkillProposalKind::CreateSkill,
+                None,
+                Some("Turned Down"),
+                "- no\n",
+            ),
+        )
+        .expect("seed rejected proposal");
+    store
+        .reject_skill_proposal(&op, rejected.id.as_str(), Some("not now"))
+        .expect("reject seeded proposal");
+    drop(store);
+
+    {
+        let raw = Connection::open(&db_path).expect("raw sqlite");
+        raw.execute_batch(&format!(
+            "DROP INDEX idx_skill_proposals_workspace_status_created;
+             DROP INDEX idx_skill_proposals_target_status;
+             ALTER TABLE skill_proposals RENAME TO skill_proposals_at_v30;
+             {}
+             INSERT INTO skill_proposals ({PRE_V30_PROPOSAL_COLUMNS}) SELECT {PRE_V30_PROPOSAL_COLUMNS} FROM skill_proposals_at_v30;
+             DROP TABLE skill_proposals_at_v30;
+             UPDATE skills SET updated_at = 1700000000 WHERE slug = 'legacy-skill';
+             UPDATE skill_proposals SET created_at = 1700000100, updated_at = 1700000100 WHERE id = '{}';
+             DELETE FROM schema_migrations WHERE version >= 30;",
+            include_str!("../migrations/023_skill_proposals.sql"),
+            pending.id.as_str(),
+        ))
+        .expect("rewind to v29");
+        assert!(
+            raw.execute(
+                "UPDATE skill_proposals SET status = 'superseded' WHERE id = ?1",
+                params![rejected.id.as_str()],
+            )
+            .is_err(),
+            "the v29 table refuses the superseded status"
+        );
+    }
+    assert_eq!(schema_version(&db_path)?, 29);
+    assert!(!column_names(&db_path, "skill_proposals")?.contains(&"base_fingerprint".to_string()));
+    let before = skill_proposal_rows(&db_path, PRE_V30_PROPOSAL_COLUMNS)?;
+    assert_eq!(before.len(), 3);
+
+    let store = CaptainStore::open(&db_path).expect("upgrade v29 database");
+    assert_eq!(schema_version(&db_path)?, 30);
+    assert_eq!(
+        skill_proposal_rows(&db_path, PRE_V30_PROPOSAL_COLUMNS)?,
+        before,
+        "every proposal row survives the rebuild unchanged"
+    );
+    let columns = column_names(&db_path, "skill_proposals")?;
+    for column in [
+        "base_fingerprint",
+        "base_updated_at",
+        "superseded_by_proposal_id",
+        "outdated_by_proposal_id",
+    ] {
+        assert!(columns.contains(&column.to_string()), "{column} is added");
+    }
+    assert_eq!(
+        skill_proposal_rows(
+            &db_path,
+            "base_fingerprint, base_updated_at, superseded_by_proposal_id, outdated_by_proposal_id"
+        )?,
+        vec!["[null,null,null,null]"; 3],
+        "proposals from before v30 have no recorded base"
+    );
+    assert!(!table_names(&db_path)?.contains(&"skill_proposals_v30".to_string()));
+    let indexes = index_names(&db_path)?;
+    for index in [
+        "idx_skill_proposals_workspace_status_created",
+        "idx_skill_proposals_target_status",
+    ] {
+        assert!(indexes.contains(&index.to_string()), "{index} exists");
+    }
+    {
+        let raw = Connection::open(&db_path).expect("raw sqlite");
+        let (parent, on_delete): (String, String) = raw
+            .query_row(
+                "SELECT \"table\", on_delete FROM pragma_foreign_key_list('skill_proposals')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("the rebuilt table keeps its foreign key");
+        assert_eq!(
+            (parent.as_str(), on_delete.as_str()),
+            ("skills", "SET NULL")
+        );
+        let violations: i64 = raw
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .expect("foreign key check");
+        assert_eq!(violations, 0);
+    }
+    assert_eq!(backup_names(dir.path())?, vec!["captain.db.pre-v30.bak"]);
+    let backup = dir.path().join("captain.db.pre-v30.bak");
+    assert_eq!(schema_version(&backup)?, 29);
+    assert_eq!(table_rows(&backup, "skill_proposals")?, 3);
+
+    let legacy = store
+        .get_skill_proposal(&op, pending.id.as_str())
+        .expect("legacy pending proposal");
+    assert_eq!(legacy.status, SkillProposalStatus::Pending);
+    assert!(legacy.base_fingerprint.is_none());
+    assert!(
+        !legacy.is_stale,
+        "the skill has not changed since the legacy proposal was created"
+    );
+
+    // why: a proposal from before v30 has no fingerprint, so a newer update is caught by the skill's update time
+    let newer = store
+        .create_skill_proposal(
+            &other_author,
+            &propose(
+                SkillProposalKind::UpdateSkill,
+                Some("legacy-skill"),
+                None,
+                "- newer edit\n",
+            ),
+        )
+        .expect("another author proposes after the upgrade");
+    assert!(newer.base_fingerprint.is_some());
+    assert_eq!(newer.competing_pending_count, 1);
+    store
+        .approve_skill_proposal(&op, newer.id.as_str(), None, false)
+        .expect("approve the newer update");
+    let legacy = store
+        .get_skill_proposal(&op, pending.id.as_str())
+        .expect("legacy pending proposal");
+    assert!(legacy.is_stale);
+    assert!(
+        legacy
+            .stale_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains(newer.id.as_str())),
+        "{:?}",
+        legacy.stale_reason
+    );
+    let err = store
+        .approve_skill_proposal(&op, pending.id.as_str(), None, false)
+        .expect_err("the legacy proposal fails closed");
+    assert_eq!(err.code, ErrorCode::Conflict);
+    let notes_path = store.skills_dir().join("legacy-skill/notes.md");
+    assert_eq!(std::fs::read(&notes_path)?, b"- newer edit\n");
+
+    // why: the rebuilt table must accept the status the v29 table refused
+    let replacement = store
+        .create_skill_proposal(
+            &op,
+            &propose(
+                SkillProposalKind::UpdateSkill,
+                Some("legacy-skill"),
+                None,
+                "- legacy author tries again\n",
+            ),
+        )
+        .expect("the legacy author files a newer update");
+    let replaced = store
+        .get_skill_proposal(&op, pending.id.as_str())
+        .expect("legacy proposal after being replaced");
+    assert_eq!(replaced.status, SkillProposalStatus::Superseded);
+    assert_eq!(replaced.superseded_by_proposal_id, Some(replacement.id));
+    drop(store);
+
+    // why: a daemon stopped after the rebuild but before the version was recorded runs the step again, and must not blank what v30 recorded
+    let v30_columns = "id, status, base_fingerprint, base_updated_at, superseded_by_proposal_id, outdated_by_proposal_id";
+    let recorded = skill_proposal_rows(&db_path, v30_columns)?;
+    assert_eq!(recorded.len(), 5);
+    assert!(
+        recorded
+            .iter()
+            .any(|row| row.contains(pending.id.as_str()) && row.contains(newer.id.as_str())),
+        "the legacy proposal records the approval that outdated it: {recorded:?}"
+    );
+    Connection::open(&db_path)
+        .expect("raw sqlite")
+        .execute("DELETE FROM schema_migrations WHERE version = 30", [])
+        .expect("forget v30");
+    drop(CaptainStore::open(&db_path).expect("apply v30 a second time"));
+    assert_eq!(schema_version(&db_path)?, 30);
+    assert_eq!(skill_proposal_rows(&db_path, v30_columns)?, recorded);
+    assert_eq!(std::fs::read(&notes_path)?, b"- newer edit\n");
     Ok(())
 }
