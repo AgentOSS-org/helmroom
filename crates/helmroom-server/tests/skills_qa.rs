@@ -1857,3 +1857,596 @@ async fn skill_pull_tracking_is_deterministic_and_deduplicated_per_run() {
 
     let _ = tx.send(true);
 }
+
+async fn mcp_tool_call(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    session: &str,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, String> {
+    client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(token)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .header("Mcp-Session-Id", session)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("mcp tools/call {name}: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("decode mcp tools/call {name}: {e}"))
+}
+
+async fn mcp_session(client: &reqwest::Client, url: &str, token: &str) -> Result<String, String> {
+    client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(token)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .map_err(|e| format!("mcp initialize: {e}"))?
+        .headers()
+        .get("Mcp-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .ok_or_else(|| "mcp initialize returned no session id".to_string())
+}
+
+fn update_proposal_body(target: &str, files: &[(&str, &str)]) -> Value {
+    json!({
+        "kind": "update_skill",
+        "target_skill_id": target,
+        "rationale": "Keep the skill current",
+        "files": files
+            .iter()
+            .map(|(path, content)| json!({ "path": path, "content": content }))
+            .collect::<Vec<_>>()
+    })
+}
+
+#[tokio::test]
+async fn skill_proposal_conflict_guard_http_mcp_cli_parity() {
+    let (url, state, tx, _tmp) = spawn_test_server().await.expect("spawn test server");
+    let client = reqwest::Client::new();
+
+    let boot = client
+        .post(format!("{url}/v1/auth/bootstrap"))
+        .json(&json!({ "handle": "dub", "password": "correct-horse-battery-staple" }))
+        .send()
+        .await
+        .expect("bootstrap");
+    assert_eq!(boot.status(), 200);
+
+    let op = Principal::operator(WorkspaceId::default_workspace(), "dub");
+    let (_, op_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "op-cli",
+            ActorType::Operator,
+            "dub",
+            None,
+            None,
+            Scope::operator_scopes(),
+            Some(3600),
+        )
+        .expect("mint op token");
+    let mission = state
+        .store
+        .create_mission(&op, "Forge", "Guard QA", "", "main", ProviderPlan::Claude)
+        .expect("create mission");
+    let mut agent_tokens = Vec::new();
+    for title in ["Agent A", "Agent B"] {
+        let worker = state
+            .store
+            .spawn_worker(&op, &mission.id, title, "Propose", ProviderPlan::Claude)
+            .expect("spawn crewmate");
+        let (_, token) = state
+            .store
+            .mint_token(
+                &op,
+                &format!("tok-{}", worker.id.as_str()),
+                ActorType::Worker,
+                &format!("worker:{}", worker.id.as_str()),
+                Some(&mission.id),
+                Some(&worker.id),
+                Scope::worker_scopes(),
+                Some(3600),
+            )
+            .expect("mint crewmate token");
+        agent_tokens.push(token);
+    }
+    let (tok_a, tok_b) = (agent_tokens[0].clone(), agent_tokens[1].clone());
+    let op_mcp = mcp_session(&client, &url, &op_tok)
+        .await
+        .expect("operator mcp session");
+    let b_mcp = mcp_session(&client, &url, &tok_b)
+        .await
+        .expect("agent mcp session");
+
+    let skill: SkillSummary = client
+        .post(format!("{url}/v1/skills"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({
+            "slug": "website-hook",
+            "name": "Website Hook",
+            "description": "Site architecture",
+            "skill_md": "# Website Hook\nv1\n",
+            "default_global": true,
+            "files": [{ "path": "principles-log.md", "content": "- principle one\n" }]
+        }))
+        .send()
+        .await
+        .expect("create skill")
+        .json()
+        .await
+        .expect("decode skill");
+    let skill_dir = Path::new(&skill.disk_path).to_path_buf();
+    let propose_http = |token: String, body: Value| {
+        let client = client.clone();
+        let url = url.clone();
+        async move {
+            let resp = client
+                .post(format!("{url}/v1/skills/proposals"))
+                .bearer_auth(token)
+                .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+                .json(&body)
+                .send()
+                .await
+                .expect("propose over http");
+            assert_eq!(resp.status(), 200);
+            resp.json::<SkillProposalSummary>()
+                .await
+                .expect("decode proposal")
+        }
+    };
+    let approve_http = |id: String, body: Value| {
+        let client = client.clone();
+        let url = url.clone();
+        let op_tok = op_tok.clone();
+        async move {
+            client
+                .post(format!("{url}/v1/skills/proposals/{id}/approve"))
+                .bearer_auth(op_tok)
+                .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+                .json(&body)
+                .send()
+                .await
+                .expect("approve over http")
+        }
+    };
+    let list_http = |query: String| {
+        let client = client.clone();
+        let url = url.clone();
+        let op_tok = op_tok.clone();
+        async move {
+            client
+                .get(format!("{url}/v1/skills/proposals{query}"))
+                .bearer_auth(op_tok)
+                .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+                .send()
+                .await
+                .expect("list proposals")
+                .json::<ListSkillProposalsResponse>()
+                .await
+                .expect("decode proposals")
+                .proposals
+        }
+    };
+
+    let a_first = propose_http(
+        tok_a.clone(),
+        update_proposal_body("website-hook", &[("principles-log.md", "- A first\n")]),
+    )
+    .await;
+    assert!(a_first.base_fingerprint.is_some());
+    let a_older = propose_http(
+        tok_a.clone(),
+        update_proposal_body(
+            "website-hook",
+            &[
+                ("SKILL.md", "# Website Hook\nolder edit\n"),
+                ("principles-log.md", "- principle one\n- principle two\n"),
+            ],
+        ),
+    )
+    .await;
+
+    let superseded = list_http("?status=superseded".to_string()).await;
+    assert_eq!(superseded.len(), 1);
+    assert_eq!(superseded[0].id, a_first.id);
+    assert_eq!(superseded[0].status, SkillProposalStatus::Superseded);
+    assert_eq!(
+        superseded[0].superseded_by_proposal_id,
+        Some(a_older.id.clone())
+    );
+
+    let newer_md = "# Website Hook\nolder edit\nplus the newer superset\n";
+    let newer_log = "- principle one\n- principle two\n- principle three\n";
+    let b_newer_mcp = mcp_tool_call(
+        &client,
+        &url,
+        &tok_b,
+        &b_mcp,
+        "skill_propose",
+        update_proposal_body(
+            "website-hook",
+            &[("SKILL.md", newer_md), ("principles-log.md", newer_log)],
+        ),
+    )
+    .await
+    .expect("mcp tool call");
+    assert_eq!(b_newer_mcp["result"]["isError"], false, "{b_newer_mcp}");
+    let b_newer_id = b_newer_mcp["result"]["structuredContent"]["id"]
+        .as_str()
+        .expect("mcp proposal id")
+        .to_string();
+    assert_eq!(
+        b_newer_mcp["result"]["structuredContent"]["competing_pending_count"],
+        1
+    );
+
+    let pending = list_http("?status=pending".to_string()).await;
+    assert_eq!(pending.len(), 2);
+    for p in &pending {
+        assert_eq!(p.competing_pending_count, 1, "{}", p.id.as_str());
+        assert!(!p.is_stale, "{}", p.id.as_str());
+    }
+
+    let approve_newer = approve_http(b_newer_id.clone(), json!({})).await;
+    assert_eq!(approve_newer.status(), 200);
+
+    let stale_http = approve_http(a_older.id.as_str().to_string(), json!({ "note": "late" })).await;
+    assert_eq!(stale_http.status(), 409);
+    let stale_http_body: Value = stale_http.json().await.expect("decode 409 body");
+    assert_eq!(stale_http_body["error"]["code"], "E_CONFLICT");
+    let http_message = stale_http_body["error"]["message"]
+        .as_str()
+        .expect("409 message");
+    assert!(http_message.contains(&b_newer_id), "{http_message}");
+    assert!(
+        http_message.contains("SKILL.md, principles-log.md"),
+        "{http_message}"
+    );
+    assert!(
+        stale_http_body["error"]["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("force=true") && hint.contains("Overwrite anyway")),
+        "{stale_http_body}"
+    );
+
+    let explicit_false =
+        approve_http(a_older.id.as_str().to_string(), json!({ "force": false })).await;
+    assert_eq!(explicit_false.status(), 409);
+
+    let stale_mcp = mcp_tool_call(
+        &client,
+        &url,
+        &op_tok,
+        &op_mcp,
+        "skill_proposal_approve",
+        json!({ "proposal_id": a_older.id.as_str() }),
+    )
+    .await
+    .expect("mcp tool call");
+    assert_eq!(stale_mcp["result"]["isError"], true, "{stale_mcp}");
+    assert_eq!(
+        stale_mcp["result"]["structuredContent"]["error"]["code"],
+        "E_CONFLICT"
+    );
+    assert_eq!(
+        stale_mcp["result"]["structuredContent"]["error"]["message"],
+        stale_http_body["error"]["message"],
+        "HTTP and MCP report the same conflict"
+    );
+
+    assert_eq!(
+        fs::read_to_string(skill_dir.join("SKILL.md")).expect("SKILL.md"),
+        newer_md,
+        "refused approvals leave the newer files byte for byte"
+    );
+    assert_eq!(
+        fs::read_to_string(skill_dir.join("principles-log.md")).expect("principles-log.md"),
+        newer_log
+    );
+
+    let one_http = list_http(format!("?id={}", a_older.id.as_str())).await;
+    assert_eq!(one_http.len(), 1);
+    assert!(one_http[0].is_stale);
+    let expected_reason =
+        format!("Skill was updated by {b_newer_id} after this proposal was created.");
+    assert_eq!(
+        one_http[0].stale_reason.as_deref(),
+        Some(expected_reason.as_str())
+    );
+    assert_eq!(one_http[0].status, SkillProposalStatus::Pending);
+    assert!(
+        list_http(format!("?id={}&status=approved", a_older.id.as_str()))
+            .await
+            .is_empty(),
+        "the id filter still honours the status filter"
+    );
+    let missing = client
+        .get(format!("{url}/v1/skills/proposals?id=sp-missing0"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("list unknown id");
+    assert_eq!(missing.status(), 404);
+
+    let listed_mcp = mcp_tool_call(
+        &client,
+        &url,
+        &tok_b,
+        &b_mcp,
+        "skill_proposals",
+        json!({ "status": "pending" }),
+    )
+    .await
+    .expect("mcp tool call");
+    let mcp_pending = listed_mcp["result"]["structuredContent"]["proposals"]
+        .as_array()
+        .expect("mcp proposals");
+    assert_eq!(mcp_pending.len(), 1);
+    assert_eq!(mcp_pending[0]["id"], a_older.id.as_str());
+    assert_eq!(mcp_pending[0]["is_stale"], true);
+    assert_eq!(mcp_pending[0]["stale_reason"], expected_reason.as_str());
+    assert_eq!(mcp_pending[0]["competing_pending_count"], 0);
+
+    let agent_force = mcp_tool_call(
+        &client,
+        &url,
+        &tok_b,
+        &b_mcp,
+        "skill_proposal_approve",
+        json!({ "proposal_id": a_older.id.as_str(), "force": true }),
+    )
+    .await
+    .expect("mcp tool call");
+    assert_eq!(agent_force["result"]["isError"], true);
+    assert_eq!(
+        agent_force["result"]["structuredContent"]["error"]["code"], "E_FORBIDDEN",
+        "an agent cannot approve, forced or not"
+    );
+    let agent_reject = mcp_tool_call(
+        &client,
+        &url,
+        &tok_b,
+        &b_mcp,
+        "skill_proposal_reject",
+        json!({ "proposal_id": a_older.id.as_str() }),
+    )
+    .await
+    .expect("mcp tool call");
+    assert_eq!(
+        agent_reject["result"]["structuredContent"]["error"]["code"],
+        "E_FORBIDDEN"
+    );
+
+    let forced_mcp = mcp_tool_call(
+        &client,
+        &url,
+        &op_tok,
+        &op_mcp,
+        "skill_proposal_approve",
+        json!({ "proposal_id": a_older.id.as_str(), "force": true, "note": "replace on purpose" }),
+    )
+    .await
+    .expect("mcp tool call");
+    assert_eq!(forced_mcp["result"]["isError"], false, "{forced_mcp}");
+    assert_eq!(
+        forced_mcp["result"]["structuredContent"]["proposal"]["status"],
+        "approved"
+    );
+    assert_eq!(
+        fs::read_to_string(skill_dir.join("SKILL.md")).expect("SKILL.md"),
+        "# Website Hook\nolder edit\n"
+    );
+
+    let b_second = propose_http(
+        tok_b.clone(),
+        update_proposal_body("website-hook", &[("principles-log.md", "- B second\n")]),
+    )
+    .await;
+    let direct_edit = client
+        .put(format!(
+            "{url}/v1/skills/website-hook/files/principles-log.md"
+        ))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&WriteSkillFileRequest {
+            content: "- operator hand edit\n".to_string(),
+            executable: None,
+        })
+        .send()
+        .await
+        .expect("operator edits the skill directly");
+    assert_eq!(direct_edit.status(), 200);
+    let after_edit = approve_http(b_second.id.as_str().to_string(), json!({})).await;
+    assert_eq!(after_edit.status(), 409);
+    let after_edit_body: Value = after_edit.json().await.expect("decode 409 body");
+    assert!(
+        after_edit_body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Skill was edited after this proposal was created.")),
+        "{after_edit_body}"
+    );
+    assert_eq!(
+        fs::read_to_string(skill_dir.join("principles-log.md")).expect("principles-log.md"),
+        "- operator hand edit\n"
+    );
+    let forced_http =
+        approve_http(b_second.id.as_str().to_string(), json!({ "force": true })).await;
+    assert_eq!(forced_http.status(), 200);
+    let forced_http_body: ApproveSkillProposalResponse =
+        forced_http.json().await.expect("decode forced approve");
+    assert_eq!(
+        forced_http_body.proposal.status,
+        SkillProposalStatus::Approved
+    );
+    assert_eq!(
+        fs::read_to_string(skill_dir.join("principles-log.md")).expect("principles-log.md"),
+        "- B second\n"
+    );
+
+    let events = state
+        .store
+        .list_events_since(&op, 0, 500)
+        .expect("list events");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "skill.updated" && e.summary.contains("superseded")),
+        "superseding publishes skill.updated"
+    );
+    let audit = state.store.list_audit(&op, 500).expect("list audit");
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|a| a.action == "skill.proposal.approved"
+                && a.summary.contains("(forced overwrite over changed base)"))
+            .count(),
+        2,
+        "both forced approvals are recorded as overwrites"
+    );
+
+    let tools: Value = client
+        .post(format!("{url}/mcp"))
+        .bearer_auth(&op_tok)
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .header("Mcp-Session-Id", &op_mcp)
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .expect("mcp tools/list")
+        .json()
+        .await
+        .expect("decode tools/list");
+    let approve_tool = tools["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|t| t["name"] == "skill_proposal_approve")
+        .expect("skill_proposal_approve is listed");
+    assert_eq!(
+        approve_tool["inputSchema"]["properties"]["force"]["type"],
+        "boolean"
+    );
+
+    let bin_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/helmroom");
+    if bin_path.exists() {
+        let cli_prop = propose_http(
+            tok_a.clone(),
+            update_proposal_body(
+                "website-hook",
+                &[("principles-log.md", "- A via cli review\n")],
+            ),
+        )
+        .await;
+        let competing = propose_http(
+            tok_b.clone(),
+            update_proposal_body("website-hook", &[("principles-log.md", "- B competing\n")]),
+        )
+        .await;
+        let approve_competing = approve_http(competing.id.as_str().to_string(), json!({})).await;
+        assert_eq!(approve_competing.status(), 200);
+
+        let run_cli = |args: Vec<String>| {
+            let bin_path = bin_path.clone();
+            let url = url.clone();
+            let op_tok = op_tok.clone();
+            async move {
+                tokio::process::Command::from(common::cli_command(&bin_path))
+                    .args(["--url", &url, "--json", "skill"])
+                    .args(args)
+                    .env("HELMROOM_TOKEN", &op_tok)
+                    .output()
+                    .await
+                    .expect("run helmroom skill")
+            }
+        };
+        let id = cli_prop.id.as_str().to_string();
+
+        let show = run_cli(vec!["proposal".into(), "show".into(), id.clone()]).await;
+        assert!(
+            show.status.success(),
+            "cli proposal show failed: {}",
+            String::from_utf8_lossy(&show.stderr)
+        );
+        let shown: Value = serde_json::from_slice(&show.stdout).expect("decode cli show");
+        assert_eq!(shown["id"], id.as_str());
+        assert_eq!(shown["is_stale"], true);
+
+        let refused = run_cli(vec!["proposal".into(), "approve".into(), id.clone()]).await;
+        assert!(!refused.status.success(), "an outdated approve must fail");
+        let refused_text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(refused_text.contains("E_CONFLICT"), "{refused_text}");
+        assert!(refused_text.contains("force=true"), "{refused_text}");
+        assert_eq!(
+            fs::read_to_string(skill_dir.join("principles-log.md")).expect("principles-log.md"),
+            "- B competing\n"
+        );
+
+        let forced = run_cli(vec![
+            "proposal".into(),
+            "approve".into(),
+            id.clone(),
+            "--force".into(),
+            "--note".into(),
+            "cli overwrite".into(),
+        ])
+        .await;
+        assert!(
+            forced.status.success(),
+            "cli forced approve failed: {}",
+            String::from_utf8_lossy(&forced.stderr)
+        );
+        let forced_json: Value =
+            serde_json::from_slice(&forced.stdout).expect("decode cli approve");
+        assert_eq!(forced_json["proposal"]["status"], "approved");
+        assert_eq!(forced_json["proposal"]["review_note"], "cli overwrite");
+        assert_eq!(
+            fs::read_to_string(skill_dir.join("principles-log.md")).expect("principles-log.md"),
+            "- A via cli review\n"
+        );
+
+        let to_reject = propose_http(
+            tok_a.clone(),
+            update_proposal_body("website-hook", &[("principles-log.md", "- reject me\n")]),
+        )
+        .await;
+        let rejected = run_cli(vec![
+            "proposal".into(),
+            "reject".into(),
+            to_reject.id.as_str().to_string(),
+            "--note".into(),
+            "not needed".into(),
+        ])
+        .await;
+        assert!(
+            rejected.status.success(),
+            "cli reject failed: {}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+        let rejected_json: Value =
+            serde_json::from_slice(&rejected.stdout).expect("decode cli reject");
+        assert_eq!(rejected_json["status"], "rejected");
+    }
+
+    let _ = tx.send(true);
+}

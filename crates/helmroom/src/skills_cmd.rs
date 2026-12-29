@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::skills::{
-    CreateSkillProposalRequest, CreateSkillRequest, DeleteSkillResponse, DiscoverSkillsResponse,
-    ImportSkillRequest, ListSkillFilesResponse, ListSkillProposalsResponse, ListSkillsResponse,
-    SkillAttachmentRequest, SkillAttachmentResponse, SkillAttachmentScope, SkillDetailResponse,
-    SkillFileContent, SkillProposalFileChange, SkillProposalKind, SkillProposalStatus,
-    SkillProposalSummary, SkillSummary, WriteSkillFileRequest, resolve_create_skill_slug,
-    validate_skill_rel_path,
+    ApproveSkillProposalRequest, ApproveSkillProposalResponse, CreateSkillProposalRequest,
+    CreateSkillRequest, DeleteSkillResponse, DiscoverSkillsResponse, ImportSkillRequest,
+    ListSkillFilesResponse, ListSkillProposalsResponse, ListSkillsResponse,
+    ReviewSkillProposalRequest, SkillAttachmentRequest, SkillAttachmentResponse,
+    SkillAttachmentScope, SkillDetailResponse, SkillFileContent, SkillProposalFileChange,
+    SkillProposalId, SkillProposalKind, SkillProposalStatus, SkillProposalSummary, SkillSummary,
+    WriteSkillFileRequest, resolve_create_skill_slug, validate_skill_rel_path,
 };
 use helmroom_core::types::{MissionId, WorkerId};
 use reqwest::Method;
@@ -209,9 +210,69 @@ pub enum SkillCmd {
     },
     #[command(about = "List skill proposals pending or reviewed by a human operator")]
     Proposals {
-        #[arg(long, help = "Filter by status: pending, approved, or rejected")]
+        #[arg(
+            long,
+            help = "Filter by status: pending, approved, rejected, or superseded"
+        )]
         status: Option<String>,
     },
+    #[command(about = "Inspect, approve, or reject one skill proposal")]
+    Proposal {
+        #[command(subcommand)]
+        cmd: SkillProposalCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillProposalCmd {
+    #[command(about = "Show one proposal, including whether its skill changed since it was filed")]
+    Show {
+        #[arg(help = "Skill proposal ID (e.g. sp-1a2b3c4d)")]
+        id: String,
+    },
+    #[command(about = "Approve and apply a pending skill proposal (human operator only)")]
+    Approve {
+        #[arg(help = "Skill proposal ID (e.g. sp-1a2b3c4d)")]
+        id: String,
+        #[arg(long, help = "Optional review note")]
+        note: Option<String>,
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Apply an outdated update anyway, replacing changes made to the skill after it was proposed"
+        )]
+        force: bool,
+    },
+    #[command(about = "Reject a pending skill proposal (human operator only)")]
+    Reject {
+        #[arg(help = "Skill proposal ID (e.g. sp-1a2b3c4d)")]
+        id: String,
+        #[arg(long, help = "Optional review note")]
+        note: Option<String>,
+    },
+}
+
+/// The warnings a reviewer should see before acting on a pending proposal.
+fn proposal_review_notes(p: &SkillProposalSummary) -> Vec<String> {
+    let mut notes = Vec::new();
+    if p.is_stale {
+        notes.push(format!(
+            "OUTDATED: {}",
+            p.stale_reason
+                .as_deref()
+                .unwrap_or("The skill changed after this proposal was created.")
+        ));
+    }
+    if p.competing_pending_count > 0 {
+        notes.push(format!(
+            "{} other pending proposal(s) target '{}'; approving one marks the others outdated.",
+            p.competing_pending_count, p.slug
+        ));
+    }
+    if let Some(ref newer) = p.superseded_by_proposal_id {
+        notes.push(format!("Superseded by {}.", newer.as_str()));
+    }
+    notes
 }
 
 fn print_line(text: &str) {
@@ -765,6 +826,9 @@ pub async fn handle_skill_cmd(
                     created.slug,
                     created.status.as_str(),
                 ));
+                for note in proposal_review_notes(&created) {
+                    print_line(&note);
+                }
             }
             Ok(())
         }
@@ -784,20 +848,118 @@ pub async fn handle_skill_cmd(
             } else {
                 for p in resp.proposals {
                     let global_tag = if p.default_global { " [global]" } else { "" };
+                    let stale_tag = if p.is_stale { " [outdated]" } else { "" };
+                    let competing_tag = if p.competing_pending_count > 0 {
+                        format!(" [{} competing]", p.competing_pending_count)
+                    } else {
+                        String::new()
+                    };
                     print_line(&format!(
-                        "{:<14} {:<10} {:<12} {:<24} {:>2} files{}  by {}",
+                        "{:<14} {:<10} {:<12} {:<24} {:>2} files{}{}{}  by {}",
                         p.id.as_str(),
                         p.status.as_str(),
                         p.kind.as_str(),
                         p.slug,
                         p.files.len(),
                         global_tag,
+                        stale_tag,
+                        competing_tag,
                         p.proposed_by
                     ));
                 }
             }
             Ok(())
         }
+        SkillCmd::Proposal { cmd } => match cmd {
+            SkillProposalCmd::Show { id } => {
+                let pid = SkillProposalId::parse(&id)?;
+                let path = format!(
+                    "/v1/skills/proposals?id={}",
+                    encode_path_segment(pid.as_str())
+                );
+                let resp: ListSkillProposalsResponse =
+                    api.request_json::<(), _>(Method::GET, &path, None).await?;
+                let Some(p) = resp.proposals.into_iter().next() else {
+                    return Err(CaptainError::new(
+                        ErrorCode::NotFound,
+                        format!("Skill proposal '{}' not found.", pid.as_str()),
+                        "Run `helmroom skill proposals` to inspect available proposals.",
+                    ));
+                };
+                if json_mode {
+                    emit_json_out(&p)?;
+                } else {
+                    print_line(&format!(
+                        "{}  {}  {} '{}' ({})  by {}",
+                        p.id.as_str(),
+                        p.status.as_str(),
+                        p.kind.as_str(),
+                        p.name,
+                        p.slug,
+                        p.proposed_by
+                    ));
+                    if !p.rationale.is_empty() {
+                        print_line(&format!("Rationale: {}", p.rationale));
+                    }
+                    for note in proposal_review_notes(&p) {
+                        print_line(&note);
+                    }
+                    for change in &p.files {
+                        let action = if change.delete { "delete" } else { "write " };
+                        print_line(&format!("  {action}  {}", change.path));
+                    }
+                }
+                Ok(())
+            }
+            SkillProposalCmd::Approve { id, note, force } => {
+                let pid = SkillProposalId::parse(&id)?;
+                let path = format!(
+                    "/v1/skills/proposals/{}/approve",
+                    encode_path_segment(pid.as_str())
+                );
+                let resp: ApproveSkillProposalResponse = api
+                    .request_json(
+                        Method::POST,
+                        &path,
+                        Some(&ApproveSkillProposalRequest { note, force }),
+                    )
+                    .await?;
+                if json_mode {
+                    emit_json_out(&resp)?;
+                } else {
+                    print_line(&format!(
+                        "Approved skill proposal {} and applied it to '{}'.",
+                        resp.proposal.id.as_str(),
+                        resp.skill.slug
+                    ));
+                }
+                Ok(())
+            }
+            SkillProposalCmd::Reject { id, note } => {
+                let pid = SkillProposalId::parse(&id)?;
+                let path = format!(
+                    "/v1/skills/proposals/{}/reject",
+                    encode_path_segment(pid.as_str())
+                );
+                let rejected: SkillProposalSummary = api
+                    .request_json(
+                        Method::POST,
+                        &path,
+                        Some(&ReviewSkillProposalRequest { note }),
+                    )
+                    .await?;
+                if json_mode {
+                    emit_json_out(&rejected)?;
+                } else {
+                    print_line(&format!(
+                        "Rejected skill proposal {} for '{}'.",
+                        rejected.id.as_str(),
+                        rejected.slug
+                    ));
+                }
+                Ok(())
+            }
+        },
     }
 }
 

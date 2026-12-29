@@ -120,6 +120,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (27, include_str!("../migrations/027_prompt_cache_ttl.sql")),
     (28, include_str!("../migrations/028_large_db_indexes.sql")),
     (29, include_str!("../migrations/029_microvm_sandboxes.sql")),
+    (
+        30,
+        include_str!("../migrations/030_skill_proposal_base_revision.sql"),
+    ),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
@@ -466,6 +470,8 @@ impl CaptainStore {
                     25 => table_has_column(&tx, "pins", "visible_to_crewmates")?,
                     27 => table_has_column(&tx, "missions", "cache_ttl_secs")?,
                     29 => table_has_column(&tx, "missions", "sandbox_profile_id")?,
+                    // why: the rebuild copies only the pre-v30 columns, so running it twice would blank the recorded base revisions
+                    30 => table_has_column(&tx, "skill_proposals", "base_fingerprint")?,
                     _ => false,
                 };
                 if !skip_sql {
