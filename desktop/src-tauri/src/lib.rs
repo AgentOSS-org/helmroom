@@ -50,6 +50,11 @@ fn helmroomd_bin_name() -> &'static str {
     }
 }
 
+fn is_windows_old_desktop_backup_name(name: &str) -> bool {
+    name == "helmroom-desktop.exe.old"
+        || (name.starts_with("helmroom-desktop.exe.") && name.ends_with(".old"))
+}
+
 fn clean_current_exe_path(exe: &Path) -> PathBuf {
     // why: on Linux, replacing an active binary causes /proc/self/exe to report a trailing " (deleted)" suffix
     let raw = exe.to_string_lossy();
@@ -57,6 +62,173 @@ fn clean_current_exe_path(exe: &Path) -> PathBuf {
         return PathBuf::from(stripped);
     }
     exe.to_path_buf()
+}
+
+fn resolve_relaunch_desktop_binary_from(exe: &Path) -> PathBuf {
+    let cleaned = clean_current_exe_path(exe);
+    if let Some(name) = cleaned.file_name().and_then(|n| n.to_str())
+        && is_windows_old_desktop_backup_name(name)
+        && let Some(parent) = cleaned.parent()
+    {
+        // why: Windows updates rename the running desktop binary to helmroom-desktop.exe(.n).old and place the new executable at helmroom-desktop.exe
+        return parent.join("helmroom-desktop.exe");
+    }
+    cleaned
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BinaryFingerprint {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    mtime_nanos: Option<u128>,
+}
+
+fn capture_binary_fingerprint(path: &Path) -> Option<BinaryFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(BinaryFingerprint {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_nanos,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(BinaryFingerprint {
+            len: meta.len(),
+            mtime_nanos,
+        })
+    }
+}
+
+struct DesktopBinaryIdentity {
+    relaunch_exe: PathBuf,
+    initial_fingerprint: Option<BinaryFingerprint>,
+}
+
+impl DesktopBinaryIdentity {
+    fn from_exe(exe: PathBuf) -> Self {
+        let relaunch_exe = resolve_relaunch_desktop_binary_from(&exe);
+        let initial_fingerprint = capture_binary_fingerprint(&relaunch_exe);
+        Self {
+            relaunch_exe,
+            initial_fingerprint,
+        }
+    }
+
+    fn capture_current() -> Self {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("helmroom-desktop"));
+        Self::from_exe(exe)
+    }
+
+    fn detect_replaced_with(&self, current_exe: Option<&Path>) -> bool {
+        if let Some(cur) = current_exe {
+            let raw = cur.to_string_lossy();
+            if raw.ends_with(" (deleted)") {
+                return true;
+            }
+            if let Some(name) = cur.file_name().and_then(|n| n.to_str())
+                && is_windows_old_desktop_backup_name(name)
+            {
+                return true;
+            }
+        }
+        if let Some(initial) = self.initial_fingerprint.as_ref()
+            && let Some(current) = capture_binary_fingerprint(&self.relaunch_exe)
+        {
+            return current != *initial;
+        }
+        false
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct DesktopShellInfo {
+    version: String,
+    binary_replaced: bool,
+    exe_path: String,
+}
+
+#[tauri::command]
+fn desktop_shell_info(identity: tauri::State<'_, DesktopBinaryIdentity>) -> DesktopShellInfo {
+    let current_exe = std::env::current_exe().ok();
+    let relaunch_exe = current_exe
+        .as_deref()
+        .map(resolve_relaunch_desktop_binary_from)
+        .unwrap_or_else(|| identity.relaunch_exe.clone());
+    let binary_replaced = identity.detect_replaced_with(current_exe.as_deref());
+    DesktopShellInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        binary_replaced,
+        exe_path: relaunch_exe.to_string_lossy().to_string(),
+    }
+}
+
+fn spawn_detached_desktop_app(target_exe: &Path) -> Result<(), String> {
+    if !target_exe.is_file() {
+        return Err(format!(
+            "Updated desktop executable not found at '{}'.",
+            target_exe.display()
+        ));
+    }
+    let mut cmd = Command::new(target_exe);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // why: place the relaunched GUI process in its own process group so exiting this older process never signals it
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|err| format!("Failed launching updated helmroom-desktop: {err}"))?;
+    // why: detach ownership cleanly; this process is about to exit right after returning Ok(())
+    drop(child);
+    Ok(())
+}
+
+#[tauri::command]
+async fn relaunch_desktop_app(
+    app: tauri::AppHandle,
+    identity: tauri::State<'_, DesktopBinaryIdentity>,
+) -> Result<(), String> {
+    let target_exe = std::env::current_exe()
+        .ok()
+        .map(|p| resolve_relaunch_desktop_binary_from(&p))
+        .unwrap_or_else(|| identity.relaunch_exe.clone());
+    tauri::async_runtime::spawn_blocking(move || spawn_detached_desktop_app(&target_exe))
+        .await
+        .map_err(|err| format!("Failed spawning desktop relaunch task: {err}"))??;
+
+    // why: return Ok(()) to the webview first so IPC resolves cleanly before exiting the superseded desktop process
+    let exit_app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        exit_app.exit(0);
+    });
+    Ok(())
 }
 
 fn user_home_dir() -> Option<PathBuf> {
@@ -80,7 +252,7 @@ fn cleanup_stale_windows_old_desktop_binary() {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with("helmroom-desktop.exe.") && name.ends_with(".old") {
+            if is_windows_old_desktop_backup_name(&name) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -1047,11 +1219,14 @@ pub fn run() {
     cleanup_stale_windows_old_desktop_binary();
 
     let builder = tauri::Builder::default()
+        .manage(DesktopBinaryIdentity::capture_current())
         .manage(Arc::new(DownloadSessions::new()))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
             daemon_health_probe,
+            desktop_shell_info,
+            relaunch_desktop_app,
             open_external_url,
             save_download_to_downloads,
             begin_download_to_downloads,
@@ -1161,10 +1336,11 @@ mod tests {
     #[cfg(unix)]
     use super::capture_child_stdout;
     use super::{
-        DownloadSessions, daemon_healthz_ok_at, decode_base64, encode_base64, helmroomd_bin_name,
-        is_embedded_tauri_url, local_daemon_url, parse_healthz_http_response, png_prefix,
-        preferred_clipboard_image_mime, resolve_helmroomd_binary_from, sanitize_download_filename,
-        save_bytes_to_dir, unique_download_path, validate_external_url,
+        DesktopBinaryIdentity, DownloadSessions, daemon_healthz_ok_at, decode_base64,
+        encode_base64, helmroomd_bin_name, is_embedded_tauri_url, local_daemon_url,
+        parse_healthz_http_response, png_prefix, preferred_clipboard_image_mime,
+        resolve_helmroomd_binary_from, resolve_relaunch_desktop_binary_from,
+        sanitize_download_filename, save_bytes_to_dir, unique_download_path, validate_external_url,
     };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1605,6 +1781,50 @@ mod tests {
             leftovers.is_empty(),
             "expected zero leftover .part files, found: {leftovers:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn relaunch_binary_path_strips_linux_deleted_and_windows_old_suffixes() {
+        assert_eq!(
+            resolve_relaunch_desktop_binary_from(Path::new(
+                "/home/user/.local/bin/helmroom-desktop (deleted)"
+            )),
+            PathBuf::from("/home/user/.local/bin/helmroom-desktop")
+        );
+        assert_eq!(
+            resolve_relaunch_desktop_binary_from(Path::new("/bin/helmroom-desktop.exe.old")),
+            PathBuf::from("/bin/helmroom-desktop.exe")
+        );
+        assert_eq!(
+            resolve_relaunch_desktop_binary_from(Path::new("/bin/helmroom-desktop.exe.3.old")),
+            PathBuf::from("/bin/helmroom-desktop.exe")
+        );
+        assert_eq!(
+            resolve_relaunch_desktop_binary_from(Path::new("/usr/local/bin/helmroom-desktop")),
+            PathBuf::from("/usr/local/bin/helmroom-desktop")
+        );
+    }
+
+    #[test]
+    fn binary_identity_detects_in_place_replacement_on_disk()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempTestDir::new("desktop-bin-identity")?;
+        let bin = dir.path().join("helmroom-desktop");
+        fs::write(&bin, b"old-binary-v1")?;
+
+        let identity = DesktopBinaryIdentity::from_exe(bin.clone());
+        assert!(!identity.detect_replaced_with(Some(&bin)));
+        assert!(identity.detect_replaced_with(Some(Path::new(
+            "/home/user/.local/bin/helmroom-desktop (deleted)"
+        ))));
+        assert!(identity.detect_replaced_with(Some(Path::new("/bin/helmroom-desktop.exe.old"))));
+
+        // Atomically replace the file on disk (new inode + new length) just like updater.rs does.
+        let staged = dir.path().join("helmroom-desktop.new");
+        fs::write(&staged, b"new-binary-v2-longer")?;
+        fs::rename(&staged, &bin)?;
+        assert!(identity.detect_replaced_with(Some(&bin)));
         Ok(())
     }
 }

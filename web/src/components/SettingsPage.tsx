@@ -36,9 +36,15 @@ import { ProjectSandboxRow, SandboxPickerField } from "./SandboxPicker";
 import { SettingsSandboxesSection } from "./SettingsSandboxesSection";
 import {
   DEFAULT_UPDATE_WAIT_TIMEOUT_MS,
+  clearManualDesktopRestartVersion,
+  evaluateDesktopShellSync,
+  isRunningInTauriShell,
+  probeDesktopShellInfo,
   probeUiRootReady,
+  relaunchDesktopApp,
   resolveLiveDaemonConsoleUrl,
   waitForVerifiedDaemonVerdict,
+  writeManualDesktopRestartVersion,
   writeReloadGuardVersion,
 } from "../utils/daemonSync";
 import type { SandboxErrorText } from "../utils/sandboxes";
@@ -519,14 +525,66 @@ export function SettingsPage({
       return;
     }
     if (verdict.ok) {
+      const targetVersion = verdict.version || expectedVersion || "";
       if (verdict.version) {
         setLocalDaemonVersion(verdict.version);
         writeReloadGuardVersion(verdict.version);
       }
-      setUpdateBanner({
-        tone: "ok",
-        text: `Verified ${verdict.version || "daemon"} online. Loading updated console...`,
-      });
+      if (isRunningInTauriShell()) {
+        const shellInfo = await probeDesktopShellInfo();
+        if (!mountedRef.current) {
+          return;
+        }
+        const shellSync = evaluateDesktopShellSync({
+          shellInfo,
+          inTauriShell: true,
+          daemonVersion: targetVersion,
+          isLocalDaemon: daemonConfig.kind === "local",
+          manualRestartFallbackVersion: expectedVersion ?? null,
+        });
+        if (shellSync.kind === "relaunch-available") {
+          setUpdateBanner({
+            tone: "ok",
+            text: `Verified ${verdict.version || "daemon"} online. Relaunching Helmroom desktop app...`,
+          });
+          await sleepMs(250);
+          if (!mountedRef.current) {
+            return;
+          }
+          const relaunched = await relaunchDesktopApp();
+          if (relaunched.ok) {
+            clearManualDesktopRestartVersion();
+            return;
+          }
+          // why: if relaunch fails (e.g. executable moved), keep the user informed and still refresh into the new console
+          if (targetVersion) {
+            writeManualDesktopRestartVersion(targetVersion);
+          }
+          setUpdateBanner({
+            tone: "ok",
+            text: `Verified ${verdict.version || "daemon"} online (${relaunched.reason}). Reloading console — quit and reopen Helmroom to finish desktop update.`,
+          });
+        } else if (shellSync.kind === "manual-restart-needed") {
+          if (targetVersion) {
+            writeManualDesktopRestartVersion(targetVersion);
+          }
+          setUpdateBanner({
+            tone: "ok",
+            text: `Verified ${verdict.version || "daemon"} online. Reloading console — quit and reopen Helmroom once to activate the updated desktop shell.`,
+          });
+        } else {
+          clearManualDesktopRestartVersion();
+          setUpdateBanner({
+            tone: "ok",
+            text: `Verified ${verdict.version || "daemon"} online. Loading updated console...`,
+          });
+        }
+      } else {
+        setUpdateBanner({
+          tone: "ok",
+          text: `Verified ${verdict.version || "daemon"} online. Loading updated console...`,
+        });
+      }
       await sleepMs(350);
       if (!mountedRef.current) {
         return;

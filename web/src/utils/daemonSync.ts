@@ -2,8 +2,32 @@ import type { DaemonConnectionConfig, HealthResponse } from "../api/types";
 
 export const DEFAULT_LOCAL_DAEMON_ORIGIN = "http://127.0.0.1:7710";
 export const RELOAD_GUARD_STORAGE_KEY = "helmroom.reloadedForVersion.v1";
+export const MANUAL_DESKTOP_RESTART_KEY = "helmroom.manualDesktopRestart.v1";
 export const DEFAULT_UPDATE_WAIT_TIMEOUT_MS = 90_000;
 export const DEFAULT_POLL_INTERVAL_MS = 400;
+
+export type TauriInvoke = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+
+export interface DesktopShellInfo {
+  readonly version: string;
+  readonly binary_replaced: boolean;
+  readonly exe_path: string;
+}
+
+export type DesktopShellSyncState =
+  | { readonly kind: "current" }
+  | {
+      readonly kind: "relaunch-available";
+      readonly reason: "binary_replaced" | "version_skew";
+      readonly runningVersion: string;
+      readonly targetVersion: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "manual-restart-needed";
+      readonly targetVersion: string;
+      readonly message: string;
+    };
 
 export interface LocationLike {
   readonly protocol: string;
@@ -135,6 +159,161 @@ export function clearReloadGuardVersion(): void {
   } catch {
     return;
   }
+}
+
+export function readManualDesktopRestartVersion(): string | null {
+  try {
+    return sessionStorage.getItem(MANUAL_DESKTOP_RESTART_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function writeManualDesktopRestartVersion(version: string): void {
+  const norm = normalizeVersionTag(version);
+  if (!norm) {
+    return;
+  }
+  try {
+    sessionStorage.setItem(MANUAL_DESKTOP_RESTART_KEY, norm);
+  } catch {
+    return;
+  }
+}
+
+export function clearManualDesktopRestartVersion(): void {
+  try {
+    sessionStorage.removeItem(MANUAL_DESKTOP_RESTART_KEY);
+  } catch {
+    return;
+  }
+}
+
+export function getTauriInvoke(): TauriInvoke | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const invoke = (
+    window as Window & {
+      readonly __TAURI_INTERNALS__?: {
+        readonly invoke?: TauriInvoke;
+      };
+    }
+  ).__TAURI_INTERNALS__?.invoke;
+  return typeof invoke === "function" ? invoke : null;
+}
+
+export function isRunningInTauriShell(): boolean {
+  return getTauriInvoke() !== null;
+}
+
+export async function probeDesktopShellInfo(
+  invokeOverride?: TauriInvoke | null,
+): Promise<DesktopShellInfo | null> {
+  const invoke = invokeOverride === undefined ? getTauriInvoke() : invokeOverride;
+  if (!invoke) {
+    return null;
+  }
+  try {
+    const raw = await invoke("desktop_shell_info");
+    if (raw === null || typeof raw !== "object") {
+      return null;
+    }
+    const rec = raw as Record<string, unknown>;
+    if (
+      typeof rec.version !== "string" ||
+      typeof rec.binary_replaced !== "boolean" ||
+      typeof rec.exe_path !== "string"
+    ) {
+      return null;
+    }
+    return {
+      version: rec.version,
+      binary_replaced: rec.binary_replaced,
+      exe_path: rec.exe_path,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function relaunchDesktopApp(
+  invokeOverride?: TauriInvoke | null,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  const invoke = invokeOverride === undefined ? getTauriInvoke() : invokeOverride;
+  if (!invoke) {
+    return { ok: false, reason: "Not running inside Helmroom desktop." };
+  }
+  try {
+    await invoke("relaunch_desktop_app");
+    return { ok: true };
+  } catch (err) {
+    const reason =
+      err instanceof Error
+        ? err.message
+        : typeof err === "string" && err.trim().length > 0
+          ? err.trim()
+          : "Failed relaunching Helmroom desktop.";
+    return { ok: false, reason };
+  }
+}
+
+export interface EvaluateDesktopShellSyncInput {
+  readonly shellInfo: DesktopShellInfo | null;
+  readonly inTauriShell: boolean;
+  readonly daemonVersion: string;
+  readonly isLocalDaemon: boolean;
+  readonly manualRestartFallbackVersion?: string | null;
+}
+
+export function evaluateDesktopShellSync(
+  input: EvaluateDesktopShellSyncInput,
+): DesktopShellSyncState {
+  if (!input.inTauriShell) {
+    return { kind: "current" };
+  }
+  const daemonNorm = normalizeVersionTag(input.daemonVersion);
+  const daemonTag = formatVersionTag(input.daemonVersion);
+  if (input.shellInfo) {
+    const shellNorm = normalizeVersionTag(input.shellInfo.version);
+    const shellTag = formatVersionTag(input.shellInfo.version);
+    if (input.shellInfo.binary_replaced) {
+      const targetTag = daemonTag || shellTag;
+      return {
+        kind: "relaunch-available",
+        reason: "binary_replaced",
+        runningVersion: shellTag,
+        targetVersion: targetTag,
+        message:
+          daemonTag && shellTag && daemonNorm !== shellNorm
+            ? `Helmroom desktop was updated on disk (window running ${shellTag}, daemon ${daemonTag}). Relaunch to activate the new desktop app.`
+            : "Helmroom desktop was updated on disk. Relaunch to activate the new desktop binary.",
+      };
+    }
+    if (input.isLocalDaemon && shellNorm && daemonNorm && shellNorm !== daemonNorm) {
+      return {
+        kind: "relaunch-available",
+        reason: "version_skew",
+        runningVersion: shellTag,
+        targetVersion: daemonTag,
+        message: `Running desktop window ${shellTag} while local daemon is ${daemonTag}. Relaunch Helmroom desktop to sync.`,
+      };
+    }
+    return { kind: "current" };
+  }
+
+  const fallbackNorm = input.manualRestartFallbackVersion
+    ? normalizeVersionTag(input.manualRestartFallbackVersion)
+    : "";
+  if (fallbackNorm) {
+    const targetTag = formatVersionTag(fallbackNorm);
+    return {
+      kind: "manual-restart-needed",
+      targetVersion: targetTag,
+      message: `Updated to ${targetTag}. Quit and reopen Helmroom once to activate the new desktop app.`,
+    };
+  }
+  return { kind: "current" };
 }
 
 export async function probeUiRootReady(
