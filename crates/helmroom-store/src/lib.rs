@@ -5,6 +5,7 @@ mod auth;
 mod db;
 mod hygiene;
 mod pins;
+mod run_snapshot;
 mod sandbox;
 mod schedules;
 mod scoped_fs;
@@ -16,13 +17,19 @@ pub use auth::{
     verify_password,
 };
 pub use db::{
-    AccountProbeUpdate, CaptainStore, MetricsSnapshot, NewAgentRun, OpenSharedFileDownload,
-    OperatorRecord, PersistentAgentRun, SharedFileRangeChunk, TokenMetadata, extract_workspace_ref,
+    AccountProbeUpdate, CaptainStore, MAX_LISTED_WORKSPACE_FILES, MAX_LISTED_WORKSPACE_FOLDERS,
+    MetricsSnapshot, NewAgentRun, OpenSharedFileDownload, OperatorRecord, PersistentAgentRun,
+    SharedFileRangeChunk, TokenMetadata, extract_workspace_ref,
     maybe_migrate_legacy_captain_data_dir, open_disk_file_for_stream, parse_http_byte_range,
     read_disk_file_range, scan_shared_workspace_disk,
 };
 pub use hygiene::{
-    ChangedSharedFile, MAX_NEW_AUTHOR_ROWS_PER_RUN, RunDiskActivitySummary, SharedFilePruneSummary,
+    ChangedSharedFile, MAX_AUTHOR_ROWS_PER_MISSION, MAX_NEW_AUTHOR_ROWS_PER_RUN,
+    RunDiskActivitySummary, SharedFilePruneSummary, SharedFileTrimSummary, WRITE_CHUNK_ROWS,
+    WalCheckpointSummary,
+};
+pub use run_snapshot::{
+    RunChangedFile, RunDiskChanges, RunDiskSnapshot, RunSnapshotLimits, existing_run_files,
 };
 pub use sandbox::{
     NewSandboxInstance, SandboxArtifactDir, SandboxInstanceUpdate, SandboxSecretChange,

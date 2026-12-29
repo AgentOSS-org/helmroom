@@ -777,6 +777,26 @@ where
     }
 }
 
+/// Runs a whole request that writes on the blocking pool, so a busy database writer, a provider check that
+/// walks PATH, or a slow disk never holds an async worker and with it every other request and SSE stream.
+// why: the request keeps running after a client disconnects, so a message is never stored without its turn being queued
+fn on_blocking_pool<Fut>(work: Fut) -> impl Future<Output = Response>
+where
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    let runtime = tokio::runtime::Handle::current();
+    let task = tokio::task::spawn_blocking(move || runtime.block_on(work));
+    async move {
+        task.await.unwrap_or_else(|err| {
+            err_response(CaptainError::new(
+                ErrorCode::Internal,
+                format!("Request task failed: {err}"),
+                "Retry the request.",
+            ))
+        })
+    }
+}
+
 async fn healthz(State(state): State<Arc<AppState>>) -> Response {
     ok_json(HealthResponse {
         ok: true,
@@ -2479,6 +2499,14 @@ async fn list_missions(State(state): State<Arc<AppState>>, headers: HeaderMap) -
 }
 
 async fn create_mission(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    req: Json<CreateMissionRequest>,
+) -> Response {
+    on_blocking_pool(create_mission_on_pool(state, headers, req)).await
+}
+
+async fn create_mission_on_pool(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<CreateMissionRequest>,
@@ -2593,6 +2621,15 @@ async fn reorder_missions(
 }
 
 async fn update_mission(
+    state: State<Arc<AppState>>,
+    id: AxumPath<String>,
+    headers: HeaderMap,
+    req: Json<UpdateMissionRequest>,
+) -> Response {
+    on_blocking_pool(update_mission_on_pool(state, id, headers, req)).await
+}
+
+async fn update_mission_on_pool(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
@@ -2648,6 +2685,15 @@ async fn update_mission(
 }
 
 async fn update_mission_profile(
+    state: State<Arc<AppState>>,
+    id: AxumPath<String>,
+    headers: HeaderMap,
+    req: Json<UpdateNodeProfileRequest>,
+) -> Response {
+    on_blocking_pool(update_mission_profile_on_pool(state, id, headers, req)).await
+}
+
+async fn update_mission_profile_on_pool(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
@@ -2809,6 +2855,15 @@ fn require_worker_control(
 }
 
 async fn cancel_mission_turn(
+    state: State<Arc<AppState>>,
+    id: AxumPath<String>,
+    headers: HeaderMap,
+    body: Result<Json<CancelTurnRequest>, JsonRejection>,
+) -> Response {
+    on_blocking_pool(cancel_mission_turn_on_pool(state, id, headers, body)).await
+}
+
+async fn cancel_mission_turn_on_pool(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
@@ -2856,6 +2911,15 @@ async fn cancel_mission_turn(
 }
 
 async fn cancel_worker_turn(
+    state: State<Arc<AppState>>,
+    id: AxumPath<String>,
+    headers: HeaderMap,
+    body: Result<Json<CancelTurnRequest>, JsonRejection>,
+) -> Response {
+    on_blocking_pool(cancel_worker_turn_on_pool(state, id, headers, body)).await
+}
+
+async fn cancel_worker_turn_on_pool(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
@@ -3168,25 +3232,60 @@ async fn clear_worker_context(
 struct MissionFilterQuery {
     mission_id: Option<String>,
     only_open: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListWorkersQuery {
+    mission_id: Option<String>,
     #[serde(default)]
     lite: Option<String>,
+    /// `1` leaves out every finished crewmate (merged, aborted or failed).
+    #[serde(default)]
+    active_only: Option<String>,
+    /// Keeps at most this many finished crewmates, the most recently updated ones.
+    #[serde(default)]
+    terminal_limit: Option<usize>,
 }
 
 async fn list_workers(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<MissionFilterQuery>,
+    Query(q): Query<ListWorkersQuery>,
     headers: HeaderMap,
 ) -> Response {
     blocking_read(state, headers, move |state, principal| {
         let mid = q.mission_id.as_deref().map(MissionId::parse).transpose()?;
-        let workers = if is_truthy_query_flag(q.lite.as_deref()) {
+        let mut workers = if is_truthy_query_flag(q.lite.as_deref()) {
             state.store.list_workers_lite(principal, mid.as_ref())?
         } else {
             state.store.list_workers(principal, mid.as_ref())?
         };
+        // why: both filters are opt-in, so a caller that sends neither still gets every crewmate
+        let terminal_limit = if is_truthy_query_flag(q.active_only.as_deref()) {
+            Some(0)
+        } else {
+            q.terminal_limit
+        };
+        if let Some(limit) = terminal_limit {
+            keep_recent_finished_workers(&mut workers, limit);
+        }
         Ok(ok_json(ListWorkersResponse { workers }))
     })
     .await
+}
+
+/// Drops finished crewmates beyond the `limit` most recently updated ones, keeping the order of the rest.
+fn keep_recent_finished_workers(workers: &mut Vec<helmroom_core::types::Worker>, limit: usize) {
+    let mut finished: Vec<(helmroom_core::clock::Timestamp, WorkerId)> = workers
+        .iter()
+        .filter(|w| w.state.is_terminal())
+        .map(|w| (w.updated_at, w.id.clone()))
+        .collect();
+    if finished.len() <= limit {
+        return;
+    }
+    finished.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
+    let kept: BTreeSet<WorkerId> = finished.into_iter().take(limit).map(|(_, id)| id).collect();
+    workers.retain(|w| !w.state.is_terminal() || kept.contains(&w.id));
 }
 
 #[derive(Debug, Deserialize)]
@@ -3241,6 +3340,14 @@ async fn list_chat(
 }
 
 async fn send_chat(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    req: Json<SendChatRequest>,
+) -> Response {
+    on_blocking_pool(send_chat_on_pool(state, headers, req)).await
+}
+
+async fn send_chat_on_pool(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<SendChatRequest>,
@@ -3407,8 +3514,16 @@ enum BroadcastTarget {
     },
 }
 
-#[allow(clippy::too_many_lines)]
 async fn broadcast_chat(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    req: Json<BroadcastChatRequest>,
+) -> Response {
+    on_blocking_pool(broadcast_chat_on_pool(state, headers, req)).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn broadcast_chat_on_pool(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<BroadcastChatRequest>,
@@ -4027,7 +4142,8 @@ async fn get_topology(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
             .collect();
         Ok(ok_json(TopologyResponse {
             captain_run_states: state.supervisor.get_all_captain_run_states(&missions),
-            worker_run_states: state.supervisor.get_all_worker_run_states(&workers),
+            // why: finished idle crewmates are most of a long-lived fleet, and an entry for each said only "idle"
+            worker_run_states: state.supervisor.get_live_worker_run_states(&workers),
             open_inbox_counts: count_open_inbox(state, principal),
             projects,
             missions,
@@ -5236,6 +5352,14 @@ async fn upload_workspace_file(
 }
 
 async fn spawn_worker(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    req: Json<SpawnWorkerRequest>,
+) -> Response {
+    on_blocking_pool(spawn_worker_on_pool(state, headers, req)).await
+}
+
+async fn spawn_worker_on_pool(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<SpawnWorkerRequest>,
@@ -5550,6 +5674,15 @@ pub(crate) async fn validate_provider_model_effort(
 }
 
 async fn update_worker_profile(
+    state: State<Arc<AppState>>,
+    id: AxumPath<String>,
+    headers: HeaderMap,
+    req: Json<UpdateNodeProfileRequest>,
+) -> Response {
+    on_blocking_pool(update_worker_profile_on_pool(state, id, headers, req)).await
+}
+
+async fn update_worker_profile_on_pool(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
@@ -5633,6 +5766,15 @@ async fn worker_diff(
 }
 
 async fn steer_worker(
+    state: State<Arc<AppState>>,
+    id: AxumPath<String>,
+    headers: HeaderMap,
+    req: Json<SteerWorkerRequest>,
+) -> Response {
+    on_blocking_pool(steer_worker_on_pool(state, id, headers, req)).await
+}
+
+async fn steer_worker_on_pool(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
@@ -5739,6 +5881,14 @@ async fn spindown_worker(
 }
 
 async fn stop_worker(
+    state: State<Arc<AppState>>,
+    id: AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    on_blocking_pool(stop_worker_on_pool(state, id, headers)).await
+}
+
+async fn stop_worker_on_pool(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
