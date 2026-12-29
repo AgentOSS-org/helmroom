@@ -30,6 +30,7 @@ import {
   type TopologySignal,
   type Worker,
 } from "../api/types";
+import { AutoGrowTextarea } from "./AutoGrowTextarea";
 import { AvatarPortrait, PanelLeftIcon } from "./Avatars";
 import {
   DropzoneOverlay,
@@ -56,6 +57,7 @@ import {
 } from "../lib/chatComposerStore";
 import { draftAfterSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
 import { formatClockTime } from "../lib/timeFormat";
+import { isSilentReplyBody, SILENT_RECEIPT_SHORT_LABEL } from "../lib/silentReply";
 import { MarkdownBody } from "./MarkdownBody";
 import { WorkspaceFilePane, fileExtTag } from "./WorkspaceFilePane";
 import {
@@ -713,7 +715,6 @@ export function FleetPlane({
   const seenSignalsRef = useRef<Set<string>>(new Set());
   const initialReplayDoneRef = useRef(false);
   const popScrollRef = useRef<HTMLDivElement | null>(null);
-  const popInputRef = useRef<HTMLTextAreaElement | null>(null);
   const popLoadedKeyRef = useRef<string | null>(null);
   const popForceScrollBottomRef = useRef(true);
   const popIsAtBottomRef = useRef(true);
@@ -721,18 +722,6 @@ export function FleetPlane({
   const popPendingAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
   const popMessagesRef = useRef<readonly ChatMessage[]>([]);
   const pulseCounterRef = useRef(0);
-
-  useLayoutEffect(() => {
-    const el = popInputRef.current;
-    if (!el) {
-      return;
-    }
-    el.style.height = "auto";
-    const maxPx = 168;
-    const nextPx = Math.min(maxPx, Math.max(36, el.scrollHeight));
-    el.style.height = `${nextPx}px`;
-    el.style.overflowY = el.scrollHeight > maxPx ? "auto" : "hidden";
-  }, [popText, poppedNode?.key]);
 
   const connectedPlans = useMemo(
     () => new Set(planUsage.filter((p) => p.account_count > 0).map((p) => p.plan)),
@@ -3146,24 +3135,33 @@ export function FleetPlane({
                         )}
                       </div>
                       <div className="plane-msg-body">
-                        {m.body.trim().length > 0 && (
-                          <MarkdownBody
-                            text={m.body}
-                            missionId={poppedMission.id}
-                            sharedDir={
-                              layout.zones.find((z) => z.mission.id === poppedMission.id)?.sharedDir
-                            }
-                            resolveWorkspaceRawUrl={(relPath) =>
-                              client.workspaceFileRawUrl(poppedMission.id, relPath)
-                            }
-                            onOpenWorkspaceFile={(relPath) =>
-                              void openMapFilePane(
-                                poppedMission.id,
-                                relPath,
-                                `${poppedMission.id}:${relPath}`,
-                              )
-                            }
-                          />
+                        {!isHuman &&
+                        (!m.attachments || m.attachments.length === 0) &&
+                        isSilentReplyBody(m.body) ? (
+                          <span className="msg-silent-inline" data-silent-receipt="true">
+                            ✓ {SILENT_RECEIPT_SHORT_LABEL}
+                          </span>
+                        ) : (
+                          m.body.trim().length > 0 && (
+                            <MarkdownBody
+                              text={m.body}
+                              missionId={poppedMission.id}
+                              sharedDir={
+                                layout.zones.find((z) => z.mission.id === poppedMission.id)
+                                  ?.sharedDir
+                              }
+                              resolveWorkspaceRawUrl={(relPath) =>
+                                client.workspaceFileRawUrl(poppedMission.id, relPath)
+                              }
+                              onOpenWorkspaceFile={(relPath) =>
+                                void openMapFilePane(
+                                  poppedMission.id,
+                                  relPath,
+                                  `${poppedMission.id}:${relPath}`,
+                                )
+                              }
+                            />
+                          )
                         )}
                         <MessageAttachmentGrid
                           attachments={m.attachments}
@@ -3297,10 +3295,8 @@ export function FleetPlane({
                   >
                     <PaperclipIcon size={15} />
                   </button>
-                  <textarea
-                    ref={popInputRef}
+                  <AutoGrowTextarea
                     className="composer-input"
-                    rows={1}
                     aria-label={`Direct message ${poppedWorker ? poppedWorker.name : poppedMission.captain_name}`}
                     value={popText}
                     disabled={poppedIsTerminal}

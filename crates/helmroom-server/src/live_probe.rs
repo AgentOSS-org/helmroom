@@ -4124,75 +4124,254 @@ async fn fetch_models_dev_registry(
     url: &str,
     timeout: Duration,
 ) -> BTreeMap<ProviderPlan, Vec<LiveModelInfo>> {
-    let mut map: BTreeMap<ProviderPlan, Vec<LiveModelInfo>> = BTreeMap::new();
     let Ok(resp) = http.get(url).timeout(timeout).send().await else {
-        return map;
+        return BTreeMap::new();
     };
     if !resp.status().is_success() {
+        return BTreeMap::new();
+    }
+    let Ok(body) = resp.bytes().await else {
+        return BTreeMap::new();
+    };
+    // why: the registry is several megabytes that list every model of every provider, so it is read on a blocking thread, where neither the work nor the memory it needs lands on a thread that serves requests
+    tokio::task::spawn_blocking(move || models_from_registry(&body))
+        .await
+        .unwrap_or_default()
+}
+
+/// The registry's providers this daemon reads, the plan each one fills in, and how many models to take from it.
+const REGISTRY_PROVIDERS: &[(&str, ProviderPlan, usize)] = &[
+    ("anthropic", ProviderPlan::Claude, 14),
+    ("openai", ProviderPlan::Codex, 16),
+    ("google", ProviderPlan::Gemini, 14),
+    ("opencode", ProviderPlan::OpenCode, 30),
+    ("opencode-go", ProviderPlan::OpenCodeGo, 25),
+    ("openrouter", ProviderPlan::OpenRouter, 40),
+];
+
+/// What a model list needs from one registry entry.
+struct RegistryModel {
+    release_date: String,
+    name: Option<String>,
+    context_window: u64,
+}
+
+/// Reduces one registry entry to the fields used, or to nothing when agents cannot run the model.
+fn registry_model(id: &str, entry: &Value) -> Option<RegistryModel> {
+    if entry.get("status").and_then(Value::as_str) == Some("deprecated") {
+        return None;
+    }
+    if !is_runnable_agent_model(id) {
+        return None;
+    }
+    if !entry
+        .get("tool_call")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let text_out = entry
+        .pointer("/modalities/output")
+        .and_then(Value::as_array)
+        .is_none_or(|arr| arr.iter().any(|v| v.as_str() == Some("text")));
+    if !text_out {
+        return None;
+    }
+    Some(RegistryModel {
+        release_date: entry
+            .get("release_date")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        name: entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        context_window: entry
+            .pointer("/limit/context")
+            .and_then(Value::as_u64)
+            .unwrap_or(200_000),
+    })
+}
+
+/// Receives the entries of one JSON object as they are read.
+trait ObjectEntries {
+    fn entry<'de, A: serde::de::MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        entries: &mut A,
+    ) -> Result<(), A::Error>;
+}
+
+/// Reads one JSON value. An object's entries go to the sink one at a time, and any other value is skipped,
+/// so a registry of any size is read without ever being held in memory as a whole.
+struct ObjectWalk<'s, S>(&'s mut S);
+
+impl<'de, S: ObjectEntries> serde::de::DeserializeSeed<'de> for ObjectWalk<'_, S> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de, S: ObjectEntries> serde::de::Visitor<'de> for ObjectWalk<'_, S> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut entries: A) -> Result<(), A::Error> {
+        while let Some(key) = entries.next_key::<String>()? {
+            self.0.entry(&key, &mut entries)?;
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
+        while items.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+}
+
+/// The whole registry: only the providers in `REGISTRY_PROVIDERS` are read, the rest is skipped unparsed.
+#[derive(Default)]
+struct RegistrySink {
+    providers: BTreeMap<&'static str, BTreeMap<String, RegistryModel>>,
+}
+
+impl ObjectEntries for RegistrySink {
+    fn entry<'de, A: serde::de::MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        entries: &mut A,
+    ) -> Result<(), A::Error> {
+        let Some((name, _, _)) = REGISTRY_PROVIDERS.iter().find(|(name, _, _)| *name == key) else {
+            entries.next_value::<serde::de::IgnoredAny>()?;
+            return Ok(());
+        };
+        // why: a key that comes twice replaces what came before it, as it does in any JSON object
+        let mut provider = ProviderSink::default();
+        entries.next_value_seed(ObjectWalk(&mut provider))?;
+        self.providers.insert(name, provider.models);
+        Ok(())
+    }
+}
+
+/// One provider of the registry: only its `models` are read.
+#[derive(Default)]
+struct ProviderSink {
+    models: BTreeMap<String, RegistryModel>,
+}
+
+impl ObjectEntries for ProviderSink {
+    fn entry<'de, A: serde::de::MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        entries: &mut A,
+    ) -> Result<(), A::Error> {
+        if key != "models" {
+            entries.next_value::<serde::de::IgnoredAny>()?;
+            return Ok(());
+        }
+        let mut models = ModelsSink::default();
+        entries.next_value_seed(ObjectWalk(&mut models))?;
+        self.models = models.kept;
+        Ok(())
+    }
+}
+
+/// The models of one provider, each reduced to the fields used as soon as it is read.
+#[derive(Default)]
+struct ModelsSink {
+    kept: BTreeMap<String, RegistryModel>,
+}
+
+impl ObjectEntries for ModelsSink {
+    fn entry<'de, A: serde::de::MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        entries: &mut A,
+    ) -> Result<(), A::Error> {
+        // why: one model's entry is small, so it is read whole and dropped before the next one is read
+        let entry: Value = entries.next_value()?;
+        match registry_model(key, &entry) {
+            Some(model) => {
+                self.kept.insert(key.to_string(), model);
+            }
+            None => {
+                self.kept.remove(key);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Picks the newest runnable models of each known provider out of a models.dev registry document.
+fn models_from_registry(body: &[u8]) -> BTreeMap<ProviderPlan, Vec<LiveModelInfo>> {
+    use serde::de::DeserializeSeed;
+
+    let mut map: BTreeMap<ProviderPlan, Vec<LiveModelInfo>> = BTreeMap::new();
+    let mut sink = RegistrySink::default();
+    let mut document = serde_json::Deserializer::from_slice(body);
+    if ObjectWalk(&mut sink).deserialize(&mut document).is_err() || document.end().is_err() {
         return map;
     }
-    let Ok(val) = resp.json::<Value>().await else {
-        return map;
-    };
-
-    let mapping: &[(&str, ProviderPlan, usize)] = &[
-        ("anthropic", ProviderPlan::Claude, 14),
-        ("openai", ProviderPlan::Codex, 16),
-        ("google", ProviderPlan::Gemini, 14),
-        ("opencode", ProviderPlan::OpenCode, 30),
-        ("opencode-go", ProviderPlan::OpenCodeGo, 25),
-        ("openrouter", ProviderPlan::OpenRouter, 40),
-    ];
-
-    for (key, plan, max_items) in mapping {
-        let Some(models_obj) = val
-            .get(*key)
-            .and_then(|p| p.get("models"))
-            .and_then(Value::as_object)
-        else {
+    for (key, plan, max_items) in REGISTRY_PROVIDERS {
+        let Some(models) = sink.providers.remove(key) else {
             continue;
         };
-        let mut ranked: Vec<(String, String, &Value)> = Vec::new();
-        for (mid, m) in models_obj {
-            if m.get("status").and_then(Value::as_str) == Some("deprecated") {
-                continue;
-            }
-            if !is_runnable_agent_model(mid) {
-                continue;
-            }
-            if !m.get("tool_call").and_then(Value::as_bool).unwrap_or(false) {
-                continue;
-            }
-            let text_out = m
-                .pointer("/modalities/output")
-                .and_then(Value::as_array)
-                .is_none_or(|arr| arr.iter().any(|v| v.as_str() == Some("text")));
-            if !text_out {
-                continue;
-            }
-            let rel = m
-                .get("release_date")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            ranked.push((rel, mid.clone(), m));
-        }
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut ranked: Vec<(String, RegistryModel)> = models.into_iter().collect();
+        ranked.sort_by(|a, b| {
+            b.1.release_date
+                .cmp(&a.1.release_date)
+                .then_with(|| a.0.cmp(&b.0))
+        });
 
         let mut list = Vec::new();
         let mut seen = BTreeSet::new();
-        for (_, raw_id, m) in ranked.into_iter().take(*max_items) {
+        for (raw_id, model) in ranked.into_iter().take(*max_items) {
             let id = if *plan == ProviderPlan::OpenCodeGo && !raw_id.starts_with("opencode-go/") {
                 format!("opencode-go/{raw_id}")
             } else {
                 raw_id.clone()
             };
-            let name = m.get("name").and_then(Value::as_str).unwrap_or(&raw_id);
-            let ctx = m
-                .pointer("/limit/context")
-                .and_then(Value::as_u64)
-                .unwrap_or(200_000);
-            push_unique_model(&mut list, &mut seen, *plan, &id, name, ctx, "models.dev");
+            let name = model.name.as_deref().unwrap_or(&raw_id);
+            push_unique_model(
+                &mut list,
+                &mut seen,
+                *plan,
+                &id,
+                name,
+                model.context_window,
+                "models.dev",
+            );
         }
         if !list.is_empty() {
             map.insert(*plan, list);
@@ -5238,5 +5417,257 @@ mod tests {
         let found = fetch_models_dev_registry(&http, &url, Duration::from_millis(200)).await;
         assert!(found.is_empty());
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// How the registry was read before: the whole document held as one tree. The streaming reader is checked against it.
+    fn models_from_registry_tree(val: &Value) -> BTreeMap<ProviderPlan, Vec<LiveModelInfo>> {
+        let mut map: BTreeMap<ProviderPlan, Vec<LiveModelInfo>> = BTreeMap::new();
+        let mapping: &[(&str, ProviderPlan, usize)] = &[
+            ("anthropic", ProviderPlan::Claude, 14),
+            ("openai", ProviderPlan::Codex, 16),
+            ("google", ProviderPlan::Gemini, 14),
+            ("opencode", ProviderPlan::OpenCode, 30),
+            ("opencode-go", ProviderPlan::OpenCodeGo, 25),
+            ("openrouter", ProviderPlan::OpenRouter, 40),
+        ];
+
+        for (key, plan, max_items) in mapping {
+            let Some(models_obj) = val
+                .get(*key)
+                .and_then(|p| p.get("models"))
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            let mut ranked: Vec<(String, String, &Value)> = Vec::new();
+            for (mid, m) in models_obj {
+                if m.get("status").and_then(Value::as_str) == Some("deprecated") {
+                    continue;
+                }
+                if !is_runnable_agent_model(mid) {
+                    continue;
+                }
+                if !m.get("tool_call").and_then(Value::as_bool).unwrap_or(false) {
+                    continue;
+                }
+                let text_out = m
+                    .pointer("/modalities/output")
+                    .and_then(Value::as_array)
+                    .is_none_or(|arr| arr.iter().any(|v| v.as_str() == Some("text")));
+                if !text_out {
+                    continue;
+                }
+                let rel = m
+                    .get("release_date")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                ranked.push((rel, mid.clone(), m));
+            }
+            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+            let mut list = Vec::new();
+            let mut seen = BTreeSet::new();
+            for (_, raw_id, m) in ranked.into_iter().take(*max_items) {
+                let id = if *plan == ProviderPlan::OpenCodeGo && !raw_id.starts_with("opencode-go/")
+                {
+                    format!("opencode-go/{raw_id}")
+                } else {
+                    raw_id.clone()
+                };
+                let name = m.get("name").and_then(Value::as_str).unwrap_or(&raw_id);
+                let ctx = m
+                    .pointer("/limit/context")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(200_000);
+                push_unique_model(&mut list, &mut seen, *plan, &id, name, ctx, "models.dev");
+            }
+            if !list.is_empty() {
+                map.insert(*plan, list);
+            }
+        }
+        map
+    }
+
+    fn registry_entry(release_date: &str, name: &str) -> Value {
+        json!({
+            "id": name,
+            "name": name,
+            "family": "synthetic",
+            "attachment": true,
+            "reasoning": true,
+            "tool_call": true,
+            "temperature": true,
+            "knowledge": "2025-03-31",
+            "release_date": release_date,
+            "last_updated": release_date,
+            "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] },
+            "open_weights": false,
+            "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75 },
+            "limit": { "context": 400_000, "output": 64_000 },
+        })
+    }
+
+    /// A registry the size of the real one: many providers, of which only a few are read.
+    fn synthetic_registry(providers: usize, models_each: usize) -> Value {
+        let mut doc = serde_json::Map::new();
+        let names = [
+            "anthropic",
+            "openai",
+            "google",
+            "opencode",
+            "opencode-go",
+            "openrouter",
+        ];
+        for p in 0..providers {
+            let provider = names
+                .get(p)
+                .map_or_else(|| format!("provider-{p}"), |name| (*name).to_string());
+            let mut models = serde_json::Map::new();
+            for m in 0..models_each {
+                let id = format!("{provider}/model-{m}");
+                let entry =
+                    registry_entry(&format!("2026-{:02}-{:02}", 1 + m % 12, 1 + m % 28), &id);
+                models.insert(id, entry);
+            }
+            doc.insert(
+                provider.clone(),
+                json!({
+                    "id": provider,
+                    "env": ["SYNTHETIC_API_KEY"],
+                    "npm": "@ai-sdk/synthetic",
+                    "name": provider,
+                    "doc": "https://example.invalid/models",
+                    "models": models,
+                }),
+            );
+        }
+        Value::Object(doc)
+    }
+
+    #[test]
+    fn the_registry_reader_picks_the_same_models_as_holding_the_whole_document() {
+        let mut odd = synthetic_registry(9, 45);
+        odd["anthropic"]["models"] = json!({
+            "claude-new": registry_entry("2026-05-01", "Claude New"),
+            "claude-old": registry_entry("2024-01-01", "Claude Old"),
+            "claude-gone": { "status": "deprecated", "tool_call": true, "release_date": "2026-06-01" },
+            "claude-no-tools": { "tool_call": false, "release_date": "2026-06-01" },
+            "claude-picture": { "tool_call": true, "modalities": { "output": ["image"] } },
+            "text-embedding-9": registry_entry("2026-06-01", "Embedding"),
+            "claude-odd": { "tool_call": true, "name": 7, "limit": "large", "release_date": 20_260_101 },
+            "claude-bare": { "tool_call": true },
+            "claude-wrong": "not an object",
+        });
+        odd["openai"] = json!({ "models": "not an object" });
+        odd["google"] = json!(7);
+        odd["opencode"] = Value::Null;
+        odd["opencode-go"]["models"] = json!({
+            "glm-5": registry_entry("2026-04-01", "GLM 5"),
+            "opencode-go/kimi-3": registry_entry("2026-03-01", "Kimi 3"),
+        });
+        odd["a-list"] = json!([1, { "models": {} }, [2, 3]]);
+
+        let mut bodies: Vec<Vec<u8>> = [
+            odd.clone(),
+            synthetic_registry(40, 60),
+            json!({}),
+            json!([{ "anthropic": {} }]),
+            json!("text"),
+            Value::Null,
+        ]
+        .iter()
+        .map(|doc| serde_json::to_vec(doc).expect("json"))
+        .collect();
+        // why: a key that comes twice keeps its last value in a JSON tree, and the reader must agree
+        bodies.push(
+            br#"{"anthropic":{"models":{"claude-a":{"tool_call":true}}},"anthropic":{"models":{"claude-b":{"tool_call":true},"claude-c":{"tool_call":true},"claude-c":{"tool_call":false}},"models":{"claude-d":{"tool_call":true,"name":"D"}}}}"#
+                .to_vec(),
+        );
+        for body in &bodies {
+            let tree: Value = serde_json::from_slice(body).expect("valid json");
+            assert_eq!(
+                models_from_registry(body),
+                models_from_registry_tree(&tree),
+                "{}",
+                String::from_utf8_lossy(&body[..body.len().min(120)])
+            );
+        }
+
+        let found = models_from_registry(&bodies[0]);
+        let claude: Vec<&str> = found[&ProviderPlan::Claude]
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(
+            claude,
+            ["claude-new", "claude-old", "claude-bare", "claude-odd"]
+        );
+        let go: Vec<&str> = found[&ProviderPlan::OpenCodeGo]
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(go, ["opencode-go/glm-5", "opencode-go/kimi-3"]);
+        assert_eq!(found[&ProviderPlan::OpenRouter].len(), 40);
+        assert!(!found.contains_key(&ProviderPlan::Codex));
+        let last = models_from_registry(&bodies[bodies.len() - 1]);
+        assert_eq!(last[&ProviderPlan::Claude].len(), 1);
+        assert_eq!(last[&ProviderPlan::Claude][0].display_name, "D");
+
+        for broken in [&b"{\"anthropic\": {\"models\": {"[..], b"{} trailing", b""] {
+            assert!(models_from_registry(broken).is_empty());
+        }
+    }
+
+    fn anon_resident_mib() -> Option<f64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let kib: f64 = status
+            .lines()
+            .find_map(|line| line.strip_prefix("RssAnon:"))?
+            .trim()
+            .trim_end_matches("kB")
+            .trim()
+            .parse()
+            .ok()?;
+        Some(kib / 1024.0)
+    }
+
+    /// Run it with `cargo test -p helmroom-server --release --lib -- --ignored --nocapture registry_read_cost`.
+    #[test]
+    #[ignore = "measures memory; run on demand with --release -- --ignored --nocapture"]
+    fn registry_read_cost_on_a_document_the_size_of_the_real_one() {
+        let body = serde_json::to_vec(&synthetic_registry(150, 110)).expect("json");
+        println!(
+            "registry document of {:.1} MiB",
+            body.len() as f64 / 1_048_576.0
+        );
+        // why: each way runs on a thread of its own and the lean one goes first, so memory one keeps cannot hide in what the other left behind
+        let measure = |label: &str, tree: bool| {
+            let before = anon_resident_mib();
+            let body = body.clone();
+            let started = Instant::now();
+            let found = std::thread::spawn(move || {
+                if tree {
+                    serde_json::from_slice::<Value>(&body)
+                        .map(|doc| models_from_registry_tree(&doc))
+                        .unwrap_or_default()
+                } else {
+                    models_from_registry(&body)
+                }
+            })
+            .join()
+            .expect("reader thread");
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            if let (Some(before), Some(after)) = (before, anon_resident_mib()) {
+                println!(
+                    "  {label}: {ms:.0} ms, {:.1} MiB still resident after it finished",
+                    after - before
+                );
+            }
+            found
+        };
+        let lean = measure("read one model at a time (after)", false);
+        let whole = measure("held as one tree (before)", true);
+        assert_eq!(lean, whole);
     }
 }

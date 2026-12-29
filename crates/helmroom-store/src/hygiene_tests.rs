@@ -306,6 +306,265 @@ fn pruning_walks_every_page_of_a_large_mission() -> TestResult {
     Ok(())
 }
 
+/// Adds author rows straight into the table, the way a database from before the per-run limit holds them.
+fn seed_author_rows(
+    store: &CaptainStore,
+    mission: &Mission,
+    prefix: &str,
+    count: usize,
+    first_updated_at: i64,
+) -> Result<(), rusqlite::Error> {
+    let mut conn = store.conn.lock();
+    let tx = conn.transaction()?;
+    {
+        let mut insert = tx.prepare(
+            "INSERT INTO shared_files (workspace_id, mission_id, path, content, size_bytes, updated_by, updated_at) VALUES (?1, ?2, ?3, '', 7, 'Scout', ?4)",
+        )?;
+        for i in 0..count {
+            insert.execute(params![
+                mission.workspace_id.as_str(),
+                mission.id.as_str(),
+                format!("{prefix}/file-{i:06}.md"),
+                first_updated_at + i64::try_from(i).unwrap_or(0),
+            ])?;
+        }
+    }
+    tx.commit()
+}
+
+static WRITE_TRANSACTIONS: StdMutex<Vec<usize>> = StdMutex::new(Vec::new());
+
+fn count_rows_per_transaction(event: TraceEvent<'_>) {
+    if let TraceEvent::Stmt(stmt, _) = event
+        && let Ok(mut sizes) = WRITE_TRANSACTIONS.lock()
+    {
+        let sql = stmt.sql();
+        if sql.starts_with("BEGIN") {
+            sizes.push(0);
+        } else if (sql.starts_with("INSERT")
+            || sql.starts_with("UPDATE")
+            || sql.starts_with("DELETE"))
+            && let Some(rows) = sizes.last_mut()
+        {
+            *rows += 1;
+        }
+    }
+}
+
+#[test]
+fn run_bookkeeping_and_upkeep_write_in_small_transactions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = CaptainStore::open(tmp.path().join("captain.db"))?;
+    let mission = add_mission(&store, "Alpha")?;
+    let ws = &mission.workspace_id;
+    write_shared(&store, &mission, "kept.md")?;
+    let paths: Vec<String> = (0..1_150)
+        .map(|i| format!("batch/file-{i:05}.md"))
+        .collect();
+    let files: Vec<ChangedSharedFile<'_>> = paths.iter().map(|p| changed(p, 100)).collect();
+    let reads: Vec<&str> = paths.iter().take(450).map(String::as_str).collect();
+
+    store.conn.lock().trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(count_rows_per_transaction),
+    )?;
+    let recorded = store.record_run_disk_activity(ws, &mission.id, "Scout", &files, &[], &reads)?;
+    let pruned = store.prune_missing_shared_file_rows()?;
+    seed_author_rows(&store, &mission, "legacy", 900, 1_000)?;
+    WRITE_TRANSACTIONS.lock().map_err(|_| "trace lock")?.pop();
+    let trimmed = store.trim_shared_file_rows(300)?;
+    store
+        .conn
+        .lock()
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)?;
+
+    assert_eq!(recorded.authored, 1_150);
+    assert_eq!(recorded.reads, 450);
+    assert_eq!(pruned.removed, 1_150);
+    assert_eq!(trimmed.removed, 600);
+    let sizes = WRITE_TRANSACTIONS.lock().map_err(|_| "trace lock")?.clone();
+    let largest = sizes.iter().copied().max().unwrap_or(0);
+    // why: a pruned author row also removes its receipts, so one row is at most two statements
+    assert!(
+        largest <= WRITE_CHUNK_ROWS * 2,
+        "largest transaction wrote {largest} rows: {sizes:?}"
+    );
+    // why: 1,150 author rows and 450 receipts are 6 + 3 transactions, and removing them again is at least as many
+    assert!(sizes.len() >= 9 + 6 + 3, "{} transactions", sizes.len());
+    Ok(())
+}
+
+#[test]
+fn trimming_keeps_the_newest_rows_and_everything_with_content() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = CaptainStore::open(tmp.path().join("captain.db"))?;
+    let legacy = add_mission(&store, "Legacy")?;
+    let small = add_mission(&store, "Small")?;
+    let ws = &legacy.workspace_id;
+    let extra = 650;
+    seed_author_rows(
+        &store,
+        &legacy,
+        "old",
+        MAX_AUTHOR_ROWS_PER_MISSION + extra,
+        1_000,
+    )?;
+    seed_author_rows(&store, &small, "docs", 40, 1_000)?;
+    // why: a file kept in the database is the oldest row here, and it is the only copy of its content
+    store.conn.lock().execute(
+        "INSERT INTO shared_files (workspace_id, mission_id, path, content, size_bytes, updated_by, updated_at) VALUES (?1, ?2, 'stored.md', 'kept in the database', 20, 'Scout', 1)",
+        params![ws.as_str(), legacy.id.as_str()],
+    )?;
+    store.record_run_disk_activity(ws, &legacy.id, "Quill", &[], &[], &["old/file-000000.md"])?;
+
+    let summary = store.trim_shared_file_rows_to_cap()?;
+    assert_eq!(summary.missions_trimmed, 1);
+    assert_eq!(summary.removed, extra);
+
+    let rows = authors(&store, &legacy)?;
+    assert_eq!(rows.len(), MAX_AUTHOR_ROWS_PER_MISSION + 1);
+    assert!(rows.contains(&pair("stored.md", "Scout")));
+    let kept: Vec<&str> = rows.iter().map(|(path, _)| path.as_str()).collect();
+    // why: rows were written in path order, so the oldest `extra` are exactly the first ones
+    assert!(!kept.contains(&"old/file-000000.md"));
+    assert!(!kept.contains(&format!("old/file-{:06}.md", extra - 1).as_str()));
+    assert!(kept.contains(&format!("old/file-{extra:06}.md").as_str()));
+    assert!(
+        kept.contains(
+            &format!("old/file-{:06}.md", MAX_AUTHOR_ROWS_PER_MISSION + extra - 1).as_str()
+        )
+    );
+    assert_eq!(authors(&store, &small)?.len(), 40);
+    // why: a receipt says who read a file, and the file is still on disk for all this pass knows
+    assert_eq!(
+        receipts(&store, &legacy)?,
+        vec![pair("old/file-000000.md", "Quill")]
+    );
+
+    assert_eq!(
+        store.trim_shared_file_rows_to_cap()?,
+        SharedFileTrimSummary::default()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_run_forgets_recorded_files_that_are_gone() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = CaptainStore::open(tmp.path().join("captain.db"))?;
+    let alpha = add_mission(&store, "Alpha")?;
+    let empty = add_mission(&store, "Empty")?;
+    let crowded = add_mission(&store, "Crowded")?;
+    let ws = &alpha.workspace_id;
+    for rel in ["kept.md", "docs/gone.md"] {
+        write_shared(&store, &alpha, rel)?;
+    }
+    store.record_run_disk_activity(
+        ws,
+        &alpha.id,
+        "Scout",
+        &[changed("kept.md", 100), changed("docs/gone.md", 100)],
+        &[],
+        &[],
+    )?;
+    store.record_run_disk_activity(
+        ws,
+        &alpha.id,
+        "Quill",
+        &[],
+        &[],
+        &["kept.md", "docs/gone.md"],
+    )?;
+    assert_eq!(store.forget_missing_shared_files(ws, &alpha.id)?, 0);
+
+    fs::remove_file(store.shared_workspace_dir(&alpha.id).join("docs/gone.md"))?;
+    assert_eq!(store.forget_missing_shared_files(ws, &alpha.id)?, 1);
+    assert_eq!(authors(&store, &alpha)?, vec![pair("kept.md", "Scout")]);
+    assert_eq!(receipts(&store, &alpha)?, vec![pair("kept.md", "Quill")]);
+
+    // why: an empty folder is what a disk that did not mount looks like, so nothing in it counts as gone
+    fs::create_dir_all(store.shared_workspace_dir(&empty.id))?;
+    store.record_run_disk_activity(ws, &empty.id, "Scout", &[changed("a.md", 100)], &[], &[])?;
+    assert_eq!(store.forget_missing_shared_files(ws, &empty.id)?, 0);
+    assert_eq!(authors(&store, &empty)?.len(), 1);
+
+    // why: checking every row of a mission that still carries a huge table belongs to the upkeep pass, not to the end of each run
+    write_shared(&store, &crowded, "kept.md")?;
+    seed_author_rows(
+        &store,
+        &crowded,
+        "old",
+        MAX_FORGOTTEN_FILES_PER_RUN + 1,
+        1_000,
+    )?;
+    assert_eq!(store.forget_missing_shared_files(ws, &crowded.id)?, 0);
+    assert_eq!(
+        authors(&store, &crowded)?.len(),
+        MAX_FORGOTTEN_FILES_PER_RUN + 1
+    );
+    Ok(())
+}
+
+#[test]
+fn a_full_listing_of_a_huge_workspace_stops_at_its_limit_and_says_so() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = CaptainStore::open(tmp.path().join("captain.db"))?;
+    let mission = add_mission(&store, "Alpha")?;
+    write_shared(&store, &mission, "README.md")?;
+    for i in 0..40 {
+        write_shared(
+            &store,
+            &mission,
+            &format!("src/dir-{}/file-{i:03}.md", i % 4),
+        )?;
+    }
+
+    let (files, _, total, truncated) =
+        store.list_shared_workspace_capped(&operator(), &mission.id, 25, 100)?;
+    assert_eq!((files.len(), total, truncated), (25, 25, true));
+    assert!(
+        files.iter().any(|file| file.path == "README.md"),
+        "the files nearest the top are the ones kept"
+    );
+    let (_, folders, _, truncated) =
+        store.list_shared_workspace_capped(&operator(), &mission.id, 100, 3)?;
+    assert_eq!((folders.len(), truncated), (3, true));
+
+    let (files, folders, total, truncated) =
+        store.list_shared_workspace_with_stats(&operator(), &mission.id)?;
+    assert_eq!((files.len(), total, truncated), (41, 41, false));
+    assert_eq!(folders.len(), 5);
+    Ok(())
+}
+
+#[test]
+fn a_passive_checkpoint_empties_the_log_beside_the_writer() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("captain.db");
+    let store = CaptainStore::open(&db_path)?;
+    let mission = add_mission(&store, "Alpha")?;
+    seed_author_rows(&store, &mission, "old", 3_000, 1_000)?;
+
+    // why: holding the writer shows the checkpoint runs on its own connection and never waits for it
+    let writer = store.conn.lock();
+    let done = store.checkpoint_wal_passive()?;
+    drop(writer);
+    assert!(done.log_pages > 0);
+    assert_eq!(done.checkpointed_pages, done.log_pages);
+
+    seed_author_rows(&store, &mission, "new", 10, 9_000)?;
+    assert_eq!(authors(&store, &mission)?.len(), 3_010);
+    let again = store.checkpoint_wal_passive()?;
+    assert_eq!(again.checkpointed_pages, again.log_pages);
+
+    let in_memory = CaptainStore::open(":memory:")?;
+    assert_eq!(
+        in_memory.checkpoint_wal_passive()?,
+        WalCheckpointSummary::default()
+    );
+    Ok(())
+}
+
 static TRACED_SQL: StdMutex<BTreeSet<String>> = StdMutex::new(BTreeSet::new());
 
 fn remember_statement(event: TraceEvent<'_>) {

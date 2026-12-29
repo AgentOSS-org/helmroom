@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-29
+
+### Added
+- **Compact Silent Turn Read Receipts:** Silent agent turns (`[SILENT]`, backtick/fenced variants, and multi-block `[SILENT]\n\n[SILENT]` outputs) now render as a slim, muted inline receipt (`✓ <name> read and decided not to reply · <time>`) in chatrooms, chatter drawers, peer conversations, and Fleet Map popups instead of full raw `[SILENT]` bubbles.
+- **Additive Slim Crewmate Query Parameters:** `GET /v1/workers` now accepts optional `active_only=1` and `terminal_limit=N` parameters while preserving full backward compatibility when omitted.
+
+### Changed
+- **Wave 3 Daemon Performance — Bounded Run Memory/CPU & Instant `POST /v1/chat` Under Write Load:**
+  - Replaced the `O(lines × workspace_files)` linear `pre_paths` scan on async Tokio threads with O(1)-per-line structured tool-call path extraction (`ObservedPaths`, bounded per line and per run) and compact 24 B/file `RunDiskSnapshot` snapshots with file/folder/time budgets and expanded artifact-tree pruning (`dist-server`, `pyenv`, `toolchain`, `cache`, `chunks`, `ranges`, `bloodshot`, etc.).
+  - Moved blocking harness stdout/stderr/exit tailing, post-run disk bookkeeping, streaming `models.dev` parsing, and interactive HTTP write handlers (`POST /v1/chat`, broadcast, spawn, steer, stop, cancel, mission/profile updates) onto the blocking pool, with 30 s positive CLI path caching, 200-row fair chunked bulk-writer transactions, 15 s background passive WAL checkpointing, and automated upkeep pruning legacy `>2,000`-row `shared_files` missions.
+  - Omitted idle terminal entries from `/v1/topology` `worker_run_states` and bounded full workspace listings at 50,000 files (`truncated: true`).
+  - Measured on a 32-Captain / 956-crewmate / 50,000-file fixture: daemon CPU with 17 live runs `572% → 7%` of a core, `RssAnon` `200 MiB → 43 MiB`, `POST /v1/chat` p50 under write load `2,123 ms → 5.8 ms`, `/v1/topology` `1,413 KiB → 967 KiB`.
+- **Wave 3 Web & Desktop (WebKitGTK) Typing Responsiveness & Mission-Scoped Crew Sync:**
+  - Replaced `ChatComposer`'s `height: auto` + `scrollHeight` layout-effect thrash with a zero-reflow CSS grid `AutoGrowTextarea` across main chat, peer conversations, and Fleet Map popups (`377` `scrollHeight` reads / `427` inline style writes → `0 / 0`), with referentially stable props so live SSE bursts never re-render the composer.
+  - Switched `worker.*` SSE refreshes from global fleet-wide `GET /v1/workers?lite=1` fetches to coalesced per-Captain `GET /v1/workers?mission_id=<id>&lite=1` syncs with structural sharing (`21.0 MB → 6.5 MB` crew bytes, Captain list reads `18 → 1`), decoupled `ChatRoom` from global fleet arrays, bounded the bottom message tail to 75 rows, and paused non-spinner main-thread busy animations while typing (`data-typing`) with 320 ms status coalescing for WebKitGTK.
+  - Measured under 300 events/s on 32 Captains / 977 crewmates (6 busy): Linux WebKitGTK 2.50.4 main-thread CPU `29.6 s → 14.1 s`, keystroke p50/p95 `23 / 50 ms → 13 / 30.5 ms`, backspace p50/p95 `21.5 / 44.5 ms → 13 / 27.5 ms`; Chrome style recalc `2,335 ms → 387 ms`.
+
+### Fixed
+- **Stop Mangling Local Chat Replies with `[REDACTED]` / `[REDACTED_EMAIL]`:** Removed outbound telemetry `redact_secrets()` from local Captain/crewmate chat replies, live tool/progress previews, and local process-start errors so normal words (`task-`, `desktop`, `disk-`), filenames/versions (`@2x.png`, `lyot@0.1.5`), and local `file://` paths render verbatim. Outbound `helmroom doctor`, `helmroomd doctor`, opt-in `feedback`, and sandbox driver error redaction remain intact.
+- **Multi-Block `[SILENT]` Suppression & Normalization:** Extended `is_silent_turn_reply` to recognize repeated multi-line `[SILENT]` blocks (`[SILENT]\n\n[SILENT]`) and fenced/backtick forms, preventing leaked double-`[SILENT]` chat bubbles on quiet internal wakes and normalizing human-turn silent replies to canonical `[SILENT]`.
+
 ## [1.0.11] - 2026-12-29
 
 ### Added

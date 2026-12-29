@@ -23,7 +23,7 @@ use helmroom_core::provider::{
     StreamUsageDelta, build_resume_command_with_system, build_start_command_with_system,
     lookup_model, parse_stream_frame,
 };
-use helmroom_core::security::{MAX_MESSAGE_BODY_BYTES, redact_secrets};
+use helmroom_core::security::MAX_MESSAGE_BODY_BYTES;
 use helmroom_core::skills::{
     AttachedSkillRef, detect_pulled_skill_slugs_from_tool_frame, render_skills_prompt_section,
     skills_fingerprint,
@@ -36,6 +36,7 @@ use helmroom_core::types::{
 };
 use helmroom_store::{
     AccountProbeUpdate, CaptainStore, ChangedSharedFile, NewAgentRun, PersistentAgentRun,
+    RunDiskChanges, RunDiskSnapshot, existing_run_files,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 
 use crate::live_probe::LiveUsageRefresher;
+use crate::run_paths::ObservedPaths;
 use crate::sandbox::SandboxManager;
 
 #[path = "supervisor_sandbox.rs"]
@@ -193,6 +195,8 @@ pub struct Supervisor {
     events_tx: broadcast::Sender<Event>,
     usage_refresher: Arc<LiveUsageRefresher>,
     provider_probe_cache: Mutex<Option<(Instant, Vec<ProviderStatus>)>>,
+    /// When each provider's CLI was last found for a workspace, so sending a message does not search PATH again.
+    cli_found_at: Mutex<HashMap<(WorkspaceId, ProviderPlan), Instant>>,
     running_pids: Mutex<HashMap<WorkerId, u32>>,
     captain_pids: Mutex<HashMap<MissionId, u32>>,
     active_worker_tasks: Arc<Mutex<HashMap<WorkerId, ActiveWorkerTask>>>,
@@ -261,6 +265,7 @@ impl Supervisor {
             events_tx,
             usage_refresher,
             provider_probe_cache: Mutex::new(None),
+            cli_found_at: Mutex::new(HashMap::new()),
             running_pids: Mutex::new(HashMap::new()),
             captain_pids: Mutex::new(HashMap::new()),
             active_worker_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -2062,6 +2067,25 @@ impl Supervisor {
         &self,
         workers: &[Worker],
     ) -> BTreeMap<String, AgentRunStatus> {
+        self.worker_run_states(workers, false)
+    }
+
+    /// Like `get_all_worker_run_states`, without the entries that say nothing: a finished crewmate that is
+    /// idle with nothing queued. A fleet of mostly finished crewmates is then a few entries, not one each,
+    /// and every client already reads a missing entry as idle.
+    #[must_use]
+    pub fn get_live_worker_run_states(
+        &self,
+        workers: &[Worker],
+    ) -> BTreeMap<String, AgentRunStatus> {
+        self.worker_run_states(workers, true)
+    }
+
+    fn worker_run_states(
+        &self,
+        workers: &[Worker],
+        skip_idle_finished: bool,
+    ) -> BTreeMap<String, AgentRunStatus> {
         let states = self.run_states.lock();
         let mut raw = Vec::with_capacity(workers.len());
         for w in workers {
@@ -2084,12 +2108,22 @@ impl Supervisor {
                 .unwrap_or_else(|| {
                     AgentRunStatus::idle(w.provider, &w.model, w.session_id.is_some(), w.updated_at)
                 });
-            raw.push((w.id.as_str().to_string(), key, st, w.cache_telemetry()));
+            raw.push((
+                w.id.as_str().to_string(),
+                key,
+                st,
+                w.cache_telemetry(),
+                skip_idle_finished && w.state.is_terminal(),
+            ));
         }
         drop(states);
         let mut out = BTreeMap::new();
-        for (wid_s, key, st, cache) in raw {
-            out.insert(wid_s, self.enrich_run_status(&key, st, cache));
+        for (wid_s, key, st, cache, finished) in raw {
+            let status = self.enrich_run_status(&key, st, cache);
+            if finished && status.phase == "idle" && status.queued_turns == 0 {
+                continue;
+            }
+            out.insert(wid_s, status);
         }
         out
     }
@@ -2305,6 +2339,7 @@ impl Supervisor {
 
     pub fn invalidate_provider_probe_cache(&self) {
         *self.provider_probe_cache.lock() = None;
+        self.cli_found_at.lock().clear();
     }
 
     fn probe_providers_uncached(&self) -> Vec<ProviderStatus> {
@@ -2372,10 +2407,21 @@ impl Supervisor {
         if self.mode == RuntimeMode::SimulatedDemo {
             return Ok(());
         }
+        // why: finding the CLI walks every PATH folder and, for some providers, runs it for its version; a message would pay for that twice before it is answered. Only a found CLI is remembered, so installing one takes effect at once, and one removed in the meantime fails when the turn starts
+        let key = (workspace_id.clone(), plan);
+        if self
+            .cli_found_at
+            .lock()
+            .get(&key)
+            .is_some_and(|found_at| found_at.elapsed() < PROVIDER_PROBE_TTL)
+        {
+            return Ok(());
+        }
         if self
             .resolve_cli_binary_for_workspace_plan(workspace_id, plan)
             .is_some()
         {
+            self.cli_found_at.lock().insert(key, Instant::now());
             return Ok(());
         }
         Err(CaptainError::new(
@@ -4857,11 +4903,11 @@ impl Supervisor {
         )
         .await
         .map_err(|err| {
-            let msg = redact_secrets(&format!(
+            let msg = format!(
                 "Could not compact with {} (`{}`): {err}",
                 provider.display_name(),
                 cmd_spec.program
-            ));
+            );
             state_target.set("error", truncate_preview(&msg, 72));
             CaptainError::new(
                 ErrorCode::ProviderUnavailable,
@@ -5345,7 +5391,7 @@ impl Supervisor {
             last_activity_at: Arc::clone(&cap_activity),
         };
         let runs_dir = self.store.runs_dir();
-        let (pre_files, _) = scan_shared_dir(&shared_dir);
+        let pre_files = snapshot_shared_dir(&shared_dir);
         let handle = match launch_harness(
             &state_target,
             &runs_dir,
@@ -5361,10 +5407,10 @@ impl Supervisor {
             Ok(h) => h,
             Err(err) => {
                 let _ = self.store.finish_agent_run(&run_id, "failed");
-                let msg = redact_secrets(&format!(
+                let msg = format!(
                     "Could not start {} (`{program}`): {err}",
                     provider.display_name()
-                ));
+                );
                 self.set_run_state(
                     workspace_id,
                     mission_id,
@@ -5454,7 +5500,7 @@ impl Supervisor {
             if self.store.is_agent_run_cancelled(&run_id) {
                 return;
             }
-            let (lock_retry_pre, _) = scan_shared_dir(&shared_dir);
+            let lock_retry_pre = snapshot_shared_dir(&shared_dir);
             if let Ok(lock_retry_handle) = launch_harness(
                 &state_target,
                 &runs_dir,
@@ -5506,7 +5552,7 @@ impl Supervisor {
             active_session = false;
             state_target.session_active = false;
             state_target.set("retrying", "Resetting stale session...");
-            let (retry_pre, _) = scan_shared_dir(&shared_dir);
+            let retry_pre = snapshot_shared_dir(&shared_dir);
             if let Ok(retry_handle) = launch_harness(
                 &state_target,
                 &runs_dir,
@@ -5923,7 +5969,7 @@ impl Supervisor {
             last_activity_at: Arc::clone(&activity_atom),
         };
         let runs_dir = self.store.runs_dir();
-        let (pre_files, _) = scan_shared_dir(&shared_dir);
+        let pre_files = snapshot_shared_dir(&shared_dir);
         let handle = match launch_harness(
             &state_target,
             &runs_dir,
@@ -5940,10 +5986,10 @@ impl Supervisor {
             Err(err) => {
                 self.clear_worker_explicit_reported(worker_id);
                 let _ = self.store.finish_agent_run(&run_id, "failed");
-                let msg = redact_secrets(&format!(
+                let msg = format!(
                     "Could not start {} (`{program}`): {err}",
                     provider.display_name()
-                ));
+                );
                 self.set_run_state(
                     workspace_id,
                     mission_id,
@@ -6042,7 +6088,7 @@ impl Supervisor {
             if self.store.is_agent_run_cancelled(&run_id) {
                 return;
             }
-            let (lock_retry_pre, _) = scan_shared_dir(&shared_dir);
+            let lock_retry_pre = snapshot_shared_dir(&shared_dir);
             if let Ok(lock_retry_handle) = launch_harness(
                 &state_target,
                 &runs_dir,
@@ -6090,7 +6136,7 @@ impl Supervisor {
             active_session = false;
             state_target.session_active = false;
             state_target.set("retrying", "Resetting stale session...");
-            let (retry_pre, _) = scan_shared_dir(&shared_dir);
+            let retry_pre = snapshot_shared_dir(&shared_dir);
             if let Ok(retry_handle) = launch_harness(
                 &state_target,
                 &runs_dir,
@@ -6396,9 +6442,9 @@ impl Supervisor {
             && outcome.final_reply.trim().is_empty()
             && outcome.delta_buf.trim().is_empty()
             && outcome.plain_lines.is_empty();
-        let suppress_human_reply = allow_silent
-            && outcome.succeeded_cleanly()
-            && (raw_reply_empty || is_silent_turn_reply(&reply_text));
+        let reply_is_silent =
+            outcome.succeeded_cleanly() && (raw_reply_empty || is_silent_turn_reply(&reply_text));
+        let suppress_human_reply = allow_silent && reply_is_silent;
         match reply_dest {
             WorkerReplyDestination::Human => {
                 if suppress_human_reply {
@@ -6411,13 +6457,18 @@ impl Supervisor {
                         &format!("{captain_name} completed internal wake silently"),
                     );
                 } else {
+                    let persisted_reply = if reply_is_silent {
+                        "[SILENT]"
+                    } else {
+                        reply_text.as_str()
+                    };
                     let _ = self.store.append_chat_reply(
                         &workspace_id,
                         mission_id,
                         None,
                         captain_name,
                         "captain",
-                        &reply_text,
+                        persisted_reply,
                     );
                 }
             }
@@ -6707,7 +6758,7 @@ impl Supervisor {
                 last_activity_at: Arc::clone(&activity_atom),
             };
             let runs_dir = sup.store.runs_dir();
-            let (pre_files, _) = scan_shared_dir(&workdir);
+            let pre_files = snapshot_shared_dir(&workdir);
             let handle = match launch_harness(
                 &state_target,
                 &runs_dir,
@@ -6724,10 +6775,10 @@ impl Supervisor {
                 Err(err) => {
                     sup.clear_worker_explicit_reported(&worker_id);
                     let _ = sup.store.finish_agent_run(&run_id, "failed");
-                    let msg = redact_secrets(&format!(
+                    let msg = format!(
                         "Could not start {} (`{program}`): {err}",
                         provider.display_name()
-                    ));
+                    );
                     sup.set_run_state(
                         &workspace_id,
                         &mission_id,
@@ -6846,7 +6897,7 @@ impl Supervisor {
                 if sup.store.is_agent_run_cancelled(&run_id) {
                     return;
                 }
-                let (lock_retry_pre, _) = scan_shared_dir(&workdir);
+                let lock_retry_pre = snapshot_shared_dir(&workdir);
                 if let Ok(lock_retry_handle) = launch_harness(
                     &state_target,
                     &runs_dir,
@@ -6894,7 +6945,7 @@ impl Supervisor {
                 active_session = false;
                 state_target.session_active = false;
                 state_target.set("retrying", "Resetting stale session...");
-                let (retry_pre, _) = scan_shared_dir(&workdir);
+                let retry_pre = snapshot_shared_dir(&workdir);
                 if let Ok(retry_handle) = launch_harness(
                     &state_target,
                     &runs_dir,
@@ -7037,13 +7088,19 @@ impl Supervisor {
             .map_or((provider, model), |(p, m, _)| (p, m));
         match reply_dest {
             WorkerReplyDestination::Human => {
+                let persisted_reply =
+                    if outcome.succeeded_cleanly() && is_silent_turn_reply(&reply_text) {
+                        "[SILENT]"
+                    } else {
+                        reply_text.as_str()
+                    };
                 let _ = self.store.append_chat_reply(
                     &workspace_id,
                     &mission_id,
                     Some(worker_id),
                     &worker_name,
                     "worker",
-                    &reply_text,
+                    persisted_reply,
                 );
             }
             WorkerReplyDestination::Internal => {}
@@ -7901,8 +7958,22 @@ pub fn is_silent_turn_reply(text: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let stripped = trimmed.trim_matches('`').trim();
-    stripped.is_empty() || stripped.eq_ignore_ascii_case("[SILENT]")
+    let mut saw_token = false;
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("```") {
+            continue;
+        }
+        let stripped = line.trim_matches('`').trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if !stripped.eq_ignore_ascii_case("[SILENT]") {
+            return false;
+        }
+        saw_token = true;
+    }
+    saw_token || trimmed.trim_matches('`').trim().is_empty()
 }
 
 #[must_use]
@@ -8372,7 +8443,7 @@ impl RunStateTarget<'_> {
 
     fn note_preview(&self, preview: impl Into<String>) {
         let raw = preview.into();
-        let clean = redact_secrets(raw.trim());
+        let clean = raw.trim();
         let compact: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
         let now = SystemClock.now();
         self.last_activity_at
@@ -8400,7 +8471,7 @@ impl RunStateTarget<'_> {
     }
 
     fn set_waiting_bg(&self, detail: impl Into<String>, stderr_line: &str) {
-        let clean = redact_secrets(stderr_line.trim());
+        let clean = stderr_line.trim();
         let preview = Some(truncate_preview(&format!("stderr: {clean}"), 120));
         self.set_with_preview("waiting_bg", detail, preview);
     }
@@ -8769,58 +8840,53 @@ fn process_harness_line(
     skills_dir: &str,
     attached_skills: &[AttachedSkillRef],
     observed_pulled_skills: &mut std::collections::BTreeSet<String>,
-    pre_paths: &[String],
-    observed_read_paths: &mut std::collections::BTreeSet<String>,
+    observed_paths: &mut ObservedPaths,
     out: &mut HarnessRunOutcome,
     emitted_streaming: &mut bool,
     state_target: &mut RunStateTarget<'_>,
 ) {
     state_target.touch();
     if !attached_skills.is_empty() {
-        let matched_slugs =
-            detect_pulled_skill_slugs_from_tool_frame(line, skills_dir, attached_skills);
-        let mut recorded_any = false;
-        for slug in matched_slugs {
-            if observed_pulled_skills.insert(slug.clone())
-                && matches!(
-                    state_target.sup.store.record_skill_pull(
-                        state_target.workspace_id,
-                        &slug,
-                        state_target.mission_id,
-                        state_target.worker_id,
-                        run_id,
-                        "harness_tool",
-                    ),
-                    Ok(true)
-                )
-            {
-                recorded_any = true;
-            }
-        }
-        if recorded_any {
-            let sys = Principal::operator(state_target.workspace_id.clone(), "system:supervisor");
-            state_target.sup.publish_latest_events(&sys, 0);
-        }
-    }
-    if !pre_paths.is_empty()
-        && (line.contains("tool")
-            || line.contains("file")
-            || line.contains("path")
-            || line.contains("command"))
-    {
-        for rel in pre_paths {
-            if line.contains(rel.as_str()) {
-                observed_read_paths.insert(rel.clone());
-            }
+        let new_slugs: Vec<String> =
+            detect_pulled_skill_slugs_from_tool_frame(line, skills_dir, attached_skills)
+                .into_iter()
+                .filter(|slug| observed_pulled_skills.insert(slug.clone()))
+                .collect();
+        if !new_slugs.is_empty() {
+            // why: a skill is pulled a handful of times in a run, so only those lines pay for leaving the async path to write
+            off_the_async_path(|| {
+                let mut recorded_any = false;
+                for slug in &new_slugs {
+                    recorded_any |= matches!(
+                        state_target.sup.store.record_skill_pull(
+                            state_target.workspace_id,
+                            slug,
+                            state_target.mission_id,
+                            state_target.worker_id,
+                            run_id,
+                            "harness_tool",
+                        ),
+                        Ok(true)
+                    );
+                }
+                if recorded_any {
+                    let sys =
+                        Principal::operator(state_target.workspace_id.clone(), "system:supervisor");
+                    state_target.sup.publish_latest_events(&sys, 0);
+                }
+            });
         }
     }
+    // why: the paths come out of the tool call on this line, so the cost never grows with the number of files in the workspace
+    observed_paths.observe_line(line);
     let parsed = parse_stream_frame(provider, line);
     if let Some(ref sid) = parsed.session_id
         && out.observed_session_id.is_none()
         && !matches!(parsed.event, Some(StreamEvent::SessionStarted { .. }))
     {
         if !state_target.session_active {
-            out.session_persisted |= persist_observed_session(state_target, sid);
+            out.session_persisted |=
+                off_the_async_path(|| persist_observed_session(state_target, sid));
         }
         out.observed_session_id = Some(sid.clone());
         state_target.session_active = true;
@@ -8860,7 +8926,8 @@ fn process_harness_line(
             StreamEvent::SessionStarted { session_id } => {
                 if !state_target.session_active {
                     // why: persist new session_id immediately so crash or reboot recovery resumes the exact conversation thread
-                    out.session_persisted |= persist_observed_session(state_target, &session_id);
+                    out.session_persisted |=
+                        off_the_async_path(|| persist_observed_session(state_target, &session_id));
                 }
                 out.observed_session_id = Some(session_id);
                 state_target.session_active = true;
@@ -8870,7 +8937,7 @@ fn process_harness_line(
             }
             StreamEvent::ToolUse { tool_name } => {
                 *emitted_streaming = false;
-                let preview = truncate_preview(&redact_secrets(&format!("Tool: {tool_name}")), 120);
+                let preview = truncate_preview(&format!("Tool: {tool_name}"), 120);
                 state_target.set_with_preview(
                     "tool",
                     format!("Running {}...", truncate_preview(&tool_name, 36)),
@@ -8882,7 +8949,7 @@ fn process_harness_line(
                     .lines()
                     .rev()
                     .find(|l| !l.trim().is_empty())
-                    .map(|l| truncate_preview(&redact_secrets(l.trim()), 120));
+                    .map(|l| truncate_preview(l.trim(), 120));
                 if !*emitted_streaming {
                     *emitted_streaming = true;
                     state_target.set_with_preview("streaming", "Writing reply...", snippet);
@@ -9111,6 +9178,11 @@ fn read_exit_code(exit_path: &Path) -> Option<i32> {
         .and_then(|s| s.trim().parse::<i32>().ok())
 }
 
+/// Reads a run's exit code off the async path, for the places that poll for it between passes.
+fn read_exit_code_off_path(exit_path: &Path) -> Option<i32> {
+    off_the_async_path(|| read_exit_code(exit_path))
+}
+
 fn read_stderr_capped(stderr_path: &Path) -> String {
     let Ok(file) = std::fs::File::open(stderr_path) else {
         return String::new();
@@ -9141,8 +9213,7 @@ fn drain_stdout_file(
     skills_dir: &str,
     attached_skills: &[AttachedSkillRef],
     observed_pulled_skills: &mut std::collections::BTreeSet<String>,
-    pre_paths: &[String],
-    observed_read_paths: &mut std::collections::BTreeSet<String>,
+    observed_paths: &mut ObservedPaths,
     out: &mut HarnessRunOutcome,
     emitted_streaming: &mut bool,
     state_target: &mut RunStateTarget<'_>,
@@ -9177,8 +9248,7 @@ fn drain_stdout_file(
             skills_dir,
             attached_skills,
             observed_pulled_skills,
-            pre_paths,
-            observed_read_paths,
+            observed_paths,
             out,
             emitted_streaming,
             state_target,
@@ -9197,8 +9267,7 @@ fn drain_stdout_file(
             skills_dir,
             attached_skills,
             observed_pulled_skills,
-            pre_paths,
-            observed_read_paths,
+            observed_paths,
             out,
             emitted_streaming,
             state_target,
@@ -9303,53 +9372,56 @@ fn off_the_async_path<T>(work: impl FnOnce() -> T) -> T {
     }
 }
 
-/// Walks a shared workspace, which can hold hundreds of thousands of files, off the async path.
-fn scan_shared_dir(dir: &Path) -> (BTreeMap<String, (u64, i64)>, Vec<String>) {
-    off_the_async_path(|| helmroom_store::scan_shared_workspace_disk(dir))
+/// Records what a shared workspace looks like before a run, off the async path. The record is a few bytes
+/// a file and stops at a fixed size and time, however large the workspace is.
+fn snapshot_shared_dir(dir: &Path) -> RunDiskSnapshot {
+    off_the_async_path(|| RunDiskSnapshot::capture(dir))
 }
 
 fn record_post_run_disk_activity(
     workdir: &Path,
-    pre_files: Option<&BTreeMap<String, (u64, i64)>>,
-    observed_read_paths: &std::collections::BTreeSet<String>,
+    pre_files: Option<&RunDiskSnapshot>,
+    observed_paths: &ObservedPaths,
     state_target: &RunStateTarget<'_>,
 ) {
     off_the_async_path(|| {
-        let (post_files, _) = helmroom_store::scan_shared_workspace_disk(workdir);
+        let changes = pre_files.map(|pre| pre.changes_since(workdir));
         let actor_name = resolve_run_actor_name(state_target);
-        let mut changed = Vec::new();
-        let mut removed = Vec::new();
-        if let Some(pre) = pre_files {
-            for (rel, (size_bytes, mtime)) in &post_files {
-                if pre.get(rel) != Some(&(*size_bytes, *mtime)) {
-                    changed.push(ChangedSharedFile {
-                        path: rel,
-                        size_bytes: *size_bytes,
-                        mtime: *mtime,
-                    });
-                }
-            }
-            removed.extend(
-                pre.keys()
-                    .filter(|rel| !post_files.contains_key(*rel))
-                    .map(String::as_str),
-            );
-        }
-        let modified: HashSet<&str> = changed.iter().map(|file| file.path).collect();
-        let read: Vec<&str> = observed_read_paths
+        let changed: Vec<ChangedSharedFile<'_>> = changes
             .iter()
-            .map(String::as_str)
-            .filter(|rel| !modified.contains(rel) && post_files.contains_key(*rel))
+            .flat_map(|found| &found.changed)
+            .map(|file| ChangedSharedFile {
+                path: &file.path,
+                size_bytes: file.size_bytes,
+                mtime: file.mtime,
+            })
             .collect();
-        // why: one transaction for the whole run, where a row at a time made a run that touched a large checkout hold up every other writer
-        let _ = state_target.sup.store.record_run_disk_activity(
+        let modified: HashSet<&str> = changed.iter().map(|file| file.path).collect();
+        // why: only the paths the run's own tool calls named are looked up, a few stat calls each, so this never lists the workspace
+        let read_files = existing_run_files(
+            workdir,
+            observed_paths
+                .candidates()
+                .filter(|rel| !modified.contains(rel)),
+        );
+        let read: Vec<&str> = read_files.iter().map(String::as_str).collect();
+        let store = &state_target.sup.store;
+        // why: the store writes this a few hundred rows at a time and lets other writers in between, so a run that touched a large checkout never holds up a chat message
+        let _ = store.record_run_disk_activity(
             state_target.workspace_id,
             state_target.mission_id,
             &actor_name,
             &changed,
-            &removed,
+            &[],
             &read,
         );
+        if changes
+            .as_ref()
+            .is_some_and(RunDiskChanges::may_have_removed)
+        {
+            let _ = store
+                .forget_missing_shared_files(state_target.workspace_id, state_target.mission_id);
+        }
     });
 }
 
@@ -9363,7 +9435,7 @@ async fn tail_detached_harness(
     exit_path: &Path,
     workdir: &Path,
     provider: ProviderPlan,
-    pre_files: Option<BTreeMap<String, (u64, i64)>>,
+    pre_files: Option<RunDiskSnapshot>,
     pid_slot: Option<(&Mutex<HashMap<WorkerId, u32>>, &WorkerId)>,
     state_target: &mut RunStateTarget<'_>,
 ) -> DetachedTailOutcome {
@@ -9374,14 +9446,13 @@ async fn tail_detached_harness(
         Some(remote) => remote.guest_skills_dir.clone(),
         None => state_target.sup.store.skills_dir().display().to_string(),
     };
-    let attached_skills = resolve_attached_skills_for_target(state_target);
+    let (attached_skills, mut observed_paths) = off_the_async_path(|| {
+        (
+            resolve_attached_skills_for_target(state_target),
+            ObservedPaths::new(workdir),
+        )
+    });
     let mut observed_pulled_skills: std::collections::BTreeSet<String> =
-        std::collections::BTreeSet::new();
-    let pre_paths: Vec<String> = pre_files
-        .as_ref()
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_else(|| scan_shared_dir(workdir).0.into_keys().collect());
-    let mut observed_read_paths: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     if pid > 0 {
         state_target.set_pid(Some(pid));
@@ -9426,6 +9497,29 @@ async fn tail_detached_harness(
         .post_end_turn_grace_secs
         .load(Ordering::Relaxed);
 
+    // why: the last pass over a run's output is the same call in four places, and each must leave the async path like every other pass
+    macro_rules! flush_stdout {
+        () => {
+            off_the_async_path(|| {
+                drain_stdout_file(
+                    &mut stdout_file,
+                    stdout_path,
+                    &mut pending,
+                    provider,
+                    Some(run_id),
+                    &skills_dir,
+                    &attached_skills,
+                    &mut observed_pulled_skills,
+                    &mut observed_paths,
+                    &mut out,
+                    &mut emitted_streaming,
+                    state_target,
+                    true,
+                )
+            })
+        };
+    }
+
     // why: a stop reaches a VM turn through its cancel signal while output may still be on its way; once stopped from outside, nothing more is read, so late output cannot mark the agent as busy again
     let mut stopped_from_outside = false;
     loop {
@@ -9433,34 +9527,41 @@ async fn tail_detached_harness(
             && remote.cancel.is_cancelled()
         {
             stopped_from_outside = true;
-            if let Some(code) = read_exit_code(exit_path) {
+            if let Some(code) = read_exit_code_off_path(exit_path) {
                 out.exit_code = Some(code);
                 break;
             }
             if remote.done.is_cancelled() {
-                out.exit_code = read_exit_code(exit_path);
+                out.exit_code = read_exit_code_off_path(exit_path);
                 lost_process = out.exit_code.is_none();
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(60)).await;
             continue;
         }
-        let out_active = drain_stdout_file(
-            &mut stdout_file,
-            stdout_path,
-            &mut pending,
-            provider,
-            Some(run_id),
-            &skills_dir,
-            &attached_skills,
-            &mut observed_pulled_skills,
-            &pre_paths,
-            &mut observed_read_paths,
-            &mut out,
-            &mut emitted_streaming,
-            state_target,
-            false,
-        );
+        // why: reading the run files, parsing their lines and the writes that follow all block, so each pass runs off the async path and the other tasks on this thread keep moving
+        let reattached = child.is_none();
+        let (out_active, err_res, tick_exit_code, pid_gone) = off_the_async_path(|| {
+            // why: a process seen alive here may end before its exit file is read below, and then the next pass finds it gone
+            let pid_gone = reattached && (pid == 0 || !is_os_pid_or_group_alive(pid));
+            let out_active = drain_stdout_file(
+                &mut stdout_file,
+                stdout_path,
+                &mut pending,
+                provider,
+                Some(run_id),
+                &skills_dir,
+                &attached_skills,
+                &mut observed_pulled_skills,
+                &mut observed_paths,
+                &mut out,
+                &mut emitted_streaming,
+                state_target,
+                false,
+            );
+            let err_res = drain_stderr_preview(&mut stderr_file, stderr_path, state_target);
+            (out_active, err_res, read_exit_code(exit_path), pid_gone)
+        });
         if out_active {
             last_stdout_at = std::time::Instant::now();
             if out.final_reply.trim().is_empty() {
@@ -9481,7 +9582,6 @@ async fn tail_detached_harness(
         } else {
             end_turn_seen_at = None;
         }
-        let err_res = drain_stderr_preview(&mut stderr_file, stderr_path, state_target);
         if err_res.waiting_bg_line.is_some() && bg_wait_since.is_none() {
             bg_wait_since = Some(std::time::Instant::now());
         }
@@ -9502,22 +9602,7 @@ async fn tail_detached_harness(
                     >= std::time::Duration::from_secs(post_end_turn_grace_secs)
         });
         if hung_after_result || hung_after_end_turn {
-            drain_stdout_file(
-                &mut stdout_file,
-                stdout_path,
-                &mut pending,
-                provider,
-                Some(run_id),
-                &skills_dir,
-                &attached_skills,
-                &mut observed_pulled_skills,
-                &pre_paths,
-                &mut observed_read_paths,
-                &mut out,
-                &mut emitted_streaming,
-                state_target,
-                true,
-            );
+            flush_stdout!();
             if pid > 0 {
                 kill_process_tree(pid, true).await;
             }
@@ -9547,22 +9632,7 @@ async fn tail_detached_harness(
             if since.elapsed() >= std::time::Duration::from_secs(limit_secs)
                 && last_stdout_at.elapsed() >= std::time::Duration::from_secs(min_stdout_quiet)
             {
-                drain_stdout_file(
-                    &mut stdout_file,
-                    stdout_path,
-                    &mut pending,
-                    provider,
-                    Some(run_id),
-                    &skills_dir,
-                    &attached_skills,
-                    &mut observed_pulled_skills,
-                    &pre_paths,
-                    &mut observed_read_paths,
-                    &mut out,
-                    &mut emitted_streaming,
-                    state_target,
-                    true,
-                );
+                flush_stdout!();
                 if pid > 0 {
                     kill_process_tree(pid, true).await;
                 }
@@ -9582,7 +9652,7 @@ async fn tail_detached_harness(
             }
         }
 
-        if let Some(code) = read_exit_code(exit_path) {
+        if let Some(code) = tick_exit_code {
             out.exit_code = Some(code);
             if let Some(ref mut c) = child {
                 for _ in 0..10 {
@@ -9599,24 +9669,23 @@ async fn tail_detached_harness(
             && let Ok(Some(status)) = c.try_wait()
         {
             for _ in 0..6 {
-                if read_exit_code(exit_path).is_some() {
+                if read_exit_code_off_path(exit_path).is_some() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
-            out.exit_code = read_exit_code(exit_path).or_else(|| status.code());
+            out.exit_code = read_exit_code_off_path(exit_path).or_else(|| status.code());
             break;
         }
 
         // why: try_wait above already answers for a child this daemon started, and a sandboxed turn is alive until its task says it is done
-        if child.is_none()
+        if pid_gone
             && remote
                 .as_ref()
                 .is_none_or(|remote| remote.done.is_cancelled())
-            && (pid == 0 || !is_os_pid_or_group_alive(pid))
         {
             tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-            if let Some(code) = read_exit_code(exit_path) {
+            if let Some(code) = read_exit_code_off_path(exit_path) {
                 out.exit_code = Some(code);
             } else if cfg!(windows) && (out.turn_result_seen || out.turn_ended_seen) {
                 // why: Windows runs have no shell wrapper to write the exit file, so a finished turn must not be repeated
@@ -9641,38 +9710,18 @@ async fn tail_detached_harness(
     }
 
     if !stopped_from_outside {
-        drain_stdout_file(
-            &mut stdout_file,
-            stdout_path,
-            &mut pending,
-            provider,
-            Some(run_id),
-            &skills_dir,
-            &attached_skills,
-            &mut observed_pulled_skills,
-            &pre_paths,
-            &mut observed_read_paths,
-            &mut out,
-            &mut emitted_streaming,
-            state_target,
-            true,
-        );
+        flush_stdout!();
     }
     state_target.set_pid(None);
     if let Some((pids, wid)) = pid_slot {
         pids.lock().remove(wid);
     }
-    if pid > 0 && (owned_child || is_os_pid_or_group_alive(pid)) {
+    if pid > 0 && (owned_child || off_the_async_path(|| is_os_pid_or_group_alive(pid))) {
         // why: tear down and wait for the entire process group on both owned and reattached turns so no lingering child keeps holding provider session locks after the turn lock releases
         kill_process_tree(pid, false).await;
     }
-    out.stderr_raw = read_stderr_capped(stderr_path);
-    record_post_run_disk_activity(
-        workdir,
-        pre_files.as_ref(),
-        &observed_read_paths,
-        state_target,
-    );
+    out.stderr_raw = off_the_async_path(|| read_stderr_capped(stderr_path));
+    record_post_run_disk_activity(workdir, pre_files.as_ref(), &observed_paths, state_target);
     if lost_process {
         DetachedTailOutcome::ProcessLost
     } else {
@@ -9718,13 +9767,15 @@ async fn run_harness_once(
         )
         .await;
     }
-    let (pre_files, _) = scan_shared_dir(workdir);
-    let pre_paths: Vec<String> = pre_files.keys().cloned().collect();
+    let pre_files = snapshot_shared_dir(workdir);
     let skills_dir = state_target.sup.store.skills_dir().display().to_string();
-    let attached_skills = resolve_attached_skills_for_target(state_target);
+    let (attached_skills, mut observed_paths) = off_the_async_path(|| {
+        (
+            resolve_attached_skills_for_target(state_target),
+            ObservedPaths::new(workdir),
+        )
+    });
     let mut observed_pulled_skills: std::collections::BTreeSet<String> =
-        std::collections::BTreeSet::new();
-    let mut observed_read_paths: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
 
     let effective_args = spill_oversized_args(
@@ -9781,8 +9832,7 @@ async fn run_harness_once(
                 &skills_dir,
                 &attached_skills,
                 &mut observed_pulled_skills,
-                &pre_paths,
-                &mut observed_read_paths,
+                &mut observed_paths,
                 &mut out,
                 &mut emitted_streaming,
                 state_target,
@@ -9803,12 +9853,7 @@ async fn run_harness_once(
         Some(t) => t.await.unwrap_or_default(),
         None => String::new(),
     };
-    record_post_run_disk_activity(
-        workdir,
-        Some(&pre_files),
-        &observed_read_paths,
-        state_target,
-    );
+    record_post_run_disk_activity(workdir, Some(&pre_files), &observed_paths, state_target);
     Ok(out)
 }
 
@@ -9824,12 +9869,14 @@ async fn run_harness_once_in_sandbox(
     account_envs: &[(String, String)],
     state_target: &mut RunStateTarget<'_>,
 ) -> Result<HarnessRunOutcome, std::io::Error> {
-    let (pre_files, _) = scan_shared_dir(workdir);
-    let pre_paths: Vec<String> = pre_files.keys().cloned().collect();
-    let attached_skills = resolve_attached_skills_for_target(state_target);
+    let pre_files = snapshot_shared_dir(workdir);
+    let (attached_skills, mut observed_paths) = off_the_async_path(|| {
+        (
+            resolve_attached_skills_for_target(state_target),
+            ObservedPaths::new(workdir),
+        )
+    });
     let mut observed_pulled_skills: std::collections::BTreeSet<String> =
-        std::collections::BTreeSet::new();
-    let mut observed_read_paths: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let run_files = tempfile::Builder::new()
         .prefix("helmroom-sandbox-once-")
@@ -9862,35 +9909,31 @@ async fn run_harness_once_in_sandbox(
     let mut pending: Vec<u8> = Vec::new();
     loop {
         let done = remote.done.is_cancelled();
-        drain_stdout_file(
-            &mut stdout_file,
-            &handle.stdout_path,
-            &mut pending,
-            provider,
-            None,
-            &remote.guest_skills_dir,
-            &attached_skills,
-            &mut observed_pulled_skills,
-            &pre_paths,
-            &mut observed_read_paths,
-            &mut out,
-            &mut emitted_streaming,
-            state_target,
-            done,
-        );
+        off_the_async_path(|| {
+            drain_stdout_file(
+                &mut stdout_file,
+                &handle.stdout_path,
+                &mut pending,
+                provider,
+                None,
+                &remote.guest_skills_dir,
+                &attached_skills,
+                &mut observed_pulled_skills,
+                &mut observed_paths,
+                &mut out,
+                &mut emitted_streaming,
+                state_target,
+                done,
+            )
+        });
         if done {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     }
-    out.exit_code = read_exit_code(&handle.exit_path);
-    out.stderr_raw = read_stderr_capped(&handle.stderr_path);
-    record_post_run_disk_activity(
-        workdir,
-        Some(&pre_files),
-        &observed_read_paths,
-        state_target,
-    );
+    out.exit_code = read_exit_code_off_path(&handle.exit_path);
+    out.stderr_raw = off_the_async_path(|| read_stderr_capped(&handle.stderr_path));
+    record_post_run_disk_activity(workdir, Some(&pre_files), &observed_paths, state_target);
     Ok(out)
 }
 
@@ -10447,7 +10490,8 @@ fn resolve_harness_reply(
         candidate.push_str("\n\nSuggested fix: ");
         candidate.push_str(hint);
     }
-    clamp_reply_to_message_limit(redact_secrets(&candidate))
+    // why: local chat replies are private to this workstation; outbound doctor/feedback commands handle secret redaction separately
+    clamp_reply_to_message_limit(candidate)
 }
 
 /// Shortens a reply that would exceed the message limit, because the store rejects it outright otherwise.
@@ -11007,14 +11051,39 @@ mod tests {
         assert!(is_silent_turn_reply(" [silent] "));
         assert!(is_silent_turn_reply("`[SILENT]`"));
         assert!(is_silent_turn_reply("  ``[Silent]``\n"));
+        assert!(is_silent_turn_reply("[SILENT]\n\n[SILENT]"));
+        assert!(is_silent_turn_reply("[SILENT]\n`[silent]`\n"));
+        assert!(is_silent_turn_reply("```\n[SILENT]\n```"));
         assert!(is_silent_turn_reply(""));
         assert!(is_silent_turn_reply("   \t\n  "));
         assert!(!is_silent_turn_reply("SILENT"));
         assert!(!is_silent_turn_reply("[SILENT] done"));
         assert!(!is_silent_turn_reply("Status update: [SILENT]"));
+        assert!(!is_silent_turn_reply("[SILENT]\nActual follow-up"));
         assert!(!is_silent_turn_reply(
             "All crewmates completed their tasks."
         ));
+    }
+
+    #[test]
+    fn resolve_harness_reply_preserves_local_chat_words_packages_and_paths() {
+        let body = "Updated task-oriented desktop-app and disk-activity docs for lyot@0.1.5 and icon@2x.png at file:///home/alice/project/README.md";
+        let out = resolve_harness_reply(
+            ProviderPlan::Claude,
+            "claude",
+            body,
+            "",
+            "",
+            &[],
+            "",
+            "",
+            Some(0),
+            false,
+        );
+        assert_eq!(out, body);
+        assert!(!out.contains("[REDACTED]"));
+        assert!(!out.contains("[REDACTED_EMAIL]"));
+        assert!(!out.contains("<user>"));
     }
 
     #[test]
@@ -11610,14 +11679,145 @@ mod tests {
                 "",
                 &[],
                 &mut std::collections::BTreeSet::new(),
-                &[],
-                &mut std::collections::BTreeSet::new(),
+                &mut ObservedPaths::new(Path::new("")),
                 &mut out,
                 &mut false,
                 &mut target,
             );
         }
         out
+    }
+
+    #[test]
+    fn a_run_records_the_files_its_tool_calls_read_changed_and_deleted() {
+        let (_tmp, store, sup) = setup_live_supervisor();
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws, "operator");
+        let mission = store
+            .create_mission(&op, "Cap", "Files", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let shared = store.shared_workspace_dir(&mission.id);
+        for rel in ["notes.md", "docs/plan.md", "docs/old.md", "docs/unread.md"] {
+            let path = shared.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, "before").expect("write");
+        }
+        // why: the bulk of a real workspace is files no tool call ever names, and none of them may cost anything per line
+        for i in 0..400 {
+            let path = shared.join(format!("bulk/dir-{}/file-{i}.rs", i % 7));
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, "x").expect("write");
+        }
+        let target = RunStateTarget {
+            sup: &sup,
+            workspace_id: &mission.workspace_id,
+            mission_id: &mission.id,
+            worker_id: None,
+            provider: ProviderPlan::Claude,
+            model: &mission.captain_model,
+            session_active: true,
+            started_at: SystemClock.now(),
+            pid_atom: Arc::new(AtomicU32::new(0)),
+            last_activity_at: Arc::new(AtomicI64::new(0)),
+        };
+        let run = |lines: &[String], during: &dyn Fn()| {
+            let mut target = RunStateTarget {
+                pid_atom: Arc::clone(&target.pid_atom),
+                last_activity_at: Arc::clone(&target.last_activity_at),
+                ..target
+            };
+            let before = snapshot_shared_dir(&shared);
+            let mut observed = ObservedPaths::new(&shared);
+            let mut out = HarnessRunOutcome::default();
+            for line in lines {
+                process_harness_line(
+                    line,
+                    ProviderPlan::Claude,
+                    None,
+                    "",
+                    &[],
+                    &mut std::collections::BTreeSet::new(),
+                    &mut observed,
+                    &mut out,
+                    &mut false,
+                    &mut target,
+                );
+            }
+            during();
+            record_post_run_disk_activity(&shared, Some(&before), &observed, &target);
+        };
+        let tool = |name: &str, input: serde_json::Value| {
+            serde_json::json!({
+                "type": "assistant",
+                "message": { "content": [{ "type": "tool_use", "name": name, "input": input }] },
+            })
+            .to_string()
+        };
+
+        run(
+            &[
+                tool(
+                    "Read",
+                    serde_json::json!({ "file_path": shared.join("notes.md").display().to_string() }),
+                ),
+                tool("Bash", serde_json::json!({ "command": "cat docs/plan.md docs/missing.md" })),
+                tool("Write", serde_json::json!({ "file_path": "reports/new.md", "content": "new" })),
+                tool("Bash", serde_json::json!({ "command": "rm docs/old.md" })),
+                r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"docs/unread.md"}]}}"#.to_string(),
+            ],
+            &|| {
+                std::fs::create_dir_all(shared.join("reports")).expect("mkdir");
+                std::fs::write(shared.join("reports/new.md"), "new").expect("write");
+                std::fs::write(shared.join("docs/plan.md"), "rewritten by the run").expect("write");
+            },
+        );
+        let listed = |path: &str| {
+            let (files, _) = store
+                .list_shared_workspace(&op, &mission.id)
+                .expect("workspace");
+            files.into_iter().find(|f| f.path == path)
+        };
+        let captain = mission.captain_name.clone();
+        let notes = listed("notes.md").expect("notes.md");
+        assert_eq!(
+            notes.read_by,
+            vec![captain.clone()],
+            "a file a tool call read"
+        );
+        let plan = listed("docs/plan.md").expect("docs/plan.md");
+        assert_eq!(plan.updated_by, captain, "a file the run rewrote");
+        assert!(
+            plan.read_by.is_empty(),
+            "a rewritten file is not also a read"
+        );
+        let new = listed("reports/new.md").expect("reports/new.md");
+        assert_eq!(new.updated_by, captain);
+        assert!(new.read_by.is_empty());
+        let unread = listed("docs/unread.md").expect("docs/unread.md");
+        assert!(
+            unread.read_by.is_empty(),
+            "a file only a tool result listed"
+        );
+        assert_eq!(
+            unread.updated_by, "agent",
+            "a file no run touched has no author row"
+        );
+        let old = listed("docs/old.md").expect("docs/old.md");
+        assert_eq!(old.read_by, vec![captain], "a file named by a command");
+
+        run(
+            &[tool(
+                "Bash",
+                serde_json::json!({ "command": "rm docs/plan.md" }),
+            )],
+            &|| std::fs::remove_file(shared.join("docs/plan.md")).expect("remove"),
+        );
+        assert!(listed("docs/plan.md").is_none());
+        // why: a file put back by someone else shows whether the deleted file's author row was really forgotten
+        std::fs::write(shared.join("docs/plan.md"), "restored by hand").expect("write");
+        let restored = listed("docs/plan.md").expect("docs/plan.md");
+        assert_eq!(restored.updated_by, "agent");
+        assert!(restored.read_by.is_empty());
     }
 
     #[test]

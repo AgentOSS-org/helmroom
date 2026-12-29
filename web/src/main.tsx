@@ -10,8 +10,10 @@ import "./styles/broadcast.css";
 import "./styles/sandboxes.css";
 import { installExternalLinkHandler } from "./api/externalLink";
 import { App } from "./App";
+import { watchTyping } from "./lib/typingPause";
 
 installExternalLinkHandler();
+watchTyping(document);
 
 const rootEl = document.getElementById("root");
 if (rootEl) {

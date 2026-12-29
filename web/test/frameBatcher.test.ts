@@ -405,6 +405,79 @@ describe("createFrameBatcher with a minimum interval", () => {
   });
 });
 
+describe("createFrameBatcher with an interval that follows the user", () => {
+  afterEach(() => {
+    mock.timers.reset();
+  });
+
+  it("asks for the interval each time it schedules a batch", () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    let typing = false;
+    const batches: number[][] = [];
+    const batcher = createFrameBatcher<number>({
+      apply: (batch) => batches.push([...batch]),
+      minIntervalMs: () => (typing ? 320 : 80),
+    });
+    batcher.push(1);
+    batcher.push(2);
+    mock.timers.tick(80);
+    assert.deepEqual(batches, [[1], [2]]);
+    // the user starts typing: the batch already scheduled keeps its time, the next one waits longer
+    typing = true;
+    batcher.push(3);
+    mock.timers.tick(80);
+    assert.deepEqual(batches, [[1], [2], [3]]);
+    batcher.push(4);
+    batcher.push(5);
+    mock.timers.tick(319);
+    assert.deepEqual(batches, [[1], [2], [3]]);
+    mock.timers.tick(1);
+    assert.deepEqual(batches, [[1], [2], [3], [4, 5]]);
+    // typing stops: back to the short interval
+    typing = false;
+    batcher.push(6);
+    mock.timers.tick(320);
+    assert.deepEqual(batches, [[1], [2], [3], [4, 5], [6]]);
+    batcher.push(7);
+    batcher.push(8);
+    mock.timers.tick(80);
+    assert.deepEqual(batches, [[1], [2], [3], [4, 5], [6], [7, 8]]);
+    batcher.dispose();
+  });
+
+  it("still shows a lone item at once while the user types, and drops nothing in a storm", () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const latest = new Map<string, number>();
+    let batches = 0;
+    const batcher = createFrameBatcher<Item>({
+      apply: (batch) => {
+        batches += 1;
+        for (const item of batch) {
+          latest.set(item.key ?? "", item.n);
+        }
+      },
+      keyOf: (item) => item.key,
+      minIntervalMs: () => 320,
+    });
+    batcher.push({ key: "agent-0", n: -1 });
+    assert.equal(latest.get("agent-0"), -1);
+    const expected = new Map<string, number>();
+    // 4 seconds of 300 events per second from 30 agents
+    for (let n = 0; n < 1200; n += 1) {
+      const key = `agent-${n % 30}`;
+      expected.set(key, n);
+      batcher.push({ key, n });
+      if (n % 3 === 2) {
+        mock.timers.tick(10);
+      }
+    }
+    mock.timers.tick(320);
+    assert.deepEqual([...latest].sort(), [...expected].sort());
+    assert.ok(batches <= 4000 / 320 + 3, `expected about 13 batches, got ${batches}`);
+    batcher.dispose();
+  });
+});
+
 describe("frameScheduler", () => {
   const globals = globalThis as {
     requestAnimationFrame?: unknown;
