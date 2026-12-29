@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   decideUiVersionSync,
+  evaluateDesktopShellSync,
   formatVersionTag,
   isTauriEmbeddedLocation,
   normalizeVersionTag,
+  probeDesktopShellInfo,
   probeUiRootReady,
+  relaunchDesktopApp,
   resolveLiveDaemonConsoleUrl,
   waitForVerifiedDaemonVerdict,
 } from "../src/utils/daemonSync";
@@ -267,5 +270,129 @@ describe("waitForVerifiedDaemonVerdict", () => {
       probeUiRoot: async () => true,
     });
     assert.deepEqual(res, { ok: false, reason: "timeout", lastVersion: "v1.0.8" });
+  });
+});
+
+describe("desktop shell version sync and relaunch", () => {
+  it("reports current in browsers and when desktop binary and local daemon versions match", () => {
+    assert.deepEqual(
+      evaluateDesktopShellSync({
+        shellInfo: null,
+        inTauriShell: false,
+        daemonVersion: "1.0.11",
+        isLocalDaemon: true,
+      }),
+      { kind: "current" },
+    );
+
+    assert.deepEqual(
+      evaluateDesktopShellSync({
+        shellInfo: { version: "1.0.11", binary_replaced: false, exe_path: "/bin/helmroom-desktop" },
+        inTauriShell: true,
+        daemonVersion: "v1.0.11",
+        isLocalDaemon: true,
+      }),
+      { kind: "current" },
+    );
+
+    // Remote daemon version differences do not trigger local desktop relaunch unless the local binary itself was replaced.
+    assert.deepEqual(
+      evaluateDesktopShellSync({
+        shellInfo: { version: "1.0.10", binary_replaced: false, exe_path: "/bin/helmroom-desktop" },
+        inTauriShell: true,
+        daemonVersion: "v1.0.11",
+        isLocalDaemon: false,
+      }),
+      { kind: "current" },
+    );
+  });
+
+  it("requests relaunch when the desktop binary was replaced on disk or lags behind local daemon", () => {
+    const replaced = evaluateDesktopShellSync({
+      shellInfo: { version: "1.0.10", binary_replaced: true, exe_path: "/bin/helmroom-desktop" },
+      inTauriShell: true,
+      daemonVersion: "v1.0.11",
+      isLocalDaemon: true,
+    });
+    assert.equal(replaced.kind, "relaunch-available");
+    if (replaced.kind === "relaunch-available") {
+      assert.equal(replaced.reason, "binary_replaced");
+      assert.equal(replaced.runningVersion, "v1.0.10");
+      assert.equal(replaced.targetVersion, "v1.0.11");
+    }
+
+    const sameVersionRebuilt = evaluateDesktopShellSync({
+      shellInfo: { version: "1.0.11", binary_replaced: true, exe_path: "/bin/helmroom-desktop" },
+      inTauriShell: true,
+      daemonVersion: "1.0.11",
+      isLocalDaemon: false,
+    });
+    assert.equal(sameVersionRebuilt.kind, "relaunch-available");
+    if (sameVersionRebuilt.kind === "relaunch-available") {
+      assert.equal(sameVersionRebuilt.reason, "binary_replaced");
+    }
+
+    const skewed = evaluateDesktopShellSync({
+      shellInfo: { version: "1.0.10", binary_replaced: false, exe_path: "/bin/helmroom-desktop" },
+      inTauriShell: true,
+      daemonVersion: "1.0.11",
+      isLocalDaemon: true,
+    });
+    assert.equal(skewed.kind, "relaunch-available");
+    if (skewed.kind === "relaunch-available") {
+      assert.equal(skewed.reason, "version_skew");
+    }
+  });
+
+  it("falls back to a manual restart hint on pre-v1.0.11 desktop shells without lifecycle IPC", () => {
+    const res = evaluateDesktopShellSync({
+      shellInfo: null,
+      inTauriShell: true,
+      daemonVersion: "1.0.11",
+      isLocalDaemon: true,
+      manualRestartFallbackVersion: "v1.0.11",
+    });
+    assert.equal(res.kind, "manual-restart-needed");
+    if (res.kind === "manual-restart-needed") {
+      assert.equal(res.targetVersion, "v1.0.11");
+      assert.match(res.message, /Quit and reopen Helmroom/i);
+    }
+  });
+
+  it("probes desktop_shell_info and invokes relaunch_desktop_app cleanly", async () => {
+    const info = await probeDesktopShellInfo(async (cmd) => {
+      assert.equal(cmd, "desktop_shell_info");
+      return {
+        version: "1.0.11",
+        binary_replaced: true,
+        exe_path: "/home/user/.local/bin/helmroom-desktop",
+      };
+    });
+    assert.deepEqual(info, {
+      version: "1.0.11",
+      binary_replaced: true,
+      exe_path: "/home/user/.local/bin/helmroom-desktop",
+    });
+
+    assert.equal(
+      await probeDesktopShellInfo(async () => {
+        throw "Command desktop_shell_info not found";
+      }),
+      null,
+    );
+
+    assert.deepEqual(
+      await relaunchDesktopApp(async (cmd) => {
+        assert.equal(cmd, "relaunch_desktop_app");
+        return undefined;
+      }),
+      { ok: true },
+    );
+    assert.deepEqual(
+      await relaunchDesktopApp(async () => {
+        throw "Updated desktop executable not found";
+      }),
+      { ok: false, reason: "Updated desktop executable not found" },
+    );
   });
 });

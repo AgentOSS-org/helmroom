@@ -23,3 +23,11 @@ commands.allow = [
   "finish_download_to_downloads",
   "abort_download_to_downloads",
 ]
+
+[[permission]]
+identifier = "allow-desktop-lifecycle"
+description = "Allows inspecting the running desktop shell version/replacement state and relaunching the updated helmroom-desktop binary."
+commands.allow = [
+  "desktop_shell_info",
+  "relaunch_desktop_app",
+]
