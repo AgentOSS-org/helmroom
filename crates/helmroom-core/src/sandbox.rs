@@ -1085,6 +1085,289 @@ pub fn validate_sandbox_cli_command(kind: SandboxKind, raw: &str) -> Result<Stri
     Ok(trimmed.to_string())
 }
 
+const MAX_EXTRA_CONFIG_JSON_DEPTH: usize = 32;
+
+enum ParsedJsonScalar {
+    Str(String),
+    Other,
+}
+
+/// Strict RFC 8259 JSON object validator with explicit nesting bound.
+// why: validates operator-supplied `extra_config_json` with bounded recursion depth without passing raw HTTP strings into generic deserialization
+struct ExtraConfigJsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ExtraConfigJsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_root_object(mut self) -> Result<Vec<(String, Option<String>)>, &'static str> {
+        self.skip_ws();
+        if self.peek() != Some(b'{') {
+            self.parse_value(0)?;
+            self.skip_ws();
+            if self.pos != self.bytes.len() {
+                return Err("trailing characters after JSON value");
+            }
+            return Err("not a JSON object");
+        }
+        let entries = self.parse_object(0, true)?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err("trailing characters after JSON object");
+        }
+        Ok(entries)
+    }
+
+    fn parse_object(
+        &mut self,
+        depth: usize,
+        collect_top: bool,
+    ) -> Result<Vec<(String, Option<String>)>, &'static str> {
+        if depth > MAX_EXTRA_CONFIG_JSON_DEPTH {
+            return Err("JSON nesting exceeds maximum depth");
+        }
+        if self.peek() != Some(b'{') {
+            return Err("expected '{'");
+        }
+        self.pos += 1;
+        self.skip_ws();
+        let mut entries = Vec::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(entries);
+        }
+        loop {
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected ':' after object key");
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let val = self.parse_value(depth + 1)?;
+            if collect_top {
+                let text = match val {
+                    ParsedJsonScalar::Str(s) => Some(s),
+                    ParsedJsonScalar::Other => None,
+                };
+                entries.push((key, text));
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(entries);
+                }
+                _ => return Err("expected ',' or '}' in object"),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<(), &'static str> {
+        if depth > MAX_EXTRA_CONFIG_JSON_DEPTH {
+            return Err("JSON nesting exceeds maximum depth");
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            let _ = self.parse_value(depth + 1)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err("expected ',' or ']' in array"),
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<ParsedJsonScalar, &'static str> {
+        match self.peek() {
+            Some(b'"') => self.parse_string().map(ParsedJsonScalar::Str),
+            Some(b'{') => {
+                let _ = self.parse_object(depth, false)?;
+                Ok(ParsedJsonScalar::Other)
+            }
+            Some(b'[') => {
+                self.parse_array(depth)?;
+                Ok(ParsedJsonScalar::Other)
+            }
+            Some(b't') => self.expect_literal(b"true"),
+            Some(b'f') => self.expect_literal(b"false"),
+            Some(b'n') => self.expect_literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => {
+                self.parse_number()?;
+                Ok(ParsedJsonScalar::Other)
+            }
+            _ => Err("unexpected token in JSON"),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8]) -> Result<ParsedJsonScalar, &'static str> {
+        if self.bytes.get(self.pos..self.pos.saturating_add(lit.len())) == Some(lit) {
+            self.pos += lit.len();
+            Ok(ParsedJsonScalar::Other)
+        } else {
+            Err("invalid JSON literal")
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<(), &'static str> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("invalid JSON number"),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("expected digit after decimal point");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("expected digit in exponent");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, &'static str> {
+        let Some(hex) = self.src.get(self.pos..self.pos.saturating_add(4)) else {
+            return Err("incomplete unicode escape");
+        };
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid hex digit in unicode escape");
+        }
+        self.pos += 4;
+        u16::from_str_radix(hex, 16).map_err(|_| "invalid unicode escape")
+    }
+
+    fn parse_string(&mut self) -> Result<String, &'static str> {
+        if self.peek() != Some(b'"') {
+            return Err("expected string");
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = self.peek().ok_or("unterminated escape sequence")?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.bytes.get(self.pos..self.pos.saturating_add(2))
+                                    != Some(b"\\u")
+                                {
+                                    return Err("unpaired high surrogate in unicode escape");
+                                }
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err("invalid low surrogate in unicode escape");
+                                }
+                                let combined = 0x10000
+                                    + ((u32::from(code) - 0xD800) << 10)
+                                    + (u32::from(low) - 0xDC00);
+                                let ch = char::from_u32(combined)
+                                    .ok_or("invalid unicode surrogate pair")?;
+                                out.push(ch);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err("unpaired low surrogate in unicode escape");
+                            } else {
+                                let ch = char::from_u32(u32::from(code))
+                                    .ok_or("invalid unicode scalar")?;
+                                out.push(ch);
+                            }
+                        }
+                        _ => return Err("unknown escape sequence"),
+                    }
+                }
+                0x00..=0x1F => return Err("unescaped control character in JSON string"),
+                0x20..=0x7F => {
+                    out.push(char::from(b));
+                    self.pos += 1;
+                }
+                _ => {
+                    let ch = self
+                        .src
+                        .get(self.pos..)
+                        .and_then(|s| s.chars().next())
+                        .ok_or("invalid UTF-8 in JSON string")?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        Err("unterminated JSON string")
+    }
+}
+
 pub fn validate_sandbox_extra_config(raw: &str) -> Result<String, CaptainError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1096,21 +1379,24 @@ pub fn validate_sandbox_extra_config(raw: &str) -> Result<String, CaptainError> 
             "Keep only the driver settings the profile needs.",
         ));
     }
-    let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
-        invalid(
-            format!("extra_config_json is not valid JSON: {err}"),
-            "Pass a JSON object such as {\"workspace_dir\":\"/workspace\"}.",
-        )
-    })?;
-    let Some(object) = parsed.as_object() else {
-        return Err(invalid(
-            "extra_config_json must be a JSON object.",
-            "Pass a JSON object such as {\"workspace_dir\":\"/workspace\"}.",
-        ));
-    };
-    for key in ["workspace_dir", "state_dir"] {
-        if let Some(value) = object.get(key) {
-            let dir = value.as_str().ok_or_else(|| {
+    let entries = ExtraConfigJsonParser::new(trimmed)
+        .parse_root_object()
+        .map_err(|err| {
+            if err == "not a JSON object" {
+                invalid(
+                    "extra_config_json must be a JSON object.",
+                    "Pass a JSON object such as {\"workspace_dir\":\"/workspace\"}.",
+                )
+            } else {
+                invalid(
+                    format!("extra_config_json is not valid JSON: {err}"),
+                    "Pass a JSON object such as {\"workspace_dir\":\"/workspace\"}.",
+                )
+            }
+        })?;
+    for (key, value) in &entries {
+        if matches!(key.as_str(), "workspace_dir" | "state_dir") {
+            let dir = value.as_deref().ok_or_else(|| {
                 invalid(
                     format!("extra_config_json.{key} must be a string."),
                     "Pass an absolute guest path.",
@@ -1118,10 +1404,8 @@ pub fn validate_sandbox_extra_config(raw: &str) -> Result<String, CaptainError> 
             })?;
             validate_guest_path(dir)?;
         }
-    }
-    for (key, value) in object {
         if key.ends_with("_url")
-            && let Some(url) = value.as_str()
+            && let Some(url) = value.as_deref()
             && !url.trim().is_empty()
         {
             validate_sandbox_endpoint_url(url)?;
@@ -1382,11 +1666,23 @@ mod tests {
     #[test]
     fn extra_config_is_a_small_json_object_with_checked_addresses() {
         assert!(validate_sandbox_extra_config("").is_ok());
+        assert!(validate_sandbox_extra_config("{}").is_ok());
         assert!(validate_sandbox_extra_config("{\"workspace_dir\":\"/srv/ws\"}").is_ok());
+        assert!(
+            validate_sandbox_extra_config(
+                "{\"upload_cli\":true,\"cli_timeout_secs\":90,\"nested\":{\"a\":[1,-2.5e2,null,false,\"\\u002Fok\\uD83D\\uDE80\"]}}"
+            )
+            .is_ok()
+        );
         assert!(validate_sandbox_extra_config("[1]").is_err());
+        assert!(validate_sandbox_extra_config("{\"workspace_dir\":123}").is_err());
         assert!(validate_sandbox_extra_config("{\"workspace_dir\":\"../x\"}").is_err());
         assert!(validate_sandbox_extra_config("{\"envd_url\":\"http://10.0.0.1\"}").is_err());
         assert!(validate_sandbox_extra_config("{\"envd_url\":\"http://127.0.0.1:9\"}").is_ok());
+        assert!(validate_sandbox_extra_config("{\"trailing\":1,}").is_err());
+        assert!(validate_sandbox_extra_config("{}{\"extra\":1}").is_err());
+        let too_deep = format!("{}{}", "{\"a\":".repeat(40), "1",) + &"}".repeat(40);
+        assert!(validate_sandbox_extra_config(&too_deep).is_err());
     }
 
     #[test]
