@@ -27,6 +27,9 @@ import type {
   PlanUsageSummary,
   Project,
   ProviderStatus,
+  SandboxInstance,
+  SandboxKindInfo,
+  SandboxProfile,
   ScheduledPrompt,
   SharedFile,
   SharedFileMeta,
@@ -56,6 +59,15 @@ import {
 } from "./utils/daemonSync";
 import { extractErrorMessage } from "./utils/fileViewer";
 import {
+  describeRoomSandbox,
+  describeSandboxError,
+  reconcileSandboxInstances,
+  reconcileSandboxKinds,
+  reconcileSandboxProfiles,
+  spawnInheritLabel,
+  type SandboxErrorText,
+} from "./utils/sandboxes";
+import {
   foldCaptainRunStates,
   foldTopologyRunStates,
   foldWorkerRunStates,
@@ -83,6 +95,7 @@ import {
   NewWorkerModal,
   WorkspaceFileModal,
 } from "./components/Modals";
+import { SandboxControlsModal } from "./components/SandboxControlsModal";
 import { SettingsPage, type SettingsSection } from "./components/SettingsPage";
 import { SchedulesPanel } from "./components/SchedulesPanel";
 import { SkillsPanel } from "./components/SkillsPanel";
@@ -152,6 +165,12 @@ function mergeChatPages(
 }
 
 const EMPTY_WORKERS: readonly Worker[] = [];
+const EMPTY_SANDBOX_PROFILES: readonly SandboxProfile[] = [];
+const EMPTY_SANDBOX_KINDS: readonly SandboxKindInfo[] = [];
+const EMPTY_SANDBOX_INSTANCES: readonly SandboxInstance[] = [];
+// why: without live events VM state would go stale, so it is read again at this pace while sandboxes are in use
+const SANDBOX_POLL_INTERVAL_MS = 10_000;
+const SANDBOX_INSTANCE_SYNC_MIN_GAP_MS = 1_200;
 
 function parseSsePayload(e: Event): SseEventPayload | null {
   const data = (e as MessageEvent<unknown>).data;
@@ -251,6 +270,7 @@ function sameWorkerSummary(a: Worker, b: Worker): boolean {
     a.state === b.state &&
     a.last_summary === b.last_summary &&
     a.updated_at === b.updated_at &&
+    (a.sandbox_profile_id ?? null) === (b.sandbox_profile_id ?? null) &&
     a.usage.input_tokens === b.usage.input_tokens &&
     a.usage.output_tokens === b.usage.output_tokens &&
     a.usage.reasoning_tokens === b.usage.reasoning_tokens &&
@@ -485,6 +505,19 @@ export function App() {
   const [skills, setSkills] = useState<readonly SkillSummary[]>([]);
   const [skillsDir, setSkillsDir] = useState("");
   const [skillsRevision, setSkillsRevision] = useState(0);
+  const [sandboxProfiles, setSandboxProfiles] =
+    useState<readonly SandboxProfile[]>(EMPTY_SANDBOX_PROFILES);
+  const [sandboxKinds, setSandboxKinds] = useState<readonly SandboxKindInfo[]>(EMPTY_SANDBOX_KINDS);
+  const [sandboxInstances, setSandboxInstances] =
+    useState<readonly SandboxInstance[]>(EMPTY_SANDBOX_INSTANCES);
+  const [sandboxProfilesError, setSandboxProfilesError] = useState<SandboxErrorText | null>(null);
+  const [sandboxInstancesError, setSandboxInstancesError] = useState<SandboxErrorText | null>(
+    null,
+  );
+  const [sandboxesLoaded, setSandboxesLoaded] = useState(false);
+  const [sandboxControlsOpen, setSandboxControlsOpen] = useState(false);
+  const sandboxProfilesSeqRef = useRef(0);
+  const sandboxInstancesSeqRef = useRef(0);
   const [fileModalOpen, setFileModalOpen] = useState(false);
   const [editingFile, setEditingFile] = useState<SharedFile | null>(null);
   const [leftRailCollapsed, setLeftRailCollapsed] = useState<boolean>(() => {
@@ -1067,6 +1100,76 @@ export function App() {
     }
   }, [client]);
 
+  // why: only the newest answer is kept, so a slow earlier read can never put back a list a later one replaced
+  const refreshSandboxProfiles = useCallback(async () => {
+    const seq = ++sandboxProfilesSeqRef.current;
+    try {
+      const res = await client.listSandboxProfiles();
+      if (seq !== sandboxProfilesSeqRef.current) {
+        return;
+      }
+      setSandboxProfiles((prev) => reconcileSandboxProfiles(prev, res.profiles));
+      setSandboxProfilesError(null);
+      setSandboxesLoaded(true);
+    } catch (eObj) {
+      if (seq !== sandboxProfilesSeqRef.current) {
+        return;
+      }
+      setSandboxProfilesError(describeSandboxError(eObj, "Could not load sandbox profiles."));
+      setSandboxesLoaded(true);
+    }
+  }, [client]);
+
+  const refreshSandboxInstances = useCallback(async () => {
+    const seq = ++sandboxInstancesSeqRef.current;
+    try {
+      const res = await client.listSandboxInstances();
+      if (seq !== sandboxInstancesSeqRef.current) {
+        return;
+      }
+      setSandboxInstances((prev) => reconcileSandboxInstances(prev, res.instances));
+      setSandboxInstancesError(null);
+    } catch (eObj) {
+      if (seq !== sandboxInstancesSeqRef.current) {
+        return;
+      }
+      setSandboxInstancesError(describeSandboxError(eObj, "Could not load sandbox VMs."));
+    }
+  }, [client]);
+
+  const refreshSandboxKinds = useCallback(async () => {
+    try {
+      const res = await client.listSandboxKinds();
+      setSandboxKinds((prev) => reconcileSandboxKinds(prev, res.kinds));
+    } catch {
+      // why: the console carries the same capability matrix, so a failed read here costs nothing
+      return;
+    }
+  }, [client]);
+
+  const refreshSandboxes = useCallback(async () => {
+    await Promise.all([
+      refreshSandboxProfiles(),
+      refreshSandboxInstances(),
+      refreshSandboxKinds(),
+    ]);
+  }, [refreshSandboxProfiles, refreshSandboxInstances, refreshSandboxKinds]);
+
+  // why: sandboxes load beside the workspace, not inside it, so a daemon without them still opens normally
+  useEffect(() => {
+    sandboxProfilesSeqRef.current += 1;
+    sandboxInstancesSeqRef.current += 1;
+    setSandboxProfiles(EMPTY_SANDBOX_PROFILES);
+    setSandboxKinds(EMPTY_SANDBOX_KINDS);
+    setSandboxInstances(EMPTY_SANDBOX_INSTANCES);
+    setSandboxProfilesError(null);
+    setSandboxInstancesError(null);
+    setSandboxesLoaded(false);
+    if (auth?.authenticated) {
+      void refreshSandboxes();
+    }
+  }, [auth?.authenticated, refreshSandboxes]);
+
   const refreshMissionDetail = useCallback(
     async (missionId: string) => {
       if (missionInFlightRef.current.has(missionId)) {
@@ -1514,6 +1617,9 @@ export function App() {
     let schedulesTimer: number | null = null;
     let skillsTimer: number | null = null;
     let usageTimer: number | null = null;
+    let sandboxProfilesTimer: number | null = null;
+    let sandboxInstancesTimer: number | null = null;
+    let lastSandboxInstancesSyncAt = 0;
     let lastFleetSyncAt = 0;
     let lastTopologySyncAt = 0;
     let lostBannerTimer: number | null = null;
@@ -1550,6 +1656,7 @@ export function App() {
       void verifyLiveUiVersion();
       void refreshWorkspace();
       void refreshSkills();
+      void refreshSandboxes();
       const curMissionId = desiredMissionIdRef.current;
       if (curMissionId) {
         void refreshActiveRoom(curMissionId, activeWorkerIdRef.current);
@@ -1788,6 +1895,32 @@ export function App() {
       }
     };
 
+    const onSandboxProfilesChanged = () => {
+      if (sandboxProfilesTimer === null) {
+        sandboxProfilesTimer = window.setTimeout(() => {
+          sandboxProfilesTimer = null;
+          void refreshSandboxProfiles();
+        }, 250);
+      }
+    };
+
+    // why: every turn in a VM reports its state, so a busy crew is read at most once per gap, not once per event
+    const onSandboxInstancesChanged = () => {
+      if (sandboxInstancesTimer !== null) {
+        return;
+      }
+      const elapsed = Date.now() - lastSandboxInstancesSyncAt;
+      const delay =
+        elapsed >= SANDBOX_INSTANCE_SYNC_MIN_GAP_MS
+          ? 250
+          : SANDBOX_INSTANCE_SYNC_MIN_GAP_MS - elapsed;
+      sandboxInstancesTimer = window.setTimeout(() => {
+        sandboxInstancesTimer = null;
+        lastSandboxInstancesSyncAt = Date.now();
+        void refreshSandboxInstances();
+      }, delay);
+    };
+
     es.addEventListener("mission.created", onMissionOrWorkerEvent);
     es.addEventListener("mission.updated", onMissionOrWorkerEvent);
     es.addEventListener("missions.reordered", onMissionOrWorkerEvent);
@@ -1827,6 +1960,12 @@ export function App() {
     es.addEventListener("pin.updated", onPinsChanged);
     es.addEventListener("pin.deleted", onPinsChanged);
     es.addEventListener("usage.updated", onUsageUpdated);
+    es.addEventListener("sandbox.profile.created", onSandboxProfilesChanged);
+    es.addEventListener("sandbox.profile.updated", onSandboxProfilesChanged);
+    es.addEventListener("sandbox.profile.deleted", onSandboxProfilesChanged);
+    es.addEventListener("sandbox.instance.created", onSandboxInstancesChanged);
+    es.addEventListener("sandbox.instance.updated", onSandboxInstancesChanged);
+    es.addEventListener("sandbox.instance.destroyed", onSandboxInstancesChanged);
 
     return () => {
       if (lostBannerTimer !== null) {
@@ -1865,6 +2004,12 @@ export function App() {
       if (usageTimer !== null) {
         window.clearTimeout(usageTimer);
       }
+      if (sandboxProfilesTimer !== null) {
+        window.clearTimeout(sandboxProfilesTimer);
+      }
+      if (sandboxInstancesTimer !== null) {
+        window.clearTimeout(sandboxInstancesTimer);
+      }
       es.close();
       runStateBatcher.dispose();
       setSseConnected(false);
@@ -1886,6 +2031,9 @@ export function App() {
     refreshPlanUsage,
     refreshTopology,
     refreshPeerConvo,
+    refreshSandboxes,
+    refreshSandboxProfiles,
+    refreshSandboxInstances,
   ]);
 
   const selectedMission = useMemo(
@@ -2076,6 +2224,114 @@ export function App() {
     [missionWorkers, spawnParentId],
   );
 
+  // why: the room header gets plain strings, so a VM list that was read again without a change redraws nothing
+  const roomSandbox = useMemo(
+    () =>
+      describeRoomSandbox({
+        mission: selectedMission,
+        worker: activeWorker,
+        project: selectedProject,
+        profiles: sandboxProfiles,
+        instances: sandboxInstances,
+      }),
+    [selectedMission, activeWorker, selectedProject, sandboxProfiles, sandboxInstances],
+  );
+  const sandboxLoadError = sandboxProfilesError ?? sandboxInstancesError;
+  const sandboxesInUse = sandboxProfiles.length > 0 || sandboxInstances.length > 0;
+  const sandboxSettingsVisible = settingsOpen && settingsSection === "sandboxes";
+
+  const openSandboxControls = useCallback(() => setSandboxControlsOpen(true), []);
+  const closeSandboxControls = useCallback(() => setSandboxControlsOpen(false), []);
+
+  // why: the controls belong to one room, so they close when the room changes or its Captain is removed
+  useEffect(() => {
+    setSandboxControlsOpen(false);
+  }, [desiredRoomKey]);
+
+  // why: opening either sandbox view reads the lists again; a probe sends no live event, and some consoles get none at all
+  useEffect(() => {
+    if (!auth?.authenticated) {
+      return;
+    }
+    if (sandboxSettingsVisible) {
+      void refreshSandboxes();
+    } else if (sandboxControlsOpen) {
+      void refreshSandboxProfiles();
+      void refreshSandboxInstances();
+    }
+  }, [
+    auth?.authenticated,
+    sandboxSettingsVisible,
+    sandboxControlsOpen,
+    refreshSandboxes,
+    refreshSandboxProfiles,
+    refreshSandboxInstances,
+  ]);
+
+  useEffect(() => {
+    if (!auth?.authenticated) {
+      return;
+    }
+    const isLiveSse = sseConnected && daemonConfig.kind !== "remote";
+    if (isLiveSse || !(sandboxesInUse || sandboxSettingsVisible || sandboxControlsOpen)) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "hidden") {
+        return;
+      }
+      void refreshSandboxProfiles();
+      void refreshSandboxInstances();
+    }, SANDBOX_POLL_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [
+    auth?.authenticated,
+    sseConnected,
+    daemonConfig.kind,
+    sandboxesInUse,
+    sandboxSettingsVisible,
+    sandboxControlsOpen,
+    refreshSandboxProfiles,
+    refreshSandboxInstances,
+  ]);
+
+  const handleAssignCaptainSandbox = useCallback(
+    async (missionId: string, profileId: string | null) => {
+      const updated = await client.updateMission(missionId, { sandbox_profile_id: profileId });
+      setMissions((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+    },
+    [client],
+  );
+
+  const handleAssignWorkerSandbox = useCallback(
+    async (workerId: string, profileId: string | null) => {
+      const updated = await client.updateWorkerSandbox(workerId, profileId);
+      const nextProfileId = updated.sandbox_profile_id ?? null;
+      // why: only the assignment is taken from the answer, so the crewmate's prompt and live counters stay as loaded
+      setWorkersByMission((prev) => {
+        const list = prev.get(updated.mission_id);
+        if (!list) {
+          return prev;
+        }
+        const next = new Map(prev);
+        next.set(
+          updated.mission_id,
+          list.map((w) => (w.id === updated.id ? { ...w, sandbox_profile_id: nextProfileId } : w)),
+        );
+        return next;
+      });
+    },
+    [client],
+  );
+
+  const handleUpdateProjectSandbox = useCallback(
+    async (projectId: string, profileId: string | null) => {
+      const updated = await client.updateProject(projectId, { sandbox_profile_id: profileId });
+      setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    },
+    [client],
+  );
+
   const pinnedMessageIds = useMemo(() => {
     const ids = new Set<string>();
     for (const pin of pins) {
@@ -2220,6 +2476,18 @@ export function App() {
     setSettingsSection(sec);
     setSettingsOpen(true);
   }, []);
+
+  // why: the link sits inside dialogs, and Settings would open behind one that stayed up
+  const openSandboxSettings = useCallback(() => {
+    setSandboxControlsOpen(false);
+    setNewCaptainOpen(false);
+    setEditingCaptain(null);
+    setNewProjectOpen(false);
+    setNewProjectParentId(null);
+    setEditingProject(null);
+    setNewWorkerOpen(false);
+    openSettings("sandboxes");
+  }, [openSettings]);
 
   const handlePinChatMessage = useCallback(
     (msg: ChatMessage) => {
@@ -3172,6 +3440,14 @@ export function App() {
               setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
               await refreshWorkspace();
             }}
+            sandboxProfiles={sandboxProfiles}
+            sandboxKinds={sandboxKinds}
+            sandboxInstances={sandboxInstances}
+            workersByMission={workersByMission}
+            sandboxLoadError={sandboxLoadError}
+            sandboxesLoaded={sandboxesLoaded}
+            onRefreshSandboxes={refreshSandboxes}
+            onUpdateProjectSandbox={handleUpdateProjectSandbox}
           />
         ) : (
           <div
@@ -3316,6 +3592,10 @@ export function App() {
                     onOpenRoomPins={openRoomPins}
                     onOpenRoomTimers={openRoomTimers}
                     onOpenRoomSkills={openRoomSkills}
+                    sandboxPillLabel={roomSandbox.visible ? roomSandbox.label : ""}
+                    sandboxPillTone={roomSandbox.tone}
+                    sandboxPillTitle={roomSandbox.title}
+                    onOpenSandboxControls={openSandboxControls}
                     globalWorkerDefaults={workerDefaults}
                     effectiveWorkerDefaults={selectedProject?.worker_defaults ?? workerDefaults}
                     onSaveCrewDefaults={handleSaveCrewDefaults}
@@ -3543,6 +3823,8 @@ export function App() {
           open={newCaptainOpen}
           projects={projects}
           initialProjectId={newCaptainProjectId}
+          sandboxProfiles={sandboxProfiles}
+          onOpenSandboxSettings={openSandboxSettings}
           onClose={() => setNewCaptainOpen(false)}
           onCreate={async (payload) => {
             let resolvedProjectId = payload.project_id;
@@ -3560,6 +3842,9 @@ export function App() {
               project_id: resolvedProjectId,
               ...(firstConnected ? { captain_provider: firstConnected.plan } : {}),
               ...(firstLiveModel ? { captain_model: firstLiveModel.id } : {}),
+              ...(payload.sandbox_profile_id
+                ? { sandbox_profile_id: payload.sandbox_profile_id }
+                : {}),
             });
             await refreshWorkspace();
             setSelectedMissionId(created.id);
@@ -3571,6 +3856,8 @@ export function App() {
           open={editingCaptain !== null}
           mission={editingCaptain}
           projects={projects}
+          sandboxProfiles={sandboxProfiles}
+          onOpenSandboxSettings={openSandboxSettings}
           onClose={() => setEditingCaptain(null)}
           onSave={async (missionId, payload) => {
             let resolvedProjectId = payload.project_id;
@@ -3579,10 +3866,16 @@ export function App() {
               resolvedProjectId = proj.id;
               setProjects((prev) => [...prev.filter((p) => p.id !== proj.id), proj]);
             }
+            // why: the sandbox is sent only when it was changed here, so a plain rename never touches where the Captain runs
+            const sandboxChanged =
+              editingCaptain !== null &&
+              editingCaptain.id === missionId &&
+              (editingCaptain.sandbox_profile_id ?? null) !== payload.sandbox_profile_id;
             const updated = await client.updateMission(missionId, {
               project_id: resolvedProjectId,
               captain_name: payload.captain_name,
               captain_avatar: payload.captain_avatar,
+              ...(sandboxChanged ? { sandbox_profile_id: payload.sandbox_profile_id } : {}),
             });
             setMissions((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
             await refreshWorkspace();
@@ -3596,6 +3889,8 @@ export function App() {
           open={newProjectOpen}
           projects={projects}
           initialParentProjectId={newProjectParentId}
+          sandboxProfiles={sandboxProfiles}
+          onOpenSandboxSettings={openSandboxSettings}
           onClose={() => {
             setNewProjectOpen(false);
             setNewProjectParentId(null);
@@ -3610,9 +3905,21 @@ export function App() {
           open={editingProject !== null}
           project={editingProject}
           projects={projects}
+          sandboxProfiles={sandboxProfiles}
+          onOpenSandboxSettings={openSandboxSettings}
           onClose={() => setEditingProject(null)}
           onSave={async (projectId, payload) => {
-            const updated = await client.updateProject(projectId, payload);
+            // why: the sandbox is sent only when it was changed here, so a plain rename never moves the project's Captains
+            const sandboxChanged =
+              editingProject !== null &&
+              editingProject.id === projectId &&
+              (editingProject.sandbox_profile_id ?? null) !== payload.sandbox_profile_id;
+            const updated = await client.updateProject(projectId, {
+              name: payload.name,
+              description: payload.description,
+              parent_project_id: payload.parent_project_id,
+              ...(sandboxChanged ? { sandbox_profile_id: payload.sandbox_profile_id } : {}),
+            });
             setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
             await refreshWorkspace();
             if (viewMode === "map") {
@@ -3632,6 +3939,14 @@ export function App() {
           workerDefaults={selectedProject?.worker_defaults ?? workerDefaults}
           liveModels={liveModels}
           planUsage={planUsage}
+          sandboxProfiles={sandboxProfiles}
+          sandboxInheritLabel={spawnInheritLabel(
+            spawnParentWorker,
+            selectedMission,
+            selectedProject,
+            sandboxProfiles,
+          )}
+          onOpenSandboxSettings={openSandboxSettings}
           onClose={() => setNewWorkerOpen(false)}
           onSpawn={async (payload) => {
             if (!selectedMissionId) {
@@ -3645,6 +3960,24 @@ export function App() {
             await refreshActiveRoom(selectedMissionId, activeWorkerId);
           }}
         />
+
+        {sandboxControlsOpen && (
+          <SandboxControlsModal
+            mission={selectedMission}
+            worker={activeWorker}
+            project={selectedProject}
+            workers={missionWorkers}
+            profiles={sandboxProfiles}
+            kinds={sandboxKinds}
+            instances={sandboxInstances}
+            client={client}
+            onClose={closeSandboxControls}
+            onInstancesChanged={refreshSandboxInstances}
+            onAssignCaptain={handleAssignCaptainSandbox}
+            onAssignWorker={handleAssignWorkerSandbox}
+            onOpenSandboxSettings={openSandboxSettings}
+          />
+        )}
 
         <WorkspaceFileModal
           open={fileModalOpen}

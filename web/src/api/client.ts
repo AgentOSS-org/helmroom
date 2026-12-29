@@ -11,18 +11,26 @@ import type {
   BroadcastChatResponse,
   ChatAttachment,
   ChatMessage,
+  CreateMissionRequest,
   CreatePinPayload,
+  CreateProjectRequest,
+  CreateSandboxProfileRequest,
   CreateSkillProposalPayload,
   DaemonConnectionConfig,
   DeletePinResponse,
+  DeleteSandboxProfileResponse,
   DeleteSkillFileResponse,
   DeleteSkillResponse,
+  DestroySandboxResponse,
   DestroyWorkerResponse,
   DiscoverSkillsResponse,
   DownloadWorkspaceFileResult,
   DoctorReport,
   HealthResponse,
   ListPinsResponse,
+  ListSandboxInstancesResponse,
+  ListSandboxKindsResponse,
+  ListSandboxProfilesResponse,
   ListSkillFilesResponse,
   ListSkillProposalsResponse,
   ListSkillsResponse,
@@ -44,6 +52,11 @@ import type {
   ReorderProjectsResponse,
   RestartDaemonResponse,
   RunNowScheduleResponse,
+  SandboxExposedPortResponse,
+  SandboxInstance,
+  SandboxProbeResponse,
+  SandboxProfile,
+  SandboxSnapshotResponse,
   ScheduleKind,
   ScheduleRun,
   ScheduleStatus,
@@ -58,12 +71,14 @@ import type {
   SkillProposalStatus,
   SkillProposalSummary,
   SkillSummary,
+  SpawnWorkerRequest,
   SpindownWorkerResponse,
   SystemUpdateCheckResponse,
   TopologyResponse,
   UpdateMissionRequest,
   UpdatePinPayload,
   UpdateProjectRequest,
+  UpdateSandboxProfileRequest,
   Worker,
   WorkerDefaults,
   WorkspacePdfInfo,
@@ -74,6 +89,10 @@ const STORAGE_KEY = "helmroom.daemon.config.v1";
 const LEGACY_STORAGE_KEY = "captain.daemon.config.v1";
 
 export const DEFAULT_LOCAL_DAEMON_URL = "http://127.0.0.1:7710";
+
+const SANDBOX_PROBE_TIMEOUT_MS = 60_000;
+const SANDBOX_ACTION_TIMEOUT_MS = 120_000;
+const SANDBOX_BOOT_TIMEOUT_MS = 270_000;
 
 export function loadDaemonConfig(): DaemonConnectionConfig {
   try {
@@ -274,17 +293,14 @@ export class CaptainClient {
     return this.request("GET", "/v1/projects");
   }
 
-  createProject(payload: {
-    readonly name: string;
-    readonly description?: string;
-    readonly workspace_dir?: string;
-    readonly parent_project_id?: string | null;
-  }): Promise<Project> {
+  createProject(payload: CreateProjectRequest): Promise<Project> {
     return this.request("POST", "/v1/projects", {
       name: payload.name,
       description: payload.description ?? "",
       workspace_dir: payload.workspace_dir ?? "",
       parent_project_id: payload.parent_project_id ?? null,
+      // why: a daemon from before sandboxes ignores the field only when it is absent
+      ...(payload.sandbox_profile_id ? { sandbox_profile_id: payload.sandbox_profile_id } : {}),
     });
   }
 
@@ -502,16 +518,7 @@ export class CaptainClient {
     return this.request("GET", `/v1/workers${qs ? `?${qs}` : ""}`);
   }
 
-  createMission(payload: {
-    readonly captain_name: string;
-    readonly captain_avatar: string;
-    readonly project_id?: string | null;
-    readonly title?: string;
-    readonly goal?: string;
-    readonly captain_provider?: ProviderPlan;
-    readonly captain_model?: string;
-    readonly captain_reasoning?: ReasoningEffort;
-  }): Promise<Mission> {
+  createMission(payload: CreateMissionRequest): Promise<Mission> {
     return this.request("POST", "/v1/missions", {
       captain_name: payload.captain_name,
       captain_avatar: payload.captain_avatar,
@@ -523,6 +530,7 @@ export class CaptainClient {
       captain_reasoning: payload.captain_reasoning ?? null,
       repo_path: "",
       target_branch: "",
+      ...(payload.sandbox_profile_id ? { sandbox_profile_id: payload.sandbox_profile_id } : {}),
     });
   }
 
@@ -613,18 +621,7 @@ export class CaptainClient {
     }
   }
 
-  spawnWorker(payload: {
-    readonly mission_id: string;
-    readonly parent_worker_id?: string | null;
-    readonly name: string;
-    readonly avatar: string;
-    readonly title: string;
-    readonly prompt: string;
-    readonly provider?: ProviderPlan;
-    readonly model?: string;
-    readonly reasoning_effort?: ReasoningEffort;
-    readonly account_id?: string | null;
-  }): Promise<Worker> {
+  spawnWorker(payload: SpawnWorkerRequest): Promise<Worker> {
     return this.request("POST", "/v1/workers", payload);
   }
 
@@ -1445,6 +1442,143 @@ export class CaptainClient {
       `/v1/skills/proposals/${encodeURIComponent(id)}/reject`,
       note && note.trim().length > 0 ? { note: note.trim() } : {},
     );
+  }
+
+  listSandboxKinds(): Promise<ListSandboxKindsResponse> {
+    return this.request("GET", "/v1/sandboxes/kinds");
+  }
+
+  listSandboxProfiles(): Promise<ListSandboxProfilesResponse> {
+    return this.request("GET", "/v1/sandboxes/profiles");
+  }
+
+  createSandboxProfile(payload: CreateSandboxProfileRequest): Promise<SandboxProfile> {
+    return this.request("POST", "/v1/sandboxes/profiles", payload);
+  }
+
+  getSandboxProfile(profileId: string): Promise<SandboxProfile> {
+    return this.request("GET", `/v1/sandboxes/profiles/${encodeURIComponent(profileId)}`);
+  }
+
+  updateSandboxProfile(
+    profileId: string,
+    payload: UpdateSandboxProfileRequest,
+  ): Promise<SandboxProfile> {
+    return this.request(
+      "PATCH",
+      `/v1/sandboxes/profiles/${encodeURIComponent(profileId)}`,
+      payload,
+    );
+  }
+
+  deleteSandboxProfile(profileId: string): Promise<DeleteSandboxProfileResponse> {
+    return this.request("DELETE", `/v1/sandboxes/profiles/${encodeURIComponent(profileId)}`);
+  }
+
+  // why: a probe waits on the provider for up to 45 seconds before it answers with ok false
+  probeSandboxProfile(profileId: string): Promise<SandboxProbeResponse> {
+    return this.request(
+      "POST",
+      `/v1/sandboxes/profiles/${encodeURIComponent(profileId)}/probe`,
+      undefined,
+      SANDBOX_PROBE_TIMEOUT_MS,
+    );
+  }
+
+  listSandboxInstances(filter?: {
+    readonly mission_id?: string;
+    readonly worker_id?: string;
+  }): Promise<ListSandboxInstancesResponse> {
+    const params = new URLSearchParams();
+    if (filter?.mission_id) {
+      params.set("mission_id", filter.mission_id);
+    }
+    if (filter?.worker_id) {
+      params.set("worker_id", filter.worker_id);
+    }
+    const qs = params.toString();
+    return this.request("GET", `/v1/sandboxes/instances${qs ? `?${qs}` : ""}`);
+  }
+
+  getSandboxInstance(instanceId: string): Promise<SandboxInstance> {
+    return this.request("GET", `/v1/sandboxes/instances/${encodeURIComponent(instanceId)}`);
+  }
+
+  pauseSandboxInstance(instanceId: string): Promise<SandboxInstance> {
+    return this.request(
+      "POST",
+      `/v1/sandboxes/instances/${encodeURIComponent(instanceId)}/pause`,
+      undefined,
+      SANDBOX_ACTION_TIMEOUT_MS,
+    );
+  }
+
+  // why: a resume, fork or restore answers only once the VM runs, which the daemon waits on for up to 240 seconds
+  resumeSandboxInstance(instanceId: string): Promise<SandboxInstance> {
+    return this.request(
+      "POST",
+      `/v1/sandboxes/instances/${encodeURIComponent(instanceId)}/resume`,
+      undefined,
+      SANDBOX_BOOT_TIMEOUT_MS,
+    );
+  }
+
+  forkSandboxInstance(instanceId: string, name?: string | null): Promise<SandboxInstance> {
+    return this.request(
+      "POST",
+      `/v1/sandboxes/instances/${encodeURIComponent(instanceId)}/fork`,
+      { name: name && name.trim().length > 0 ? name.trim() : null },
+      SANDBOX_BOOT_TIMEOUT_MS,
+    );
+  }
+
+  snapshotSandboxInstance(
+    instanceId: string,
+    name?: string | null,
+  ): Promise<SandboxSnapshotResponse> {
+    return this.request(
+      "POST",
+      `/v1/sandboxes/instances/${encodeURIComponent(instanceId)}/snapshot`,
+      { name: name && name.trim().length > 0 ? name.trim() : null },
+      SANDBOX_ACTION_TIMEOUT_MS,
+    );
+  }
+
+  restoreSandboxInstance(instanceId: string, snapshotId: string): Promise<SandboxInstance> {
+    return this.request(
+      "POST",
+      `/v1/sandboxes/instances/${encodeURIComponent(instanceId)}/restore`,
+      { snapshot_id: snapshotId.trim() },
+      SANDBOX_BOOT_TIMEOUT_MS,
+    );
+  }
+
+  exposeSandboxPort(
+    instanceId: string,
+    port: number,
+    isPublic = false,
+  ): Promise<SandboxExposedPortResponse> {
+    return this.request(
+      "POST",
+      `/v1/sandboxes/instances/${encodeURIComponent(instanceId)}/expose-port`,
+      { port, public: isPublic },
+      SANDBOX_ACTION_TIMEOUT_MS,
+    );
+  }
+
+  destroySandboxInstance(instanceId: string): Promise<DestroySandboxResponse> {
+    return this.request(
+      "POST",
+      `/v1/sandboxes/instances/${encodeURIComponent(instanceId)}/destroy`,
+      undefined,
+      SANDBOX_ACTION_TIMEOUT_MS,
+    );
+  }
+
+  updateWorkerSandbox(workerId: string, sandboxProfileId: string | null): Promise<Worker> {
+    return this.request("PATCH", `/v1/workers/${encodeURIComponent(workerId)}/sandbox`, {
+      sandbox_profile_id: sandboxProfileId,
+    });
   }
 
   eventsUrl(): string {

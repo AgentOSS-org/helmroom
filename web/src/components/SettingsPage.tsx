@@ -23,11 +23,17 @@ import {
   type ProviderPlan,
   type ProviderStatus,
   type ReasoningEffort,
+  type SandboxInstance,
+  type SandboxKindInfo,
+  type SandboxProfile,
   type SystemUpdateCheckResponse,
+  type Worker,
   type WorkerDefaults,
 } from "../api/types";
 import { InlineConnectDrawer } from "./InlineConnectDrawer";
 import { Modal } from "./Modal";
+import { ProjectSandboxRow, SandboxPickerField } from "./SandboxPicker";
+import { SettingsSandboxesSection } from "./SettingsSandboxesSection";
 import {
   DEFAULT_UPDATE_WAIT_TIMEOUT_MS,
   probeUiRootReady,
@@ -35,13 +41,20 @@ import {
   waitForVerifiedDaemonVerdict,
   writeReloadGuardVersion,
 } from "../utils/daemonSync";
+import type { SandboxErrorText } from "../utils/sandboxes";
 import {
   INACTIVITY_PRESETS,
   setInactiveThresholdMins,
   useInactiveThresholdMins,
 } from "../utils/workerActivity";
 
-export type SettingsSection = "general" | "usage" | "defaults" | "projects" | "daemon";
+export type SettingsSection =
+  | "general"
+  | "usage"
+  | "defaults"
+  | "projects"
+  | "sandboxes"
+  | "daemon";
 
 interface Props {
   readonly section: SettingsSection;
@@ -78,6 +91,14 @@ interface Props {
     readonly max_concurrent_workers: number;
   }) => Promise<void>;
   readonly onResetProjectWorkerDefaults?: ((projectId: string) => Promise<void>) | undefined;
+  readonly sandboxProfiles: readonly SandboxProfile[];
+  readonly sandboxKinds: readonly SandboxKindInfo[];
+  readonly sandboxInstances: readonly SandboxInstance[];
+  readonly workersByMission: ReadonlyMap<string, readonly Worker[]>;
+  readonly sandboxLoadError: SandboxErrorText | null;
+  readonly sandboxesLoaded: boolean;
+  readonly onRefreshSandboxes: () => Promise<void>;
+  readonly onUpdateProjectSandbox: (projectId: string, profileId: string | null) => Promise<void>;
 }
 
 const NAV_ITEMS: readonly { readonly id: SettingsSection; readonly label: string }[] = [
@@ -85,6 +106,7 @@ const NAV_ITEMS: readonly { readonly id: SettingsSection; readonly label: string
   { id: "usage", label: "Plans & Usage" },
   { id: "defaults", label: "Crewmate Defaults" },
   { id: "projects", label: "Projects" },
+  { id: "sandboxes", label: "Sandboxes" },
   { id: "daemon", label: "Daemon" },
 ];
 
@@ -214,11 +236,20 @@ export function SettingsPage({
   onUpdateDaemonConfig,
   onSaveWorkerDefaults,
   onResetProjectWorkerDefaults,
+  sandboxProfiles,
+  sandboxKinds,
+  sandboxInstances,
+  workersByMission,
+  sandboxLoadError,
+  sandboxesLoaded,
+  onRefreshSandboxes,
+  onUpdateProjectSandbox,
 }: Props) {
   const [expandedProviders, setExpandedProviders] = useState<Record<string, boolean>>({});
   const inactiveThresholdMins = useInactiveThresholdMins();
   const [connectModalProvider, setConnectModalProvider] = useState<ProviderPlan | null>(null);
   const [confirmDeleteProject, setConfirmDeleteProject] = useState<Project | null>(null);
+  const [sandboxModalOpen, setSandboxModalOpen] = useState(false);
   const [deletingProject, setDeletingProject] = useState(false);
   const [deleteProjectErr, setDeleteProjectErr] = useState<string | null>(null);
   const [confirmDeleteAccount, setConfirmDeleteAccount] = useState<ProviderAccount | null>(null);
@@ -336,12 +367,16 @@ export function SettingsPage({
           setConnectModalProvider(null);
           return;
         }
+        // why: the sandbox profile dialog closes itself on Escape, and Settings must stay open behind it
+        if (sandboxModalOpen) {
+          return;
+        }
         onClose();
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, connectModalProvider, confirmDeleteProject]);
+  }, [onClose, connectModalProvider, confirmDeleteProject, sandboxModalOpen]);
 
   async function handleConfirmDeleteProject() {
     if (!confirmDeleteProject) {
@@ -1352,6 +1387,19 @@ export function SettingsPage({
                 </button>
               </div>
 
+              {projects.length > 0 && sandboxProfiles.length === 0 && (
+                <SandboxPickerField
+                  id="sbx-projects-hint"
+                  label="Default sandbox"
+                  profiles={sandboxProfiles}
+                  value={null}
+                  inheritLabel=""
+                  emptyText="Captains in every project run on the Helmroom host."
+                  onChange={() => undefined}
+                  onOpenSandboxSettings={() => onChangeSection("sandboxes")}
+                />
+              )}
+
               <div className="sp-list-stack">
                 {projects.length === 0 ? (
                   <div className="sp-card sp-empty">
@@ -1360,35 +1408,63 @@ export function SettingsPage({
                 ) : (
                   projects.map((proj) => {
                     const count = missions.filter((m) => m.project_id === proj.id).length;
+                    // why: with no profiles configured the row stays as it was, unless this project still points at one
+                    const showSandbox =
+                      sandboxProfiles.length > 0 || Boolean(proj.sandbox_profile_id);
                     return (
-                      <div key={proj.id} className="sp-card sp-card-row">
-                        <div>
-                          <div className="sp-row-title">
-                            {proj.name}{" "}
-                            <span className="sub-count-pill">
-                              {count} {count === 1 ? "Captain" : "Captains"}
-                            </span>
+                      <div key={proj.id} className="sp-card sbx-project-card">
+                        <div className="sp-card-row">
+                          <div>
+                            <div className="sp-row-title">
+                              {proj.name}{" "}
+                              <span className="sub-count-pill">
+                                {count} {count === 1 ? "Captain" : "Captains"}
+                              </span>
+                            </div>
+                            {proj.description && (
+                              <div className="sp-row-sub">{proj.description}</div>
+                            )}
+                            {proj.workspace_dir && (
+                              <div className="acc-dir mono">{proj.workspace_dir}</div>
+                            )}
                           </div>
-                          {proj.description && (
-                            <div className="sp-row-sub">{proj.description}</div>
-                          )}
-                          {proj.workspace_dir && (
-                            <div className="acc-dir mono">{proj.workspace_dir}</div>
-                          )}
+                          <button
+                            type="button"
+                            className="btn-pill btn-pill-ghost"
+                            onClick={() => setConfirmDeleteProject(proj)}
+                          >
+                            Remove
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          className="btn-pill btn-pill-ghost"
-                          onClick={() => setConfirmDeleteProject(proj)}
-                        >
-                          Remove
-                        </button>
+                        {showSandbox && (
+                          <ProjectSandboxRow
+                            project={proj}
+                            profiles={sandboxProfiles}
+                            onApply={onUpdateProjectSandbox}
+                          />
+                        )}
                       </div>
                     );
                   })
                 )}
               </div>
             </div>
+          )}
+
+          {section === "sandboxes" && (
+            <SettingsSandboxesSection
+              client={client}
+              profiles={sandboxProfiles}
+              kinds={sandboxKinds}
+              instances={sandboxInstances}
+              projects={projects}
+              missions={missions}
+              workersByMission={workersByMission}
+              loadError={sandboxLoadError}
+              loaded={sandboxesLoaded}
+              onRefresh={onRefreshSandboxes}
+              onModalOpenChange={setSandboxModalOpen}
+            />
           )}
 
           {section === "daemon" && (

@@ -16,9 +16,14 @@ import {
   type Project,
   type ProviderPlan,
   type ReasoningEffort,
+  type SandboxProfile,
   type SharedFile,
   type WorkerDefaults,
 } from "../api/types";
+import { captainInheritLabel } from "../utils/sandboxes";
+import { PROJECT_NO_SANDBOX_LABEL, SandboxPickerField } from "./SandboxPicker";
+
+const NO_SANDBOX_PROFILES: readonly SandboxProfile[] = [];
 
 const CREATE_NEW_PROJECT_SENTINEL = "__new_project__";
 
@@ -26,18 +31,24 @@ export function NewCaptainModal({
   open,
   projects,
   initialProjectId,
+  sandboxProfiles = NO_SANDBOX_PROFILES,
+  onOpenSandboxSettings,
   onClose,
   onCreate,
 }: {
   readonly open: boolean;
   readonly projects: readonly Project[];
   readonly initialProjectId: string | null;
+  readonly sandboxProfiles?: readonly SandboxProfile[];
+  readonly onOpenSandboxSettings?: (() => void) | undefined;
   readonly onClose: () => void;
   readonly onCreate: (payload: {
     readonly captain_name: string;
     readonly captain_avatar: string;
     readonly project_id: string | null;
     readonly new_project_name?: string;
+    /** null inherits from the project. */
+    readonly sandbox_profile_id: string | null;
   }) => Promise<void>;
 }) {
   const [name, setName] = useState("");
@@ -45,6 +56,7 @@ export function NewCaptainModal({
   const [avatarRowOpen, setAvatarRowOpen] = useState(false);
   const [projectId, setProjectId] = useState<string>(initialProjectId ?? "");
   const [newProjectName, setNewProjectName] = useState("");
+  const [sandboxProfileId, setSandboxProfileId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const wasOpenRef = useRef(false);
@@ -60,6 +72,7 @@ export function NewCaptainModal({
       setAvatarRowOpen(false);
       setProjectId(initialProjectId ?? projects[0]?.id ?? "");
       setNewProjectName("");
+      setSandboxProfileId(null);
       setErr(null);
     }
   }, [open, initialProjectId, projects]);
@@ -82,6 +95,9 @@ export function NewCaptainModal({
   }
 
   const creatingProject = projectId === CREATE_NEW_PROJECT_SENTINEL;
+  const selectedProject = creatingProject
+    ? null
+    : (projects.find((p) => p.id === projectId) ?? null);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -103,11 +119,13 @@ export function NewCaptainModal({
               captain_avatar: avatar,
               project_id: null,
               new_project_name: newProjectName.trim(),
+              sandbox_profile_id: sandboxProfileId,
             }
           : {
               captain_name: trimmed,
               captain_avatar: avatar,
               project_id: projectId || null,
+              sandbox_profile_id: sandboxProfileId,
             },
       );
       onClose();
@@ -220,6 +238,21 @@ export function NewCaptainModal({
           </div>
         )}
 
+        <SandboxPickerField
+          id="cap-sandbox"
+          label="Sandbox"
+          variant="row"
+          profiles={sandboxProfiles}
+          value={sandboxProfileId}
+          inheritLabel={captainInheritLabel(selectedProject, sandboxProfiles)}
+          disabled={busy}
+          onChange={(next) => {
+            setSandboxProfileId(next);
+            setErr(null);
+          }}
+          onOpenSandboxSettings={onOpenSandboxSettings}
+        />
+
         {err && <div className="m-banner m-banner-err">{err}</div>}
 
         <button
@@ -242,12 +275,16 @@ export function EditCaptainModal({
   open,
   mission,
   projects,
+  sandboxProfiles = NO_SANDBOX_PROFILES,
+  onOpenSandboxSettings,
   onClose,
   onSave,
 }: {
   readonly open: boolean;
   readonly mission: Mission | null;
   readonly projects: readonly Project[];
+  readonly sandboxProfiles?: readonly SandboxProfile[];
+  readonly onOpenSandboxSettings?: (() => void) | undefined;
   readonly onClose: () => void;
   readonly onSave: (
     missionId: string,
@@ -256,6 +293,8 @@ export function EditCaptainModal({
       readonly captain_avatar: string;
       readonly project_id: string | null;
       readonly new_project_name?: string;
+      /** null inherits from the project. */
+      readonly sandbox_profile_id: string | null;
     },
   ) => Promise<void>;
 }) {
@@ -264,6 +303,7 @@ export function EditCaptainModal({
   const [avatarRowOpen, setAvatarRowOpen] = useState(false);
   const [projectId, setProjectId] = useState<string>("");
   const [newProjectName, setNewProjectName] = useState("");
+  const [sandboxProfileId, setSandboxProfileId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const loadedMissionKeyRef = useRef<string | null>(null);
@@ -275,6 +315,7 @@ export function EditCaptainModal({
       setAvatar(mission.captain_avatar || "nova");
       setProjectId(mission.project_id ?? "");
       setNewProjectName("");
+      setSandboxProfileId(mission.sandbox_profile_id ?? null);
       setAvatarRowOpen(false);
       setErr(null);
     }
@@ -299,6 +340,9 @@ export function EditCaptainModal({
   }
 
   const creatingProject = projectId === CREATE_NEW_PROJECT_SENTINEL;
+  const selectedProject = creatingProject
+    ? null
+    : (projects.find((p) => p.id === projectId) ?? null);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -325,11 +369,13 @@ export function EditCaptainModal({
               captain_avatar: avatar,
               project_id: null,
               new_project_name: newProjectName.trim(),
+              sandbox_profile_id: sandboxProfileId,
             }
           : {
               captain_name: trimmed,
               captain_avatar: avatar,
               project_id: projectId || null,
+              sandbox_profile_id: sandboxProfileId,
             },
       );
       onClose();
@@ -448,6 +494,21 @@ export function EditCaptainModal({
           </div>
         )}
 
+        <SandboxPickerField
+          id="edit-cap-sandbox"
+          label="Sandbox"
+          variant="row"
+          profiles={sandboxProfiles}
+          value={sandboxProfileId}
+          inheritLabel={captainInheritLabel(selectedProject, sandboxProfiles)}
+          disabled={busy}
+          onChange={(next) => {
+            setSandboxProfileId(next);
+            setErr(null);
+          }}
+          onOpenSandboxSettings={onOpenSandboxSettings}
+        />
+
         {err && <div className="m-banner m-banner-err">{err}</div>}
 
         <div className="capy-modal-actions">
@@ -480,24 +541,31 @@ export function NewProjectModal({
   open,
   projects = [],
   initialParentProjectId = null,
+  sandboxProfiles = NO_SANDBOX_PROFILES,
+  onOpenSandboxSettings,
   onClose,
   onCreate,
 }: {
   readonly open: boolean;
   readonly projects?: readonly Project[];
   readonly initialParentProjectId?: string | null;
+  readonly sandboxProfiles?: readonly SandboxProfile[];
+  readonly onOpenSandboxSettings?: (() => void) | undefined;
   readonly onClose: () => void;
   readonly onCreate: (payload: {
     readonly name: string;
     readonly description: string;
     readonly workspace_dir: string;
     readonly parent_project_id: string | null;
+    /** null leaves the project without a default sandbox. */
+    readonly sandbox_profile_id: string | null;
   }) => Promise<void>;
 }) {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [workspaceDir, setWorkspaceDir] = useState("");
   const [parentProjectId, setParentProjectId] = useState<string>(initialParentProjectId ?? "");
+  const [sandboxProfileId, setSandboxProfileId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -507,6 +575,7 @@ export function NewProjectModal({
       setDescription("");
       setWorkspaceDir("");
       setParentProjectId(initialParentProjectId ?? "");
+      setSandboxProfileId(null);
       setErr(null);
     }
   }, [open, initialParentProjectId]);
@@ -523,6 +592,7 @@ export function NewProjectModal({
         description: description.trim(),
         workspace_dir: workspaceDir.trim(),
         parent_project_id: parentProjectId || null,
+        sandbox_profile_id: sandboxProfileId,
       });
       onClose();
     } catch (eObj) {
@@ -598,6 +668,17 @@ export function NewProjectModal({
             placeholder="~/code/mobile-launch"
           />
         </div>
+        <SandboxPickerField
+          id="proj-sandbox"
+          label="Default sandbox"
+          profiles={sandboxProfiles}
+          value={sandboxProfileId}
+          inheritLabel={PROJECT_NO_SANDBOX_LABEL}
+          disabled={busy}
+          hint="Captains in this project run here unless they have a sandbox of their own."
+          onChange={setSandboxProfileId}
+          onOpenSandboxSettings={onOpenSandboxSettings}
+        />
 
         {err && <div className="m-banner m-banner-err">{err}</div>}
 
@@ -622,12 +703,16 @@ export function EditProjectModal({
   open,
   project,
   projects,
+  sandboxProfiles = NO_SANDBOX_PROFILES,
+  onOpenSandboxSettings,
   onClose,
   onSave,
 }: {
   readonly open: boolean;
   readonly project: Project | null;
   readonly projects: readonly Project[];
+  readonly sandboxProfiles?: readonly SandboxProfile[];
+  readonly onOpenSandboxSettings?: (() => void) | undefined;
   readonly onClose: () => void;
   readonly onSave: (
     projectId: string,
@@ -635,12 +720,15 @@ export function EditProjectModal({
       readonly name: string;
       readonly description: string;
       readonly parent_project_id: string | null;
+      /** null leaves the project without a default sandbox. */
+      readonly sandbox_profile_id: string | null;
     },
   ) => Promise<void>;
 }) {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [parentProjectId, setParentProjectId] = useState<string>("");
+  const [sandboxProfileId, setSandboxProfileId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const loadedKeyRef = useRef<string | null>(null);
@@ -651,6 +739,7 @@ export function EditProjectModal({
       setName(project.name);
       setDescription(project.description);
       setParentProjectId(project.parent_project_id ?? "");
+      setSandboxProfileId(project.sandbox_profile_id ?? null);
       setErr(null);
     }
     loadedKeyRef.current = key;
@@ -683,6 +772,7 @@ export function EditProjectModal({
         name: trimmed,
         description: description.trim(),
         parent_project_id: parentProjectId || null,
+        sandbox_profile_id: sandboxProfileId,
       });
       onClose();
     } catch (eObj) {
@@ -749,6 +839,17 @@ export function EditProjectModal({
             placeholder="Release planning, API specs, and launch docs"
           />
         </div>
+        <SandboxPickerField
+          id="edit-proj-sandbox"
+          label="Default sandbox"
+          profiles={sandboxProfiles}
+          value={sandboxProfileId}
+          inheritLabel={PROJECT_NO_SANDBOX_LABEL}
+          disabled={busy}
+          hint="Captains in this project run here unless they have a sandbox of their own. A change applies from their next turn."
+          onChange={setSandboxProfileId}
+          onOpenSandboxSettings={onOpenSandboxSettings}
+        />
 
         {err && <div className="m-banner m-banner-err">{err}</div>}
 
@@ -782,6 +883,9 @@ export function NewWorkerModal({
   workerDefaults,
   liveModels,
   planUsage,
+  sandboxProfiles = NO_SANDBOX_PROFILES,
+  sandboxInheritLabel = "Inherit from Captain",
+  onOpenSandboxSettings,
   onClose,
   onSpawn,
 }: {
@@ -791,6 +895,10 @@ export function NewWorkerModal({
   readonly workerDefaults: WorkerDefaults;
   readonly liveModels: readonly LiveModelInfo[];
   readonly planUsage: readonly PlanUsageSummary[];
+  readonly sandboxProfiles?: readonly SandboxProfile[];
+  /** What the crewmate gets when no profile is picked, spelled out. */
+  readonly sandboxInheritLabel?: string;
+  readonly onOpenSandboxSettings?: (() => void) | undefined;
   readonly onClose: () => void;
   readonly onSpawn: (payload: {
     readonly name: string;
@@ -800,6 +908,8 @@ export function NewWorkerModal({
     readonly provider?: ProviderPlan;
     readonly model?: string;
     readonly reasoning_effort?: ReasoningEffort;
+    /** Set only when a profile was picked; without it the daemon decides. */
+    readonly sandbox_profile_id?: string;
   }) => Promise<void>;
 }) {
   const connectedPlans = planUsage.filter((p) => p.account_count > 0);
@@ -812,6 +922,7 @@ export function NewWorkerModal({
   const [provider, setProvider] = useState<ProviderPlan>(firstConnectedProvider);
   const [model, setModel] = useState(workerDefaults.default_model);
   const [reasoning, setReasoning] = useState<ReasoningEffort>(workerDefaults.default_reasoning);
+  const [sandboxProfileId, setSandboxProfileId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const wasOpenRef = useRef(false);
@@ -820,6 +931,7 @@ export function NewWorkerModal({
     const justOpened = open && !wasOpenRef.current;
     wasOpenRef.current = open;
     if (justOpened) {
+      setSandboxProfileId(null);
       const targetProv = connectedPlans.some((p) => p.plan === workerDefaults.default_provider)
         ? workerDefaults.default_provider
         : firstConnectedProvider;
@@ -848,12 +960,14 @@ export function NewWorkerModal({
     setErr(null);
     setBusy(true);
     try {
+      const sandbox = sandboxProfileId ? { sandbox_profile_id: sandboxProfileId } : {};
       const payload = useDefault
         ? {
             name: name.trim(),
             avatar,
             title: title.trim() || name.trim(),
             prompt: prompt.trim(),
+            ...sandbox,
           }
         : {
             name: name.trim(),
@@ -863,6 +977,7 @@ export function NewWorkerModal({
             provider,
             model: activeSpec.id,
             reasoning_effort: reasoning,
+            ...sandbox,
           };
       await onSpawn(payload);
       setName("");
@@ -1038,6 +1153,17 @@ export function NewWorkerModal({
             required
           />
         </div>
+
+        <SandboxPickerField
+          id="wrk-sandbox"
+          label="Sandbox"
+          profiles={sandboxProfiles}
+          value={sandboxProfileId}
+          inheritLabel={sandboxInheritLabel}
+          disabled={busy}
+          onChange={setSandboxProfileId}
+          onOpenSandboxSettings={onOpenSandboxSettings}
+        />
 
         {err && <div className="m-banner m-banner-err">{err}</div>}
 
