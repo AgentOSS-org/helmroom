@@ -23,7 +23,7 @@ use helmroom_core::provider::{
     StreamUsageDelta, build_resume_command_with_system, build_start_command_with_system,
     lookup_model, parse_stream_frame,
 };
-use helmroom_core::security::{MAX_MESSAGE_BODY_BYTES, redact_secrets};
+use helmroom_core::security::MAX_MESSAGE_BODY_BYTES;
 use helmroom_core::skills::{
     AttachedSkillRef, detect_pulled_skill_slugs_from_tool_frame, render_skills_prompt_section,
     skills_fingerprint,
@@ -4903,11 +4903,11 @@ impl Supervisor {
         )
         .await
         .map_err(|err| {
-            let msg = redact_secrets(&format!(
+            let msg = format!(
                 "Could not compact with {} (`{}`): {err}",
                 provider.display_name(),
                 cmd_spec.program
-            ));
+            );
             state_target.set("error", truncate_preview(&msg, 72));
             CaptainError::new(
                 ErrorCode::ProviderUnavailable,
@@ -5407,10 +5407,10 @@ impl Supervisor {
             Ok(h) => h,
             Err(err) => {
                 let _ = self.store.finish_agent_run(&run_id, "failed");
-                let msg = redact_secrets(&format!(
+                let msg = format!(
                     "Could not start {} (`{program}`): {err}",
                     provider.display_name()
-                ));
+                );
                 self.set_run_state(
                     workspace_id,
                     mission_id,
@@ -5986,10 +5986,10 @@ impl Supervisor {
             Err(err) => {
                 self.clear_worker_explicit_reported(worker_id);
                 let _ = self.store.finish_agent_run(&run_id, "failed");
-                let msg = redact_secrets(&format!(
+                let msg = format!(
                     "Could not start {} (`{program}`): {err}",
                     provider.display_name()
-                ));
+                );
                 self.set_run_state(
                     workspace_id,
                     mission_id,
@@ -6442,9 +6442,9 @@ impl Supervisor {
             && outcome.final_reply.trim().is_empty()
             && outcome.delta_buf.trim().is_empty()
             && outcome.plain_lines.is_empty();
-        let suppress_human_reply = allow_silent
-            && outcome.succeeded_cleanly()
-            && (raw_reply_empty || is_silent_turn_reply(&reply_text));
+        let reply_is_silent =
+            outcome.succeeded_cleanly() && (raw_reply_empty || is_silent_turn_reply(&reply_text));
+        let suppress_human_reply = allow_silent && reply_is_silent;
         match reply_dest {
             WorkerReplyDestination::Human => {
                 if suppress_human_reply {
@@ -6457,13 +6457,18 @@ impl Supervisor {
                         &format!("{captain_name} completed internal wake silently"),
                     );
                 } else {
+                    let persisted_reply = if reply_is_silent {
+                        "[SILENT]"
+                    } else {
+                        reply_text.as_str()
+                    };
                     let _ = self.store.append_chat_reply(
                         &workspace_id,
                         mission_id,
                         None,
                         captain_name,
                         "captain",
-                        &reply_text,
+                        persisted_reply,
                     );
                 }
             }
@@ -6770,10 +6775,10 @@ impl Supervisor {
                 Err(err) => {
                     sup.clear_worker_explicit_reported(&worker_id);
                     let _ = sup.store.finish_agent_run(&run_id, "failed");
-                    let msg = redact_secrets(&format!(
+                    let msg = format!(
                         "Could not start {} (`{program}`): {err}",
                         provider.display_name()
-                    ));
+                    );
                     sup.set_run_state(
                         &workspace_id,
                         &mission_id,
@@ -7083,13 +7088,19 @@ impl Supervisor {
             .map_or((provider, model), |(p, m, _)| (p, m));
         match reply_dest {
             WorkerReplyDestination::Human => {
+                let persisted_reply =
+                    if outcome.succeeded_cleanly() && is_silent_turn_reply(&reply_text) {
+                        "[SILENT]"
+                    } else {
+                        reply_text.as_str()
+                    };
                 let _ = self.store.append_chat_reply(
                     &workspace_id,
                     &mission_id,
                     Some(worker_id),
                     &worker_name,
                     "worker",
-                    &reply_text,
+                    persisted_reply,
                 );
             }
             WorkerReplyDestination::Internal => {}
@@ -7947,8 +7958,22 @@ pub fn is_silent_turn_reply(text: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let stripped = trimmed.trim_matches('`').trim();
-    stripped.is_empty() || stripped.eq_ignore_ascii_case("[SILENT]")
+    let mut saw_token = false;
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("```") {
+            continue;
+        }
+        let stripped = line.trim_matches('`').trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if !stripped.eq_ignore_ascii_case("[SILENT]") {
+            return false;
+        }
+        saw_token = true;
+    }
+    saw_token || trimmed.trim_matches('`').trim().is_empty()
 }
 
 #[must_use]
@@ -8418,7 +8443,7 @@ impl RunStateTarget<'_> {
 
     fn note_preview(&self, preview: impl Into<String>) {
         let raw = preview.into();
-        let clean = redact_secrets(raw.trim());
+        let clean = raw.trim();
         let compact: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
         let now = SystemClock.now();
         self.last_activity_at
@@ -8446,7 +8471,7 @@ impl RunStateTarget<'_> {
     }
 
     fn set_waiting_bg(&self, detail: impl Into<String>, stderr_line: &str) {
-        let clean = redact_secrets(stderr_line.trim());
+        let clean = stderr_line.trim();
         let preview = Some(truncate_preview(&format!("stderr: {clean}"), 120));
         self.set_with_preview("waiting_bg", detail, preview);
     }
@@ -8912,7 +8937,7 @@ fn process_harness_line(
             }
             StreamEvent::ToolUse { tool_name } => {
                 *emitted_streaming = false;
-                let preview = truncate_preview(&redact_secrets(&format!("Tool: {tool_name}")), 120);
+                let preview = truncate_preview(&format!("Tool: {tool_name}"), 120);
                 state_target.set_with_preview(
                     "tool",
                     format!("Running {}...", truncate_preview(&tool_name, 36)),
@@ -8924,7 +8949,7 @@ fn process_harness_line(
                     .lines()
                     .rev()
                     .find(|l| !l.trim().is_empty())
-                    .map(|l| truncate_preview(&redact_secrets(l.trim()), 120));
+                    .map(|l| truncate_preview(l.trim(), 120));
                 if !*emitted_streaming {
                     *emitted_streaming = true;
                     state_target.set_with_preview("streaming", "Writing reply...", snippet);
@@ -10465,7 +10490,8 @@ fn resolve_harness_reply(
         candidate.push_str("\n\nSuggested fix: ");
         candidate.push_str(hint);
     }
-    clamp_reply_to_message_limit(redact_secrets(&candidate))
+    // why: local chat replies are private to this workstation; outbound doctor/feedback commands handle secret redaction separately
+    clamp_reply_to_message_limit(candidate)
 }
 
 /// Shortens a reply that would exceed the message limit, because the store rejects it outright otherwise.
@@ -11025,14 +11051,39 @@ mod tests {
         assert!(is_silent_turn_reply(" [silent] "));
         assert!(is_silent_turn_reply("`[SILENT]`"));
         assert!(is_silent_turn_reply("  ``[Silent]``\n"));
+        assert!(is_silent_turn_reply("[SILENT]\n\n[SILENT]"));
+        assert!(is_silent_turn_reply("[SILENT]\n`[silent]`\n"));
+        assert!(is_silent_turn_reply("```\n[SILENT]\n```"));
         assert!(is_silent_turn_reply(""));
         assert!(is_silent_turn_reply("   \t\n  "));
         assert!(!is_silent_turn_reply("SILENT"));
         assert!(!is_silent_turn_reply("[SILENT] done"));
         assert!(!is_silent_turn_reply("Status update: [SILENT]"));
+        assert!(!is_silent_turn_reply("[SILENT]\nActual follow-up"));
         assert!(!is_silent_turn_reply(
             "All crewmates completed their tasks."
         ));
+    }
+
+    #[test]
+    fn resolve_harness_reply_preserves_local_chat_words_packages_and_paths() {
+        let body = "Updated task-oriented desktop-app and disk-activity docs for lyot@0.1.5 and icon@2x.png at file:///home/alice/project/README.md";
+        let out = resolve_harness_reply(
+            ProviderPlan::Claude,
+            "claude",
+            body,
+            "",
+            "",
+            &[],
+            "",
+            "",
+            Some(0),
+            false,
+        );
+        assert_eq!(out, body);
+        assert!(!out.contains("[REDACTED]"));
+        assert!(!out.contains("[REDACTED_EMAIL]"));
+        assert!(!out.contains("<user>"));
     }
 
     #[test]
