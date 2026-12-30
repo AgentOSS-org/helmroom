@@ -4,7 +4,10 @@
 // Usage:
 //   node web/bench/typing-bench.mjs --helmroomd <path-to-helmroomd> [--assets web/dist]
 //     [--label after] [--out result.json] [--cpu-throttle 4] [--captains 32] [--workers 956]
-//     [--events-per-sec 300] [--busy-captains 6] [--screenshots <dir>] [--profile 1]
+//     [--events-per-sec 300] [--busy-captains 6] [--screenshots <dir>] [--profile 1] [--count-rows 1]
+//
+// `--count-rows 1` also counts how many Captain rows and crew rows are drawn again in each scenario.
+// Counting looks at every row after every commit, so compare latency from runs without it.
 //
 // `--profile 1` also records the browser's timeline in each scenario and reports where the
 // main thread's time went. Recording slows the page, so compare latency from runs without it.
@@ -50,6 +53,7 @@ function parseArgs(argv) {
     titleWords: 16,
     screenshots: "",
     profile: 0,
+    countRows: 0,
   };
   const numeric = {
     "--cpu-throttle": "cpuThrottle",
@@ -59,6 +63,7 @@ function parseArgs(argv) {
     "--busy-captains": "busyCaptains",
     "--title-words": "titleWords",
     "--profile": "profile",
+    "--count-rows": "countRows",
   };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
@@ -352,7 +357,7 @@ async function main() {
     await page.send("Performance.enable", { timeDomain: "threadTicks" });
     await page.send("Fetch.enable", { patterns: [{ urlPattern: "*/v1/system/update*" }] });
     await page.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: `(${pageProbe.toString()})(); __bench.expectedCaptains = ${fleet.missions.length};`,
+      source: `(${pageProbe.toString()})(); __bench.expectedCaptains = ${fleet.missions.length}; __bench.countRows = ${opts.countRows > 0};`,
     });
     result.daemonVersion = await pinConsoleToDaemonVersion(page, baseUrl);
     if (opts.cpuThrottle > 1) {
@@ -447,6 +452,7 @@ async function main() {
         samples: __bench.keySamples,
         dispatched: __bench.stormDispatched,
         renderCounts: { ...__bench.renderCounts },
+        rowDraws: __bench.countRows ? { ...__bench.rowDraws } : null,
         composerRenders: { ...__bench.composerRenders },
         textareaScrollHeightReads: __bench.textareaScrollHeightReads,
         textareaStyleWrites: __bench.textareaStyleWrites,
@@ -466,6 +472,7 @@ async function main() {
           textareaInlineStyleWrites: after.textareaStyleWrites,
         },
         reactRenders: after.renderCounts,
+        ...(after.rowDraws ? { rowDraws: after.rowDraws } : {}),
         composerRendersByCause: after.composerRenders,
         storageWrites: after.storageWrites,
         network: network.delta(netBefore),

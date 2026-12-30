@@ -5,7 +5,20 @@
 //   node web/bench/webkit-typing-bench.mjs --helmroomd <path-to-helmroomd> [--assets web/dist]
 //     [--label after] [--out result.json] [--captains 32] [--workers 956]
 //     [--events-per-sec 300] [--busy-captains 6] [--scenarios quiet,busyCaptains,wholeFleet]
-//     [--minibrowser <path-to-MiniBrowser>]
+//     [--minibrowser <path-to-MiniBrowser>] [--count-rows 1] [--still 1]
+//
+// Three more scenarios press no key; ask for them by name with `--scenarios`:
+//   `idle`        sends nothing for 20 s: the fleet as the simulated daemon shows it, Captains busy, nobody typing.
+//   `watching`    sends the busy Captains' events: what the console costs while its user only looks at a busy fleet.
+//   `busyAtRest`  shows every Captain and the open crew as busy, then for 20 s sends reports that change nothing a
+//                 row shows: what the busy indicators themselves cost, with next to nothing else to draw.
+// The page goes on working for some seconds after it loads, so a run that starts with one of these waits 20 s first.
+// `--still 1` stops every CSS animation and the shared beat the busy indicators follow, which tells the
+// cost of the console's own work from the cost of the busy indicators it shows; they hold still while a
+// key is pressed anyway.
+//
+// `--count-rows 1` also counts how many Captain rows and crew rows are drawn again in each scenario.
+// Counting looks at every row after every commit, so compare latency and CPU from runs without it.
 //
 // Needs Linux with WebKitGTK's MiniBrowser and `xvfb-run`. It starts its own simulated daemon
 // (`helmroomd demo`) on a free loopback port with a throwaway home and data directory, shows the
@@ -45,6 +58,8 @@ function parseArgs(argv) {
     eventsPerSec: 300,
     busyCaptains: 6,
     titleWords: 16,
+    countRows: 0,
+    still: 0,
     scenarios: "quiet,busyCaptains,wholeFleet",
     minibrowser: process.env.MINIBROWSER_BIN ?? MINIBROWSER_PATHS.find((p) => existsSync(p)) ?? "",
   };
@@ -54,6 +69,8 @@ function parseArgs(argv) {
     "--events-per-sec": "eventsPerSec",
     "--busy-captains": "busyCaptains",
     "--title-words": "titleWords",
+    "--count-rows": "countRows",
+    "--still": "still",
   };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
@@ -140,6 +157,24 @@ function pageDriver(cfg) {
     await B.waitQuiet(400, 10000);
     await B.switchCaptain(cfg.heavy.id, cfg.heavy.name, true);
     await B.waitQuiet(400, 10000);
+    if (cfg.still) {
+      const style = document.createElement("style");
+      style.textContent = "*, *::before, *::after { animation: none !important; }";
+      document.head.appendChild(style);
+      // the indicators that follow the shared beat (src/lib/liveBeat.ts) run no animation, so its mark is kept off the root
+      const root = document.documentElement;
+      const setAttribute = root.setAttribute.bind(root);
+      root.setAttribute = (name, value) => {
+        if (name !== "data-live-beat") {
+          setAttribute(name, value);
+        }
+      };
+      root.removeAttribute("data-live-beat");
+    }
+    if (cfg.scenarios[0]?.keys === false) {
+      // why: a freshly loaded page is still busy with itself, which a scenario where nothing happens would count as its own
+      await pause(20000);
+    }
     const out = {
       userAgent: navigator.userAgent,
       viewport: [window.innerWidth, window.innerHeight],
@@ -154,26 +189,45 @@ function pageDriver(cfg) {
       B.textareaStyleWrites = 0;
       B.resetRenderCounts();
       B.storageWrites = {};
+      if (sc.prime) {
+        // every agent reports once before the measurement starts, so the indicators are all showing when it does
+        B.startStorm(sc.prime);
+        await until(() => B.stormDoneAt !== null, 60000, "the first reports");
+        await B.afterPaint();
+        await pause(1200);
+        B.resetRenderCounts();
+      }
       const commitsBefore = B.commits;
+      // how many animations are running, once a second, while no key is pressed
+      const animationCounts = [];
+      const animationWatch = sc.keys === false ? setInterval(() => animationCounts.push(document.getAnimations().length), 1000) : null;
       await post("/__bench/mark", { scenario: sc.name, at: "start" });
       const startedAt = performance.now();
       if (sc.storm) {
         B.startStorm(sc.storm);
       }
-      const samples = await typeSteps(cfg.steps, cfg.gapMs);
+      const samples = sc.keys === false ? [] : await typeSteps(cfg.steps, cfg.gapMs);
       if (sc.storm) {
         await until(() => B.stormDoneAt !== null, 300000, "the event storm to end");
+      } else if (sc.restMs) {
+        await pause(sc.restMs);
       }
       await B.afterPaint();
       const wallMs = performance.now() - startedAt;
       await post("/__bench/mark", { scenario: sc.name, at: "end" });
+      if (animationWatch !== null) {
+        clearInterval(animationWatch);
+      }
       out.scenarios[sc.name] = {
         wallMs,
         samples,
+        runningAnimations: document.getAnimations().length,
+        animationCounts,
         draft: box().value,
         eventsDispatched: sc.storm ? B.stormDispatched : 0,
         commits: B.commits - commitsBefore,
         reactRenders: { ...B.renderCounts },
+        rowDraws: B.countRows ? { ...B.rowDraws } : null,
         composerRendersByCause: { ...B.composerRenders },
         textareaScrollHeightReads: B.textareaScrollHeightReads,
         textareaInlineStyleWrites: B.textareaStyleWrites,
@@ -424,7 +478,13 @@ async function main() {
   const root = mkdtempSync(join(tmpdir(), "helmroom-webkit-bench-"));
   const began = Date.now();
   const stage = (what) => console.error(`[${((Date.now() - began) / 1000).toFixed(1)}s] ${what}`);
-  const result = { label: opts.label, engine: "WebKitGTK", eventsPerSec: opts.eventsPerSec, startedAt: new Date().toISOString() };
+  const result = {
+    label: opts.label,
+    engine: "WebKitGTK",
+    eventsPerSec: opts.eventsPerSec,
+    animationsStopped: opts.still > 0,
+    startedAt: new Date().toISOString(),
+  };
   let daemon = null;
   let relay = null;
   let browser = null;
@@ -453,14 +513,27 @@ async function main() {
         durationMs: steps.length * (gapMs + 12) + 1500,
         eventsPerSec: opts.eventsPerSec,
       });
+    // status reports only, all in one phase, so a report changes nothing a row shows
+    const atRest = { mix: { agentState: 100, chat: 0, worker: 0 }, phases: ["thinking"] };
     const cfg = {
       heavy: { id: fleet.heavy.id, name: fleet.heavy.name },
       steps,
       gapMs,
+      still: opts.still > 0,
       scenarios: [
         { name: "quiet", storm: null },
         { name: "busyCaptains", storm: storm(busy) },
         { name: "wholeFleet", storm: storm(fleet.missions) },
+        { name: "idle", storm: null, keys: false, restMs: 20_000 },
+        { name: "watching", storm: storm(busy), keys: false },
+        {
+          name: "busyAtRest",
+          keys: false,
+          // ten reports for each agent at once, so that none is left out
+          prime: { ...stormConfig(fleet, [], { durationMs: 0, eventsPerSec: 0, ...atRest }), total: 10 * (fleet.missions.length + 14) },
+          // why: the simulated daemon reports its own agents as idle now and then; forty reports a second put them back at once
+          storm: stormConfig(fleet, [], { durationMs: 20_000, eventsPerSec: 40, ...atRest }),
+        },
       ].filter((sc) => opts.scenarios.split(",").includes(sc.name)),
     };
     // why: a console that finds a daemon of another version reloads itself once; the benchmark needs a single load
@@ -469,6 +542,7 @@ async function main() {
       `(${pageProbe.toString()})();`,
       `__bench.expectedCaptains = ${fleet.missions.length};`,
       "__bench.timersOnly = true;",
+      `__bench.countRows = ${opts.countRows > 0};`,
       `(${pageDriver.toString()})(${JSON.stringify(cfg)});`,
     ].join("\n");
 
@@ -483,7 +557,7 @@ async function main() {
         clearInterval(liveTimer);
         liveTimer = null;
       }
-      if (mark.at === "start" && mark.scenario !== "quiet") {
+      if (mark.at === "start" && !["quiet", "idle", "busyAtRest"].includes(mark.scenario)) {
         // why: real messages to crewmates make the simulated daemon change real crew rows, so re-reads carry new data
         liveTimer = setInterval(() => {
           liveSeq += 1;
@@ -545,11 +619,15 @@ async function main() {
         eventsDispatched: sc.eventsDispatched,
         keystrokes: sc.samples.filter((s) => s.kind === "insert").length,
         backspaces: sc.samples.filter((s) => s.kind === "delete").length,
-        draftIntact: sc.draft === expectedDraft(steps),
+        // no key is pressed while watching, so there is no draft to check
+        draftIntact: sc.samples.length === 0 ? null : sc.draft === expectedDraft(steps),
+        runningAnimations: sc.runningAnimations,
+        ...(sc.animationCounts.length > 0 ? { animationsEachSecond: sc.animationCounts } : {}),
         typing: summarizeKeys(sc.samples, "insert"),
         backspacing: summarizeKeys(sc.samples, "delete"),
         commits: sc.commits,
         reactRenders: sc.reactRenders,
+        ...(sc.rowDraws ? { rowDraws: sc.rowDraws } : {}),
         composerRendersByCause: sc.composerRendersByCause,
         forcedLayout: {
           textareaScrollHeightReads: sc.textareaScrollHeightReads,

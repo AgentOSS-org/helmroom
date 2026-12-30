@@ -1,10 +1,12 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type CSSProperties,
   type FormEvent,
   type PointerEvent as ReactPointerEvent,
@@ -15,7 +17,6 @@ import {
   saveDaemonConfig,
 } from "./api/client";
 import type {
-  AgentRunStatus,
   AuthStatus,
   ChatMessage,
   DaemonConnectionConfig,
@@ -46,9 +47,12 @@ import { CaptainSidebar } from "./components/CaptainSidebar";
 import { ChatRoom } from "./components/ChatRoom";
 import { revokeAllPendingAttachments } from "./lib/chatComposerStore";
 import {
+  addMissingFinishedWorkers,
   applyFleetWorkers,
   applyMissionWorkers,
   createFleetSyncScheduler,
+  FLEET_FINISHED_CREW_LIMIT,
+  fleetReadIsWhole,
   keepIfSameJson,
   readMissionCrews,
   reconcileRowsById,
@@ -56,6 +60,23 @@ import {
   type WorkersByMission,
 } from "./lib/fleetSync";
 import { createFrameBatcher } from "./lib/frameBatcher";
+import { watchLiveBeat } from "./lib/liveBeat";
+import { createDetailRefreshScheduler, detailNeedForEvent } from "./lib/roomDetailSync";
+import {
+  applyRunStateEvents,
+  clearWorkerRunStates,
+  getCaptainRunState,
+  getWorkerRunState,
+  reconcileCaptainRunStates,
+  reconcileWorkerRunStates,
+  resetRunStates,
+  setCaptainRunState,
+  setWorkerRunState,
+  useAnyAgentBusy,
+  useCaptainRunStates,
+  useRoomRunState,
+  useWorkerRunStates,
+} from "./lib/runStateStore";
 import { isTyping } from "./lib/typingPause";
 import { useRoomPeople } from "./lib/useRoomPeople";
 import {
@@ -87,14 +108,12 @@ import {
   type SandboxErrorText,
 } from "./utils/sandboxes";
 import {
-  foldCaptainRunStates,
+  createTurnEndWatch,
   foldTopologyRunStates,
-  foldWorkerRunStates,
-  reconcileRunStates,
   runStateEventKey,
-  sameRunStatus,
   type RunStateEvent,
 } from "./lib/runStatus";
+import { isRunStateBusy } from "./utils/workerActivity";
 import { CrewRail } from "./components/CrewRail";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FleetPlane } from "./components/FleetPlane";
@@ -248,9 +267,43 @@ const RUN_STATE_BATCH_INTERVAL_MS = 80;
 
 /**
  * The same wait while the user is typing.
- * why: every status redraw repaints the Captain list and crew rail on the thread that handles keystrokes, so they come less often while keys are going down
+ * why: every status redraw repaints rows on the thread that handles keystrokes, so they come less often while keys are going down
  */
 const RUN_STATE_TYPING_BATCH_INTERVAL_MS = 320;
+
+/**
+ * How long after a turn ends the open room's detail is read.
+ * why: the Captain's row carries its usage, context, session and cache numbers, and they change when a turn ends
+ */
+const TURN_END_DETAIL_DELAY_MS = 400;
+
+type ChatRoomProps = ComponentProps<typeof ChatRoom>;
+
+/**
+ * The open room, with the live status of whoever it belongs to read here and not in the console above.
+ * why: a status report for the open room's agent draws the room, and the console around it stays as it was
+ */
+const LiveChatRoom = memo(function LiveChatRoom(props: Omit<ChatRoomProps, "runStatus">) {
+  const runStatus = useRoomRunState(props.mission?.id, props.activeWorker?.id);
+  return <ChatRoom {...props} runStatus={runStatus} />;
+});
+
+type BroadcastModalProps = ComponentProps<typeof BroadcastModal>;
+
+/** The broadcast dialog, which lists every Captain's status, so it listens for them only while it is open. */
+function LiveBroadcastModal(
+  props: Omit<BroadcastModalProps, "captainRunStates" | "workerRunStates">,
+) {
+  const captainRunStates = useCaptainRunStates(props.open);
+  const workerRunStates = useWorkerRunStates(props.open);
+  return (
+    <BroadcastModal
+      {...props}
+      captainRunStates={captainRunStates}
+      workerRunStates={workerRunStates}
+    />
+  );
+}
 
 function sameCounts(
   a: Readonly<Record<string, number>>,
@@ -320,8 +373,12 @@ export function App() {
   useEffect(() => {
     return () => {
       revokeAllPendingAttachments();
+      resetRunStates();
     };
   }, []);
+
+  // why: every busy indicator on the page changes look on one shared clock; see lib/liveBeat.ts
+  useEffect(() => watchLiveBeat(document), []);
 
   const [sseConnected, setSseConnected] = useState(false);
   const [connectionLost, setConnectionLost] = useState(false);
@@ -386,13 +443,14 @@ export function App() {
   const [openedFilePane, setOpenedFilePane] = useState<SharedFile | null>(null);
   const [filePaneLoading, setFilePaneLoading] = useState(false);
   const [newFileFolder, setNewFileFolder] = useState("");
-  const [captainRunStatesByMission, setCaptainRunStatesByMission] = useState<
-    Readonly<Record<string, AgentRunStatus>>
-  >({});
   const [openInboxCounts, setOpenInboxCounts] = useState<Readonly<Record<string, number>>>({});
-  const [workerRunStates, setWorkerRunStates] = useState<Readonly<Record<string, AgentRunStatus>>>(
-    {},
+  // why: fleet reads leave most finished crewmates out, so "Past crew" is counted only for Captains named here, whose crew has been read whole
+  const wholeCrewMissionIdsRef = useRef<ReadonlySet<string>>(new Set());
+  const [wholeCrewMissionIds, setWholeCrewMissionIds] = useState<ReadonlySet<string>>(
+    wholeCrewMissionIdsRef.current,
   );
+  /** null reads every crewmate; a number keeps that many finished crewmates in a fleet read. */
+  const fleetFinishedCrewLimitRef = useRef<number | null>(FLEET_FINISHED_CREW_LIMIT);
   const [providerMode, setProviderMode] = useState("live");
   const [providerStatuses, setProviderStatuses] = useState<readonly ProviderStatus[]>([]);
   const [planUsage, setPlanUsage] = useState<readonly PlanUsageSummary[]>([]);
@@ -441,6 +499,11 @@ export function App() {
   const [skills, setSkills] = useState<readonly SkillSummary[]>([]);
   const [skillsDir, setSkillsDir] = useState("");
   const [skillsRevision, setSkillsRevision] = useState(0);
+  // why: these views look crewmates up across the whole fleet, finished ones included; and a console without live events cannot keep a held crew whole, so it reads every crewmate each time
+  const needsWholeFleetCrew =
+    settingsOpen || pinsOpen || schedulesOpen || skillsOpen || broadcastOpen;
+  fleetFinishedCrewLimitRef.current =
+    needsWholeFleetCrew || daemonConfig.kind === "remote" ? null : FLEET_FINISHED_CREW_LIMIT;
   const [sandboxProfiles, setSandboxProfiles] =
     useState<readonly SandboxProfile[]>(EMPTY_SANDBOX_PROFILES);
   const [sandboxKinds, setSandboxKinds] = useState<readonly SandboxKindInfo[]>(EMPTY_SANDBOX_KINDS);
@@ -831,26 +894,108 @@ export function App() {
     }
   }, [client, applyPlanUsage]);
 
-  /** Applies a read of every crewmate in the fleet that began when the crew counter stood at `crewSeqAtStart`. */
+  /** Notes Captains whose whole crew, finished crewmates included, is now held. */
+  const markCrewWhole = useCallback((missionIds: readonly string[]) => {
+    const prev = wholeCrewMissionIdsRef.current;
+    let next: Set<string> | null = null;
+    for (const id of missionIds) {
+      if (!prev.has(id)) {
+        next ??= new Set(prev);
+        next.add(id);
+      }
+    }
+    if (next) {
+      wholeCrewMissionIdsRef.current = next;
+      setWholeCrewMissionIds(next);
+    }
+  }, []);
+
+  /**
+   * Forgets which crews are held whole, except the open Captain's, which is read again at once.
+   * why: live events keep a held crew whole, and after a gap in them a finished crewmate may be missing
+   */
+  const forgetWholeCrews = useCallback(() => {
+    const prev = wholeCrewMissionIdsRef.current;
+    const openId = desiredMissionIdRef.current;
+    const keepOpen = openId !== null && prev.has(openId);
+    if (prev.size === (keepOpen ? 1 : 0)) {
+      return;
+    }
+    const next = new Set<string>(keepOpen ? [openId] : []);
+    wholeCrewMissionIdsRef.current = next;
+    setWholeCrewMissionIds(next);
+  }, []);
+
+  /**
+   * Applies a read of every crewmate in the fleet that began when the crew counter stood at
+   * `crewSeqAtStart`. `finishedLimit` is the number of finished crewmates the read asked for, or null
+   * when it asked for all of them.
+   */
   const applyFleetWorkerRead = useCallback(
-    (workers: readonly Worker[], liveMissions: readonly Mission[], crewSeqAtStart: number) => {
+    (
+      workers: readonly Worker[],
+      liveMissions: readonly Mission[],
+      crewSeqAtStart: number,
+      finishedLimit: number | null,
+    ) => {
       const liveMissionIds = new Set(liveMissions.map((m) => m.id));
       fleetWorkersAppliedSeqRef.current = Math.max(
         fleetWorkersAppliedSeqRef.current,
         crewSeqAtStart,
       );
+      // why: a crew read on its own after this read began is newer than this answer
+      const readSince = (mid: string) =>
+        liveMissionIds.has(mid) && (missionCrewSeqMapRef.current.get(mid) ?? 0) > crewSeqAtStart;
+      const whole = finishedLimit === null || fleetReadIsWhole(workers, finishedLimit);
       setWorkersByMission((prev) =>
         applyFleetWorkers(
           prev,
           workers,
-          // why: a crew read on its own after this read began is newer than this answer
-          (mid) =>
-            liveMissionIds.has(mid) &&
-            (missionCrewSeqMapRef.current.get(mid) ?? 0) > crewSeqAtStart,
+          readSince,
+          whole ? undefined : { isLiveMission: (mid) => liveMissionIds.has(mid) },
         ),
       );
+      if (whole) {
+        markCrewWhole(liveMissions.map((m) => m.id).filter((mid) => !readSince(mid)));
+      }
     },
-    [],
+    [markCrewWhole],
+  );
+
+  /**
+   * Applies whole reads of single Captains' crews, each begun when the crew counter stood at its `seq`.
+   * A read that a newer fleet read has overtaken still fills in the finished crewmates that read left out.
+   */
+  const applyMissionCrewReads = useCallback(
+    (
+      reads: readonly {
+        readonly missionId: string;
+        readonly seq: number;
+        readonly workers: readonly Worker[];
+      }[],
+    ) => {
+      const updates: (readonly [string, readonly Worker[]])[] = [];
+      const fills: (readonly [string, readonly Worker[]])[] = [];
+      for (const read of reads) {
+        if (read.seq < (missionCrewSeqMapRef.current.get(read.missionId) ?? 0)) {
+          continue;
+        }
+        if (read.seq > fleetWorkersAppliedSeqRef.current) {
+          updates.push([read.missionId, read.workers]);
+        } else if (!wholeCrewMissionIdsRef.current.has(read.missionId)) {
+          fills.push([read.missionId, read.workers]);
+        }
+      }
+      if (updates.length === 0 && fills.length === 0) {
+        return;
+      }
+      // why: one update for the whole batch, so several Captains' crews changing costs one redraw
+      setWorkersByMission((prev) =>
+        addMissingFinishedWorkers(applyMissionWorkers(prev, updates), fills),
+      );
+      markCrewWhole([...updates, ...fills].map(([missionId]) => missionId));
+    },
+    [markCrewWhole],
   );
 
   const refreshWorkspace = useCallback(async () => {
@@ -882,12 +1027,16 @@ export function App() {
           const missionReorderSeqAtStart = reorderSeqRef.current;
           const projectReorderSeqAtStart = projectReorderSeqRef.current;
           const crewSeqAtStart = missionDetailSeqCounterRef.current;
+          const finishedLimit = fleetFinishedCrewLimitRef.current;
           const [projRes, mRes, pRes, allWorkersRes, usageRes, pinsRes, schedRes, skillsRes] =
             await Promise.all([
               client.listProjects(),
               client.listMissions(),
               client.providers(),
-              client.listWorkers(undefined, { lite: true }),
+              client.listWorkers(
+                undefined,
+                finishedLimit === null ? { lite: true } : { lite: true, terminalLimit: finishedLimit },
+              ),
               client.planUsage(),
               client.listPins().catch(() => ({ pins: [] as readonly PinItem[] })),
               client
@@ -908,8 +1057,7 @@ export function App() {
           setSkills((prev) => keepIfSameJson(prev, skillsRes.skills));
           setSkillsDir(skillsRes.skills_dir);
           if (mRes.run_states) {
-            const snapshot = mRes.run_states;
-            setCaptainRunStatesByMission((prev) => reconcileRunStates(prev, snapshot));
+            reconcileCaptainRunStates(mRes.run_states);
           }
           if (mRes.open_inbox_counts) {
             const counts = mRes.open_inbox_counts;
@@ -919,7 +1067,7 @@ export function App() {
           setProviderStatuses(pRes.providers);
           applyPlanUsage(usageSeq, usageRes);
 
-          applyFleetWorkerRead(allWorkersRes.workers, mRes.missions, crewSeqAtStart);
+          applyFleetWorkerRead(allWorkersRes.workers, mRes.missions, crewSeqAtStart, finishedLimit);
 
           setSelectedMissionId((prev) => {
             if (prev && mRes.missions.some((m) => m.id === prev)) {
@@ -975,9 +1123,15 @@ export function App() {
         const missionReorderSeqAtStart = reorderSeqRef.current;
         const projectReorderSeqAtStart = projectReorderSeqRef.current;
         const crewSeqAtStart = missionDetailSeqCounterRef.current;
+        const finishedLimit = fleetFinishedCrewLimitRef.current;
         const [mRes, allWorkersRes, projRes] = await Promise.all([
           client.listMissions(),
-          wantWorkers ? client.listWorkers(undefined, { lite: true }) : Promise.resolve(null),
+          wantWorkers
+            ? client.listWorkers(
+                undefined,
+                finishedLimit === null ? { lite: true } : { lite: true, terminalLimit: finishedLimit },
+              )
+            : Promise.resolve(null),
           wantProjects ? client.listProjects() : Promise.resolve(null),
         ]);
         if (projRes && projectReorderSeqAtStart === projectReorderSeqRef.current) {
@@ -987,15 +1141,14 @@ export function App() {
           setMissions((prev) => reconcileRowsById(prev, mRes.missions));
         }
         if (mRes.run_states) {
-          const snapshot = mRes.run_states;
-          setCaptainRunStatesByMission((prev) => reconcileRunStates(prev, snapshot));
+          reconcileCaptainRunStates(mRes.run_states);
         }
         if (mRes.open_inbox_counts) {
           const counts = mRes.open_inbox_counts;
           setOpenInboxCounts((prev) => (sameCounts(prev, counts) ? prev : counts));
         }
         if (allWorkersRes) {
-          applyFleetWorkerRead(allWorkersRes.workers, mRes.missions, crewSeqAtStart);
+          applyFleetWorkerRead(allWorkersRes.workers, mRes.missions, crewSeqAtStart, finishedLimit);
         }
         setSelectedMissionId((prev) => {
           if (prev && mRes.missions.some((m) => m.id === prev)) {
@@ -1033,24 +1186,17 @@ export function App() {
         return { missionId, seq };
       });
       const results = await readMissionCrews(client, missionIds);
-      const updates: (readonly [string, readonly Worker[]])[] = [];
+      const landed: { missionId: string; seq: number; workers: readonly Worker[] }[] = [];
       for (let i = 0; i < reads.length; i += 1) {
         const read = reads[i]!;
         const result = results[i];
-        if (
-          result?.status === "fulfilled" &&
-          read.seq >= (missionCrewSeqMapRef.current.get(read.missionId) ?? 0) &&
-          read.seq > fleetWorkersAppliedSeqRef.current
-        ) {
-          updates.push([read.missionId, result.value.workers]);
+        if (result?.status === "fulfilled") {
+          landed.push({ ...read, workers: result.value.workers });
         }
       }
-      if (updates.length > 0) {
-        // why: one update for the whole batch, so several Captains' crews changing costs one redraw
-        setWorkersByMission((prev) => applyMissionWorkers(prev, updates));
-      }
+      applyMissionCrewReads(landed);
     },
-    [client],
+    [client, applyMissionCrewReads],
   );
 
   const refreshSchedules = useCallback(async () => {
@@ -1158,19 +1304,11 @@ export function App() {
         if (seq < (missionDetailSeqMapRef.current.get(missionId) ?? 0)) {
           return;
         }
-        // why: the room is read again after every event in it, and most reads carry the row already shown
+        // why: the room is read again after events in it, and most reads carry the row already shown
         setMissions((prev) => replaceMission(prev, detail.mission));
-        if (
-          seq >= (missionCrewSeqMapRef.current.get(missionId) ?? 0) &&
-          seq > fleetWorkersAppliedSeqRef.current
-        ) {
-          setWorkersByMission((prev) => applyMissionWorkers(prev, [[missionId, detail.workers]]));
-        }
+        applyMissionCrewReads([{ missionId, seq, workers: detail.workers }]);
         if (detail.captain_run_state) {
-          const capSt = detail.captain_run_state;
-          setCaptainRunStatesByMission((prev) =>
-            sameRunStatus(prev[missionId], capSt) ? prev : { ...prev, [missionId]: capSt },
-          );
+          setCaptainRunState(missionId, detail.captain_run_state);
         }
         if (desiredMissionIdRef.current !== missionId) {
           return;
@@ -1178,8 +1316,7 @@ export function App() {
         if (detail.shared_dir) {
           setSharedDir(detail.shared_dir);
         }
-        const workerSnapshot = detail.worker_run_states ?? {};
-        setWorkerRunStates((prev) => reconcileRunStates(prev, workerSnapshot));
+        reconcileWorkerRunStates(detail.worker_run_states ?? {});
       } catch {
         return;
       } finally {
@@ -1192,7 +1329,7 @@ export function App() {
         }
       }
     },
-    [client],
+    [client, applyMissionCrewReads],
   );
 
   const refreshMissionWorkspace = useCallback(
@@ -1532,7 +1669,7 @@ export function App() {
       setSharedDir("");
       setSharedFilesTruncated(false);
       setWorkspaceLazy(false);
-      setWorkerRunStates({});
+      clearWorkerRunStates();
     }
     const nextRoomKey = selectedMissionId
       ? `${selectedMissionId}:${activeWorkerId ?? "captain"}`
@@ -1576,7 +1713,6 @@ export function App() {
     }
     const es = new EventSource(client.eventsUrl(), { withCredentials: true });
     let chatTimer: number | null = null;
-    let detailTimer: number | null = null;
     let wsTimer: number | null = null;
     let peerTimer: number | null = null;
     let topoTimer: number | null = null;
@@ -1597,11 +1733,20 @@ export function App() {
       minIntervalMs: () =>
         isTyping() ? RUN_STATE_TYPING_BATCH_INTERVAL_MS : RUN_STATE_BATCH_INTERVAL_MS,
       apply: (batch) => {
-        setCaptainRunStatesByMission((prev) => foldCaptainRunStates(prev, batch));
-        const activeMissionId = desiredMissionIdRef.current;
-        setWorkerRunStates((prev) => foldWorkerRunStates(prev, batch, activeMissionId));
+        // why: statuses go to a store that each row reads for itself, so a report draws one row and not the console
+        applyRunStateEvents(batch, desiredMissionIdRef.current);
         if (viewModeRef.current === "map") {
           setTopology((prev) => foldTopologyRunStates(prev, batch));
+        }
+      },
+    });
+    const turnEnds = createTurnEndWatch();
+    // why: the open room's detail carries every crewmate's full prompt, about 290 KB on a large crew, so it is read only when an event changes something the lighter reads do not carry
+    const detailSync = createDetailRefreshScheduler({
+      refresh: () => {
+        const curMissionId = desiredMissionIdRef.current;
+        if (curMissionId) {
+          void refreshMissionDetail(curMissionId);
         }
       },
     });
@@ -1619,6 +1764,8 @@ export function App() {
       sseMissedEventsRef.current = false;
       // why: anything still queued predates the reload below and must not land after it
       runStateBatcher.flush();
+      turnEnds.clear();
+      forgetWholeCrews();
       // why: the daemon does not replay events, so reload everything that may have changed while disconnected
       void verifyLiveUiVersion();
       void refreshWorkspace();
@@ -1698,16 +1845,7 @@ export function App() {
     };
 
     const scheduleActiveDetailRefresh = (delayMs = 400) => {
-      if (detailTimer !== null) {
-        return;
-      }
-      detailTimer = window.setTimeout(() => {
-        detailTimer = null;
-        const curMissionId = desiredMissionIdRef.current;
-        if (curMissionId) {
-          void refreshMissionDetail(curMissionId);
-        }
-      }, delayMs);
+      detailSync.soon(delayMs);
     };
 
     const schedulePeerRefresh = () => {
@@ -1732,7 +1870,13 @@ export function App() {
       const ev = parseSsePayload(e);
       fleetSync.noteMissionOrWorkerEvent(e.type, ev?.mission_id);
       if (!ev?.mission_id || ev.mission_id === desiredMissionIdRef.current) {
-        scheduleActiveDetailRefresh(350);
+        // why: the crew read above already brings the open Captain's crew; most crewmate events change nothing else
+        const need = detailNeedForEvent(e.type);
+        if (need === "now") {
+          scheduleActiveDetailRefresh(350);
+        } else if (need === "paced") {
+          detailSync.paced();
+        }
       }
       scheduleTopologyRefresh();
     };
@@ -1777,11 +1921,26 @@ export function App() {
     const onAgentState = (e: Event) => {
       const ev = parseSsePayload(e);
       if (ev?.run_status && ev.mission_id) {
-        runStateBatcher.push({
+        const report: RunStateEvent = {
           missionId: ev.mission_id,
           workerId: ev.worker_id ?? null,
           status: ev.run_status,
-        });
+        };
+        const turnEnded = turnEnds.note(
+          report,
+          report.workerId === null
+            ? getCaptainRunState(report.missionId)
+            : getWorkerRunState(report.workerId),
+        );
+        // why: the row of whoever the open room belongs to changes when its turn ends, and no other event says so
+        if (
+          turnEnded &&
+          report.missionId === desiredMissionIdRef.current &&
+          (report.workerId === null || report.workerId === activeWorkerIdRef.current)
+        ) {
+          scheduleActiveDetailRefresh(TURN_END_DETAIL_DELAY_MS);
+        }
+        runStateBatcher.push(report);
         return;
       }
       // fallback for older daemons that omit run_status in agent.state SSE payloads
@@ -1932,9 +2091,7 @@ export function App() {
       if (chatTimer !== null) {
         window.clearTimeout(chatTimer);
       }
-      if (detailTimer !== null) {
-        window.clearTimeout(detailTimer);
-      }
+      detailSync.dispose();
       if (wsTimer !== null) {
         window.clearTimeout(wsTimer);
       }
@@ -1987,6 +2144,7 @@ export function App() {
     refreshSandboxes,
     refreshSandboxProfiles,
     refreshSandboxInstances,
+    forgetWholeCrews,
   ]);
 
   const selectedMission = useMemo(
@@ -2046,6 +2204,7 @@ export function App() {
           return;
         }
         setWorkersByMission((prev) => applyMissionWorkers(prev, [[targetMissionId, res.workers]]));
+        markCrewWhole([targetMissionId]);
       })
       .catch(() => {
         return;
@@ -2053,30 +2212,17 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [auth?.authenticated, selectedMissionId, activeWorker, client]);
+  }, [auth?.authenticated, selectedMissionId, activeWorker, client, markCrewWhole]);
 
-  const selectedCaptainRunState = selectedMissionId
-    ? (captainRunStatesByMission[selectedMissionId] ?? null)
-    : null;
-  const activeRunState = activeWorker
-    ? (workerRunStates[activeWorker.id] ?? null)
-    : selectedCaptainRunState;
-  const isBusyPhase = (st: AgentRunStatus | null | undefined) =>
-    st !== null &&
-    st !== undefined &&
-    (st.phase === "queued" ||
-      st.phase === "starting" ||
-      st.phase === "thinking" ||
-      st.phase === "tool" ||
-      st.phase === "waiting_bg" ||
-      st.phase === "streaming" ||
-      st.phase === "retrying");
-  const anyAgentBusy =
-    isBusyPhase(activeRunState) ||
-    Object.values(captainRunStatesByMission).some((st) => isBusyPhase(st)) ||
-    Object.values(workerRunStates).some((st) => isBusyPhase(st)) ||
-    Object.values(topology?.captain_run_states ?? {}).some((st) => isBusyPhase(st)) ||
-    Object.values(topology?.worker_run_states ?? {}).some((st) => isBusyPhase(st));
+  // why: this is all the console itself needs to know of the live statuses, and it changes only when the fleet goes from idle to busy or back
+  const fleetBusy = useAnyAgentBusy();
+  const mapBusy = useMemo(
+    () =>
+      Object.values(topology?.captain_run_states ?? {}).some((st) => isRunStateBusy(st)) ||
+      Object.values(topology?.worker_run_states ?? {}).some((st) => isRunStateBusy(st)),
+    [topology],
+  );
+  const anyAgentBusy = fleetBusy || mapBusy;
 
   useEffect(() => {
     if (!auth?.authenticated) {
@@ -2460,6 +2606,17 @@ export function App() {
 
   const missionsRef = useRef(missions);
   missionsRef.current = missions;
+
+  // why: the fleet was read without most finished crewmates; a view that looks them up fleet-wide reads them once as it opens
+  useEffect(() => {
+    if (!auth?.authenticated || !needsWholeFleetCrew) {
+      return;
+    }
+    if (missionsRef.current.every((m) => wholeCrewMissionIdsRef.current.has(m.id))) {
+      return;
+    }
+    void refreshFleetCore();
+  }, [auth?.authenticated, needsWholeFleetCrew, refreshFleetCore]);
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
   const missionWorkersRef = useRef(missionWorkers);
@@ -2852,16 +3009,13 @@ export function App() {
       const curWorker = activeWorkerRef.current;
       if (curWorker) {
         const res = await client.cancelWorkerTurn(curWorker.id, mode);
-        setWorkerRunStates((prev) => ({
-          ...prev,
-          [curWorker.id]: res.run_state,
-        }));
+        // why: crew statuses are held for the open Captain only, and the room may have changed while the request was out
+        if (desiredMissionIdRef.current === mid) {
+          setWorkerRunState(curWorker.id, res.run_state);
+        }
       } else {
         const res = await client.cancelMissionTurn(mid, mode);
-        setCaptainRunStatesByMission((prev) => ({
-          ...prev,
-          [mid]: res.run_state,
-        }));
+        setCaptainRunState(mid, res.run_state);
       }
       void refreshActiveRoom(mid, activeWorkerIdRef.current);
     },
@@ -3449,8 +3603,6 @@ export function App() {
                 projects={projects}
                 missions={missions}
                 workersByMission={workersByMission}
-                captainRunStates={captainRunStatesByMission}
-                workerRunStates={workerRunStates}
                 openInboxCounts={openInboxCounts}
                 planUsage={planUsage}
                 selectedMissionId={selectedMissionId}
@@ -3536,7 +3688,7 @@ export function App() {
                     onSendAdminInterject={handleSendAdminInterject}
                   />
                 ) : (
-                  <ChatRoom
+                  <LiveChatRoom
                     mission={selectedMission}
                     project={selectedProject}
                     activeWorker={activeWorker}
@@ -3548,7 +3700,6 @@ export function App() {
                     hasMoreMessages={chatHasMore}
                     loadingOlderMessages={loadingOlderChat}
                     onLoadOlderMessages={handleLoadOlderChat}
-                    runStatus={activeRunState}
                     liveModels={liveModels}
                     planUsage={planUsage}
                     providerMode={providerMode}
@@ -3604,8 +3755,9 @@ export function App() {
                     mission={selectedMission}
                     activeWorker={activeWorker}
                     allWorkers={missionWorkers}
-                    captainRunState={selectedCaptainRunState}
-                    workerRunStates={workerRunStates}
+                    pastCrewLoaded={
+                      selectedMissionId !== null && wholeCrewMissionIds.has(selectedMissionId)
+                    }
                     sharedFiles={sharedFiles}
                     sharedFolders={sharedFolders}
                     sharedFilesTruncated={sharedFilesTruncated}
@@ -3986,13 +4138,11 @@ export function App() {
           }}
         />
 
-        <BroadcastModal
+        <LiveBroadcastModal
           open={broadcastOpen}
           missions={missions}
           projects={projects}
           workersByMission={workersByMission}
-          captainRunStates={captainRunStatesByMission}
-          workerRunStates={workerRunStates}
           selectedProjectId={selectedMission?.project_id ?? null}
           onClose={() => setBroadcastOpen(false)}
           onBroadcast={async (payload) => {

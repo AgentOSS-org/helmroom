@@ -88,6 +88,7 @@ describe("the running console reads only the crews that changed", () => {
 
   it("reads the whole fleet once as it loads, as a light read", () => {
     assert.deepEqual(daemon.crewReads(), [{ missionId: null, lite: true }]);
+    assert.deepEqual(daemon.fleetCrewReads(), [{ lite: true, terminalLimit: 48, activeOnly: false }]);
     assert.equal(host.querySelector(".chat-title")?.textContent, "Captain m-1");
     const stream = daemon.stream();
     for (const type of ["worker.spawned", "worker.running", "worker.ready_for_review", "worker.failed", "worker.aborted", "worker.destroyed"]) {
@@ -139,14 +140,19 @@ describe("the running console reads only the crews that changed", () => {
     assert.equal(renders.count("ChatComposer"), 0);
   });
 
-  it("reads the open Captain's own crew the same way, with its room details", async () => {
+  it("reads the open Captain's own crew the same way, and not its room details", async () => {
     daemon.forget();
     await act(async () => {
       crewBurst("m-1", 20);
     });
-    await settle(() => daemon.crewReads().length > 0 && daemon.readsOf("/v1/missions/m-1") > 0, "the open Captain's reads");
+    await settle(() => daemon.crewReads().length > 0, "the open Captain's crew read");
+    await act(async () => {
+      // longer than the old wait before the room details were read again
+      await sleep(600);
+    });
     assert.deepEqual(daemon.crewReads(), [{ missionId: "m-1", lite: true }]);
     assert.equal(daemon.readsOf("/v1/missions"), 0);
+    assert.equal(daemon.readsOf("/v1/missions/m-1"), 0, "turns starting and ending change nothing the crew read does not carry");
   });
 
   it("still reads the whole fleet when a Captain itself changes", async () => {

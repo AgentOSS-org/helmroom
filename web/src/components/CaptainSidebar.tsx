@@ -1,4 +1,4 @@
-import { memo, useState, type DragEvent, type KeyboardEvent } from "react";
+import { memo, useMemo, useState, type DragEvent, type KeyboardEvent } from "react";
 import { AvatarPortrait, EditPencilIcon, HelmroomLogo, PanelLeftIcon } from "./Avatars";
 import { BroadcastIcon } from "./BroadcastModal";
 import { Modal } from "./Modal";
@@ -23,16 +23,21 @@ import {
   classifyWorkerActivity,
   formatIdleDuration,
   isCaptainInactive,
+  isRunStateBusy,
   useActivityClockSecs,
   useInactiveThresholdMins,
 } from "../utils/workerActivity";
+import {
+  useBusyCrewRunStates,
+  useCaptainRunState,
+  useRunHealthTick,
+} from "../lib/runStateStore";
+import { useStableCallback } from "../lib/stableCallback";
 
 interface Props {
   readonly projects: readonly Project[];
   readonly missions: readonly Mission[];
   readonly workersByMission: ReadonlyMap<string, readonly Worker[]>;
-  readonly captainRunStates: Readonly<Record<string, AgentRunStatus>>;
-  readonly workerRunStates?: Readonly<Record<string, AgentRunStatus>>;
   readonly openInboxCounts: Readonly<Record<string, number>>;
   readonly planUsage: readonly PlanUsageSummary[];
   readonly selectedMissionId: string | null;
@@ -232,12 +237,175 @@ function headroomBarClass(leftPct: number | null): string {
   return "usage-fill usage-fill-ok";
 }
 
+const EMPTY_CREW: readonly Worker[] = [];
+
+interface CaptainRowProps {
+  readonly mission: Mission;
+  readonly crew: readonly Worker[];
+  /** Whether this Captain's room is the open one. */
+  readonly active: boolean;
+  readonly indented: boolean;
+  readonly groupProjectId: string | null;
+  readonly openInboxCount: number;
+  readonly connectedPlans: ReadonlySet<ProviderPlan>;
+  readonly activityNowSecs: number;
+  readonly inactiveThresholdMins: number;
+  readonly dropPosition: "before" | "after" | null;
+  readonly dragging: boolean;
+  readonly canDragReorder: boolean;
+  readonly canKeyReorder: boolean;
+  readonly onSelect: (missionId: string) => void;
+  readonly onEdit?: ((mission: Mission) => void) | undefined;
+  readonly onAskDelete?: ((mission: Mission) => void) | undefined;
+  readonly onRowDragStart: (e: DragEvent<HTMLDivElement>, mission: Mission) => void;
+  readonly onRowDragOver: (
+    e: DragEvent<HTMLDivElement>,
+    mission: Mission,
+    groupProjectId: string | null,
+  ) => void;
+  readonly onRowDragLeave: (e: DragEvent<HTMLDivElement>, mission: Mission) => void;
+  readonly onRowDrop: (
+    e: DragEvent<HTMLDivElement>,
+    mission: Mission,
+    groupProjectId: string | null,
+  ) => void;
+  readonly onRowDragEnd: () => void;
+  readonly onRowKeyDown: (
+    e: KeyboardEvent<HTMLButtonElement>,
+    mission: Mission,
+    groupProjectId: string | null,
+  ) => void;
+}
+
+/**
+ * One Captain in the list. It reads its own Captain's live status, so a status report for one Captain
+ * draws that Captain's row and no other row, and not the list around them.
+ */
+export const CaptainRow = memo(function CaptainRow({
+  mission: m,
+  crew,
+  active,
+  indented,
+  groupProjectId,
+  openInboxCount,
+  connectedPlans,
+  activityNowSecs,
+  inactiveThresholdMins,
+  dropPosition,
+  dragging,
+  canDragReorder,
+  canKeyReorder,
+  onSelect,
+  onEdit,
+  onAskDelete,
+  onRowDragStart,
+  onRowDragOver,
+  onRowDragLeave,
+  onRowDrop,
+  onRowDragEnd,
+  onRowKeyDown,
+}: CaptainRowProps) {
+  const runState = useCaptainRunState(m.id);
+  // why: crew statuses are held only for the Captain whose room is open, so only that Captain's row listens for them
+  const crewRunStates = useBusyCrewRunStates(active);
+  // why: a Captain that has stalled sends no reports, so its row looks at the clock itself while it is busy
+  useRunHealthTick(isRunStateBusy(runState));
+  const liveCount = crew.filter(
+    (w) =>
+      classifyWorkerActivity(
+        w,
+        crewRunStates[w.id] ?? null,
+        activityNowSecs,
+        inactiveThresholdMins,
+      ) === "live",
+  ).length;
+  const status = resolveCaptainSidebarStatus(
+    m,
+    crew,
+    runState,
+    openInboxCount,
+    connectedPlans,
+    activityNowSecs,
+    inactiveThresholdMins,
+    crewRunStates,
+  );
+  return (
+    <div
+      data-mission-id={m.id}
+      data-project-id={groupProjectId ?? ""}
+      data-drop-position={dropPosition ?? undefined}
+      className={[
+        "captain-row-wrap",
+        indented ? "captain-row-wrap-nested" : "",
+        onEdit ? "captain-row-wrap-editable" : "",
+        dragging ? "captain-row-wrap-dragging" : "",
+        dropPosition === "before" ? "captain-drop-before" : "",
+        dropPosition === "after" ? "captain-drop-after" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+      draggable={canDragReorder}
+      onDragStart={(e) => onRowDragStart(e, m)}
+      onDragOver={(e) => onRowDragOver(e, m, groupProjectId)}
+      onDragLeave={(e) => onRowDragLeave(e, m)}
+      onDrop={(e) => onRowDrop(e, m, groupProjectId)}
+      onDragEnd={onRowDragEnd}
+    >
+      <button
+        type="button"
+        className={`captain-row ${active ? "captain-row-active" : ""} ${indented ? "captain-row-nested" : ""}`}
+        onClick={() => onSelect(m.id)}
+        onKeyDown={(e) => onRowKeyDown(e, m, groupProjectId)}
+        title={canKeyReorder ? `${status.title} · Drag or Alt+↑/↓ to reorder` : status.title}
+      >
+        <AvatarPortrait avatarId={m.captain_avatar} name={m.captain_name} size={28} isCaptain />
+        <span className="captain-row-meta">
+          <span className="captain-name">{m.captain_name}</span>
+          <span className={`captain-status captain-status-${status.tone}`}>
+            <span className="captain-status-dot" aria-hidden="true" />
+            <span className="captain-status-text">{status.label}</span>
+          </span>
+        </span>
+        {liveCount > 0 && <span className="count-dot">{liveCount}</span>}
+      </button>
+      {onEdit && (
+        <button
+          type="button"
+          className="captain-edit-btn"
+          data-action="edit-captain"
+          aria-label={`Edit or move Captain ${m.captain_name}`}
+          title="Edit or move Captain"
+          onClick={(e) => {
+            e.stopPropagation();
+            onEdit(m);
+          }}
+        >
+          <EditPencilIcon size={12} />
+        </button>
+      )}
+      {onAskDelete && (
+        <button
+          type="button"
+          className="captain-delete-btn"
+          data-action="delete-captain"
+          aria-label={`Remove Captain ${m.captain_name}`}
+          title={`Remove Captain ${m.captain_name}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onAskDelete(m);
+          }}
+        >
+          ×
+        </button>
+      )}
+    </div>
+  );
+});
+
 export const CaptainSidebar = memo(function CaptainSidebar({
   projects,
   missions,
   workersByMission,
-  captainRunStates,
-  workerRunStates = {},
   openInboxCounts,
   planUsage,
   selectedMissionId,
@@ -307,9 +475,13 @@ export const CaptainSidebar = memo(function CaptainSidebar({
       ? daemonConfig.url.replace("https://", "").replace("http://", "")
       : "Local";
 
-  const connectedPlans = new Set(
-    planUsage.filter((p) => p.account_count > 0).map((p) => p.plan),
+  // why: each Captain row is skipped while its inputs are unchanged, so this set must stay the same object between draws
+  const connectedPlans = useMemo(
+    () => new Set(planUsage.filter((p) => p.account_count > 0).map((p) => p.plan)),
+    [planUsage],
   );
+  // why: crew statuses are only needed for the crew counts in the dialog, so nothing is listened for until it opens
+  const dialogCrewRunStates = useBusyCrewRunStates(pendingDeleteCaptain !== null);
   const projectMap = new Map(projects.map((p) => [p.id, p]));
   const projectIds = new Set(projectMap.keys());
   const childrenByParent = new Map<string | null, Project[]>();
@@ -700,150 +872,95 @@ export const CaptainSidebar = memo(function CaptainSidebar({
     }
   }
 
+  const selectCaptain = useStableCallback((missionId: string) => onSelectCaptain(missionId));
+  const editCaptain = useStableCallback((m: Mission) => onEditCaptain?.(m));
+  const askDeleteCaptain = useStableCallback((m: Mission) => {
+    setDeleteErr(null);
+    setPendingDeleteCaptain(m);
+  });
+  const handleRowDragStart = useStableCallback((e: DragEvent<HTMLDivElement>, m: Mission) => {
+    if (!canDragReorder) {
+      return;
+    }
+    e.dataTransfer.setData("text/x-captain-mission-id", m.id);
+    e.dataTransfer.setData("text/plain", m.id);
+    e.dataTransfer.effectAllowed = "move";
+    setDraggingMissionId(m.id);
+  });
+  const handleRowDragOver = useStableCallback(
+    (e: DragEvent<HTMLDivElement>, m: Mission, groupProjectId: string | null) => {
+      if (!canDragReorder || isProjectDragEvent(e)) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = "move";
+      if (dropTarget !== null) {
+        setDropTarget(null);
+      }
+      if (draggingMissionId === m.id) {
+        if (dropIndicator !== null) {
+          setDropIndicator(null);
+        }
+        return;
+      }
+      const rect = e.currentTarget.getBoundingClientRect();
+      const position: "before" | "after" =
+        e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+      setDropIndicator((prev) =>
+        prev &&
+        prev.missionId === m.id &&
+        prev.position === position &&
+        prev.projectId === groupProjectId
+          ? prev
+          : { missionId: m.id, position, projectId: groupProjectId },
+      );
+    },
+  );
+  const handleRowDragLeave = useStableCallback((e: DragEvent<HTMLDivElement>, m: Mission) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setDropIndicator((prev) => (prev && prev.missionId === m.id ? null : prev));
+    }
+  });
+  const handleRowDrop = useStableCallback(
+    (e: DragEvent<HTMLDivElement>, m: Mission, groupProjectId: string | null) =>
+      handleDropOnCaptainRow(e, m, groupProjectId),
+  );
+  const handleRowDragEnd = useStableCallback(() => clearDragState());
+  const handleRowKeyDown = useStableCallback(
+    (e: KeyboardEvent<HTMLButtonElement>, m: Mission, groupProjectId: string | null) =>
+      handleCaptainRowKeyDown(e, m, groupProjectId),
+  );
+
   function renderCaptainRow(m: Mission, indented: boolean, groupProjectId: string | null) {
-    const active = m.id === selectedMissionId;
-    const crew = workersByMission.get(m.id) ?? [];
-    const liveCount = crew.filter(
-      (w) =>
-        classifyWorkerActivity(
-          w,
-          workerRunStates[w.id] ?? null,
-          activityNowSecs,
-          inactiveThresholdMins,
-        ) === "live",
-    ).length;
-    const status = resolveCaptainSidebarStatus(
-      m,
-      crew,
-      captainRunStates[m.id] ?? null,
-      openInboxCounts[m.id] ?? 0,
-      connectedPlans,
-      activityNowSecs,
-      inactiveThresholdMins,
-      workerRunStates,
-    );
-    const indicatorPos =
-      dropIndicator && dropIndicator.missionId === m.id ? dropIndicator.position : null;
     return (
-      <div
+      <CaptainRow
         key={m.id}
-        data-mission-id={m.id}
-        data-project-id={groupProjectId ?? ""}
-        data-drop-position={indicatorPos ?? undefined}
-        className={[
-          "captain-row-wrap",
-          indented ? "captain-row-wrap-nested" : "",
-          onEditCaptain ? "captain-row-wrap-editable" : "",
-          draggingMissionId === m.id ? "captain-row-wrap-dragging" : "",
-          indicatorPos === "before" ? "captain-drop-before" : "",
-          indicatorPos === "after" ? "captain-drop-after" : "",
-        ]
-          .filter(Boolean)
-          .join(" ")}
-        draggable={canDragReorder}
-        onDragStart={(e) => {
-          if (!canDragReorder) {
-            return;
-          }
-          e.dataTransfer.setData("text/x-captain-mission-id", m.id);
-          e.dataTransfer.setData("text/plain", m.id);
-          e.dataTransfer.effectAllowed = "move";
-          setDraggingMissionId(m.id);
-        }}
-        onDragOver={(e) => {
-          if (!canDragReorder || isProjectDragEvent(e)) {
-            return;
-          }
-          e.preventDefault();
-          e.stopPropagation();
-          e.dataTransfer.dropEffect = "move";
-          if (dropTarget !== null) {
-            setDropTarget(null);
-          }
-          if (draggingMissionId === m.id) {
-            if (dropIndicator !== null) {
-              setDropIndicator(null);
-            }
-            return;
-          }
-          const rect = e.currentTarget.getBoundingClientRect();
-          const position: "before" | "after" =
-            e.clientY < rect.top + rect.height / 2 ? "before" : "after";
-          setDropIndicator((prev) =>
-            prev &&
-            prev.missionId === m.id &&
-            prev.position === position &&
-            prev.projectId === groupProjectId
-              ? prev
-              : { missionId: m.id, position, projectId: groupProjectId },
-          );
-        }}
-        onDragLeave={(e) => {
-          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-            setDropIndicator((prev) => (prev && prev.missionId === m.id ? null : prev));
-          }
-        }}
-        onDrop={(e) => handleDropOnCaptainRow(e, m, groupProjectId)}
-        onDragEnd={clearDragState}
-      >
-        <button
-          type="button"
-          className={`captain-row ${active ? "captain-row-active" : ""} ${indented ? "captain-row-nested" : ""}`}
-          onClick={() => onSelectCaptain(m.id)}
-          onKeyDown={(e) => handleCaptainRowKeyDown(e, m, groupProjectId)}
-          title={
-            onReorderCaptains
-              ? `${status.title} · Drag or Alt+↑/↓ to reorder`
-              : status.title
-          }
-        >
-          <AvatarPortrait
-            avatarId={m.captain_avatar}
-            name={m.captain_name}
-            size={28}
-            isCaptain
-          />
-          <span className="captain-row-meta">
-            <span className="captain-name">{m.captain_name}</span>
-            <span className={`captain-status captain-status-${status.tone}`}>
-              <span className="captain-status-dot" aria-hidden="true" />
-              <span className="captain-status-text">{status.label}</span>
-            </span>
-          </span>
-          {liveCount > 0 && <span className="count-dot">{liveCount}</span>}
-        </button>
-        {onEditCaptain && (
-          <button
-            type="button"
-            className="captain-edit-btn"
-            data-action="edit-captain"
-            aria-label={`Edit or move Captain ${m.captain_name}`}
-            title="Edit or move Captain"
-            onClick={(e) => {
-              e.stopPropagation();
-              onEditCaptain(m);
-            }}
-          >
-            <EditPencilIcon size={12} />
-          </button>
-        )}
-        {onDeleteCaptain && (
-          <button
-            type="button"
-            className="captain-delete-btn"
-            data-action="delete-captain"
-            aria-label={`Remove Captain ${m.captain_name}`}
-            title={`Remove Captain ${m.captain_name}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              setDeleteErr(null);
-              setPendingDeleteCaptain(m);
-            }}
-          >
-            ×
-          </button>
-        )}
-      </div>
+        mission={m}
+        crew={workersByMission.get(m.id) ?? EMPTY_CREW}
+        active={m.id === selectedMissionId}
+        indented={indented}
+        groupProjectId={groupProjectId}
+        openInboxCount={openInboxCounts[m.id] ?? 0}
+        connectedPlans={connectedPlans}
+        activityNowSecs={activityNowSecs}
+        inactiveThresholdMins={inactiveThresholdMins}
+        dropPosition={
+          dropIndicator && dropIndicator.missionId === m.id ? dropIndicator.position : null
+        }
+        dragging={draggingMissionId === m.id}
+        canDragReorder={canDragReorder}
+        canKeyReorder={Boolean(onReorderCaptains)}
+        onSelect={selectCaptain}
+        onEdit={onEditCaptain ? editCaptain : undefined}
+        onAskDelete={onDeleteCaptain ? askDeleteCaptain : undefined}
+        onRowDragStart={handleRowDragStart}
+        onRowDragOver={handleRowDragOver}
+        onRowDragLeave={handleRowDragLeave}
+        onRowDrop={handleRowDrop}
+        onRowDragEnd={handleRowDragEnd}
+        onRowKeyDown={handleRowKeyDown}
+      />
     );
   }
 
@@ -1490,7 +1607,7 @@ export const CaptainSidebar = memo(function CaptainSidebar({
               (w) =>
                 classifyWorkerActivity(
                   w,
-                  workerRunStates[w.id] ?? null,
+                  dialogCrewRunStates[w.id] ?? null,
                   activityNowSecs,
                   inactiveThresholdMins,
                 ) === "live",
@@ -1499,7 +1616,7 @@ export const CaptainSidebar = memo(function CaptainSidebar({
               (w) =>
                 classifyWorkerActivity(
                   w,
-                  workerRunStates[w.id] ?? null,
+                  dialogCrewRunStates[w.id] ?? null,
                   activityNowSecs,
                   inactiveThresholdMins,
                 ) === "inactive",
