@@ -190,7 +190,8 @@ fn unverified_profile_hint(kind: SandboxKind, failure: ProviderFailure) -> Strin
             "Nothing was saved. Check the API key (`boat api-key create helmroom` makes one) and the API address, then try again."
         }
         SandboxKind::Boxd => {
-            "Nothing was saved. Install boxd on the Helmroom host and run `boxd login`, or enter a token, then try again."
+            // why: a token replaces the sign-in, never the program, so installing comes first and the token is not offered in its place
+            "Nothing was saved. Helmroom runs the `boxd` CLI on its host, so install it there first. Then run `boxd auth login`, or enter a token, and try again."
         }
         SandboxKind::E2b => {
             "Nothing was saved. Check the API key from the E2B dashboard and the API address, then try again."

@@ -2645,7 +2645,7 @@ fn captain_intro(captain_name: &str, title: &str, solo_sandbox: Option<&str>) ->
                 format!(" on{about}")
             };
             format!(
-                "Hi, I am {captain_name}. I run in a MicroVM ({provider}) in Solo mode: I can work{work} and reply here, but I cannot spin up crewmates or message others until a Callback URL is set on the sandbox profile."
+                "Hi, I am {captain_name}. I run in a MicroVM ({provider}) in Solo mode: I can work{work} and reply here, but I cannot spawn crewmates or message others until a Callback URL is set on the sandbox profile."
             )
         }
         None => format!(
@@ -6691,7 +6691,7 @@ mod captain_intro_tests {
         let plain = captain_intro("Atlas", "Atlas", Some("boat"));
         assert_eq!(
             plain,
-            "Hi, I am Atlas. I run in a MicroVM (boat) in Solo mode: I can work and reply here, but I cannot spin up crewmates or message others until a Callback URL is set on the sandbox profile."
+            "Hi, I am Atlas. I run in a MicroVM (boat) in Solo mode: I can work and reply here, but I cannot spawn crewmates or message others until a Callback URL is set on the sandbox profile."
         );
         let titled = captain_intro("Atlas", "Ship v2", Some("E2B"));
         assert!(titled.contains("I can work on \"Ship v2\" and reply here"));
