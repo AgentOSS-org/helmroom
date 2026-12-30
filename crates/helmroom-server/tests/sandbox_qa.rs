@@ -14,6 +14,9 @@ mod daemon;
 #[path = "sandbox_qa/api.rs"]
 mod api;
 
+#[path = "sandbox_qa/onboarding.rs"]
+mod onboarding;
+
 #[path = "sandbox_qa/turns.rs"]
 mod turns;
 

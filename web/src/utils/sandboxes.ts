@@ -1042,6 +1042,201 @@ export function validateSandboxExtraConfig(raw: string): string | null {
   return null;
 }
 
+/** `extra_config_json` as an object: empty for no text, null when the text is not one JSON object. */
+export function parseSandboxExtraConfig(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return {};
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isPlainJsonObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A driver setting to store, or null to remove it. A blank string removes it too. */
+export type SandboxExtraSettingValue = string | number | boolean | null;
+
+/**
+ * Sets or removes driver settings in `extra_config_json` and leaves every other key as it was.
+ *
+ * The text comes back untouched when nothing would change, so an edit that changes nothing sends nothing,
+ * and also when the text is not one JSON object, so a typing mistake in the raw settings is never overwritten.
+ */
+export function writeSandboxExtraSettings(
+  raw: string,
+  changes: Readonly<Record<string, SandboxExtraSettingValue>>,
+): string {
+  const current = parseSandboxExtraConfig(raw);
+  if (current === null) {
+    return raw;
+  }
+  const next: Record<string, unknown> = { ...current };
+  let changed = false;
+  for (const [key, value] of Object.entries(changes)) {
+    const cleaned = typeof value === "string" ? value.trim() : value;
+    if (cleaned === null || cleaned === "") {
+      if (Object.hasOwn(next, key)) {
+        delete next[key];
+        changed = true;
+      }
+    } else if (!Object.hasOwn(next, key) || next[key] !== cleaned) {
+      next[key] = cleaned;
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return raw;
+  }
+  return Object.keys(next).length === 0 ? "" : JSON.stringify(next);
+}
+
+export type SandboxSpritesApiVersion = "auto" | "1" | "2" | "other";
+
+export type SandboxRackbayCpuClass = "shared" | "dedicated" | "other";
+
+/** The driver settings that have a control of their own in the profile form, as text for those controls. */
+export interface SandboxNativeSettings {
+  /** boat `type`: a machine size such as `default`; empty when unset. */
+  readonly boatType: string;
+  /** boxd `region`. */
+  readonly boxdRegion: string;
+  /** e2b `user`: the guest user commands run as. */
+  readonly e2bUser: string;
+  /** e2b `envd_url`. */
+  readonly e2bEnvdUrl: string;
+  /** daytona `toolbox_url`. */
+  readonly daytonaToolboxUrl: string;
+  /** fly_sprites `api_version`; `auto` when unset, `other` for a value this console does not know. */
+  readonly spritesApiVersion: SandboxSpritesApiVersion;
+  /** rackbay `cpu` as written, such as `dedicated:2`; empty when unset. */
+  readonly rackbayCpu: string;
+  /** boxd and custom_cli `cli_timeout_secs` as digits; empty when unset. */
+  readonly cliTimeoutSecs: string;
+  /** `workspace_dir`, read by every kind. */
+  readonly workspaceDir: string;
+  /** `state_dir`, read by every kind. */
+  readonly stateDir: string;
+}
+
+// why: the drivers accept these spellings for each Sprites generation, so a profile written by hand shows the right choice
+const SPRITES_API_VERSION_ALIASES: Record<string, SandboxSpritesApiVersion> = {
+  auto: "auto",
+  "1": "1",
+  sprites_1: "1",
+  "2026-01-09": "1",
+  "2": "2",
+  sprites_2: "2",
+  "2026-12-01": "2",
+};
+
+function extraText(config: Record<string, unknown>, key: string): string {
+  const value = config[key];
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/** Reads the driver settings the form has controls for. Text that is not one JSON object reads as nothing set. */
+export function readSandboxNativeSettings(extraConfigJson: string): SandboxNativeSettings {
+  const config = parseSandboxExtraConfig(extraConfigJson) ?? {};
+  const apiVersion = extraText(config, "api_version");
+  const timeout = config["cli_timeout_secs"];
+  let cliTimeoutSecs = "";
+  if (typeof timeout === "number" && Number.isInteger(timeout) && timeout > 0) {
+    cliTimeoutSecs = String(timeout);
+  } else if (typeof timeout === "string" && /^\d{1,6}$/.test(timeout.trim())) {
+    cliTimeoutSecs = timeout.trim();
+  }
+  return {
+    boatType: extraText(config, "type"),
+    boxdRegion: extraText(config, "region"),
+    e2bUser: extraText(config, "user"),
+    e2bEnvdUrl: extraText(config, "envd_url"),
+    daytonaToolboxUrl: extraText(config, "toolbox_url"),
+    spritesApiVersion:
+      apiVersion.length === 0 ? "auto" : (SPRITES_API_VERSION_ALIASES[apiVersion] ?? "other"),
+    rackbayCpu: extraText(config, "cpu"),
+    cliTimeoutSecs,
+    workspaceDir: extraText(config, "workspace_dir"),
+    stateDir: extraText(config, "state_dir"),
+  };
+}
+
+const NATIVE_SETTING_KEYS: Record<
+  keyof SandboxNativeSettings,
+  { readonly key: string; readonly kinds: readonly SandboxKind[] | "provider" }
+> = {
+  boatType: { key: "type", kinds: ["boat"] },
+  boxdRegion: { key: "region", kinds: ["boxd"] },
+  e2bUser: { key: "user", kinds: ["e2b"] },
+  e2bEnvdUrl: { key: "envd_url", kinds: ["e2b"] },
+  daytonaToolboxUrl: { key: "toolbox_url", kinds: ["daytona"] },
+  spritesApiVersion: { key: "api_version", kinds: ["fly_sprites"] },
+  rackbayCpu: { key: "cpu", kinds: ["rackbay"] },
+  cliTimeoutSecs: { key: "cli_timeout_secs", kinds: ["boxd", "custom_cli"] },
+  workspaceDir: { key: "workspace_dir", kinds: "provider" },
+  stateDir: { key: "state_dir", kinds: "provider" },
+};
+
+/**
+ * Writes the form's own controls back into `extra_config_json`.
+ *
+ * Only settings the kind reads are written, an empty value removes its key, and every key the form has no
+ * control for (`upload_cli`, a key of a newer daemon) stays exactly as it was.
+ */
+export function writeSandboxNativeSettings(
+  kind: SandboxKind,
+  extraConfigJson: string,
+  patch: Partial<SandboxNativeSettings>,
+): string {
+  if (kind === "local") {
+    return extraConfigJson;
+  }
+  const changes: Record<string, SandboxExtraSettingValue> = {};
+  for (const field of Object.keys(patch) as (keyof SandboxNativeSettings)[]) {
+    const value = patch[field];
+    const target = NATIVE_SETTING_KEYS[field];
+    if (value === undefined || (target.kinds !== "provider" && !target.kinds.includes(kind))) {
+      continue;
+    }
+    if (field === "spritesApiVersion") {
+      // why: the driver reads this setting as text, and leaving it out is how it is told to ask each sprite
+      changes[target.key] = value === "1" || value === "2" ? value : null;
+    } else if (field === "cliTimeoutSecs") {
+      const secs = parseSandboxNumberField(value);
+      changes[target.key] = secs === null || Number.isNaN(secs) ? null : secs;
+    } else {
+      changes[target.key] = value;
+    }
+  }
+  return writeSandboxExtraSettings(extraConfigJson, changes);
+}
+
+/** Which CPU class a Rackbay `cpu` setting asks for. Unset means shared, as in the driver. */
+export function sandboxRackbayCpuClass(cpu: string): SandboxRackbayCpuClass {
+  const name = cpu.trim().split(":")[0] ?? "";
+  if (name.length === 0 || name === "shared") {
+    return "shared";
+  }
+  return name === "dedicated" ? "dedicated" : "other";
+}
+
+/**
+ * The Rackbay `cpu` setting for a class and the form's vCPU field.
+ *
+ * Shared needs no setting: the driver derives `shared:<vcpu>` itself. Dedicated names its core count, two
+ * when the vCPU field is empty, which is the driver's own default size.
+ */
+export function sandboxRackbayCpuSetting(cpuClass: "shared" | "dedicated", vcpuField: string): string {
+  if (cpuClass === "shared") {
+    return "";
+  }
+  const vcpu = parseSandboxNumberField(vcpuField);
+  const cores = vcpu !== null && !Number.isNaN(vcpu) && vcpu >= 1 && vcpu <= 64 ? vcpu : 2;
+  return `dedicated:${cores}`;
+}
+
 export interface SandboxProfileFormValues {
   readonly name: string;
   readonly kind: SandboxKind;

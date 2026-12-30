@@ -1896,6 +1896,8 @@ export interface CreateSandboxProfileRequest {
   readonly extra_config_json?: string;
   readonly enabled?: boolean;
   readonly is_default?: boolean;
+  /** True reaches the provider first; the profile is saved only when that worked, with the result stored on it. */
+  readonly verify_on_create?: boolean;
 }
 
 /** Every field is optional; a field left out is not changed. */
@@ -1928,6 +1930,49 @@ export interface SandboxProbeResponse {
   readonly version: string | null;
   readonly capabilities: SandboxCapabilities;
   readonly probed_at: number;
+}
+
+/** Settings to check against a provider without saving them. Only `kind` is required. */
+export interface ProbeSandboxPreviewRequest {
+  readonly kind: SandboxKind;
+  readonly endpoint_url?: string;
+  /** Write-only. Used for this one check and never stored. */
+  readonly secret_value?: string;
+  readonly auth_env_var?: string;
+  readonly cli_command?: string;
+  readonly extra_config_json?: string;
+  /** The profile being edited: its stored credential is used when none is typed. */
+  readonly existing_profile_id?: string;
+  /** The edit removes the stored credential, so the check must not use it. */
+  readonly clear_secret?: boolean;
+}
+
+export interface SandboxProbePreviewResponse {
+  readonly kind: SandboxKind;
+  readonly ok: boolean;
+  readonly detail: string;
+  readonly version: string | null;
+  readonly capabilities: SandboxCapabilities;
+}
+
+/** What the Helmroom host already has for one kind of sandbox. A variable's value is never part of it. */
+export interface SandboxProviderDetection {
+  readonly kind: SandboxKind;
+  /** The kind's default credential variable. */
+  readonly auth_env_var: string;
+  /** The daemon was started with that variable set to something. */
+  readonly auth_env_present: boolean;
+  /** The provider's own program, for the kinds that have one. */
+  readonly cli_binary: string | null;
+  readonly cli_installed: boolean;
+  /** custom_cli only: the driver programs on the daemon's PATH. */
+  readonly discovered_clis: readonly string[];
+  /** One line on what was found; empty when nothing was. */
+  readonly ready_hint: string;
+}
+
+export interface SandboxDetectResponse {
+  readonly providers: readonly SandboxProviderDetection[];
 }
 
 export interface SandboxKindInfo {

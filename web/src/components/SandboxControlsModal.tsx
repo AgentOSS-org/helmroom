@@ -45,6 +45,7 @@ import {
 } from "../utils/sandboxes";
 import { Modal } from "./Modal";
 import { SandboxPickerField, SandboxStateDot } from "./SandboxPicker";
+import { SandboxInlineText } from "./SandboxProviderIcons";
 
 type ActionPanel = "fork" | "snapshot" | "restore" | "expose_port" | "destroy";
 
@@ -102,7 +103,11 @@ export function SandboxErrorBanner({ error }: { readonly error: SandboxErrorText
   return (
     <div className="m-banner m-banner-err sbx-error" role="alert">
       <span>{error.message}</span>
-      {error.hint && <span className="sbx-error-hint">{error.hint}</span>}
+      {error.hint && (
+        <span className="sbx-error-hint">
+          <SandboxInlineText text={error.hint} />
+        </span>
+      )}
     </div>
   );
 }

@@ -25,8 +25,8 @@ aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-
 axum = "0.8.9"
 base64 = "0.23.1"
 blake3 = "1.8.9"
-helmroom-core = { version = "1.1.1", path = "../helmroom-core" }
-helmroom-store = { version = "1.1.1", path = "../helmroom-store" }
+helmroom-core = { version = "1.2.0", path = "../helmroom-core" }
+helmroom-store = { version = "1.2.0", path = "../helmroom-store" }
 clap = { version = "4.6.10", features = ["derive"] }
 futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4.4"

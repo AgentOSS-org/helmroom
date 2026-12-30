@@ -607,6 +607,8 @@ pub fn build_create_request(
         extra_config_json: checked_extra_config(args.extra_config.as_deref())?.unwrap_or_default(),
         enabled: args.disabled.then_some(false),
         is_default: args.make_default,
+        // why: `profile add` saves what it is given and `profile probe` checks it, as two commands; this keeps a script that adds a profile for a provider that is still down working
+        verify_on_create: false,
     })
 }
 

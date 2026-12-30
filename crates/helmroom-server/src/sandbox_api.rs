@@ -14,15 +14,17 @@ use helmroom_core::error::CaptainError;
 use helmroom_core::sandbox::{
     CreateSandboxProfileRequest, DeleteSandboxProfileResponse, ExposeSandboxPortRequest,
     ForkSandboxRequest, ListSandboxInstancesResponse, ListSandboxKindsResponse,
-    ListSandboxProfilesResponse, RestoreSandboxRequest, SandboxInstanceId, SandboxProfileId,
-    SnapshotSandboxRequest, UpdateSandboxProfileRequest, UpdateWorkerSandboxRequest,
+    ListSandboxProfilesResponse, ProbeSandboxPreviewRequest, RestoreSandboxRequest,
+    SandboxInstanceId, SandboxProfileId, SnapshotSandboxRequest, UpdateSandboxProfileRequest,
+    UpdateWorkerSandboxRequest,
 };
 use helmroom_core::types::{MissionId, WorkerId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::http::{
-    AppState, check_proto, err_response, ok_json, resolve_request_principal, try_acquire_permit,
+    AppState, check_proto, err_response, ok_json, on_blocking_pool, resolve_request_principal,
+    try_acquire_permit,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -34,10 +36,13 @@ struct ListInstancesQuery {
 pub fn sandbox_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/sandboxes/kinds", get(list_kinds))
+        .route("/v1/sandboxes/detect", get(detect_host))
         .route(
             "/v1/sandboxes/profiles",
             get(list_profiles).post(create_profile),
         )
+        // why: a fixed path wins over `{id}`, and `probe-preview` can never be a profile id because those start with `sbx-`
+        .route("/v1/sandboxes/profiles/probe-preview", post(probe_preview))
         .route(
             "/v1/sandboxes/profiles/{id}",
             get(get_profile)
@@ -77,11 +82,19 @@ pub fn sandbox_openapi_entries() -> Vec<(&'static str, Value)> {
             json!({ "get": { "summary": "List sandbox backends with their capabilities and defaults" } }),
         ),
         (
+            "/v1/sandboxes/detect",
+            json!({ "get": { "summary": "Report what the Helmroom host already has for each sandbox backend: whether its credential variable is set, whether its program is on PATH, and which custom drivers are installed; no value is returned, no program is run and no network is used (human administrator only)" } }),
+        ),
+        (
             "/v1/sandboxes/profiles",
             json!({
                 "get": { "summary": "List sandbox profiles; credentials are never returned (human administrator only)" },
-                "post": { "summary": "Create a sandbox profile; `secret_value` is write-only and stored encrypted (human administrator only)" }
+                "post": { "summary": "Create a sandbox profile; `secret_value` is write-only and stored encrypted; `verify_on_create` reaches the backend first and saves nothing unless it answered (human administrator only)" }
             }),
+        ),
+        (
+            "/v1/sandboxes/profiles/probe-preview",
+            json!({ "post": { "summary": "Check that a backend is reachable with settings that are not saved; `existing_profile_id` reuses that profile's stored credential; nothing is stored (human administrator only)" } }),
         ),
         (
             "/v1/sandboxes/profiles/{id}",
@@ -209,7 +222,24 @@ async fn get_profile(
     )
 }
 
+async fn detect_host(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let (_permit, principal) = match enter(&state, &headers, false) {
+        Ok(entered) => entered,
+        Err(response) => return response,
+    };
+    respond(state.sandboxes.detect(&principal).await)
+}
+
 async fn create_profile(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    req: Json<CreateSandboxProfileRequest>,
+) -> Response {
+    // why: saving a profile writes to the database, and a verified one first waits for its provider; neither may hold an async worker
+    on_blocking_pool(create_profile_on_pool(state, headers, req)).await
+}
+
+async fn create_profile_on_pool(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<CreateSandboxProfileRequest>,
@@ -218,13 +248,26 @@ async fn create_profile(
         Ok(entered) => entered,
         Err(response) => return response,
     };
-    match state.sandboxes.create_profile(&principal, &req) {
+    match state.sandboxes.create_profile(&principal, &req).await {
         Ok(profile) => {
             state.supervisor.publish_latest_events(&principal, 0);
             created_json(profile)
         }
         Err(err) => err_response(err),
     }
+}
+
+async fn probe_preview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ProbeSandboxPreviewRequest>,
+) -> Response {
+    // why: this sends a credential to a provider, so it passes the same origin checks as a route that changes something
+    let (_permit, principal) = match enter(&state, &headers, true) {
+        Ok(entered) => entered,
+        Err(response) => return response,
+    };
+    respond(state.sandboxes.probe_preview(&principal, &req).await)
 }
 
 async fn update_profile(

@@ -7,21 +7,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use helmroom_core::sandbox::{
-    CreateSandboxProfileRequest, DestroySandboxResponse, SANDBOX_SECRET_MAX_BYTES,
-    SandboxCapabilities, SandboxExposedPortResponse, SandboxInstance, SandboxInstanceId,
-    SandboxKind, SandboxProbeResponse, SandboxProfile, SandboxProfileId, SandboxSnapshotResponse,
-    SandboxState, SandboxTopology, UpdateSandboxProfileRequest, validate_sandbox_vm_ref,
+    CreateSandboxProfileRequest, DestroySandboxResponse, ProbeSandboxPreviewRequest,
+    SANDBOX_SECRET_MAX_BYTES, SandboxCapabilities, SandboxDetectResponse,
+    SandboxExposedPortResponse, SandboxInstance, SandboxInstanceId, SandboxKind,
+    SandboxProbePreviewResponse, SandboxProbeResponse, SandboxProfile, SandboxProfileId,
+    SandboxSnapshotResponse, SandboxState, SandboxTopology, UpdateSandboxProfileRequest,
+    validate_sandbox_auth_env_var, validate_sandbox_cli_command, validate_sandbox_extra_config,
+    validate_sandbox_profile_fields, validate_sandbox_vm_ref,
 };
 use helmroom_core::skills::AttachedSkillRef;
 use helmroom_core::types::{MissionId, WorkerId, WorkspaceId};
 use helmroom_core::{ActorType, CaptainError, ErrorCode, Principal};
 use helmroom_store::{
     CaptainStore, NewSandboxInstance, SandboxInstanceUpdate, SandboxSecretChange,
-    require_sandbox_admin,
+    VerifiedSandboxProbe, require_sandbox_admin,
 };
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
 
+use super::detect::{HostEnvLookup, detect_providers, process_env, usable_env_value};
 use super::secrets::SecretSealer;
 use super::sync::{SyncLimits, SyncReport, SyncState, SyncTarget, pull_tree, push_tree};
 use super::{
@@ -32,6 +36,8 @@ use super::{
 /// How long a new or woken VM may take to report that it runs.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(240);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+/// What a probe of a `local` profile says.
+const LOCAL_PROBE_DETAIL: &str = "Runs on the Helmroom host, so there is nothing to reach.";
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Everything a turn needs to run inside its VM.
@@ -77,6 +83,8 @@ pub struct SandboxManager {
     owner_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     sync_states: Mutex<HashMap<String, Arc<AsyncMutex<SyncState>>>>,
     limits: SyncLimits,
+    /// How the daemon's own environment is read: for a credential variable, and for `PATH` when the host is scanned.
+    host_env: RwLock<HostEnvLookup>,
 }
 
 impl std::fmt::Debug for SandboxManager {
@@ -135,6 +143,49 @@ fn extra_flag(profile: &SandboxProfile, key: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// A credential as it was typed, trimmed and checked. `None` when nothing was typed.
+fn checked_secret(raw: &str) -> Result<Option<&str>, CaptainError> {
+    let secret = raw.trim();
+    if secret.is_empty() {
+        return Ok(None);
+    }
+    if secret.len() > SANDBOX_SECRET_MAX_BYTES || secret.chars().any(char::is_control) {
+        return Err(invalid(
+            "The sandbox credential is too long or holds control characters.",
+            "Paste the provider token or API key on one line.",
+        ));
+    }
+    Ok(Some(secret))
+}
+
+/// What to try when a provider did not answer a profile that was about to be saved.
+fn unverified_profile_hint(kind: SandboxKind) -> &'static str {
+    match kind {
+        SandboxKind::Boat => {
+            "Nothing was saved. Check the API key (`boat api-key create helmroom` makes one) and the API address, then try again."
+        }
+        SandboxKind::Boxd => {
+            "Nothing was saved. Install boxd on the Helmroom host and run `boxd login`, or enter a token, then try again."
+        }
+        SandboxKind::E2b => {
+            "Nothing was saved. Check the API key from the E2B dashboard and the API address, then try again."
+        }
+        SandboxKind::Daytona => {
+            "Nothing was saved. Check the API key and, for a self-hosted Daytona, its API address, then try again."
+        }
+        SandboxKind::FlySprites => {
+            "Nothing was saved. Check the Sprites token and the API address, then try again."
+        }
+        SandboxKind::Rackbay => {
+            "Nothing was saved. Check the rack address and its token, and that the Helmroom host can reach the rack, then try again."
+        }
+        SandboxKind::CustomCli => {
+            "Nothing was saved. Check that the driver program is on the daemon's PATH and answers `probe`, then try again."
+        }
+        SandboxKind::Local => "Nothing was saved. Try again.",
+    }
+}
+
 impl SandboxManager {
     /// Builds a manager with every built-in driver, keeping the credential key in `data_dir`.
     #[must_use]
@@ -153,6 +204,7 @@ impl SandboxManager {
             owner_locks: Mutex::new(HashMap::new()),
             sync_states: Mutex::new(HashMap::new()),
             limits: SyncLimits::default(),
+            host_env: RwLock::new(process_env()),
         };
         manager.register_driver(Arc::new(super::rackbay::RackbayDriver::new()));
         manager.register_driver(Arc::new(super::boxd::BoxdDriver::new()));
@@ -183,6 +235,21 @@ impl SandboxManager {
         })
     }
 
+    /// Replaces how the daemon's environment is read.
+    // why: a test cannot change the real environment while other threads read it, so it hands in the variables and the PATH it wants seen
+    pub fn set_host_env_lookup(&self, lookup: HostEnvLookup) {
+        *self.host_env.write() = lookup;
+    }
+
+    fn host_env(&self) -> HostEnvLookup {
+        Arc::clone(&self.host_env.read())
+    }
+
+    /// The credential the daemon was started with under `name`, when it holds one.
+    fn env_credential(&self, name: &str) -> Option<String> {
+        usable_env_value(&self.host_env(), name)
+    }
+
     /// True once any sandbox profile exists. Turns skip all sandbox work while it is false.
     #[must_use]
     pub fn has_profiles(&self) -> bool {
@@ -196,9 +263,7 @@ impl SandboxManager {
         let secret = match sealed {
             Some(sealed) => Some(self.sealer.open(&profile.id, &sealed)?.to_string()),
             // why: a profile without a stored credential uses the variable the daemon was started with, so a secret can stay out of the database altogether
-            None => std::env::var(profile.effective_auth_env_var())
-                .ok()
-                .filter(|value| !value.trim().is_empty()),
+            None => self.env_credential(profile.effective_auth_env_var()),
         };
         Ok(DriverContext::new(profile.clone(), secret))
     }
@@ -208,17 +273,10 @@ impl SandboxManager {
         id: &SandboxProfileId,
         raw: &str,
     ) -> Result<Option<Vec<u8>>, CaptainError> {
-        let secret = raw.trim();
-        if secret.is_empty() {
-            return Ok(None);
+        match checked_secret(raw)? {
+            Some(secret) => self.sealer.seal(id, secret.as_bytes()).map(Some),
+            None => Ok(None),
         }
-        if secret.len() > SANDBOX_SECRET_MAX_BYTES || secret.chars().any(char::is_control) {
-            return Err(invalid(
-                "The sandbox credential is too long or holds control characters.",
-                "Paste the provider token or API key on one line.",
-            ));
-        }
-        self.sealer.seal(id, secret.as_bytes()).map(Some)
     }
 
     /// Lists the workspace's profiles. Credentials are never part of a profile.
@@ -239,17 +297,55 @@ impl SandboxManager {
         self.store.get_sandbox_profile(&principal.workspace_id, id)
     }
 
-    pub fn create_profile(
+    /// Saves a new profile.
+    ///
+    /// With `verify_on_create` the provider is reached first, with exactly what would be saved. Nothing is
+    /// saved unless it answered, and its answer is stored on the new profile in the same write.
+    // why: the database work runs inline, so the HTTP layer calls this from the blocking pool
+    pub async fn create_profile(
         &self,
         principal: &Principal,
         req: &CreateSandboxProfileRequest,
     ) -> Result<SandboxProfile, CaptainError> {
         require_sandbox_admin(principal)?;
         let id = self.store.new_sandbox_profile_id()?;
+        // why: a local profile has no provider to reach, so there is nothing to verify
+        if !req.verify_on_create || req.kind.is_local() {
+            let sealed = self.seal_new_secret(&id, &req.secret_value)?;
+            let profile =
+                self.store
+                    .create_sandbox_profile(principal, &id, req, sealed.as_deref())?;
+            self.any_profile.store(true, Ordering::Relaxed);
+            return Ok(profile);
+        }
+        // why: every reason to refuse the profile is found before its provider hears of it
+        let typed = checked_secret(&req.secret_value)?;
+        let candidate = self.store.check_new_sandbox_profile(principal, &id, req)?;
+        let secret = typed
+            .map(str::to_string)
+            .or_else(|| self.env_credential(candidate.effective_auth_env_var()));
+        let ctx = DriverContext::new(candidate, secret);
+        let report = self.probe_with(&ctx).await;
+        let detail: String = report.detail.chars().take(500).collect();
+        if !report.ok {
+            return Err(CaptainError::new(
+                ErrorCode::ProviderUnavailable,
+                detail,
+                unverified_profile_hint(req.kind),
+            ));
+        }
+        // why: the credential is sealed only now, so a profile that is refused leaves no key file and no ciphertext behind
         let sealed = self.seal_new_secret(&id, &req.secret_value)?;
-        let profile = self
-            .store
-            .create_sandbox_profile(principal, &id, req, sealed.as_deref())?;
+        let profile = self.store.create_verified_sandbox_profile(
+            principal,
+            &id,
+            req,
+            sealed.as_deref(),
+            VerifiedSandboxProbe {
+                detail: &detail,
+                capabilities: report.capabilities,
+            },
+        )?;
         self.any_profile.store(true, Ordering::Relaxed);
         Ok(profile)
     }
@@ -286,6 +382,171 @@ impl SandboxManager {
         Ok(())
     }
 
+    /// Asks the provider behind `ctx` whether it answers. What comes back no longer holds the credential.
+    async fn probe_with(&self, ctx: &DriverContext) -> ProbeReport {
+        let driver = match self.driver(ctx.profile.kind) {
+            Ok(driver) => driver,
+            Err(err) => return ProbeReport::failed(err.message),
+        };
+        let outcome = tokio::time::timeout(PROBE_TIMEOUT, driver.probe(ctx)).await;
+        let mut report = match outcome {
+            Ok(Ok(report)) => report,
+            Ok(Err(err)) => ProbeReport::failed(err.message),
+            Err(_) => ProbeReport::failed(format!(
+                "No answer within {} seconds.",
+                PROBE_TIMEOUT.as_secs()
+            )),
+        };
+        report.detail = ctx.redact(&report.detail);
+        report.version = report.version.map(|v| ctx.redact(&v));
+        report
+    }
+
+    /// What the Helmroom host already has for each sandbox provider: a credential variable, the provider's program, custom drivers.
+    ///
+    /// It only looks. No program is started, no network is used and no variable's value is returned.
+    pub async fn detect(
+        &self,
+        principal: &Principal,
+    ) -> Result<SandboxDetectResponse, CaptainError> {
+        require_sandbox_admin(principal)?;
+        let env = self.host_env();
+        // why: reading every PATH folder is disk work, which must not hold an async worker
+        tokio::task::spawn_blocking(move || detect_providers(&env))
+            .await
+            .map_err(|err| {
+                CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("The host scan did not finish: {err}"),
+                    "Try again.",
+                )
+            })
+    }
+
+    /// Reaches a provider with settings that are not saved, and reports what it answered. Nothing is stored.
+    ///
+    /// The credential is the one in the request, else the one stored on `existing_profile_id` unless
+    /// `clear_secret` is set, else the daemon's own environment variable.
+    pub async fn probe_preview(
+        &self,
+        principal: &Principal,
+        req: &ProbeSandboxPreviewRequest,
+    ) -> Result<SandboxProbePreviewResponse, CaptainError> {
+        require_sandbox_admin(principal)?;
+        let typed = checked_secret(&req.secret_value)?;
+        let auth_env_var = validate_sandbox_auth_env_var(&req.auth_env_var)?;
+        let cli_command = validate_sandbox_cli_command(req.kind, &req.cli_command)?;
+        let extra_config_json = validate_sandbox_extra_config(&req.extra_config_json)?;
+        validate_sandbox_profile_fields(
+            req.kind,
+            &req.endpoint_url,
+            "",
+            "",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        let existing = match &req.existing_profile_id {
+            Some(id) => {
+                let existing = self
+                    .store
+                    .get_sandbox_profile(&principal.workspace_id, id)?;
+                // why: a stored credential is only ever sent to the kind of provider it was stored for
+                if existing.kind != req.kind {
+                    return Err(invalid(
+                        format!(
+                            "Sandbox profile \"{}\" is a {} profile, so it cannot be tested as {}.",
+                            existing.name,
+                            existing.kind.as_str(),
+                            req.kind.as_str()
+                        ),
+                        "A profile keeps its kind. Test it with its own kind, or leave existing_profile_id out.",
+                    ));
+                }
+                Some(existing)
+            }
+            None => None,
+        };
+        let stored_secret = match (&existing, typed) {
+            (Some(existing), None) if !req.clear_secret => {
+                match self
+                    .store
+                    .sandbox_profile_sealed_secret_internal(&existing.workspace_id, &existing.id)?
+                {
+                    Some(sealed) => Some(self.sealer.open(&existing.id, &sealed)?.to_string()),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        let base = match existing {
+            Some(existing) => existing,
+            None => {
+                let now = self.store.now();
+                SandboxProfile {
+                    id: self.store.new_sandbox_profile_id()?,
+                    workspace_id: principal.workspace_id.clone(),
+                    name: req.kind.display_name().to_string(),
+                    kind: req.kind,
+                    has_secret: false,
+                    endpoint_url: String::new(),
+                    auth_env_var: String::new(),
+                    cli_command: String::new(),
+                    default_image: String::new(),
+                    default_vcpu: None,
+                    default_memory_mib: None,
+                    default_disk_gib: None,
+                    idle_pause_secs: None,
+                    ttl_secs: None,
+                    topology: SandboxTopology::default(),
+                    network_isolated: false,
+                    callback_url: String::new(),
+                    extra_config_json: String::new(),
+                    enabled: true,
+                    is_default: false,
+                    capabilities: SandboxCapabilities::for_kind(req.kind),
+                    last_probe_ok: None,
+                    last_probe_detail: String::new(),
+                    last_probed_at: None,
+                    created_at: now,
+                    updated_at: now,
+                }
+            }
+        };
+        // why: the settings under test replace the saved ones, so an edit is checked as it would be stored
+        let profile = SandboxProfile {
+            endpoint_url: req.endpoint_url.trim().to_string(),
+            auth_env_var,
+            cli_command,
+            extra_config_json,
+            ..base
+        };
+        let known_capabilities = profile.capabilities;
+        let report = if req.kind.is_local() {
+            ProbeReport::ok(LOCAL_PROBE_DETAIL)
+        } else {
+            let secret = typed
+                .map(str::to_string)
+                .or(stored_secret)
+                .or_else(|| self.env_credential(profile.effective_auth_env_var()));
+            let ctx = DriverContext::new(profile, secret);
+            self.probe_with(&ctx).await
+        };
+        // why: only a custom driver reports its own abilities; every built-in kind keeps its fixed matrix
+        let reported = report
+            .capabilities
+            .filter(|_| req.kind == SandboxKind::CustomCli);
+        Ok(SandboxProbePreviewResponse {
+            kind: req.kind,
+            ok: report.ok,
+            detail: report.detail.chars().take(500).collect(),
+            version: report.version.map(|v| v.chars().take(80).collect()),
+            capabilities: reported.unwrap_or(known_capabilities),
+        })
+    }
+
     /// Checks that a profile reaches its provider and stores the answer on the profile.
     pub async fn probe_profile(
         &self,
@@ -297,24 +558,11 @@ impl SandboxManager {
             .store
             .get_sandbox_profile(&principal.workspace_id, id)?;
         let report = if profile.kind.is_local() {
-            ProbeReport::ok("Runs on the Helmroom host, so there is nothing to reach.")
+            ProbeReport::ok(LOCAL_PROBE_DETAIL)
         } else {
-            match (self.context(&profile), self.driver(profile.kind)) {
-                (Ok(ctx), Ok(driver)) => {
-                    let outcome = tokio::time::timeout(PROBE_TIMEOUT, driver.probe(&ctx)).await;
-                    let mut report = match outcome {
-                        Ok(Ok(report)) => report,
-                        Ok(Err(err)) => ProbeReport::failed(err.message),
-                        Err(_) => ProbeReport::failed(format!(
-                            "No answer within {} seconds.",
-                            PROBE_TIMEOUT.as_secs()
-                        )),
-                    };
-                    report.detail = ctx.redact(&report.detail);
-                    report.version = report.version.map(|v| ctx.redact(&v));
-                    report
-                }
-                (Err(err), _) | (_, Err(err)) => ProbeReport::failed(err.message),
+            match self.context(&profile) {
+                Ok(ctx) => self.probe_with(&ctx).await,
+                Err(err) => ProbeReport::failed(err.message),
             }
         };
         let detail: String = report.detail.chars().take(500).collect();
