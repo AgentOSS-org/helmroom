@@ -346,6 +346,34 @@ describe("where those colours are used", () => {
     }
   });
 
+  it("writes the close button and the words of a dialog in the quiet ink", () => {
+    assert.equal(
+      declared(CONSOLE, ".modal-head .icon-btn, .capy-modal-top .icon-btn, .broadcast-head .icon-btn", "color"),
+      "var(--ink-quiet)",
+    );
+    for (const selector of [
+      ".capy-modal-heading",
+      ".capy-avatar-caption",
+      ".capy-row-label",
+      ".capy-name-input::placeholder",
+    ]) {
+      assert.equal(declared(CONSOLE, selector, "color"), "var(--ink-quiet)", selector);
+    }
+  });
+
+  it("shows that a close button is switched off while its dialog has to stay open", () => {
+    const off = rule(CONSOLE, ".icon-btn:disabled");
+    assert.equal(off.get("cursor"), "not-allowed");
+    assert.ok(Number(off.get("opacity")) <= 0.5, "a switched-off icon button is faded");
+    // why: a button that lights up under the pointer looks as if it could be pressed
+    assert.equal(declared(CONSOLE, ".icon-btn:hover:not(:disabled)", "color"), "var(--ink)");
+    assert.equal(
+      rules(CONSOLE).find((found) => found.selector === ".icon-btn:hover"),
+      undefined,
+      "the plain hover rule would light a switched-off button too",
+    );
+  });
+
   it("leaves the fainter ink to dots and edges, and writes no sandbox text in it", () => {
     for (const [name, css] of Object.entries(SANDBOX)) {
       for (const found of rules(css)) {

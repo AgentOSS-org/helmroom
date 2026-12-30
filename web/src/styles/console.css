@@ -1143,9 +1143,23 @@ summary:focus-visible {
   transition: background-color var(--ease), color var(--ease);
 }
 
-.icon-btn:hover {
+.icon-btn:hover:not(:disabled) {
   background: var(--surface-hover);
   color: var(--ink);
+}
+
+/* why: a dialog that has to stay open switches its close button off, and it must look switched off as well */
+.icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* why: the ✕ of a dialog is a character, and the muted ink is 4.1:1 on a dialog's surface in the dark theme.
+   The hover rule above is the more specific one, so the ✕ still brightens under the pointer. */
+.modal-head .icon-btn,
+.capy-modal-top .icon-btn,
+.broadcast-head .icon-btn {
+  color: var(--ink-quiet);
 }
 
 .btn-pill {
@@ -4298,10 +4312,12 @@ summary:focus-visible {
   justify-content: space-between;
 }
 
+/* why: the words of the Captain dialogs sit on a dialog's surface, where the muted ink is 4.1:1 in the dark
+   theme, so the heading, the caption, the row labels and the placeholder are written in the quiet ink */
 .capy-modal-heading {
   font-size: 13px;
   font-weight: 600;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .capy-avatar-stage {
@@ -4331,7 +4347,7 @@ summary:focus-visible {
   padding: 2px 6px;
   font-size: 11px;
   font-weight: 550;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   cursor: pointer;
 }
 
@@ -4376,7 +4392,7 @@ summary:focus-visible {
 }
 
 .capy-name-input::placeholder {
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   font-weight: 500;
 }
 
@@ -4394,7 +4410,7 @@ summary:focus-visible {
 .capy-row-label {
   font-size: 12px;
   font-weight: 500;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .capy-row-select {
