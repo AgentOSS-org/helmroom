@@ -423,8 +423,9 @@
   padding: 0 11px;
   border: none;
   border-radius: 7px;
-  background: var(--accent);
-  color: var(--accent-ink);
+  /* why: white on the brand orange is under 4.5:1, so this button takes the primary button's fill and ink */
+  background: var(--cta-bg);
+  color: var(--cta-ink);
   font-size: 11.5px;
   font-weight: 650;
   cursor: pointer;
@@ -433,7 +434,7 @@
 }
 
 .avatar-custom-apply:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--cta-bg-hover);
 }
 
 .avatar-custom-apply:disabled {

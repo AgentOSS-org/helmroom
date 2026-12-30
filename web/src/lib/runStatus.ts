@@ -39,6 +39,9 @@ export function sameRunStatus(
     a.waiting_on_background !== b.waiting_on_background ||
     a.last_output_preview !== b.last_output_preview ||
     a.pid_alive !== b.pid_alive ||
+    (a.sandbox?.stage ?? null) !== (b.sandbox?.stage ?? null) ||
+    (a.sandbox?.provider ?? null) !== (b.sandbox?.provider ?? null) ||
+    (a.sandbox?.detail ?? null) !== (b.sandbox?.detail ?? null) ||
     !sameCacheTelemetry(a, b)
   ) {
     return false;

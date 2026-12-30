@@ -91,6 +91,7 @@ describe("sameRunStatus", () => {
       { queued_items: [] },
       { queued_items: [queued("q2", "first")] },
       { queued_items: [queued("q1", "edited")] },
+      { sandbox: { stage: "starting_vm", provider: "boat" } },
     ];
     for (const change of changes) {
       assert.equal(
@@ -99,6 +100,25 @@ describe("sameRunStatus", () => {
         `missed a change in ${Object.keys(change).join(", ")}`,
       );
     }
+  });
+});
+
+describe("the MicroVM side of a turn", () => {
+  it("is part of what makes two reports differ, stage by stage", () => {
+    // why: a room's pill follows these stages, so a report that only moved a stage on must still be drawn
+    const starting = status({ sandbox: { stage: "starting_vm", provider: "boat" } });
+    assert.equal(sameRunStatus(starting, status({ sandbox: { stage: "starting_vm", provider: "boat" } })), true);
+    assert.equal(sameRunStatus(starting, status({ sandbox: { stage: "copying", provider: "boat" } })), false);
+    assert.equal(sameRunStatus(starting, status({ sandbox: { stage: "starting_vm", provider: "e2b" } })), false);
+    assert.equal(
+      sameRunStatus(
+        status({ sandbox: { stage: "failed", provider: "boat", detail: "boat: temporarily unavailable, HTTP 502" } }),
+        status({ sandbox: { stage: "failed", provider: "boat", detail: "boat: credential rejected, HTTP 401" } }),
+      ),
+      false,
+    );
+    assert.equal(sameRunStatus(starting, status()), false);
+    assert.equal(sameRunStatus(status({ sandbox: null }), status()), true);
   });
 });
 
