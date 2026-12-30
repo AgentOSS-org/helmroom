@@ -333,9 +333,10 @@ function typedInputs(host: FakeElement): FakeElement[] {
   return host.querySelectorAll("input, textarea, select");
 }
 
-// why: a page element is never handed to assert.equal. When such a check fails, Node prints both values in
-// full, and one element carries the whole page and React's own records with it, so the failing run takes all
-// the memory of the machine instead of failing. The two checks below compare a few words and a yes or no.
+// why: a page element is never handed to assert.equal here. Left to itself, Node prints both values in full
+// when such a check fails, and one element carries the whole page and React's own records with it: such a run
+// once took all the memory of the machine instead of failing. `short-assert.mjs` now keeps that failure to one
+// line in every test file. The two checks below compare a few words and a yes or no, and say which element.
 
 /** A few words that name an element, for a failed check to print. */
 function nameOf(el: FakeElement | null | undefined): string {

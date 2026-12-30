@@ -386,7 +386,10 @@ describe("naming a profile without asking", () => {
 
   it("keeps a name the person typed", () => {
     const typed = form("boat", { name: "  Staging boats " });
-    assert.equal(withSandboxProfileName(typed, [{ name: "boat.dev" }]), typed);
+    assert.ok(
+      withSandboxProfileName(typed, [{ name: "boat.dev" }]) === typed,
+      "the form is handed back as it was",
+    );
     assert.equal(withSandboxProfileName(form("boat"), [{ name: "boat.dev" }]).name, "boat.dev 2");
   });
 });
