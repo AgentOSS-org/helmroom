@@ -636,7 +636,6 @@ textarea:focus-visible {
 
 .captain-status-busy .captain-status-dot {
   background: var(--accent);
-  animation: captainPulse 1.2s ease-in-out infinite;
 }
 
 .captain-status-attention {
@@ -661,7 +660,6 @@ textarea:focus-visible {
 
 .captain-status-working .captain-status-dot {
   background: #60a5fa;
-  animation: captainPulse 1.8s ease-in-out infinite;
 }
 
 .captain-status-review {
@@ -979,7 +977,7 @@ textarea:focus-visible {
 .rail-status-dot-checking {
   background: var(--ink-muted);
   opacity: 0.7;
-  animation: rail-status-pulse 1.1s ease-in-out infinite;
+  animation: rail-status-pulse 1.1s step-end infinite;
 }
 
 .rail-status-dot-available {
@@ -4042,7 +4040,7 @@ textarea:focus-visible {
   background: var(--ok);
   flex-shrink: 0;
   box-shadow: 0 0 0 3px var(--ok-subtle);
-  animation: icd-pulse-beat 1.8s ease-in-out infinite;
+  animation: icd-pulse-beat 1.8s step-end infinite;
 }
 
 .icd-pulse-err {
@@ -4808,29 +4806,10 @@ textarea:focus-visible {
   height: 5px;
   border-radius: 999px;
   background: var(--accent);
-  opacity: 0.35;
-  animation: captainPulse 1.2s infinite ease-in-out;
 }
 
 .thinking-dots span:nth-child(2) {
-  animation-delay: 0.2s;
-}
-
-.thinking-dots span:nth-child(3) {
-  animation-delay: 0.4s;
-}
-
-@keyframes captainPulse {
-  0%,
-  80%,
-  100% {
-    opacity: 0.28;
-    transform: scale(0.85);
-  }
-  40% {
-    opacity: 1;
-    transform: scale(1.1);
-  }
+  opacity: 0.35;
 }
 
 .usage-empty-cta {
@@ -5076,7 +5055,6 @@ textarea:focus-visible {
 
 .model-state-busy .model-state-dot {
   background: var(--accent);
-  animation: captainPulse 1.2s ease-in-out infinite;
 }
 
 .model-state-error {
@@ -6447,7 +6425,7 @@ textarea:focus-visible {
 
 .plane-status-busy .plane-status-dot {
   background: var(--accent);
-  animation: plane-pulse-dot 1.1s ease-in-out infinite;
+  animation: plane-pulse-dot 1.1s step-end infinite;
 }
 
 .plane-status-live {
@@ -7163,7 +7141,7 @@ textarea:focus-visible {
   inset: 0;
   width: 44%;
   border-radius: 99px;
-  animation: captain-progress-sweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  transform: translateX(10%);
 }
 
 .header-progress-busy {
@@ -7180,7 +7158,6 @@ textarea:focus-visible {
 
 .header-progress-queued::after {
   background: linear-gradient(90deg, transparent, #8b5cf6, #c084fc, transparent);
-  animation-duration: 2.1s;
 }
 
 @keyframes captain-progress-sweep {
@@ -7202,7 +7179,7 @@ textarea:focus-visible {
   flex: 0 0 12px;
 }
 
-/* why: scaling runs on the compositor; animating height re-laid out the page on every frame an agent was busy */
+/* why: a bar changes height by scaling, which moves nothing around it; changing its height would lay the row out again */
 .live-wave-bars span {
   display: block;
   width: 2.5px;
@@ -7211,28 +7188,15 @@ textarea:focus-visible {
   border-radius: 99px;
   background: currentColor;
   transform-origin: 50% 100%;
-  transform: scaleY(0.36);
-  animation: captain-live-wave 0.9s ease-in-out infinite;
+  transform: scaleY(0.5);
 }
 
 .live-wave-bars span:nth-child(2) {
-  animation-delay: 0.16s;
+  transform: scaleY(1);
 }
 
 .live-wave-bars span:nth-child(3) {
-  animation-delay: 0.32s;
-}
-
-@keyframes captain-live-wave {
-  0%,
-  100% {
-    transform: scaleY(0.32);
-    opacity: 0.52;
-  }
-  50% {
-    transform: scaleY(1);
-    opacity: 1;
-  }
+  transform: scaleY(0.68);
 }
 
 .thinking-queued-dot {
@@ -7241,7 +7205,6 @@ textarea:focus-visible {
   border-radius: 99px;
   background: #a78bfa;
   flex-shrink: 0;
-  animation: captain-queued-pulse 1.5s ease-in-out infinite;
 }
 
 @keyframes captain-queued-pulse {
@@ -7278,7 +7241,6 @@ textarea:focus-visible {
 
 .model-state-queued .model-state-dot {
   background: #a78bfa;
-  animation: captain-queued-pulse 1.5s ease-in-out infinite;
 }
 
 :root[data-theme="light"] .model-state-queued {
@@ -7295,7 +7257,7 @@ textarea:focus-visible {
   flex-shrink: 0;
 }
 
-/* why: the pulse is drawn by two rings that only change opacity and scale, so it never repaints the page */
+/* why: the pulse is drawn by two rings laid over the avatar, so showing and dimming them moves nothing around it */
 .thinking-avatar-halo::before,
 .thinking-avatar-halo::after {
   content: "";
@@ -7303,17 +7265,15 @@ textarea:focus-visible {
   inset: 0;
   border-radius: inherit;
   pointer-events: none;
-  opacity: 0;
 }
 
 .thinking-avatar-halo::before {
   box-shadow: 0 0 0 2.5px rgba(249, 115, 22, 0.9);
-  animation: thinking-halo-glow 1.6s ease-in-out infinite;
 }
 
 .thinking-avatar-halo::after {
   box-shadow: 0 0 0 3.5px rgba(249, 115, 22, 0.16);
-  animation: thinking-halo-ripple 1.6s ease-in-out infinite;
+  transform: scale(1.14);
 }
 
 .thinking-avatar-queued {
@@ -7326,33 +7286,6 @@ textarea:focus-visible {
 
 .thinking-avatar-queued::after {
   box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.14);
-}
-
-@keyframes thinking-halo-glow {
-  0%,
-  100% {
-    opacity: 0;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-
-@keyframes thinking-halo-ripple {
-  0%,
-  100% {
-    transform: scale(1);
-    opacity: 0;
-  }
-  25%,
-  75% {
-    transform: scale(1.1);
-    opacity: 1;
-  }
-  50% {
-    transform: scale(1.22);
-    opacity: 0;
-  }
 }
 
 .msg-bubble-thinking {
@@ -7393,7 +7326,6 @@ textarea:focus-visible {
 
 .model-state-stalled .model-state-dot {
   background: var(--warn);
-  animation: captainPulse 1.2s ease-in-out infinite;
 }
 
 .msg-bubble-stalled {
@@ -7835,7 +7767,6 @@ textarea:focus-visible {
 
 .thinking-health-dot-stalled {
   background: var(--warn);
-  animation: captainPulse 1.2s ease-in-out infinite;
 }
 
 .thinking-health-dot-dead {
@@ -7973,7 +7904,7 @@ textarea:focus-visible {
 
 .plane-status-queued .plane-status-dot {
   background: #a78bfa;
-  animation: captain-queued-pulse 1.5s ease-in-out infinite;
+  animation: captain-queued-pulse 1.5s step-end infinite;
 }
 
 .plane-node-thinking {
@@ -8279,7 +8210,7 @@ textarea:focus-visible {
   pointer-events: none;
   box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.2);
   opacity: 0;
-  animation: cache-urgent-pulse 1.2s ease-in-out infinite;
+  animation: cache-urgent-pulse 1.2s step-end infinite;
 }
 
 .cache-ttl-urgent .cache-ttl-fill {
@@ -10504,42 +10435,62 @@ textarea:focus-visible {
   }
 }
 
-/* why: Chrome tests everything painted after an animated layer for overlap with it, which cost tens of milliseconds
-   per update with a few dozen busy agents; painting these small indicators last keeps that test off the rest of the page */
-.captain-status-busy .captain-status-dot,
-.captain-status-working .captain-status-dot,
-.model-state-busy .model-state-dot,
-.model-state-queued .model-state-dot,
-.model-state-stalled .model-state-dot,
-.thinking-dots span,
-.thinking-queued-dot,
-.thinking-health-dot-stalled,
-.live-wave-bars span {
-  position: relative;
-  z-index: 1;
+/* Live beat.
+   why: the desktop app's WebKitGTK view paints every animation frame on the main thread, the one that also handles
+   input, and repaints everything that lies between two indicators that move in the same frame. Dozens of busy
+   indicators easing 60 times a second kept that thread 87% busy with nothing else happening. So these indicators run
+   no animation of their own. The page root carries data-live-beat="low" for 0.8 s out of every 1.6 s
+   (lib/liveBeat.ts) and each indicator has two looks, one for each half. They all change in the same frame, once
+   every 0.8 s, however many agents are busy, and they hold still while the user types. Without the attribute every
+   indicator shows its full look, so a page whose beat is not running still reads as busy. */
+:root[data-live-beat="low"] .captain-status-busy .captain-status-dot,
+:root[data-live-beat="low"] .captain-status-working .captain-status-dot,
+:root[data-live-beat="low"] .model-state-busy .model-state-dot,
+:root[data-live-beat="low"] .model-state-queued .model-state-dot,
+:root[data-live-beat="low"] .model-state-stalled .model-state-dot,
+:root[data-live-beat="low"] .thinking-queued-dot,
+:root[data-live-beat="low"] .thinking-health-dot-stalled,
+:root[data-live-beat="low"] .thinking-dots span {
+  opacity: 0.35;
 }
 
-/* why: the desktop app's WebKitGTK view paints every animation frame on the main thread, the one that also handles
-   keystrokes, and a busy fleet keeps dozens of these small indicators moving. They hold still while the user types
-   (the page root carries data-typing from the first keystroke until shortly after the last) and move again right after.
+:root[data-live-beat="low"] .thinking-dots span:nth-child(2) {
+  opacity: 1;
+}
+
+:root[data-live-beat="low"] .live-wave-bars span {
+  transform: scaleY(1);
+}
+
+:root[data-live-beat="low"] .live-wave-bars span:nth-child(2) {
+  transform: scaleY(0.42);
+}
+
+:root[data-live-beat="low"] .live-wave-bars span:nth-child(3) {
+  transform: scaleY(0.86);
+}
+
+:root[data-live-beat="low"] .header-progress-bar::after {
+  transform: translateX(117%);
+}
+
+:root[data-live-beat="low"] .thinking-avatar-halo::before {
+  opacity: 0.25;
+}
+
+:root[data-live-beat="low"] .thinking-avatar-halo::after {
+  opacity: 0;
+}
+
+/* why: the few indicators that still animate on their own are painted frame by frame on the main thread in the
+   desktop app's WebKitGTK view, so they hold still while the user types (the page root carries data-typing from the
+   first keystroke until shortly after the last) and move again right after.
    Spinners are left out: they are short-lived, and a spinner that stops reads as a hang. */
-:root[data-typing] .captain-status-busy .captain-status-dot,
-:root[data-typing] .captain-status-working .captain-status-dot,
 :root[data-typing] .rail-status-dot-checking,
 :root[data-typing] .icd-pulse,
-:root[data-typing] .thinking-dots span,
-:root[data-typing] .model-state-busy .model-state-dot,
-:root[data-typing] .model-state-queued .model-state-dot,
-:root[data-typing] .model-state-stalled .model-state-dot,
 :root[data-typing] .plane-vis-tether,
 :root[data-typing] .plane-status-busy .plane-status-dot,
 :root[data-typing] .plane-status-queued .plane-status-dot,
-:root[data-typing] .header-progress-bar::after,
-:root[data-typing] .live-wave-bars span,
-:root[data-typing] .thinking-queued-dot,
-:root[data-typing] .thinking-avatar-halo::before,
-:root[data-typing] .thinking-avatar-halo::after,
-:root[data-typing] .thinking-health-dot-stalled,
 :root[data-typing] .plane-node-shimmer::after,
 :root[data-typing] .plane-node-orb.plane-node-thinking::before,
 :root[data-typing] .plane-node-orb.plane-node-queued::before,

@@ -202,7 +202,8 @@ describe("the style rule that holds busy indicators still while typing", () => {
     assert.ok(pauseRule);
     const paused = new Set(pauseRule.selectors.map((s) => s.slice(prefix.length)));
     const endless = rules.filter((r) => /animation\s*:[^;]*\binfinite\b/.test(r.body));
-    assert.ok(endless.length >= 20, `found only ${endless.length} endless animations`);
+    // most busy indicators follow the shared beat and run no animation (see liveBeat.test.ts); these are the rest
+    assert.ok(endless.length >= 8, `found only ${endless.length} endless animations`);
     for (const rule of endless) {
       const spinner = /animation\s*:\s*spin\b/.test(rule.body);
       for (const selector of rule.selectors) {

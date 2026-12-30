@@ -60,6 +60,7 @@ import {
   type WorkersByMission,
 } from "./lib/fleetSync";
 import { createFrameBatcher } from "./lib/frameBatcher";
+import { watchLiveBeat } from "./lib/liveBeat";
 import { createDetailRefreshScheduler, detailNeedForEvent } from "./lib/roomDetailSync";
 import {
   applyRunStateEvents,
@@ -375,6 +376,9 @@ export function App() {
       resetRunStates();
     };
   }, []);
+
+  // why: every busy indicator on the page changes look on one shared clock; see lib/liveBeat.ts
+  useEffect(() => watchLiveBeat(document), []);
 
   const [sseConnected, setSseConnected] = useState(false);
   const [connectionLost, setConnectionLost] = useState(false);

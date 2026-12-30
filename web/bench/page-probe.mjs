@@ -346,7 +346,7 @@ export function pageProbe() {
         deliver(ev);
       }
     };
-    const phases = ["thinking", "tool", "streaming"];
+    const phases = cfg.phases ?? ["thinking", "tool", "streaming"];
     const nowSecs = () => Math.floor(Date.now() / 1000);
     const make = (n) => {
       const h = Math.imul(n + 1, 2654435761) >>> 0;

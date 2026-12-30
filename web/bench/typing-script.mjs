@@ -39,8 +39,9 @@ export function expectedDraft(steps) {
 /**
  * The live-event storm of one scenario: status reports from the open Captain, some of its crew and
  * every other Captain, with crew state changes for `workerMissions` only.
+ * `mix` and `phases` replace the usual blend of events and the usual three busy phases.
  */
-export function stormConfig(fleet, workerMissions, { durationMs, eventsPerSec }) {
+export function stormConfig(fleet, workerMissions, { durationMs, eventsPerSec, mix, phases }) {
   return {
     agents: [
       { mission_id: fleet.heavy.id, worker_id: null },
@@ -54,7 +55,8 @@ export function stormConfig(fleet, workerMissions, { durationMs, eventsPerSec })
       worker_ids: fleet.workerIdsByMission[m.id] ?? [],
     })),
     startedAt: Math.floor(Date.now() / 1000) - 30,
-    mix: { agentState: 86, chat: 4, worker: 10 },
+    mix: mix ?? { agentState: 86, chat: 4, worker: 10 },
+    ...(phases ? { phases } : {}),
     durationMs,
     eventsPerSec,
   };
