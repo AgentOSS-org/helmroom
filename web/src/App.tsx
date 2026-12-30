@@ -3583,6 +3583,7 @@ export function App() {
             sandboxesLoaded={sandboxesLoaded}
             onRefreshSandboxes={refreshSandboxes}
             onUpdateProjectSandbox={handleUpdateProjectSandbox}
+            onAssignCaptainSandbox={handleAssignCaptainSandbox}
           />
         ) : (
           <div

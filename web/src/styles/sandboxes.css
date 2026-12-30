@@ -966,6 +966,672 @@
   font-size: 11.5px;
 }
 
+/* ---------- provider gallery ---------- */
+
+.sbx-code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--surface-active);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  overflow-wrap: anywhere;
+}
+
+.sbx-gallery {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.sbx-gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 10px;
+}
+
+.sbx-gallery-utility {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 10px;
+}
+
+.sbx-gallery-cell {
+  display: flex;
+  min-width: 0;
+}
+
+.sbx-provider-card {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 13px 14px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--ease),
+    background-color var(--ease);
+}
+
+.sbx-provider-card:hover:not(:disabled),
+.sbx-provider-card:focus-visible {
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--line-strong));
+  background: var(--surface-hover);
+  outline: none;
+}
+
+.sbx-provider-card:disabled,
+.sbx-utility-card:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sbx-provider-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-width: 0;
+}
+
+.sbx-provider-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.sbx-provider-title {
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sbx-provider-go {
+  margin-left: auto;
+  color: var(--ink-muted);
+  font-size: 13px;
+  opacity: 0;
+  transition:
+    opacity var(--ease),
+    color var(--ease);
+}
+
+.sbx-provider-card:hover:not(:disabled) .sbx-provider-go,
+.sbx-provider-card:focus-visible .sbx-provider-go {
+  color: var(--accent);
+  opacity: 1;
+}
+
+.sbx-provider-tagline {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.sbx-provider-caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.sbx-cap {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  color: var(--ink-muted);
+  font-size: 10px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.sbx-ready-badge,
+.sbx-provider-need {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  height: 20px;
+  margin-top: auto;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.sbx-ready-badge {
+  gap: 5px;
+  padding: 0 8px 0 6px;
+  border-radius: 999px;
+  background: var(--ok-subtle);
+  color: var(--ok);
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+.sbx-ready-badge-slim {
+  height: 17px;
+  margin-top: 0;
+  padding: 0 7px;
+  font-size: 10px;
+}
+
+.sbx-provider-need {
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+.sbx-utility-card {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--line-strong);
+  background: transparent;
+  color: var(--ink-secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--ease),
+    background-color var(--ease);
+}
+
+.sbx-utility-card:hover:not(:disabled),
+.sbx-utility-card:focus-visible {
+  border-color: var(--ink-muted);
+  background: var(--surface-hover);
+  outline: none;
+}
+
+.sbx-utility-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--ink-muted);
+}
+
+.sbx-utility-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sbx-utility-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.sbx-utility-sub {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ink-muted);
+}
+
+.sbx-start {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sbx-start-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sbx-start-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.sbx-start-sub {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+/* ---------- quick connect ---------- */
+
+.sbx-form-lead {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-muted);
+}
+
+.sbx-cred {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-height: 36px;
+  padding: 6px 8px 6px 11px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.sbx-cred-ok {
+  border-color: color-mix(in srgb, var(--ok) 38%, var(--line-strong));
+  background: var(--ok-subtle);
+  color: var(--ink);
+}
+
+.sbx-cred-warn {
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--line-strong));
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  color: var(--ink);
+}
+
+.sbx-cred-mark {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--ok);
+}
+
+.sbx-cred-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sbx-cred-actions {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+.sbx-size-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sbx-size-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--ink-secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--ease),
+    background-color var(--ease);
+}
+
+/* why: the focus ring stays, because a chosen card looks the same with the keyboard on it as without */
+.sbx-size-card:hover,
+.sbx-size-card:focus-visible {
+  border-color: var(--ink-muted);
+}
+
+.sbx-size-card-on,
+.sbx-size-card-on:hover,
+.sbx-size-card-on:focus-visible {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+}
+
+.sbx-size-name {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.sbx-size-spec {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.sbx-size-card-on .sbx-size-spec {
+  color: var(--ink-secondary);
+}
+
+.sbx-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  outline: none;
+}
+
+.sbx-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--ink-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color var(--ease),
+    background-color var(--ease),
+    color var(--ease);
+}
+
+/* why: the focus ring stays, because a chosen pill looks the same with the keyboard on it as without */
+.sbx-pill:hover,
+.sbx-pill:focus-visible {
+  border-color: var(--ink-muted);
+  color: var(--ink);
+}
+
+.sbx-pill-on,
+.sbx-pill-on:hover,
+.sbx-pill-on:focus-visible {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+  color: var(--ink);
+}
+
+.sbx-pill-mono {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sbx-pill-quiet {
+  border-style: dashed;
+  color: var(--ink-muted);
+  font-weight: 550;
+}
+
+.sbx-pair {
+  align-items: start;
+}
+
+/* why: the dialog takes the keyboard when a step has nothing to type in, and a ring around all of it would say nothing */
+.sbx-dialog:focus {
+  outline: none;
+}
+
+/* why: a long form scrolls inside the dialog, so what the provider said and the buttons stay pinned at its foot */
+.sbx-foot {
+  position: sticky;
+  /* why: a pinned box stops at the dialog's padding, and the form would show through the strip left under it */
+  bottom: -16px;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  /* why: the dialog's own padding is taken back, so the bar reaches its edges and covers what scrolls under it */
+  margin: 0 -16px -16px;
+  padding: 12px 16px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-elevated);
+}
+
+.sbx-foot .m-banner {
+  max-height: 30vh;
+  overflow-y: auto;
+}
+
+/* why: a field reached with Tab scrolls clear of the pinned foot instead of stopping underneath it */
+.sbx-connect * {
+  scroll-margin-bottom: 120px;
+}
+
+.sbx-foot,
+.sbx-foot * {
+  scroll-margin-bottom: 0;
+}
+
+/* why: a placeholder is a hint and not a typed value, and the mono face would make it look like one */
+.sbx-form .m-input.mono::placeholder,
+.sbx-form .m-textarea.mono::placeholder {
+  font-family: var(--font-sans);
+}
+
+.sbx-actions {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.sbx-actions-start {
+  margin-right: auto;
+}
+
+.sbx-quiet-btn {
+  height: 28px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 3px;
+  transition:
+    color var(--ease),
+    text-decoration-color var(--ease);
+}
+
+.sbx-quiet-btn:hover:not(:disabled),
+.sbx-quiet-btn:focus-visible {
+  color: var(--ink);
+  text-decoration-color: currentColor;
+  outline: none;
+}
+
+.sbx-quiet-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ---------- connected step ---------- */
+
+.sbx-connected {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.sbx-connected-hero {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--ok) 34%, transparent);
+  background: var(--ok-subtle);
+}
+
+.sbx-connected-hero-plain {
+  border-color: var(--line-strong);
+  background: var(--bg);
+}
+
+.sbx-connected-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--ok);
+  color: var(--surface-elevated);
+}
+
+.sbx-connected-hero-plain .sbx-connected-mark {
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-secondary);
+}
+
+.sbx-connected-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.sbx-connected-title {
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.sbx-connected-detail {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.sbx-assign {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.sbx-assign .m-opt {
+  font-weight: 400;
+  color: var(--ink-muted);
+}
+
+.sbx-assign-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+/* why: the button stands as tall as the list beside it */
+.sbx-assign-row .btn-pill {
+  height: auto;
+}
+
+.sbx-assign-row .m-select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sbx-assigned {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ok);
+  overflow-wrap: anywhere;
+}
+
+.sbx-note {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.sbx-note-title {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.sbx-note .sbx-link-btn {
+  font-size: 12px;
+}
+
+/* ---------- profile card details ---------- */
+
+.sbx-profile-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--ink-secondary);
+}
+
+.sbx-profile-facts {
+  min-width: 0;
+}
+
+.sbx-fact {
+  border-color: transparent;
+  background: var(--surface-active);
+  color: var(--ink);
+}
+
+.sbx-chip-quiet {
+  border-style: dashed;
+  background: transparent;
+  color: var(--ink-muted);
+}
+
+.sbx-profile-facts .sbx-profile-endpoint {
+  min-width: 0;
+  max-width: 100%;
+}
+
 @media (max-width: 720px) {
   .sbx-form .m-grid-2,
   .sbx-form .m-grid-3 {
@@ -974,5 +1640,13 @@
 
   .sbx-vm-actions .btn-pill-danger-subtle {
     margin-left: 0;
+  }
+
+  .sbx-size-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sbx-actions-start {
+    margin-right: 0;
   }
 }

@@ -44,6 +44,7 @@ import type {
   PinScope,
   PlanUsageResponse,
   PreviewScheduleResponse,
+  ProbeSandboxPreviewRequest,
   Project,
   ProviderAccount,
   ProviderPlan,
@@ -53,8 +54,10 @@ import type {
   ReorderProjectsResponse,
   RestartDaemonResponse,
   RunNowScheduleResponse,
+  SandboxDetectResponse,
   SandboxExposedPortResponse,
   SandboxInstance,
+  SandboxProbePreviewResponse,
   SandboxProbeResponse,
   SandboxProfile,
   SandboxSnapshotResponse,
@@ -1482,8 +1485,29 @@ export class CaptainClient {
     return this.request("GET", "/v1/sandboxes/profiles");
   }
 
+  // why: a profile that is verified first waits on its provider for up to 45 seconds before the daemon answers
   createSandboxProfile(payload: CreateSandboxProfileRequest): Promise<SandboxProfile> {
-    return this.request("POST", "/v1/sandboxes/profiles", payload);
+    return this.request(
+      "POST",
+      "/v1/sandboxes/profiles",
+      payload,
+      payload.verify_on_create ? SANDBOX_PROBE_TIMEOUT_MS : undefined,
+    );
+  }
+
+  /** What the Helmroom host already has for each kind of sandbox. No value of a variable is returned. */
+  detectSandboxProviders(): Promise<SandboxDetectResponse> {
+    return this.request("GET", "/v1/sandboxes/detect");
+  }
+
+  /** Checks settings against their provider without saving anything. */
+  probeSandboxPreview(payload: ProbeSandboxPreviewRequest): Promise<SandboxProbePreviewResponse> {
+    return this.request(
+      "POST",
+      "/v1/sandboxes/profiles/probe-preview",
+      payload,
+      SANDBOX_PROBE_TIMEOUT_MS,
+    );
   }
 
   getSandboxProfile(profileId: string): Promise<SandboxProfile> {

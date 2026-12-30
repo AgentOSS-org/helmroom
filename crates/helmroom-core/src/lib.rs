@@ -39,9 +39,10 @@ pub use provider::{
 pub use sandbox::{
     CreateSandboxProfileRequest, DeleteSandboxProfileResponse, DestroySandboxResponse,
     ExposeSandboxPortRequest, ForkSandboxRequest, ListSandboxInstancesResponse,
-    ListSandboxKindsResponse, ListSandboxProfilesResponse, RestoreSandboxRequest,
-    SandboxCapabilities, SandboxExposedPortResponse, SandboxInstance, SandboxInstanceId,
-    SandboxKind, SandboxKindInfo, SandboxProbeResponse, SandboxProfile, SandboxProfileId,
+    ListSandboxKindsResponse, ListSandboxProfilesResponse, ProbeSandboxPreviewRequest,
+    RestoreSandboxRequest, SandboxCapabilities, SandboxDetectResponse, SandboxExposedPortResponse,
+    SandboxInstance, SandboxInstanceId, SandboxKind, SandboxKindInfo, SandboxProbePreviewResponse,
+    SandboxProbeResponse, SandboxProfile, SandboxProfileId, SandboxProviderDetection,
     SandboxSnapshotResponse, SandboxState, SandboxTopology, SnapshotSandboxRequest,
     UpdateSandboxProfileRequest, UpdateWorkerSandboxRequest, resolve_sandbox_profile_id,
 };

@@ -33,7 +33,7 @@ pub use run_snapshot::{
 };
 pub use sandbox::{
     NewSandboxInstance, SandboxArtifactDir, SandboxInstanceUpdate, SandboxSecretChange,
-    require_sandbox_admin,
+    VerifiedSandboxProbe, require_sandbox_admin,
 };
 pub use schedules::ClaimedScheduleFiring;
 pub use skills::{MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES};

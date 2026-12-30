@@ -33,6 +33,15 @@ pub enum SandboxSecretChange<'a> {
     Set(&'a [u8]),
 }
 
+/// What a probe found just before a profile was saved. It is stored on the new row in the same write.
+#[derive(Debug, Clone, Copy)]
+pub struct VerifiedSandboxProbe<'a> {
+    /// What the provider answered, already scrubbed of the credential.
+    pub detail: &'a str,
+    /// What the driver said it can do. Kept only for a `custom_cli` profile.
+    pub capabilities: Option<SandboxCapabilities>,
+}
+
 /// A VM that was just started and has no row yet.
 #[derive(Debug, Clone)]
 pub struct NewSandboxInstance {
@@ -316,6 +325,80 @@ pub(crate) fn authorize_sandbox_assignment(
     Ok(())
 }
 
+/// The text fields of a new profile, checked and trimmed as they will be stored.
+struct NewProfileFields {
+    name: String,
+    auth_env_var: String,
+    cli_command: String,
+    extra_config_json: String,
+}
+
+/// Checks every field of a new profile. Nothing is read from the database and nothing is written.
+fn validate_new_profile(
+    req: &CreateSandboxProfileRequest,
+) -> Result<NewProfileFields, CaptainError> {
+    let name = validate_sandbox_profile_name(&req.name)?;
+    let auth_env_var = validate_sandbox_auth_env_var(&req.auth_env_var)?;
+    let cli_command = validate_sandbox_cli_command(req.kind, &req.cli_command)?;
+    let extra_config_json = validate_sandbox_extra_config(&req.extra_config_json)?;
+    validate_sandbox_profile_fields(
+        req.kind,
+        &req.endpoint_url,
+        &req.callback_url,
+        &req.default_image,
+        req.default_vcpu,
+        req.default_memory_mib,
+        req.default_disk_gib,
+        req.idle_pause_secs,
+        req.ttl_secs,
+    )?;
+    Ok(NewProfileFields {
+        name,
+        auth_env_var,
+        cli_command,
+        extra_config_json,
+    })
+}
+
+/// Refuses a new profile when the workspace is full or the name is taken.
+fn ensure_room_for_profile(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    name: &str,
+) -> Result<(), CaptainError> {
+    let existing: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sandbox_profiles WHERE workspace_id = ?1",
+            params![workspace_id.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(map_sql_err)?;
+    if usize::try_from(existing).unwrap_or(usize::MAX) >= MAX_SANDBOX_PROFILES_PER_WORKSPACE {
+        return Err(CaptainError::new(
+            ErrorCode::Conflict,
+            format!(
+                "A workspace can hold at most {MAX_SANDBOX_PROFILES_PER_WORKSPACE} sandbox profiles."
+            ),
+            "Remove a profile you no longer use with `helmroom sandbox profile remove <id>`.",
+        ));
+    }
+    let name_taken: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sandbox_profiles WHERE workspace_id = ?1 AND name = ?2 COLLATE NOCASE)",
+            params![workspace_id.as_str(), name],
+            |r| r.get(0),
+        )
+        .map_err(map_sql_err)?;
+    if name_taken {
+        return Err(CaptainError::new(
+            ErrorCode::Conflict,
+            format!("A sandbox profile named '{name}' already exists."),
+            "Pick another name, or update the existing profile.",
+        ));
+    }
+    Ok(())
+}
+
 fn clear_other_defaults(
     conn: &Connection,
     workspace_id: &WorkspaceId,
@@ -374,6 +457,48 @@ impl CaptainStore {
         load_profile(&self.read_conn(), workspace_id, id)
     }
 
+    /// Checks a new profile exactly as `create_sandbox_profile` will and returns it as it would be stored. Nothing is written.
+    // why: a profile that is verified before it is saved must be refused for a bad field, a full workspace or a taken name before its provider is contacted, and the provider must be asked with the very values that get saved
+    pub fn check_new_sandbox_profile(
+        &self,
+        principal: &Principal,
+        id: &SandboxProfileId,
+        req: &CreateSandboxProfileRequest,
+    ) -> Result<SandboxProfile, CaptainError> {
+        require_sandbox_admin(principal)?;
+        let fields = validate_new_profile(req)?;
+        ensure_room_for_profile(&self.read_conn(), &principal.workspace_id, &fields.name)?;
+        let now = self.clock.now();
+        Ok(SandboxProfile {
+            id: id.clone(),
+            workspace_id: principal.workspace_id.clone(),
+            name: fields.name,
+            kind: req.kind,
+            has_secret: !req.secret_value.trim().is_empty(),
+            endpoint_url: req.endpoint_url.trim().to_string(),
+            auth_env_var: fields.auth_env_var,
+            cli_command: fields.cli_command,
+            default_image: req.default_image.trim().to_string(),
+            default_vcpu: req.default_vcpu,
+            default_memory_mib: req.default_memory_mib,
+            default_disk_gib: req.default_disk_gib,
+            idle_pause_secs: req.idle_pause_secs,
+            ttl_secs: req.ttl_secs,
+            topology: req.topology,
+            network_isolated: req.network_isolated,
+            callback_url: req.callback_url.trim().to_string(),
+            extra_config_json: fields.extra_config_json,
+            enabled: req.enabled.unwrap_or(true),
+            is_default: req.is_default,
+            capabilities: SandboxCapabilities::for_kind(req.kind),
+            last_probe_ok: None,
+            last_probe_detail: String::new(),
+            last_probed_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
     /// Saves a new profile. `sealed_secret` is the credential, already encrypted by the caller.
     pub fn create_sandbox_profile(
         &self,
@@ -382,57 +507,43 @@ impl CaptainStore {
         req: &CreateSandboxProfileRequest,
         sealed_secret: Option<&[u8]>,
     ) -> Result<SandboxProfile, CaptainError> {
+        self.insert_sandbox_profile(principal, id, req, sealed_secret, None)
+    }
+
+    /// Saves a new profile whose provider was just reached, and stores what that probe found on it in the same write.
+    // why: the row and its probe result land together or not at all, so no reader ever sees a verified profile that looks unprobed
+    pub fn create_verified_sandbox_profile(
+        &self,
+        principal: &Principal,
+        id: &SandboxProfileId,
+        req: &CreateSandboxProfileRequest,
+        sealed_secret: Option<&[u8]>,
+        probe: VerifiedSandboxProbe<'_>,
+    ) -> Result<SandboxProfile, CaptainError> {
+        self.insert_sandbox_profile(principal, id, req, sealed_secret, Some(probe))
+    }
+
+    fn insert_sandbox_profile(
+        &self,
+        principal: &Principal,
+        id: &SandboxProfileId,
+        req: &CreateSandboxProfileRequest,
+        sealed_secret: Option<&[u8]>,
+        probe: Option<VerifiedSandboxProbe<'_>>,
+    ) -> Result<SandboxProfile, CaptainError> {
         require_sandbox_admin(principal)?;
-        let name = validate_sandbox_profile_name(&req.name)?;
-        let auth_env_var = validate_sandbox_auth_env_var(&req.auth_env_var)?;
-        let cli_command = validate_sandbox_cli_command(req.kind, &req.cli_command)?;
-        let extra_config_json = validate_sandbox_extra_config(&req.extra_config_json)?;
-        validate_sandbox_profile_fields(
-            req.kind,
-            &req.endpoint_url,
-            &req.callback_url,
-            &req.default_image,
-            req.default_vcpu,
-            req.default_memory_mib,
-            req.default_disk_gib,
-            req.idle_pause_secs,
-            req.ttl_secs,
-        )?;
+        let NewProfileFields {
+            name,
+            auth_env_var,
+            cli_command,
+            extra_config_json,
+        } = validate_new_profile(req)?;
         let now = self.clock.now();
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
-        let existing: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM sandbox_profiles WHERE workspace_id = ?1",
-                params![principal.workspace_id.as_str()],
-                |r| r.get(0),
-            )
-            .map_err(map_sql_err)?;
-        if usize::try_from(existing).unwrap_or(usize::MAX) >= MAX_SANDBOX_PROFILES_PER_WORKSPACE {
-            return Err(CaptainError::new(
-                ErrorCode::Conflict,
-                format!(
-                    "A workspace can hold at most {MAX_SANDBOX_PROFILES_PER_WORKSPACE} sandbox profiles."
-                ),
-                "Remove a profile you no longer use with `helmroom sandbox profile remove <id>`.",
-            ));
-        }
-        let name_taken: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sandbox_profiles WHERE workspace_id = ?1 AND name = ?2 COLLATE NOCASE)",
-                params![principal.workspace_id.as_str(), name],
-                |r| r.get(0),
-            )
-            .map_err(map_sql_err)?;
-        if name_taken {
-            return Err(CaptainError::new(
-                ErrorCode::Conflict,
-                format!("A sandbox profile named '{name}' already exists."),
-                "Pick another name, or update the existing profile.",
-            ));
-        }
+        ensure_room_for_profile(&tx, &principal.workspace_id, &name)?;
         tx.execute(
             "INSERT INTO sandbox_profiles (id, workspace_id, name, kind, endpoint_url, auth_env_var, cli_command, secret_sealed, default_image, default_vcpu, default_memory_mib, default_disk_gib, idle_pause_secs, ttl_secs, topology, network_isolated, callback_url, extra_config_json, enabled, is_default, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21)",
             params![
@@ -473,6 +584,35 @@ impl CaptainStore {
             &format!("{} ({})", name, req.kind.as_str()),
             now,
         )?;
+        if let Some(probe) = probe {
+            // why: only a custom driver states its own abilities; every built-in kind keeps its fixed matrix
+            let capabilities_json = match (req.kind, probe.capabilities) {
+                (SandboxKind::CustomCli, Some(caps)) => serde_json::to_string(&caps).ok(),
+                _ => None,
+            };
+            let detail: String = probe.detail.chars().take(512).collect();
+            tx.execute(
+                "UPDATE sandbox_profiles SET last_probe_ok = 1, last_probe_detail = ?3, last_probed_at = ?4, capabilities_json = ?5 WHERE workspace_id = ?1 AND id = ?2",
+                params![
+                    principal.workspace_id.as_str(),
+                    id.as_str(),
+                    detail,
+                    now.unix_secs(),
+                    capabilities_json,
+                ],
+            )
+            .map_err(map_sql_err)?;
+            insert_audit_tx(
+                &tx,
+                &principal.workspace_id,
+                principal.actor_type,
+                &principal.actor_id,
+                "sandbox.profile.probe",
+                id.as_str(),
+                "Probe succeeded",
+                now,
+            )?;
+        }
         insert_event_tx(
             &tx,
             &principal.workspace_id,
