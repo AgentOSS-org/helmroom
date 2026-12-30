@@ -916,6 +916,7 @@ export function NewWorkerModal({
   const firstConnectedProvider = connectedPlans[0]?.plan ?? workerDefaults.default_provider;
   const [name, setName] = useState("");
   const [avatar, setAvatar] = useState("scout");
+  const [iconsOpen, setIconsOpen] = useState(false);
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
   const [useDefault, setUseDefault] = useState(true);
@@ -932,6 +933,7 @@ export function NewWorkerModal({
     wasOpenRef.current = open;
     if (justOpened) {
       setSandboxProfileId(null);
+      setIconsOpen(false);
       const targetProv = connectedPlans.some((p) => p.plan === workerDefaults.default_provider)
         ? workerDefaults.default_provider
         : firstConnectedProvider;
@@ -1000,20 +1002,19 @@ export function NewWorkerModal({
     >
       <form className="modal-form" onSubmit={(e) => void handleSubmit(e)}>
         <div className="m-field">
-          <span className="m-label">Avatar</span>
-          <div className="avatar-picker">
-            {AVATAR_OPTIONS.slice(2, 14).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                className={`avatar-pick ${avatar === opt.id ? "avatar-pick-active" : ""}`}
-                onClick={() => setAvatar(opt.id)}
-                title={opt.label}
-              >
-                <AvatarPortrait avatarId={opt.id} name={opt.label} size={34} />
-              </button>
-            ))}
+          <span className="m-label">Icon</span>
+          <div className="crewmate-icon-field">
+            <AvatarPortrait avatarId={avatar} name={name || "Crewmate"} size={36} />
+            <button
+              type="button"
+              className="btn-pill btn-pill-ghost"
+              aria-expanded={iconsOpen}
+              onClick={() => setIconsOpen((v) => !v)}
+            >
+              {iconsOpen ? "Hide icons" : "Change icon"}
+            </button>
           </div>
+          {iconsOpen && <AvatarPicker value={avatar} onChange={setAvatar} isCaptain={false} />}
         </div>
 
         <div className="m-grid-2">
