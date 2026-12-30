@@ -689,6 +689,46 @@ export class FakeTextControl extends FakeElement {
 
 export class FakeIFrameElement extends FakeElement {}
 
+/** One choice of a drop-down list. */
+export class FakeOptionElement extends FakeElement {
+  selected = false;
+
+  get value(): string {
+    return this.getAttribute("value") ?? this.textContent;
+  }
+
+  set value(next: string) {
+    this.setAttribute("value", next);
+  }
+}
+
+/**
+ * A drop-down list. Its choice lives on its options, as in a browser, so React can set it and a test can
+ * change it the way a person does.
+ */
+export class FakeSelectElement extends FakeElement {
+  multiple = false;
+
+  get options(): FakeOptionElement[] {
+    return this.querySelectorAll("option").filter(
+      (el): el is FakeOptionElement => el instanceof FakeOptionElement,
+    );
+  }
+
+  get value(): string {
+    const options = this.options;
+    // why: with nothing chosen a browser shows the first choice that can be picked
+    const shown = options.find((o) => o.selected) ?? options.find((o) => !o.disabled);
+    return shown ? shown.value : "";
+  }
+
+  set value(next: string) {
+    for (const option of this.options) {
+      option.selected = option.value === String(next);
+    }
+  }
+}
+
 class FakeStorage {
   private readonly items = new Map<string, string>();
 
@@ -757,6 +797,12 @@ export class FakeDocument extends FakeNode {
     }
     if (name === "iframe") {
       return new FakeIFrameElement(name, this);
+    }
+    if (name === "select") {
+      return new FakeSelectElement(name, this);
+    }
+    if (name === "option") {
+      return new FakeOptionElement(name, this);
     }
     return new FakeElement(name, this);
   }
@@ -967,6 +1013,12 @@ const nativeValue = Object.getOwnPropertyDescriptor(FakeTextControl.prototype, "
 export function userInput(box: FakeTextControl, value: string, inputType: string, data: string | null): void {
   nativeValue.set!.call(box, value);
   box.dispatchEvent(new FakeEvent("input", { inputType, data, cancelable: false }));
+}
+
+/** Picks a choice of a drop-down list the way a person does: the list changes first, then `change` says so. */
+export function userSelect(list: FakeSelectElement, value: string): void {
+  list.value = value;
+  list.dispatchEvent(new FakeEvent("change", { cancelable: false }));
 }
 
 /** Types `text` one key at a time: key down, the box changes, key up. */

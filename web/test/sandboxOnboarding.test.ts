@@ -1,0 +1,1563 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { describe, it } from "node:test";
+import type {
+  SandboxDetectResponse,
+  SandboxKind,
+  SandboxKindInfo,
+  SandboxProfile,
+  SandboxProviderDetection,
+} from "../src/api/types";
+import {
+  SANDBOX_BOAT_DEFAULT_TYPE,
+  SANDBOX_BOAT_SIZES,
+  SANDBOX_EXTRA_INPUT_ID,
+  SANDBOX_FORWARDED_ACCOUNT_ENV_VARS,
+  SANDBOX_PROVIDER_CARDS,
+  accountWorksInSandbox,
+  autoSandboxProfileName,
+  buildSandboxConnectRequest,
+  buildSandboxProbePreviewRequest,
+  checkSandboxConnectForm,
+  findSandboxDetection,
+  newSandboxProviderForm,
+  nextSandboxProfileName,
+  resolveSandboxBoatSize,
+  sandboxAccountReadiness,
+  sandboxAssignTargetLabel,
+  sandboxAssignTargets,
+  sandboxCliDisplayName,
+  sandboxCredentialCopy,
+  sandboxCredentialEnvVar,
+  sandboxCredentialNoun,
+  sandboxCredentialSource,
+  sandboxDurationField,
+  sandboxDurationPresets,
+  sandboxDurationSelected,
+  sandboxEnvCredentialReady,
+  sandboxExtraSettingError,
+  sandboxFirstErrorInputId,
+  sandboxKindNeedsSecret,
+  sandboxKindSettings,
+  sandboxProfileBaseName,
+  sandboxProfileCaption,
+  sandboxProfileFacts,
+  sandboxProfileNamedAfterProvider,
+  sandboxProfileWhere,
+  sandboxProviderCards,
+  sandboxProviderHighlights,
+  sandboxProviderRequirement,
+  sandboxProviderTitle,
+  sandboxReadyBadge,
+  sandboxStrayFormError,
+  sandboxTopologyChoiceLabel,
+  splitSandboxInlineCode,
+  withSandboxProfileName,
+} from "../src/utils/sandboxOnboarding";
+import {
+  SANDBOX_KINDS,
+  buildUpdateSandboxProfileRequest,
+  emptySandboxProfileForm,
+  parseSandboxExtraConfig,
+  readSandboxNativeSettings,
+  sandboxCapabilitiesForKind,
+  sandboxProfileToForm,
+  sandboxRackbayCpuClass,
+  sandboxRackbayCpuSetting,
+  validateSandboxProfileForm,
+  writeSandboxExtraSettings,
+  writeSandboxNativeSettings,
+  type SandboxProfileFormValues,
+} from "../src/utils/sandboxes";
+
+const NOW = 1_800_000_000;
+
+const DEFAULT_ENDPOINTS: Partial<Record<SandboxKind, string>> = {
+  boat: "https://boat.dev/api/v1",
+  e2b: "https://api.e2b.app",
+  daytona: "https://app.daytona.io/api",
+  fly_sprites: "https://api.sprites.dev/v1",
+};
+
+const DEFAULT_ENV_VARS: Record<SandboxKind, string> = {
+  local: "",
+  rackbay: "RACKBAY_TOKEN",
+  boxd: "BOXD_TOKEN",
+  boat: "BOAT_API_KEY",
+  e2b: "E2B_API_KEY",
+  daytona: "DAYTONA_API_KEY",
+  fly_sprites: "SPRITES_TOKEN",
+  custom_cli: "HELMROOM_SANDBOX_TOKEN",
+};
+
+// The kinds as the daemon lists them.
+const KINDS: readonly SandboxKindInfo[] = SANDBOX_KINDS.map((kind) => ({
+  kind,
+  display_name: kind,
+  capabilities: sandboxCapabilitiesForKind(kind),
+  uses_cli: kind === "boxd" || kind === "custom_cli",
+  default_endpoint_url: DEFAULT_ENDPOINTS[kind] ?? null,
+  default_auth_env_var: DEFAULT_ENV_VARS[kind],
+  default_workspace_dir: "/workspace",
+}));
+
+function detection(
+  kind: SandboxKind,
+  overrides: Partial<SandboxProviderDetection> = {},
+): SandboxProviderDetection {
+  return {
+    kind,
+    auth_env_var: DEFAULT_ENV_VARS[kind],
+    auth_env_present: false,
+    cli_binary: kind === "boxd" || kind === "boat" ? kind : null,
+    cli_installed: false,
+    discovered_clis: [],
+    ready_hint: "",
+    ...overrides,
+  };
+}
+
+function profile(overrides: Partial<SandboxProfile> = {}): SandboxProfile {
+  const kind = overrides.kind ?? "boat";
+  return {
+    id: "sbx-1",
+    workspace_id: "default",
+    name: "boat.dev",
+    kind,
+    has_secret: false,
+    endpoint_url: "",
+    auth_env_var: "",
+    cli_command: "",
+    default_image: "",
+    default_vcpu: null,
+    default_memory_mib: null,
+    default_disk_gib: null,
+    idle_pause_secs: null,
+    ttl_secs: null,
+    topology: "shared_captain",
+    network_isolated: false,
+    callback_url: "",
+    extra_config_json: "",
+    enabled: true,
+    is_default: false,
+    capabilities: sandboxCapabilitiesForKind(kind),
+    last_probe_ok: null,
+    last_probe_detail: "",
+    last_probed_at: null,
+    created_at: NOW,
+    updated_at: NOW,
+    ...overrides,
+  };
+}
+
+function form(
+  kind: SandboxKind,
+  overrides: Partial<SandboxProfileFormValues> = {},
+): SandboxProfileFormValues {
+  return { ...emptySandboxProfileForm(kind), ...overrides };
+}
+
+describe("the provider gallery", () => {
+  it("offers the six providers first, in a fixed order, with the words people know them by", () => {
+    assert.deepEqual(
+      sandboxProviderCards("primary").map((card) => [card.kind, card.title, card.tagline]),
+      [
+        ["boat", "boat.dev", "Ubuntu MicroVMs with fast resume, fork & preview URLs."],
+        ["boxd", "boxd.sh", "Cloud MicroVMs via your local `boxd` CLI."],
+        ["e2b", "E2B", "Fast cloud sandboxes for AI code execution."],
+        ["daytona", "Daytona", "Stateful cloud & self-hosted dev sandboxes."],
+        ["fly_sprites", "Fly Sprites", "Auto-sleeping MicroVMs on Fly.io."],
+        ["rackbay", "Rackbay", "Self-hosted MicroVM rack on your hardware."],
+      ],
+    );
+  });
+
+  it("keeps the two kinds that are not a provider in a row of their own", () => {
+    assert.deepEqual(
+      sandboxProviderCards("utility").map((card) => [card.kind, card.title, card.tagline]),
+      [
+        ["custom_cli", "Custom CLI driver", "Bring your own driver program."],
+        [
+          "local",
+          "Local host opt-out",
+          "Run specific agents on this machine instead of a project sandbox.",
+        ],
+      ],
+    );
+  });
+
+  it("has exactly one card for every kind the daemon knows", () => {
+    assert.deepEqual(
+      SANDBOX_PROVIDER_CARDS.map((card) => card.kind).sort(),
+      [...SANDBOX_KINDS].sort(),
+    );
+  });
+
+  it("names a provider for people, and shows a kind it does not know as it came", () => {
+    assert.equal(sandboxProviderTitle("boat"), "boat.dev");
+    assert.equal(sandboxProviderTitle("fly_sprites"), "Fly Sprites");
+    assert.equal(sandboxProviderTitle("some_new_kind"), "some_new_kind");
+  });
+
+  it("says in a few words what each card will ask for", () => {
+    assert.equal(sandboxProviderRequirement("boat"), "Needs an API key");
+    assert.equal(sandboxProviderRequirement("e2b"), "Needs an API key");
+    assert.equal(sandboxProviderRequirement("daytona"), "Needs an API key");
+    assert.equal(sandboxProviderRequirement("fly_sprites"), "Needs a token");
+    assert.equal(sandboxProviderRequirement("rackbay"), "Needs your rack URL and token");
+    assert.equal(sandboxProviderRequirement("boxd"), "Needs the boxd CLI");
+    assert.equal(sandboxProviderRequirement("custom_cli"), "Needs a helmroom-sandbox-* program");
+    assert.equal(sandboxProviderRequirement("local"), "Nothing to connect");
+  });
+
+  it("names a provider's abilities as a few short pills", () => {
+    assert.deepEqual(
+      sandboxProviderHighlights("boat").map((chip) => chip.label),
+      ["Pause", "Fork", "Ports", "Desktop"],
+    );
+    assert.deepEqual(
+      sandboxProviderHighlights("boxd").map((chip) => chip.label),
+      ["Pause", "Fork", "Snapshot", "Ports", "Secrets", "Desktop"],
+    );
+    assert.deepEqual(
+      sandboxProviderHighlights("fly_sprites").map((chip) => chip.label),
+      ["Snapshot", "Ports"],
+    );
+    assert.deepEqual(sandboxProviderHighlights("custom_cli"), []);
+  });
+
+  it("takes a provider's abilities from the daemon when it has listed them", () => {
+    const kinds: SandboxKindInfo[] = [
+      {
+        kind: "boat",
+        display_name: "boat",
+        capabilities: { ...sandboxCapabilitiesForKind("local"), snapshot: true },
+        uses_cli: false,
+        default_endpoint_url: null,
+        default_auth_env_var: "BOAT_API_KEY",
+        default_workspace_dir: "/workspace",
+      },
+    ];
+    assert.deepEqual(
+      sandboxProviderHighlights("boat", kinds).map((chip) => chip.label),
+      ["Snapshot"],
+    );
+  });
+
+  it("cuts a line at its backticks so a command can be shown as code", () => {
+    assert.deepEqual(splitSandboxInlineCode("Cloud MicroVMs via your local `boxd` CLI."), [
+      { text: "Cloud MicroVMs via your local ", code: false },
+      { text: "boxd", code: true },
+      { text: " CLI.", code: false },
+    ]);
+    assert.deepEqual(splitSandboxInlineCode("`boxd login`"), [{ text: "boxd login", code: true }]);
+    assert.deepEqual(splitSandboxInlineCode("plain"), [{ text: "plain", code: false }]);
+    assert.deepEqual(splitSandboxInlineCode(""), []);
+  });
+
+  it("leaves a line alone when a backtick has no partner", () => {
+    // why: a provider's own words can hold a stray backtick, and the rest of the line is not a command
+    assert.deepEqual(splitSandboxInlineCode("it's 5 o`clock"), [
+      { text: "it's 5 o`clock", code: false },
+    ]);
+    assert.deepEqual(splitSandboxInlineCode("run `boxd login` or `boxd"), [
+      { text: "run `boxd login` or `boxd", code: false },
+    ]);
+    assert.deepEqual(splitSandboxInlineCode("`"), [{ text: "`", code: false }]);
+  });
+
+  it("names a profile once when it is still called after its provider", () => {
+    assert.equal(sandboxProfileNamedAfterProvider({ name: "boat.dev", kind: "boat" }), true);
+    assert.equal(sandboxProfileNamedAfterProvider({ name: "Boat.dev 2", kind: "boat" }), true);
+    assert.equal(sandboxProfileNamedAfterProvider({ name: "Staging", kind: "boat" }), false);
+
+    assert.equal(sandboxProfileCaption({ name: "boat.dev 2", kind: "boat" }), "boat.dev 2");
+    assert.equal(sandboxProfileCaption({ name: "Staging", kind: "boat" }), "Staging · boat.dev");
+    assert.equal(
+      sandboxProfileCaption({ name: "Lab rack", kind: "rackbay" }),
+      "Lab rack · Rackbay",
+    );
+  });
+});
+
+describe("what the host already has", () => {
+  const detect: SandboxDetectResponse = {
+    providers: [
+      detection("boat", { auth_env_present: true, cli_installed: true }),
+      detection("boxd", { cli_installed: true }),
+      detection("e2b"),
+      detection("custom_cli", {
+        discovered_clis: ["helmroom-sandbox-acme", "helmroom-sandbox-lab"],
+      }),
+    ],
+  };
+
+  it("finds the report for a kind, and nothing when the host was never looked at", () => {
+    assert.equal(findSandboxDetection(detect, "boat")?.auth_env_present, true);
+    assert.equal(findSandboxDetection(detect, "daytona"), null);
+    assert.equal(findSandboxDetection(null, "boat"), null);
+    assert.equal(findSandboxDetection(undefined, "boat"), null);
+  });
+
+  it("marks a provider ready when the daemon holds its credential variable", () => {
+    const badge = sandboxReadyBadge(findSandboxDetection(detect, "boat"));
+    assert.equal(badge?.label, "BOAT_API_KEY ready");
+    assert.match(badge?.title ?? "", /never leaves the daemon/);
+  });
+
+  it("marks boxd ready by its program, never by a token alone", () => {
+    assert.equal(sandboxReadyBadge(findSandboxDetection(detect, "boxd"))?.label, "boxd CLI ready");
+    assert.equal(sandboxReadyBadge(detection("boxd", { auth_env_present: true })), null);
+  });
+
+  it("counts the custom drivers it found", () => {
+    assert.equal(
+      sandboxReadyBadge(findSandboxDetection(detect, "custom_cli"))?.label,
+      "2 drivers found",
+    );
+    assert.equal(
+      sandboxReadyBadge(detection("custom_cli", { discovered_clis: ["helmroom-sandbox-acme"] }))
+        ?.label,
+      "1 driver found",
+    );
+    assert.equal(sandboxReadyBadge(detection("custom_cli")), null);
+  });
+
+  it("shows no badge when nothing is ready or nothing is known", () => {
+    assert.equal(sandboxReadyBadge(findSandboxDetection(detect, "e2b")), null);
+    assert.equal(sandboxReadyBadge(null), null);
+  });
+});
+
+describe("naming a profile without asking", () => {
+  it("calls a profile by its provider", () => {
+    assert.equal(sandboxProfileBaseName("boat"), "boat.dev");
+    assert.equal(sandboxProfileBaseName("boxd"), "boxd.sh");
+    assert.equal(sandboxProfileBaseName("e2b"), "E2B");
+    assert.equal(sandboxProfileBaseName("daytona"), "Daytona");
+    assert.equal(sandboxProfileBaseName("fly_sprites"), "Fly Sprites");
+    assert.equal(sandboxProfileBaseName("rackbay"), "Rackbay");
+    assert.equal(sandboxProfileBaseName("local"), "Local host");
+  });
+
+  it("calls a custom driver by its program", () => {
+    assert.equal(sandboxProfileBaseName("custom_cli", "helmroom-sandbox-acme"), "helmroom-sandbox-acme");
+    assert.equal(
+      sandboxProfileBaseName("custom_cli", "/opt/bin/helmroom-sandbox-acme"),
+      "helmroom-sandbox-acme",
+    );
+    assert.equal(
+      sandboxProfileBaseName("custom_cli", "C:\\tools\\helmroom-sandbox-acme.exe"),
+      "helmroom-sandbox-acme",
+    );
+    assert.equal(sandboxProfileBaseName("custom_cli", "  "), "Custom CLI");
+    assert.equal(sandboxCliDisplayName("helmroom-sandbox-lab.cmd"), "helmroom-sandbox-lab");
+  });
+
+  it("adds a number once the name is taken, whatever its letter case", () => {
+    assert.equal(nextSandboxProfileName("boat.dev", []), "boat.dev");
+    assert.equal(nextSandboxProfileName("boat.dev", ["Rack one"]), "boat.dev");
+    assert.equal(nextSandboxProfileName("boat.dev", ["boat.dev"]), "boat.dev 2");
+    assert.equal(nextSandboxProfileName("boat.dev", ["BOAT.DEV"]), "boat.dev 2");
+    assert.equal(nextSandboxProfileName("boat.dev", ["boat.dev", "boat.dev 2"]), "boat.dev 3");
+    assert.equal(nextSandboxProfileName("boat.dev", ["boat.dev", "boat.dev 3"]), "boat.dev 2");
+    assert.equal(nextSandboxProfileName("boat.dev", [" boat.dev "]), "boat.dev 2");
+  });
+
+  it("never passes the length a profile name may have", () => {
+    const long = "x".repeat(120);
+    const first = nextSandboxProfileName(long, []);
+    assert.equal([...first].length, 80);
+    const second = nextSandboxProfileName(long, [first]);
+    assert.equal([...second].length, 80);
+    assert.ok(second.endsWith(" 2"));
+    assert.notEqual(second.toLowerCase(), first.toLowerCase());
+  });
+
+  it("names a new profile from its kind and the profiles that exist", () => {
+    const existing = [{ name: "boat.dev" }, { name: "E2B" }];
+    assert.equal(autoSandboxProfileName("boat", "", existing), "boat.dev 2");
+    assert.equal(autoSandboxProfileName("daytona", "", existing), "Daytona");
+    assert.equal(
+      autoSandboxProfileName("custom_cli", "helmroom-sandbox-acme", existing),
+      "helmroom-sandbox-acme",
+    );
+  });
+
+  it("keeps a name the person typed", () => {
+    const typed = form("boat", { name: "  Staging boats " });
+    assert.equal(withSandboxProfileName(typed, [{ name: "boat.dev" }]), typed);
+    assert.equal(withSandboxProfileName(form("boat"), [{ name: "boat.dev" }]).name, "boat.dev 2");
+  });
+});
+
+describe("driver settings kept as JSON", () => {
+  it("reads the settings as an object, and refuses text that is not one", () => {
+    assert.deepEqual(parseSandboxExtraConfig(""), {});
+    assert.deepEqual(parseSandboxExtraConfig("  "), {});
+    assert.deepEqual(parseSandboxExtraConfig('{"type":"large"}'), { type: "large" });
+    assert.equal(parseSandboxExtraConfig("[1,2]"), null);
+    assert.equal(parseSandboxExtraConfig('"text"'), null);
+    assert.equal(parseSandboxExtraConfig("{broken"), null);
+  });
+
+  it("sets one setting and leaves every other key as it was", () => {
+    const before = '{"workspace_dir":"/srv/work","upload_cli":true,"future_key":{"a":1}}';
+    const after = writeSandboxExtraSettings(before, { type: "large" });
+    assert.deepEqual(JSON.parse(after), {
+      workspace_dir: "/srv/work",
+      upload_cli: true,
+      future_key: { a: 1 },
+      type: "large",
+    });
+  });
+
+  it("removes a setting for null or blank text, and ends with no text at all when none is left", () => {
+    assert.deepEqual(
+      JSON.parse(writeSandboxExtraSettings('{"type":"large","upload_cli":false}', { type: null })),
+      { upload_cli: false },
+    );
+    assert.equal(writeSandboxExtraSettings('{"type":"large"}', { type: "  " }), "");
+    assert.equal(writeSandboxExtraSettings("", { type: "" }), "");
+  });
+
+  it("hands the text back untouched when nothing changes, so an edit that changes nothing sends nothing", () => {
+    const spaced = '{ "type": "large",\n  "upload_cli": true }';
+    assert.equal(writeSandboxExtraSettings(spaced, { type: "large" }), spaced);
+    assert.equal(writeSandboxExtraSettings(spaced, { region: null }), spaced);
+    assert.equal(writeSandboxExtraSettings(spaced, {}), spaced);
+  });
+
+  it("never overwrites text that is not one JSON object", () => {
+    assert.equal(writeSandboxExtraSettings("{broken", { type: "large" }), "{broken");
+    assert.equal(writeSandboxExtraSettings("[1]", { type: "large" }), "[1]");
+  });
+
+  it("trims text it stores and keeps numbers and booleans as they are", () => {
+    assert.deepEqual(
+      JSON.parse(writeSandboxExtraSettings("", { region: " fra ", cli_timeout_secs: 120, upload_cli: false })),
+      { region: "fra", cli_timeout_secs: 120, upload_cli: false },
+    );
+  });
+
+  it("reads every setting the form has a control for", () => {
+    const native = readSandboxNativeSettings(
+      JSON.stringify({
+        type: "large",
+        region: "fra",
+        user: "agent",
+        envd_url: "https://envd.internal",
+        toolbox_url: "https://toolbox.internal",
+        api_version: "2",
+        cpu: "dedicated:4",
+        cli_timeout_secs: 300,
+        workspace_dir: "/srv/work",
+        state_dir: "/srv/state",
+      }),
+    );
+    assert.deepEqual(native, {
+      boatType: "large",
+      boxdRegion: "fra",
+      e2bUser: "agent",
+      e2bEnvdUrl: "https://envd.internal",
+      daytonaToolboxUrl: "https://toolbox.internal",
+      spritesApiVersion: "2",
+      rackbayCpu: "dedicated:4",
+      cliTimeoutSecs: "300",
+      workspaceDir: "/srv/work",
+      stateDir: "/srv/state",
+    });
+  });
+
+  it("reads nothing set from empty or broken text, and ignores values of the wrong type", () => {
+    const empty = {
+      boatType: "",
+      boxdRegion: "",
+      e2bUser: "",
+      e2bEnvdUrl: "",
+      daytonaToolboxUrl: "",
+      spritesApiVersion: "auto",
+      rackbayCpu: "",
+      cliTimeoutSecs: "",
+      workspaceDir: "",
+      stateDir: "",
+    };
+    assert.deepEqual(readSandboxNativeSettings(""), empty);
+    assert.deepEqual(readSandboxNativeSettings("{broken"), empty);
+    assert.deepEqual(
+      readSandboxNativeSettings('{"type":4,"region":null,"cli_timeout_secs":-3,"cpu":["x"]}'),
+      empty,
+    );
+  });
+
+  it("understands every spelling the Sprites driver accepts for a generation", () => {
+    const read = (value: unknown) =>
+      readSandboxNativeSettings(JSON.stringify({ api_version: value })).spritesApiVersion;
+    assert.equal(read("auto"), "auto");
+    assert.equal(read("1"), "1");
+    assert.equal(read("sprites_1"), "1");
+    assert.equal(read("2026-01-09"), "1");
+    assert.equal(read("2"), "2");
+    assert.equal(read("sprites_2"), "2");
+    assert.equal(read("2026-12-01"), "2");
+    assert.equal(read("2030-01-01"), "other");
+    assert.equal(read(2), "auto");
+  });
+
+  it("reads a CLI timeout written as a number or as digits", () => {
+    const read = (value: unknown) =>
+      readSandboxNativeSettings(JSON.stringify({ cli_timeout_secs: value })).cliTimeoutSecs;
+    assert.equal(read(120), "120");
+    assert.equal(read("900"), "900");
+    assert.equal(read(1.5), "");
+    assert.equal(read("soon"), "");
+    assert.equal(read(0), "");
+  });
+
+  it("writes only the settings a kind reads", () => {
+    assert.equal(writeSandboxNativeSettings("boat", "", { boatType: "large" }), '{"type":"large"}');
+    assert.equal(writeSandboxNativeSettings("e2b", "", { boatType: "large" }), "");
+    assert.equal(writeSandboxNativeSettings("boxd", "", { boxdRegion: "fra" }), '{"region":"fra"}');
+    assert.equal(writeSandboxNativeSettings("boat", "", { boxdRegion: "fra" }), "");
+    assert.deepEqual(
+      JSON.parse(
+        writeSandboxNativeSettings("e2b", "", { e2bUser: "agent", e2bEnvdUrl: "https://envd.internal" }),
+      ),
+      { user: "agent", envd_url: "https://envd.internal" },
+    );
+    assert.equal(
+      writeSandboxNativeSettings("daytona", "", { daytonaToolboxUrl: "https://toolbox.internal" }),
+      '{"toolbox_url":"https://toolbox.internal"}',
+    );
+    assert.equal(
+      writeSandboxNativeSettings("rackbay", "", { rackbayCpu: "dedicated:2" }),
+      '{"cpu":"dedicated:2"}',
+    );
+    assert.equal(writeSandboxNativeSettings("daytona", "", { rackbayCpu: "dedicated:2" }), "");
+  });
+
+  it("writes the Sprites generation as text and leaves it out for Auto", () => {
+    assert.equal(
+      writeSandboxNativeSettings("fly_sprites", "", { spritesApiVersion: "2" }),
+      '{"api_version":"2"}',
+    );
+    assert.equal(
+      writeSandboxNativeSettings("fly_sprites", '{"api_version":"1"}', { spritesApiVersion: "auto" }),
+      "",
+    );
+    assert.equal(
+      writeSandboxNativeSettings("fly_sprites", '{"api_version":"sprites_1","upload_cli":true}', {
+        spritesApiVersion: "auto",
+      }),
+      '{"upload_cli":true}',
+    );
+  });
+
+  it("writes a CLI timeout as a number, for the two kinds that run a program", () => {
+    assert.equal(
+      writeSandboxNativeSettings("custom_cli", "", { cliTimeoutSecs: "300" }),
+      '{"cli_timeout_secs":300}',
+    );
+    assert.equal(
+      writeSandboxNativeSettings("boxd", "", { cliTimeoutSecs: "120" }),
+      '{"cli_timeout_secs":120}',
+    );
+    assert.equal(writeSandboxNativeSettings("boat", "", { cliTimeoutSecs: "120" }), "");
+    assert.equal(
+      writeSandboxNativeSettings("custom_cli", '{"cli_timeout_secs":300}', { cliTimeoutSecs: "" }),
+      "",
+    );
+  });
+
+  it("writes the guest folders for every kind with a provider, and nothing for local", () => {
+    assert.equal(
+      writeSandboxNativeSettings("daytona", "", { workspaceDir: "/srv/work" }),
+      '{"workspace_dir":"/srv/work"}',
+    );
+    assert.equal(
+      writeSandboxNativeSettings("custom_cli", "", { stateDir: "/srv/state" }),
+      '{"state_dir":"/srv/state"}',
+    );
+    assert.equal(writeSandboxNativeSettings("local", "", { workspaceDir: "/srv/work" }), "");
+  });
+
+  it("round-trips a hand-written profile through the form without losing a key", () => {
+    const stored = '{"upload_cli":false,"workspace_dir":"/srv/work","type":"small","note":"mine"}';
+    const next = writeSandboxNativeSettings("boat", stored, { boatType: "xlarge" });
+    assert.deepEqual(JSON.parse(next), {
+      upload_cli: false,
+      workspace_dir: "/srv/work",
+      type: "xlarge",
+      note: "mine",
+    });
+    assert.equal(readSandboxNativeSettings(next).boatType, "xlarge");
+    assert.equal(readSandboxNativeSettings(next).workspaceDir, "/srv/work");
+  });
+
+  it("tells the Rackbay CPU classes apart", () => {
+    assert.equal(sandboxRackbayCpuClass(""), "shared");
+    assert.equal(sandboxRackbayCpuClass("shared:4"), "shared");
+    assert.equal(sandboxRackbayCpuClass("dedicated:2"), "dedicated");
+    assert.equal(sandboxRackbayCpuClass("dedicated"), "dedicated");
+    assert.equal(sandboxRackbayCpuClass("burst:8"), "other");
+  });
+
+  it("names a dedicated core count from the vCPU field, two when it is empty", () => {
+    assert.equal(sandboxRackbayCpuSetting("shared", "8"), "");
+    assert.equal(sandboxRackbayCpuSetting("dedicated", "8"), "dedicated:8");
+    assert.equal(sandboxRackbayCpuSetting("dedicated", ""), "dedicated:2");
+    assert.equal(sandboxRackbayCpuSetting("dedicated", "abc"), "dedicated:2");
+    assert.equal(sandboxRackbayCpuSetting("dedicated", "900"), "dedicated:2");
+  });
+});
+
+describe("the boat machine size", () => {
+  it("offers the four sizes of the driver, smallest first", () => {
+    assert.deepEqual(
+      SANDBOX_BOAT_SIZES.map((size) => [size.type, size.label, size.spec]),
+      [
+        ["small", "Small", "2 vCPU · 4 GB"],
+        ["default", "Default", "4 vCPU · 8 GB"],
+        ["large", "Large", "8 vCPU · 16 GB"],
+        ["xlarge", "XLarge", "16 vCPU · 32 GB"],
+      ],
+    );
+    assert.equal(SANDBOX_BOAT_DEFAULT_TYPE, "default");
+  });
+
+  it("starts a new boat profile on the default size and on no JSON a person has to see", () => {
+    const fresh = newSandboxProviderForm("boat");
+    assert.equal(fresh.extraConfigJson, '{"type":"default"}');
+    assert.equal(resolveSandboxBoatSize(fresh)?.type, "default");
+    assert.equal(fresh.name, "");
+    assert.equal(fresh.ttlSecs, "");
+  });
+
+  it("follows an explicit type before any numbers", () => {
+    const size = resolveSandboxBoatSize({
+      extraConfigJson: '{"type":"large"}',
+      vcpu: "2",
+      memoryMib: "1024",
+    });
+    assert.equal(size?.type, "large");
+  });
+
+  it("picks the smallest size that holds the profile's vCPU and memory, as the driver does", () => {
+    const pick = (vcpu: string, memoryMib: string) =>
+      resolveSandboxBoatSize({ extraConfigJson: "", vcpu, memoryMib })?.type ?? null;
+    assert.equal(pick("2", "4096"), "small");
+    assert.equal(pick("2", ""), "small");
+    assert.equal(pick("3", ""), "default");
+    assert.equal(pick("", "8192"), "default");
+    assert.equal(pick("", "8193"), "large");
+    assert.equal(pick("16", "32768"), "xlarge");
+    assert.equal(pick("64", "999999"), "xlarge");
+  });
+
+  it("shows no size when none is set or the type is one this console does not know", () => {
+    assert.equal(resolveSandboxBoatSize({ extraConfigJson: "", vcpu: "", memoryMib: "" }), null);
+    assert.equal(
+      resolveSandboxBoatSize({ extraConfigJson: '{"type":"gpu"}', vcpu: "2", memoryMib: "" }),
+      null,
+    );
+  });
+});
+
+describe("duration choices", () => {
+  const labels = (id: Parameters<typeof sandboxDurationPresets>[0], field = "") =>
+    sandboxDurationPresets(id, field).map((preset) => [preset.label, preset.secs]);
+
+  it("offers the choices each provider's control has", () => {
+    assert.deepEqual(labels("boat_auto_stop"), [
+      ["Never", null],
+      ["1h", 3600],
+      ["4h", 14_400],
+      ["24h", 86_400],
+    ]);
+    assert.deepEqual(labels("e2b_lifetime"), [
+      ["1h", 3600],
+      ["4h", 14_400],
+      ["24h", 86_400],
+    ]);
+    assert.deepEqual(labels("daytona_auto_stop"), [
+      ["15m", 900],
+      ["1h", 3600],
+      ["4h", 14_400],
+      ["Daytona default", null],
+    ]);
+    // why: E2B has one timer, so the choice without a time is "off": the lifetime keeps the timer
+    assert.deepEqual(labels("e2b_idle_pause"), [
+      ["Off", null],
+      ["15m", 900],
+      ["1h", 3600],
+      ["4h", 14_400],
+    ]);
+    assert.deepEqual(labels("sprites_idle"), [
+      ["Sprites default", null],
+      ["5m", 300],
+      ["15m", 900],
+      ["1h", 3600],
+    ]);
+    assert.deepEqual(labels("idle_pause"), [
+      ["Provider default", null],
+      ["15m", 900],
+      ["1h", 3600],
+      ["4h", 14_400],
+    ]);
+    assert.deepEqual(labels("ttl"), [
+      ["Never", null],
+      ["1h", 3600],
+      ["24h", 86_400],
+      ["7d", 604_800],
+    ]);
+    assert.deepEqual(labels("cli_timeout"), [
+      ["60s", null],
+      ["2m", 120],
+      ["5m", 300],
+      ["15m", 900],
+    ]);
+  });
+
+  it("adds a stored time that is none of the choices, so opening the form never hides it", () => {
+    assert.deepEqual(labels("boat_auto_stop", "7200").at(-1), ["2 h", 7200]);
+    assert.equal(labels("boat_auto_stop", "7200").length, 5);
+    assert.equal(labels("boat_auto_stop", "3600").length, 4);
+    assert.equal(labels("boat_auto_stop", "").length, 4);
+    assert.equal(labels("boat_auto_stop", "soon").length, 4);
+  });
+
+  it("marks the choice a field holds, and the one without a time for an empty field", () => {
+    const [never, hour] = sandboxDurationPresets("boat_auto_stop");
+    assert.ok(never && hour);
+    assert.equal(sandboxDurationSelected(never, ""), true);
+    assert.equal(sandboxDurationSelected(never, "3600"), false);
+    assert.equal(sandboxDurationSelected(hour, "3600"), true);
+    assert.equal(sandboxDurationSelected(hour, ""), false);
+    assert.equal(sandboxDurationField(never), "");
+    assert.equal(sandboxDurationField(hour), "3600");
+  });
+
+  it("leaves every E2B lifetime unselected for an empty field", () => {
+    assert.equal(
+      sandboxDurationPresets("e2b_lifetime").some((preset) => sandboxDurationSelected(preset, "")),
+      false,
+    );
+  });
+
+  it("only offers times the daemon accepts", () => {
+    for (const id of ["boat_auto_stop", "e2b_lifetime", "ttl"] as const) {
+      for (const preset of sandboxDurationPresets(id)) {
+        const errors = validateSandboxProfileForm(
+          form("boat", { name: "x", ttlSecs: sandboxDurationField(preset) }),
+        );
+        assert.equal(errors.ttlSecs, undefined, `${id} ${preset.label}`);
+      }
+    }
+    for (const id of ["daytona_auto_stop", "e2b_idle_pause", "sprites_idle", "idle_pause"] as const) {
+      for (const preset of sandboxDurationPresets(id)) {
+        const errors = validateSandboxProfileForm(
+          form("daytona", { name: "x", idlePauseSecs: sandboxDurationField(preset) }),
+        );
+        assert.equal(errors.idlePauseSecs, undefined, `${id} ${preset.label}`);
+      }
+    }
+  });
+});
+
+describe("the size and time settings a provider is told", () => {
+  const used = (kind: SandboxKind, extraConfigJson = "") =>
+    Object.entries(sandboxKindSettings(kind, extraConfigJson))
+      .filter(([, value]) => value)
+      .map(([key]) => key);
+
+  it("follows what each driver passes on", () => {
+    const all = ["image", "vcpu", "memory", "disk", "idlePause", "ttl"];
+    assert.deepEqual(used("rackbay"), all);
+    assert.deepEqual(used("daytona"), all);
+    assert.deepEqual(used("custom_cli"), all);
+    assert.deepEqual(used("boxd"), ["image", "vcpu", "memory", "idlePause", "ttl"]);
+    assert.deepEqual(used("e2b"), ["image", "vcpu", "memory", "idlePause", "ttl"]);
+    assert.deepEqual(used("boat"), ["image", "vcpu", "memory", "ttl"]);
+    assert.deepEqual(used("local"), []);
+  });
+
+  it("gives Sprites an image, a size and an idle time only for a profile held to Sprites 2", () => {
+    assert.deepEqual(used("fly_sprites"), []);
+    assert.deepEqual(used("fly_sprites", '{"api_version":"1"}'), []);
+    assert.deepEqual(used("fly_sprites", "{not json"), []);
+    for (const spelling of ["2", "sprites_2", "2026-12-01"]) {
+      assert.deepEqual(
+        used("fly_sprites", JSON.stringify({ api_version: spelling })),
+        ["image", "vcpu", "memory", "disk", "idlePause"],
+        spelling,
+      );
+    }
+  });
+
+  it("knows no setting for a kind it has never heard of", () => {
+    assert.deepEqual(Object.values(sandboxKindSettings("teleport")), [false, false, false, false, false, false]);
+  });
+});
+
+describe("where the credential comes from", () => {
+  const ready = detection("boat", { auth_env_present: true });
+  const bare = detection("boat");
+
+  it("prefers what was typed, then what is stored, then the daemon's variable", () => {
+    assert.equal(sandboxCredentialSource(form("boat", { secretValue: "boat_k" }), ready, true), "typed");
+    assert.equal(sandboxCredentialSource(form("boat"), ready, true), "stored");
+    assert.equal(sandboxCredentialSource(form("boat"), ready, false), "env");
+    assert.equal(sandboxCredentialSource(form("boat"), bare, false), "missing");
+  });
+
+  it("falls back to the variable when the stored credential is being removed", () => {
+    assert.equal(sandboxCredentialSource(form("boat", { clearSecret: true }), ready, true), "env");
+    assert.equal(sandboxCredentialSource(form("boat", { clearSecret: true }), bare, true), "missing");
+  });
+
+  it("cannot tell for a variable of the person's own choosing, or when the host was never looked at", () => {
+    assert.equal(
+      sandboxCredentialSource(form("boat", { authEnvVar: "MY_BOAT_KEY" }), ready, false),
+      "unknown",
+    );
+    assert.equal(sandboxCredentialSource(form("boat"), null, false), "unknown");
+    assert.equal(
+      sandboxCredentialSource(form("boat", { authEnvVar: "BOAT_API_KEY" }), ready, false),
+      "env",
+    );
+  });
+
+  it("needs none for a local profile", () => {
+    assert.equal(sandboxCredentialSource(form("local"), null, false), "none");
+  });
+
+  it("knows which providers refuse every call without a credential", () => {
+    assert.deepEqual(
+      SANDBOX_KINDS.filter((kind) => sandboxKindNeedsSecret(kind)),
+      ["rackbay", "boat", "e2b", "daytona", "fly_sprites"],
+    );
+  });
+
+  it("says whether the daemon's own variable can be used with nothing typed", () => {
+    assert.equal(sandboxEnvCredentialReady(form("boat"), ready), true);
+    assert.equal(sandboxEnvCredentialReady(form("boat", { secretValue: "boat_k" }), ready), true);
+    assert.equal(sandboxEnvCredentialReady(form("boat"), bare), false);
+    assert.equal(sandboxEnvCredentialReady(form("boat"), null), false);
+    assert.equal(sandboxEnvCredentialReady(form("boat", { authEnvVar: "OTHER" }), ready), false);
+  });
+
+  it("names the variable the daemon would read", () => {
+    assert.equal(sandboxCredentialEnvVar(form("boat"), KINDS, ready), "BOAT_API_KEY");
+    assert.equal(sandboxCredentialEnvVar(form("boat"), KINDS, null), "BOAT_API_KEY");
+    assert.equal(sandboxCredentialEnvVar(form("boat"), [], ready), "BOAT_API_KEY");
+    assert.equal(sandboxCredentialEnvVar(form("boat"), [], null), "");
+    assert.equal(
+      sandboxCredentialEnvVar(form("boat", { authEnvVar: " MY_KEY " }), KINDS, ready),
+      "MY_KEY",
+    );
+  });
+
+  it("uses the words each provider uses for its credential", () => {
+    assert.equal(sandboxCredentialNoun("boat"), "API key");
+    assert.equal(sandboxCredentialNoun("e2b"), "API key");
+    assert.equal(sandboxCredentialNoun("daytona"), "API key");
+    assert.equal(sandboxCredentialNoun("fly_sprites"), "token");
+    assert.equal(sandboxCredentialNoun("rackbay"), "token");
+    assert.deepEqual(sandboxCredentialCopy("boat"), {
+      label: "API key",
+      placeholder: "boat_...",
+      helper: "Generate in boat.dev dashboard or run `boat api-key create helmroom`",
+    });
+    assert.equal(sandboxCredentialCopy("e2b").placeholder, "e2b_...");
+    assert.equal(sandboxCredentialCopy("boxd").label, "API token");
+    assert.equal(sandboxCredentialCopy("local").label, "");
+  });
+});
+
+describe("a provider's starting form", () => {
+  it("starts from the kind's defaults with nothing typed", () => {
+    for (const kind of SANDBOX_KINDS) {
+      const fresh = newSandboxProviderForm(kind);
+      assert.equal(fresh.kind, kind);
+      assert.equal(fresh.name, "");
+      assert.equal(fresh.secretValue, "");
+      assert.equal(fresh.enabled, true);
+      assert.equal(fresh.topology, "shared_captain");
+    }
+    assert.equal(newSandboxProviderForm("e2b").extraConfigJson, "");
+  });
+
+  it("picks the one custom driver the host has, and none when there is a choice", () => {
+    const one = detection("custom_cli", { discovered_clis: ["helmroom-sandbox-acme"] });
+    const two = detection("custom_cli", {
+      discovered_clis: ["helmroom-sandbox-acme", "helmroom-sandbox-lab"],
+    });
+    assert.equal(newSandboxProviderForm("custom_cli", one).cliCommand, "helmroom-sandbox-acme");
+    assert.equal(newSandboxProviderForm("custom_cli", two).cliCommand, "");
+    assert.equal(newSandboxProviderForm("custom_cli", null).cliCommand, "");
+  });
+});
+
+describe("checking a quick-connect form", () => {
+  it("accepts boat with nothing typed when the daemon holds the key", () => {
+    const result = checkSandboxConnectForm(newSandboxProviderForm("boat"), {
+      kinds: KINDS,
+      profiles: [],
+      detection: detection("boat", { auth_env_present: true }),
+      testing: true,
+    });
+    assert.deepEqual(result, { errors: {}, ok: true });
+  });
+
+  it("asks for the key before a test the provider would refuse", () => {
+    const result = checkSandboxConnectForm(newSandboxProviderForm("boat"), {
+      kinds: KINDS,
+      detection: detection("boat"),
+      testing: true,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(
+      result.errors.secretValue,
+      "Enter the API key, or start the daemon with BOAT_API_KEY set.",
+    );
+  });
+
+  it("lets a profile be saved untested before its key exists", () => {
+    const result = checkSandboxConnectForm(newSandboxProviderForm("boat"), {
+      kinds: KINDS,
+      detection: detection("boat"),
+      testing: false,
+    });
+    assert.deepEqual(result, { errors: {}, ok: true });
+  });
+
+  it("does not guess when the host could not be looked at", () => {
+    const result = checkSandboxConnectForm(newSandboxProviderForm("e2b"), {
+      kinds: KINDS,
+      detection: null,
+      testing: true,
+    });
+    assert.equal(result.ok, true);
+  });
+
+  it("never asks boxd or a custom driver for a token", () => {
+    assert.equal(
+      checkSandboxConnectForm(newSandboxProviderForm("boxd"), {
+        kinds: KINDS,
+        detection: detection("boxd"),
+        testing: true,
+      }).ok,
+      true,
+    );
+    assert.equal(
+      checkSandboxConnectForm(form("custom_cli", { cliCommand: "helmroom-sandbox-acme" }), {
+        kinds: KINDS,
+        detection: detection("custom_cli"),
+        testing: true,
+      }).ok,
+      true,
+    );
+  });
+
+  it("needs the rack address for Rackbay and the program for a custom driver", () => {
+    const rack = checkSandboxConnectForm(form("rackbay", { secretValue: "t" }), {
+      kinds: KINDS,
+      detection: detection("rackbay"),
+      testing: true,
+    });
+    assert.match(rack.errors.endpointUrl ?? "", /rack's address/);
+    const driver = checkSandboxConnectForm(form("custom_cli"), {
+      kinds: KINDS,
+      detection: detection("custom_cli"),
+      testing: true,
+    });
+    assert.match(driver.errors.cliCommand ?? "", /driver program/);
+  });
+
+  it("accepts a stored credential for a test of an edit, and asks once it is being removed", () => {
+    const stored = profile({ has_secret: true });
+    const kept = checkSandboxConnectForm(sandboxProfileToForm(stored), {
+      kinds: KINDS,
+      detection: detection("boat"),
+      hasStoredSecret: true,
+      editing: true,
+      testing: true,
+    });
+    assert.equal(kept.ok, true);
+    const cleared = checkSandboxConnectForm(
+      { ...sandboxProfileToForm(stored), clearSecret: true },
+      {
+        kinds: KINDS,
+        detection: detection("boat"),
+        hasStoredSecret: true,
+        editing: true,
+        testing: true,
+      },
+    );
+    assert.equal(cleared.ok, false);
+    // why: with the key set to be removed there is no box to type in, so the way out named first is to keep it
+    assert.equal(
+      cleared.errors.secretValue,
+      "A test needs a credential. Keep the stored API key, or start the daemon with BOAT_API_KEY set.",
+    );
+  });
+
+  it("names a new profile by itself, and asks for the name of a saved one", () => {
+    const created = checkSandboxConnectForm(form("local"), { testing: false });
+    assert.equal(created.ok, true);
+    const edited = checkSandboxConnectForm(form("local"), { editing: true, testing: false });
+    assert.equal(edited.errors.name, "Give the profile a name.");
+  });
+
+  it("keeps the daemon's own rules for every field", () => {
+    const result = checkSandboxConnectForm(
+      form("boat", { endpointUrl: "http://boat.example.com", callbackUrl: "ftp://x" }),
+      { kinds: KINDS, detection: detection("boat", { auth_env_present: true }), testing: true },
+    );
+    assert.ok(result.errors.endpointUrl);
+    assert.ok(result.errors.callbackUrl);
+    assert.equal(result.ok, false);
+  });
+});
+
+describe("the requests a quick connect sends", () => {
+  it("creates a tested boat profile with no name typed and no credential in the body", () => {
+    const body = buildSandboxConnectRequest(newSandboxProviderForm("boat"), {
+      kinds: KINDS,
+      profiles: [{ name: "boat.dev" }],
+      verify: true,
+    });
+    assert.deepEqual(body, {
+      name: "boat.dev 2",
+      kind: "boat",
+      topology: "shared_captain",
+      network_isolated: false,
+      extra_config_json: '{"type":"default"}',
+      enabled: true,
+      is_default: false,
+      verify_on_create: true,
+    });
+  });
+
+  it("carries the typed key, the size and the auto-stop of a boat profile", () => {
+    const filled = {
+      ...newSandboxProviderForm("boat"),
+      secretValue: "  boat_secret  ",
+      ttlSecs: "14400",
+      extraConfigJson: writeSandboxNativeSettings("boat", '{"type":"default"}', { boatType: "large" }),
+    };
+    const body = buildSandboxConnectRequest(filled, { kinds: KINDS, profiles: [], verify: true });
+    assert.equal(body.name, "boat.dev");
+    assert.equal(body.secret_value, "boat_secret");
+    assert.equal(body.ttl_secs, 14_400);
+    assert.equal(body.extra_config_json, '{"type":"large"}');
+    assert.equal(body.idle_pause_secs, undefined);
+    assert.equal(body.default_vcpu, undefined);
+    assert.equal(body.verify_on_create, true);
+  });
+
+  it("leaves the flag out when saving without a test", () => {
+    const body = buildSandboxConnectRequest(newSandboxProviderForm("e2b"), {
+      kinds: KINDS,
+      profiles: [],
+      verify: false,
+    });
+    assert.equal("verify_on_create" in body, false);
+    assert.equal(body.name, "E2B");
+  });
+
+  it("never asks to verify a local profile, which has no provider", () => {
+    const body = buildSandboxConnectRequest(form("local"), { kinds: KINDS, profiles: [], verify: true });
+    assert.equal("verify_on_create" in body, false);
+    assert.deepEqual(body, {
+      name: "Local host",
+      kind: "local",
+      topology: "shared_captain",
+      network_isolated: false,
+      enabled: true,
+      is_default: false,
+    });
+  });
+
+  it("names a custom driver's profile by its program", () => {
+    const body = buildSandboxConnectRequest(
+      form("custom_cli", { cliCommand: "helmroom-sandbox-acme" }),
+      { kinds: KINDS, profiles: [], verify: true },
+    );
+    assert.equal(body.name, "helmroom-sandbox-acme");
+    assert.equal(body.cli_command, "helmroom-sandbox-acme");
+  });
+
+  it("checks unsaved settings with only what was set", () => {
+    assert.deepEqual(buildSandboxProbePreviewRequest(form("e2b"), null, KINDS), { kind: "e2b" });
+    assert.deepEqual(
+      buildSandboxProbePreviewRequest(
+        form("rackbay", {
+          endpointUrl: " https://rack.internal:7610 ",
+          secretValue: " tok ",
+          authEnvVar: "RACK_TOKEN",
+          extraConfigJson: '{"cpu":"dedicated:2"}',
+        }),
+        null,
+        KINDS,
+      ),
+      {
+        kind: "rackbay",
+        endpoint_url: "https://rack.internal:7610",
+        secret_value: "tok",
+        auth_env_var: "RACK_TOKEN",
+        extra_config_json: '{"cpu":"dedicated:2"}',
+      },
+    );
+  });
+
+  it("names the profile in a check of an edit, so its stored credential is used", () => {
+    const stored = profile({ id: "sbx-9", has_secret: true, extra_config_json: '{"type":"small"}' });
+    assert.deepEqual(buildSandboxProbePreviewRequest(sandboxProfileToForm(stored), stored, KINDS), {
+      kind: "boat",
+      extra_config_json: '{"type":"small"}',
+      existing_profile_id: "sbx-9",
+    });
+  });
+
+  it("says so when the edit removes the stored credential", () => {
+    const stored = profile({ id: "sbx-9", has_secret: true });
+    const body = buildSandboxProbePreviewRequest(
+      { ...sandboxProfileToForm(stored), clearSecret: true },
+      stored,
+      KINDS,
+    );
+    assert.equal(body.clear_secret, true);
+    assert.equal(body.existing_profile_id, "sbx-9");
+    assert.equal("secret_value" in body, false);
+    const untouched = buildSandboxProbePreviewRequest(sandboxProfileToForm(stored), stored, KINDS);
+    assert.equal("clear_secret" in untouched, false);
+  });
+
+  it("sends a typed credential in place of the stored one, and a program only for kinds that run one", () => {
+    const stored = profile({ id: "sbx-9", kind: "boxd", name: "boxd.sh", has_secret: true });
+    const body = buildSandboxProbePreviewRequest(
+      { ...sandboxProfileToForm(stored), secretValue: "new", cliCommand: "/opt/boxd" },
+      stored,
+      KINDS,
+    );
+    assert.equal(body.secret_value, "new");
+    assert.equal(body.cli_command, "/opt/boxd");
+    assert.equal(
+      "cli_command" in buildSandboxProbePreviewRequest(form("boat", { cliCommand: "x" }), null, KINDS),
+      false,
+    );
+  });
+
+  it("changes one driver setting of a saved profile and sends nothing else", () => {
+    const stored = profile({
+      has_secret: true,
+      extra_config_json: '{"upload_cli":false,"type":"small"}',
+      ttl_secs: 3600,
+    });
+    const edited = {
+      ...sandboxProfileToForm(stored),
+      extraConfigJson: writeSandboxNativeSettings("boat", stored.extra_config_json, {
+        boatType: "large",
+      }),
+    };
+    assert.deepEqual(buildUpdateSandboxProfileRequest(edited, stored, KINDS), {
+      extra_config_json: '{"upload_cli":false,"type":"large"}',
+    });
+    const same = {
+      ...sandboxProfileToForm(stored),
+      extraConfigJson: writeSandboxNativeSettings("boat", stored.extra_config_json, {
+        boatType: "small",
+      }),
+    };
+    assert.deepEqual(buildUpdateSandboxProfileRequest(same, stored, KINDS), {});
+  });
+});
+
+describe("accounts that can sign in inside a VM", () => {
+  const account = (overrides: Partial<Parameters<typeof accountWorksInSandbox>[0]> = {}) => ({
+    enabled: true,
+    env_var_name: "ANTHROPIC_API_KEY",
+    has_secret: true,
+    ...overrides,
+  });
+
+  it("lists the key and token variables an account can bring into a VM", () => {
+    assert.deepEqual(SANDBOX_FORWARDED_ACCOUNT_ENV_VARS, [
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_AUTH_TOKEN",
+      "CLAUDE_CODE_OAUTH_TOKEN",
+      "OPENAI_API_KEY",
+      "CODEX_API_KEY",
+      "GEMINI_API_KEY",
+      "GOOGLE_API_KEY",
+      "XAI_API_KEY",
+      "OPENCODE_API_KEY",
+      "OPENROUTER_API_KEY",
+    ]);
+  });
+
+  const daemonSource = new URL(
+    "../../crates/helmroom-server/src/supervisor_sandbox.rs",
+    import.meta.url,
+  );
+
+  it(
+    "keeps that list in step with what the daemon really passes into a VM",
+    // why: the console can be tested from a copy of the repository that holds only the web folder
+    { skip: existsSync(daemonSource) ? false : "the daemon's source is not in this checkout" },
+    () => {
+      const list = /const GUEST_CREDENTIAL_ENV: &\[&str\] = &\[([^\]]*)\]/.exec(
+        readFileSync(daemonSource, "utf8"),
+      );
+      assert.ok(list?.[1], "the daemon's list of variables was found");
+      const passed = [...list[1].matchAll(/"([A-Z0-9_]+)"/g)].map((match) => match[1]);
+      assert.deepEqual(
+        // why: a workspace id travels with an OpenCode key and signs nobody in by itself
+        passed.filter((name) => name !== "OPENCODE_WORKSPACE_ID"),
+        [...SANDBOX_FORWARDED_ACCOUNT_ENV_VARS],
+      );
+    },
+  );
+
+  it("counts an account that brings a key or token under one of those variables", () => {
+    for (const name of SANDBOX_FORWARDED_ACCOUNT_ENV_VARS) {
+      assert.equal(accountWorksInSandbox(account({ env_var_name: name })), true, name);
+    }
+    assert.equal(accountWorksInSandbox(account({ env_var_name: " OPENAI_API_KEY " })), true);
+  });
+
+  it("does not count a sign-in kept on this machine, a disabled account or an unknown variable", () => {
+    assert.equal(accountWorksInSandbox(account({ env_var_name: "", has_secret: false })), false);
+    assert.equal(accountWorksInSandbox(account({ has_secret: false })), false);
+    assert.equal(accountWorksInSandbox(account({ enabled: false })), false);
+    assert.equal(accountWorksInSandbox(account({ env_var_name: "CLAUDE_CONFIG_DIR" })), false);
+    assert.equal(accountWorksInSandbox(account({ env_var_name: "anthropic_api_key" })), false);
+  });
+
+  it("is ready as soon as one enabled account brings a key", () => {
+    assert.deepEqual(
+      sandboxAccountReadiness([account(), account({ env_var_name: "", has_secret: false })]),
+      { state: "ready", readyCount: 1, hostOnlyCount: 1 },
+    );
+  });
+
+  it("is worth a note when every enabled account signs in on this machine only", () => {
+    assert.deepEqual(
+      sandboxAccountReadiness([
+        account({ env_var_name: "", has_secret: false }),
+        account({ env_var_name: "CLAUDE_CONFIG_DIR", has_secret: false }),
+        account({ enabled: false }),
+      ]),
+      { state: "host_only", readyCount: 0, hostOnlyCount: 2 },
+    );
+  });
+
+  it("says nothing when no account is connected or enabled", () => {
+    assert.deepEqual(sandboxAccountReadiness([]), {
+      state: "no_accounts",
+      readyCount: 0,
+      hostOnlyCount: 0,
+    });
+    assert.equal(sandboxAccountReadiness([account({ enabled: false })]).state, "no_accounts");
+  });
+});
+
+describe("a profile card at a glance", () => {
+  it("says Default API in place of an address nobody typed", () => {
+    assert.deepEqual(sandboxProfileWhere(profile(), KINDS), {
+      label: "Default API",
+      title: "The provider's own address: https://boat.dev/api/v1",
+      isDefault: true,
+    });
+    assert.equal(
+      sandboxProfileWhere(profile({ endpoint_url: "https://boat.dev/api/v1/" }), KINDS).label,
+      "Default API",
+    );
+    assert.equal(sandboxProfileWhere(profile(), []).label, "Default API");
+  });
+
+  it("shows an address that differs from the provider's own", () => {
+    const where = sandboxProfileWhere(
+      profile({ kind: "daytona", endpoint_url: "https://daytona.internal/api" }),
+      KINDS,
+    );
+    assert.equal(where.label, "https://daytona.internal/api");
+    assert.equal(where.isDefault, false);
+  });
+
+  it("shows a rack's address, a custom driver's program and boxd's program", () => {
+    assert.equal(
+      sandboxProfileWhere(profile({ kind: "rackbay", endpoint_url: "https://rack.internal:7610" }), KINDS)
+        .label,
+      "https://rack.internal:7610",
+    );
+    assert.equal(
+      sandboxProfileWhere(profile({ kind: "custom_cli", cli_command: "helmroom-sandbox-acme" }), KINDS)
+        .label,
+      "helmroom-sandbox-acme",
+    );
+    assert.deepEqual(
+      [
+        sandboxProfileWhere(profile({ kind: "boxd" }), KINDS).label,
+        sandboxProfileWhere(profile({ kind: "boxd" }), KINDS).isDefault,
+      ],
+      ["boxd CLI", true],
+    );
+    assert.equal(
+      sandboxProfileWhere(
+        profile({ kind: "boxd", cli_command: "/opt/boxd", endpoint_url: "https://boxd.internal" }),
+        KINDS,
+      ).label,
+      "/opt/boxd · https://boxd.internal",
+    );
+    assert.equal(sandboxProfileWhere(profile({ kind: "local" }), KINDS).label, "");
+  });
+
+  it("shows a boat profile's size, snapshot and auto-stop", () => {
+    assert.deepEqual(
+      sandboxProfileFacts(
+        profile({ extra_config_json: '{"type":"default"}', default_image: "snap-1", ttl_secs: 14_400 }),
+      ).map((fact) => fact.label),
+      ["Default · 4 vCPU / 8 GB", "From snap-1", "Stops after 4 h"],
+    );
+    assert.deepEqual(
+      sandboxProfileFacts(profile({ default_vcpu: 8, default_memory_mib: 16_384 })).map(
+        (fact) => fact.label,
+      ),
+      ["Large · 8 vCPU / 16 GB"],
+    );
+    assert.deepEqual(sandboxProfileFacts(profile()), []);
+  });
+
+  it("shows what was chosen for the other providers, and nothing for defaults", () => {
+    const labels = (overrides: Partial<SandboxProfile>) =>
+      sandboxProfileFacts(profile(overrides)).map((fact) => fact.label);
+    assert.deepEqual(labels({ kind: "e2b", default_image: "base", ttl_secs: 3600 }), [
+      "Template base",
+      "Lifetime 1 h",
+    ]);
+    assert.deepEqual(labels({ kind: "daytona", default_image: "img", idle_pause_secs: 900 }), [
+      "Image img",
+      "Auto-stop 15 min",
+    ]);
+    assert.deepEqual(
+      labels({
+        kind: "rackbay",
+        extra_config_json: '{"cpu":"dedicated:4"}',
+        default_vcpu: 4,
+        default_memory_mib: 8192,
+        default_disk_gib: 40,
+      }),
+      ["Dedicated · 4 cores", "4 vCPU / 8 GB / 40 GB disk"],
+    );
+    assert.deepEqual(labels({ kind: "boxd", extra_config_json: '{"region":"fra"}', ttl_secs: 86_400 }), [
+      "fra",
+      "Ends after 1 d",
+    ]);
+    assert.deepEqual(labels({ kind: "fly_sprites", extra_config_json: '{"api_version":"1"}' }), [
+      "API v1",
+    ]);
+    assert.deepEqual(
+      labels({ kind: "custom_cli", extra_config_json: '{"cli_timeout_secs":300}' }),
+      ["CLI timeout 5 min"],
+    );
+    assert.deepEqual(labels({ kind: "fly_sprites" }), []);
+    assert.deepEqual(labels({ kind: "local" }), []);
+  });
+
+  it("leaves out a value the provider never hears about", () => {
+    const labels = (overrides: Partial<SandboxProfile>) =>
+      sandboxProfileFacts(profile(overrides)).map((fact) => fact.label);
+    const everything = {
+      default_image: "img",
+      default_vcpu: 4,
+      default_memory_mib: 8192,
+      default_disk_gib: 40,
+      idle_pause_secs: 900,
+      ttl_secs: 3600,
+    };
+    assert.deepEqual(labels({ kind: "custom_cli", ...everything }), [
+      "Image img",
+      "4 vCPU / 8 GB / 40 GB disk",
+      "Idle pause 15 min",
+      "Ends after 1 h",
+    ]);
+    // why: boxd and E2B have no disk size to set
+    assert.deepEqual(labels({ kind: "boxd", ...everything }), [
+      "Image img",
+      "4 vCPU / 8 GB",
+      "Idle pause 15 min",
+      "Ends after 1 h",
+    ]);
+    assert.deepEqual(labels({ kind: "e2b", ...everything }), [
+      "Template img",
+      "4 vCPU / 8 GB",
+      "Idle pause 15 min",
+      "Lifetime 1 h",
+    ]);
+    // why: a sprite takes an image, a size and an idle time only from a profile held to Sprites 2, and never a lifetime
+    assert.deepEqual(labels({ kind: "fly_sprites", ...everything }), []);
+    assert.deepEqual(labels({ kind: "fly_sprites", ...everything, extra_config_json: '{"api_version":"2"}' }), [
+      "API v2",
+      "Image img",
+      "4 vCPU / 8 GB / 40 GB disk",
+      "Sleeps after 15 min",
+    ]);
+    // why: boat has neither a disk size nor an idle pause
+    assert.deepEqual(labels({ ...everything }), ["Default · 4 vCPU / 8 GB", "From img", "Stops after 1 h"]);
+  });
+
+  it("names the second topology a fork only where the provider can fork", () => {
+    assert.equal(sandboxTopologyChoiceLabel("shared_captain", "boat"), "Shared Captain VM");
+    assert.equal(sandboxTopologyChoiceLabel("isolated_per_agent", "boat"), "Fork per agent");
+    assert.equal(sandboxTopologyChoiceLabel("isolated_per_agent", "fly_sprites"), "VM per agent");
+    assert.equal(sandboxTopologyChoiceLabel("isolated_per_agent", "custom_cli"), "VM per agent");
+  });
+});
+
+describe("assigning a fresh profile", () => {
+  const projects = [
+    { id: "p-1", name: "Helmroom", sandbox_profile_id: null },
+    { id: "p-2", name: "Docs", sandbox_profile_id: "sbx-old" },
+  ];
+  const missions = [
+    { id: "m-1", captain_name: "Nova", title: "Ship it", sandbox_profile_id: "sbx-1", status: "active" as const },
+    { id: "m-2", captain_name: "", title: "Untitled run", status: "completed" as const },
+    { id: "m-3", captain_name: "Old", title: "Done", status: "archived" as const },
+  ];
+
+  it("lists projects first, then every Captain that is not archived", () => {
+    assert.deepEqual(sandboxAssignTargets(projects, missions), [
+      { type: "project", id: "p-1", label: "Helmroom", currentProfileId: null },
+      { type: "project", id: "p-2", label: "Docs", currentProfileId: "sbx-old" },
+      { type: "captain", id: "m-1", label: "Nova", currentProfileId: "sbx-1" },
+      { type: "captain", id: "m-2", label: "Untitled run", currentProfileId: null },
+    ]);
+    assert.deepEqual(sandboxAssignTargets([], []), []);
+  });
+
+  it("says what a target would be moved away from", () => {
+    const [free, taken, here] = sandboxAssignTargets(projects, missions);
+    assert.ok(free && taken && here);
+    const profiles = [{ id: "sbx-old", name: "Rack one" }];
+    assert.equal(sandboxAssignTargetLabel(free, "sbx-1", profiles), "Helmroom");
+    assert.equal(sandboxAssignTargetLabel(taken, "sbx-1", profiles), "Docs (now: Rack one)");
+    assert.equal(sandboxAssignTargetLabel(taken, "sbx-1", []), "Docs (now: another profile)");
+    assert.equal(sandboxAssignTargetLabel(here, "sbx-1", profiles), "Nova (already here)");
+  });
+});
+
+describe("showing a mistake where it was made", () => {
+  it("gives a driver-settings mistake to the input that wrote the key", () => {
+    const message = "envd_url: Use https://. Plain http:// is allowed only to 127.0.0.1, [::1] or localhost.";
+    assert.equal(sandboxExtraSettingError(message, "envd_url"), message);
+    assert.equal(sandboxExtraSettingError(message, "toolbox_url"), undefined);
+    const folder = "workspace_dir must be an absolute forward-slash path such as /workspace.";
+    assert.equal(sandboxExtraSettingError(folder, "workspace_dir"), folder);
+    assert.equal(sandboxExtraSettingError(folder, "state_dir"), undefined);
+    assert.equal(sandboxExtraSettingError(undefined, "envd_url"), undefined);
+    assert.equal(sandboxExtraSettingError("This is not valid JSON.", "envd_url"), undefined);
+  });
+
+  it("matches the messages the form check really gives", () => {
+    const bad = validateSandboxProfileForm(
+      form("e2b", { name: "x", extraConfigJson: '{"envd_url":"http://envd.example.com"}' }),
+    );
+    assert.equal(sandboxExtraSettingError(bad.extraConfigJson, "envd_url"), bad.extraConfigJson);
+    const folder = validateSandboxProfileForm(
+      form("custom_cli", {
+        name: "x",
+        cliCommand: "helmroom-sandbox-acme",
+        extraConfigJson: '{"state_dir":"relative/path"}',
+      }),
+    );
+    assert.equal(sandboxExtraSettingError(folder.extraConfigJson, "state_dir"), folder.extraConfigJson);
+  });
+
+  it("finds the input of the first mistake, in the order a form shows its fields", () => {
+    assert.equal(sandboxFirstErrorInputId({}, "boat"), null);
+    assert.equal(sandboxFirstErrorInputId({ secretValue: "x", name: "y" }, "boat"), "sbx-name");
+    assert.equal(
+      sandboxFirstErrorInputId({ secretValue: "x", callbackUrl: "y" }, "boat"),
+      "sbx-secret",
+    );
+    assert.equal(sandboxFirstErrorInputId({ endpointUrl: "x" }, "rackbay"), "sbx-endpoint");
+    assert.equal(sandboxFirstErrorInputId({ cliCommand: "x" }, "custom_cli"), "sbx-cli");
+    assert.equal(
+      sandboxFirstErrorInputId({ extraConfigJson: "This is not valid JSON." }, "boat"),
+      SANDBOX_EXTRA_INPUT_ID,
+    );
+    assert.equal(
+      sandboxFirstErrorInputId({ extraConfigJson: "toolbox_url: Use https://." }, "daytona"),
+      "sbx-toolbox-url",
+    );
+    assert.equal(
+      sandboxFirstErrorInputId({ extraConfigJson: "workspace_dir must be a string." }, "custom_cli"),
+      "sbx-workspace-dir",
+    );
+  });
+
+  it("sends a setting's mistake to the JSON box when the kind's form has no input for it", () => {
+    // why: only a custom driver's form has a box for the workspace folder; every other kind keeps it in the JSON
+    for (const kind of SANDBOX_KINDS.filter((k) => k !== "custom_cli" && k !== "local")) {
+      assert.equal(
+        sandboxFirstErrorInputId({ extraConfigJson: "workspace_dir must be a string." }, kind),
+        SANDBOX_EXTRA_INPUT_ID,
+        kind,
+      );
+    }
+    assert.equal(
+      sandboxFirstErrorInputId({ extraConfigJson: "envd_url: Use https://." }, "daytona"),
+      SANDBOX_EXTRA_INPUT_ID,
+    );
+    assert.equal(
+      sandboxFirstErrorInputId({ extraConfigJson: "envd_url: Use https://." }, "e2b"),
+      "sbx-envd-url",
+    );
+  });
+
+  it("says in words a mistake that no input of a new profile's form can show", () => {
+    const tooBig = { extraConfigJson: "Keep the settings under 16 KiB." };
+    assert.equal(sandboxStrayFormError(tooBig, "boxd", false), tooBig.extraConfigJson);
+    // why: the form of a saved profile has the JSON box, which shows the mistake itself
+    assert.equal(sandboxStrayFormError(tooBig, "boxd", true), null);
+    assert.equal(
+      sandboxStrayFormError({ extraConfigJson: "envd_url: Use https://." }, "e2b", false),
+      null,
+    );
+    assert.equal(sandboxStrayFormError({ name: "Give the profile a name." }, "boat", false), null);
+    assert.equal(sandboxStrayFormError({}, "boat", false), null);
+  });
+});
+
+describe("the style rules of the setup screens", () => {
+  const css = readFileSync(new URL("../src/styles/sandboxes.css", import.meta.url), "utf8").replace(
+    /\/\*[\s\S]*?\*\//g,
+    "",
+  );
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((match) => ({
+    selectors: (match[1] ?? "").split(",").map((selector) => selector.trim()),
+    body: match[2] ?? "",
+  }));
+
+  it("adds no animation that runs for ever", () => {
+    // why: an endless animation makes the desktop's web view draw sixty times a second; the one there is belongs to the dot of a VM that is starting
+    assert.deepEqual(
+      [...css.matchAll(/@keyframes\s+([\w-]+)/g)].map((match) => match[1]),
+      ["sbx-pulse"],
+    );
+    assert.equal([...css.matchAll(/\binfinite\b/g)].length, 1);
+  });
+
+  it("keeps the focus ring on a pill and on a size card", () => {
+    // why: a chosen pill looks the same with the keyboard on it as without, so the ring is the only sign of where the keyboard is
+    const hidden = rules
+      .filter((rule) => /outline\s*:\s*(none|0)\b/.test(rule.body))
+      .flatMap((rule) => rule.selectors)
+      .filter((selector) => /\.sbx-(pill|size-card)(-on)?:focus/.test(selector));
+    assert.deepEqual(hidden, []);
+    assert.ok(rules.some((rule) => rule.selectors.includes(".sbx-pill:focus-visible")));
+    assert.ok(rules.some((rule) => rule.selectors.includes(".sbx-size-card:focus-visible")));
+  });
+});

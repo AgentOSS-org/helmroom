@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   DEFAULT_LOCAL_DAEMON_URL,
   validateDaemonUrl,
@@ -105,6 +105,7 @@ interface Props {
   readonly sandboxesLoaded: boolean;
   readonly onRefreshSandboxes: () => Promise<void>;
   readonly onUpdateProjectSandbox: (projectId: string, profileId: string | null) => Promise<void>;
+  readonly onAssignCaptainSandbox: (missionId: string, profileId: string | null) => Promise<void>;
 }
 
 const NAV_ITEMS: readonly { readonly id: SettingsSection; readonly label: string }[] = [
@@ -250,6 +251,7 @@ export function SettingsPage({
   sandboxesLoaded,
   onRefreshSandboxes,
   onUpdateProjectSandbox,
+  onAssignCaptainSandbox,
 }: Props) {
   const [expandedProviders, setExpandedProviders] = useState<Record<string, boolean>>({});
   const inactiveThresholdMins = useInactiveThresholdMins();
@@ -401,6 +403,7 @@ export function SettingsPage({
   }
 
   const connectedPlans = planUsage.filter((p) => p.account_count > 0);
+  const sandboxAccounts = useMemo(() => planUsage.flatMap((p) => p.accounts), [planUsage]);
   const defProviderConnected = connectedPlans.some((p) => p.plan === defProvider);
   const defModels = modelsForProvider(defProvider, liveModels, defProviderConnected);
   const defSpec = findModelSpec(defProvider, defModel, liveModels);
@@ -1522,6 +1525,10 @@ export function SettingsPage({
               loaded={sandboxesLoaded}
               onRefresh={onRefreshSandboxes}
               onModalOpenChange={setSandboxModalOpen}
+              accounts={sandboxAccounts}
+              onAssignProject={onUpdateProjectSandbox}
+              onAssignCaptain={onAssignCaptainSandbox}
+              onOpenAccounts={() => onChangeSection("usage")}
             />
           )}
 
