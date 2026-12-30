@@ -97,7 +97,18 @@ import {
   writeReloadGuardVersion,
   type DesktopShellSyncState,
 } from "./utils/daemonSync";
-import { extractErrorMessage } from "./utils/fileViewer";
+import {
+  cleanWorkspacePath,
+  describeDownloadFailure,
+  describeFolderElsewhere,
+  describeMissingPath,
+  describeOpenFailure,
+  isListedWorkspaceFolder,
+  parentWorkspaceFolder,
+  saysNoFileThere,
+  type WorkspaceFolderReveal,
+  type WorkspaceNotice,
+} from "./lib/workspaceOpen";
 import {
   describeRoomSandbox,
   describeSandboxError,
@@ -115,6 +126,7 @@ import {
 } from "./lib/runStatus";
 import { isRunStateBusy } from "./utils/workerActivity";
 import { CrewRail } from "./components/CrewRail";
+import { DismissButton } from "./components/DismissButton";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FleetPlane } from "./components/FleetPlane";
 import { PeerConvoView } from "./components/PeerConvoView";
@@ -442,6 +454,14 @@ export function App() {
   const wsLoadedMissionRef = useRef<string | null>(null);
   const [openedFilePane, setOpenedFilePane] = useState<SharedFile | null>(null);
   const [filePaneLoading, setFilePaneLoading] = useState(false);
+  const [workspaceNotice, setWorkspaceNotice] = useState<WorkspaceNotice | null>(null);
+  const [folderReveal, setFolderReveal] = useState<WorkspaceFolderReveal | null>(null);
+  // why: the answer to an earlier click must not replace what a later click opened
+  const fileOpenSeqRef = useRef(0);
+  const sharedFilesRef = useRef(sharedFiles);
+  sharedFilesRef.current = sharedFiles;
+  const sharedFoldersRef = useRef(sharedFolders);
+  sharedFoldersRef.current = sharedFolders;
   const [newFileFolder, setNewFileFolder] = useState("");
   const [openInboxCounts, setOpenInboxCounts] = useState<Readonly<Record<string, number>>>({});
   // why: fleet reads leave most finished crewmates out, so "Past crew" is counted only for Captains named here, whose crew has been read whole
@@ -496,6 +516,11 @@ export function App() {
   const [skillsDisplayMode, setSkillsDisplayMode] = useState<"page" | "modal">("page");
   const skillsPageOpen = skillsOpen && skillsDisplayMode === "page";
   const toolPageOpen = pinsPageOpen || schedulesPageOpen || skillsPageOpen;
+  // why: a notice answers a click made in one room, so neither it nor a late answer follows the reader to another room, to Settings, or to a page that takes the room's place
+  const noticeScreen = settingsOpen ? "settings" : toolPageOpen ? "tool-page" : viewMode;
+  const noticeContextKey = `${noticeScreen}|${desiredRoomKey}|${activePeerKey}`;
+  const noticeContextKeyRef = useRef(noticeContextKey);
+  noticeContextKeyRef.current = noticeContextKey;
   const [skills, setSkills] = useState<readonly SkillSummary[]>([]);
   const [skillsDir, setSkillsDir] = useState("");
   const [skillsRevision, setSkillsRevision] = useState(0);
@@ -2636,19 +2661,118 @@ export function App() {
     setActiveWorkerId(cur.parent_worker_id);
   }, []);
 
+  const dismissWorkspaceNotice = useCallback(() => setWorkspaceNotice(null), []);
+  const dismissLoadErr = useCallback(() => setLoadErr(null), []);
+  const handleFolderRevealed = useCallback(() => setFolderReveal(null), []);
+
+  // why: a notice about one room's link means nothing in the next room
+  useEffect(() => {
+    setWorkspaceNotice(null);
+    setFolderReveal(null);
+  }, [noticeContextKey]);
+
+  // why: before the console has loaded, the error is the daemon's state, and it is retried until it clears by itself
+  const loadErrDismissible = loadErr !== null && !connectionLost && auth?.authenticated === true;
+  const topNotice = workspaceNotice !== null ? "workspace" : loadErrDismissible ? "load" : null;
+  useEffect(() => {
+    if (topNotice === null) {
+      return;
+    }
+    function onKey(e: globalThis.KeyboardEvent) {
+      // why: a dialog on top owns Escape
+      if (e.key !== "Escape" || e.isComposing || document.querySelector('[aria-modal="true"]')) {
+        return;
+      }
+      // why: the notice is the newest thing on screen, so Escape takes it alone and leaves the file pane and the conversation behind it open
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (topNotice === "workspace") {
+        setWorkspaceNotice(null);
+      } else {
+        setLoadErr(null);
+      }
+    }
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [topNotice]);
+
+  /** Shows a folder of the open Captain's workspace in the Workspace list; an empty path shows the list itself. */
+  const revealWorkspaceFolder = useCallback((missionId: string, path: string) => {
+    setWorkspaceNotice(null);
+    setRightRailCollapsed(false);
+    setFolderReveal({ missionId, path });
+  }, []);
+
   const handleOpenFileForMission = useCallback(
-    async (missionId: string, path: string) => {
+    async (missionId: string, rawPath: string) => {
+      const path = cleanWorkspacePath(rawPath);
+      if (path.length === 0) {
+        return;
+      }
+      const seq = ++fileOpenSeqRef.current;
+      const context = noticeContextKeyRef.current;
+      /** False once a later click or another room has taken over, so this click has nothing left to say. */
+      const stillAsked = () =>
+        seq === fileOpenSeqRef.current && context === noticeContextKeyRef.current;
+      const onScreen = () => missionId === desiredMissionIdRef.current;
+      setWorkspaceNotice(null);
+      // why: a folder has no contents to open, and the list already shows this one, so go straight to it
+      if (
+        onScreen() &&
+        isListedWorkspaceFolder(path, sharedFilesRef.current, sharedFoldersRef.current)
+      ) {
+        setFilePaneLoading(false);
+        revealWorkspaceFolder(missionId, path);
+        return;
+      }
       setFilePaneLoading(true);
       try {
         const file = await client.readWorkspaceFile(missionId, path);
-        setOpenedFilePane(file);
+        if (seq === fileOpenSeqRef.current) {
+          setOpenedFilePane(file);
+        }
+        return;
       } catch (eObj) {
-        setLoadErr(eObj instanceof Error ? eObj.message : "Could not open file.");
+        if (seq === fileOpenSeqRef.current) {
+          setFilePaneLoading(false);
+        }
+        if (!stillAsked()) {
+          return;
+        }
+        if (!saysNoFileThere(eObj)) {
+          setWorkspaceNotice(describeOpenFailure(path, eObj));
+          return;
+        }
+        // why: the daemon lists a folder among its parent's folders whether or not it holds anything, so this tells a folder from a path with nothing at it
+        const isFolder = await client
+          .listWorkspace(missionId, { dir: parentWorkspaceFolder(path) })
+          .then(
+            (res) => (res.folders ?? []).includes(path),
+            () => false,
+          );
+        if (!stillAsked()) {
+          return;
+        }
+        const captainName =
+          missionsRef.current.find((m) => m.id === missionId)?.captain_name ?? "this Captain";
+        if (isFolder && onScreen()) {
+          revealWorkspaceFolder(missionId, path);
+        } else if (isFolder) {
+          setWorkspaceNotice(describeFolderElsewhere(path, captainName));
+        } else {
+          setWorkspaceNotice(describeMissingPath(path, captainName, onScreen()));
+        }
+        if (onScreen()) {
+          // why: the list on screen was behind the disk: it lacked a folder that is there, or still showed a file that is gone
+          void refreshMissionWorkspace(missionId, true);
+        }
       } finally {
-        setFilePaneLoading(false);
+        if (seq === fileOpenSeqRef.current) {
+          setFilePaneLoading(false);
+        }
       }
     },
-    [client],
+    [client, revealWorkspaceFolder, refreshMissionWorkspace],
   );
 
   const handleOpenFile = useCallback(
@@ -3167,7 +3291,7 @@ export function App() {
   const handleDownloadFileForMission = useCallback(
     (missionId: string, path: string) => {
       void client.downloadWorkspaceFile(missionId, path).catch((eObj: unknown) => {
-        setLoadErr(extractErrorMessage(eObj, "Could not download file."));
+        setWorkspaceNotice(describeDownloadFailure(path, eObj));
       });
     },
     [client],
@@ -3503,7 +3627,7 @@ export function App() {
           </div>
         )}
         {loadErr && !connectionLost && (
-          <div className="top-toast" role="alert">
+          <div className="top-toast" role="alert" data-load-error="true">
             <span>{loadErr}</span>
             <div className="top-toast-actions">
               <button
@@ -3520,6 +3644,35 @@ export function App() {
               >
                 Settings
               </button>
+              {loadErrDismissible && <DismissButton label="Dismiss error" onDismiss={dismissLoadErr} />}
+            </div>
+          </div>
+        )}
+        {workspaceNotice && (
+          <div
+            className={`top-toast ${workspaceNotice.tone === "info" ? "top-toast-notice" : ""}`}
+            role={workspaceNotice.tone === "error" ? "alert" : "status"}
+            data-workspace-notice={workspaceNotice.tone}
+          >
+            <span className="top-toast-text">
+              <strong className="top-toast-title">{workspaceNotice.title}</strong>
+              <span className="top-toast-detail">{workspaceNotice.detail}</span>
+            </span>
+            <div className="top-toast-actions">
+              {workspaceNotice.canBrowse && selectedMissionId && (
+                <button
+                  type="button"
+                  className="btn-pill btn-pill-ghost"
+                  data-action="browse-workspace"
+                  onClick={() => revealWorkspaceFolder(selectedMissionId, "")}
+                >
+                  Browse workspace
+                </button>
+              )}
+              <DismissButton
+                label={workspaceNotice.tone === "error" ? "Dismiss error" : "Dismiss notice"}
+                onDismiss={dismissWorkspaceNotice}
+              />
             </div>
           </div>
         )}
@@ -3775,6 +3928,8 @@ export function App() {
                     onOpenFile={handleOpenWorkspaceFile}
                     onDownloadFile={handleDownloadFile}
                     onRefreshWorkspace={handleRefreshCurrentWorkspace}
+                    revealFolder={folderReveal}
+                    onFolderRevealed={handleFolderRevealed}
                     onCollapseRightRail={handleCollapseRightRail}
                     resizingRightRail={resizingRightRail}
                     onResizeRightRailDown={handleRightRailResizeDown}
@@ -3841,6 +3996,8 @@ export function App() {
                     }
                     variant="chat"
                     onClose={() => {
+                      // why: a read still on its way must not reopen the pane the reader has just closed
+                      fileOpenSeqRef.current += 1;
                       setOpenedFilePane(null);
                       setFilePaneLoading(false);
                     }}

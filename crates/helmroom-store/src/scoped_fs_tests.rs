@@ -192,6 +192,22 @@ fn folders_and_missing_files_are_not_regular_files() {
     assert_eq!(read(&sb.dir, "notes/plan.md").expect("kept"), "inside");
 }
 
+#[test]
+fn a_folder_is_told_apart_from_a_file_and_from_nothing() {
+    let sb = sandbox();
+    assert!(sb.dir.is_dir("notes"));
+    assert!(!sb.dir.is_dir("notes/plan.md"), "a file is not a folder");
+    assert!(!sb.dir.is_dir("notes/absent"), "nothing is there");
+    assert!(
+        !sb.dir.is_dir("notes/plan.md/child"),
+        "nothing lies below a file"
+    );
+    for rel in ["", "/", "..", "../outside", "notes/../../outside", "/etc"] {
+        assert!(!sb.dir.is_dir(rel), "{rel:?} is not a plain relative path");
+    }
+    outside_is_untouched(&sb);
+}
+
 #[cfg(unix)]
 mod links {
     use std::os::unix::fs::symlink;
@@ -280,6 +296,12 @@ mod links {
                 sb.dir.link_stays_inside(link),
                 Err(ScopedFsError::Escape)
             ));
+            // why: saying "a folder" here would tell what a link out of the directory leads to
+            assert!(!sb.dir.is_dir(link), "is_dir {link}");
+            assert!(
+                !sb.dir.is_dir(&format!("{link}/sub")),
+                "is_dir through {link}"
+            );
         }
         outside_is_untouched(&sb);
     }
@@ -359,6 +381,7 @@ mod links {
             sb.dir.create_dir_all(link).expect("the link is a folder");
             assert!(!sb.dir.list(link).expect("list").is_empty());
             assert!(sb.dir.link_stays_inside(link).expect("inside"));
+            assert!(sb.dir.is_dir(link), "{link} leads to a folder inside");
             // why: the strict operations take no link at all, wherever it leads
             assert!(matches!(
                 sb.dir.open_regular_strict(&file),

@@ -7008,11 +7008,7 @@ impl CaptainStore {
         }
 
         let Some((content, sz, updated_by, updated_at)) = db_row else {
-            return Err(CaptainError::new(
-                ErrorCode::NotFound,
-                format!("Shared file '{rel}' not found."),
-                "List files in the mission shared workspace first.",
-            ));
+            return Err(shared_file_absent_error(&disk_root, &rel));
         };
         read_by.dedup();
         Ok(SharedFile {
@@ -7069,12 +7065,9 @@ impl CaptainStore {
             )
             .optional()
             .map_err(map_sql_err)?;
+        drop(conn);
         let Some(content) = db_content else {
-            return Err(CaptainError::new(
-                ErrorCode::NotFound,
-                format!("Shared file '{rel}' not found."),
-                "List files in the mission shared workspace first.",
-            ));
+            return Err(shared_file_absent_error(&disk_root, &rel));
         };
         Ok((content.into_bytes(), mime_type))
     }
@@ -10385,6 +10378,23 @@ fn read_open_file_range(
 /// `None` means the file is not on disk as a regular file inside the workspace, so only a recorded copy can answer.
 fn open_shared_disk_file(disk_root: &Path, rel: &str) -> Option<OpenedFile> {
     ScopedDir::open(disk_root).ok()?.open_regular(rel).ok()
+}
+
+/// The error for a shared path that has no file to read: a folder is there, or nothing is.
+fn shared_file_absent_error(disk_root: &Path, rel: &str) -> CaptainError {
+    // why: a folder is a real place in the workspace, and "not found" sent its reader looking for a file that was never missing
+    if ScopedDir::open(disk_root).is_ok_and(|dir| dir.is_dir(rel)) {
+        return CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("'{rel}' is a folder in the shared workspace, not a file."),
+            "List the mission shared workspace and read a file inside this folder.",
+        );
+    }
+    CaptainError::new(
+        ErrorCode::NotFound,
+        format!("Shared file '{rel}' not found."),
+        "List files in the mission shared workspace first.",
+    )
 }
 
 pub fn parse_http_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
