@@ -783,6 +783,11 @@ async fn dispatch_tool(
             {
                 return res;
             }
+            if let Some(res) =
+                crate::progress_api::dispatch_progress_mcp_tool(state, principal, other, args).await
+            {
+                return res;
+            }
             Err(CaptainError::new(
                 ErrorCode::NotFound,
                 format!("Unknown MCP tool '{other}'."),
@@ -1133,5 +1138,6 @@ pub fn mcp_tool_schemas() -> Vec<Value> {
     tools.extend(crate::scheduler::schedule_mcp_tool_schemas());
     tools.extend(crate::skills_api::skills_mcp_tool_schemas());
     tools.extend(crate::sandbox_api::sandbox_mcp_tool_schemas());
+    tools.extend(crate::progress_api::progress_mcp_tool_schemas());
     tools
 }

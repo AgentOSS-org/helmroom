@@ -1,0 +1,1237 @@
+/* Structured mission progress banner, flush pop-down overlay sheet, and inline interactive chat cards.
+ * Uses only tokens.css variables so dark and light themes stay native to Helmroom.
+ */
+
+/* -------------------------------------------------------------------------
+ * 1. Top 46px Progress Banner (sits directly under .chat-header)
+ * ------------------------------------------------------------------------- */
+
+.progress-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 46px;
+  padding: 6px 20px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+  position: relative;
+  z-index: 25;
+}
+
+.progress-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.progress-banner-left::-webkit-scrollbar {
+  display: none;
+}
+
+.progress-spark-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding-right: 4px;
+}
+
+.progress-spark-svg {
+  display: block;
+  overflow: visible;
+}
+
+.progress-pips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+}
+
+.progress-pip {
+  width: 3.5px;
+  height: 14px;
+  border-radius: 2px;
+  background: var(--line-strong);
+  transition: background var(--ease);
+}
+
+.progress-pip-filled {
+  background: var(--ok);
+}
+
+.progress-slots {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.progress-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 0 14px;
+  border-left: 1px solid var(--line);
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.progress-slot:first-child {
+  border-left: none;
+  padding-left: 0;
+}
+
+.progress-slot-label {
+  font-size: 9.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-muted);
+  line-height: 1.2;
+}
+
+.progress-slot-value-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.25;
+}
+
+.progress-slot-value {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.progress-slot-delta {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--ink-secondary);
+}
+
+.progress-slot-delta.tone-ok {
+  color: var(--ok);
+}
+
+.progress-slot-delta.tone-warn {
+  color: var(--warn);
+}
+
+.progress-slot-delta.tone-danger {
+  color: var(--danger);
+}
+
+.progress-slot-delta.tone-accent {
+  color: var(--accent);
+}
+
+.progress-tone-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--ink-muted);
+}
+
+.progress-tone-dot.tone-ok {
+  background: var(--ok);
+}
+
+.progress-tone-dot.tone-warn {
+  background: var(--warn);
+}
+
+.progress-tone-dot.tone-danger {
+  background: var(--danger);
+}
+
+.progress-tone-dot.tone-accent {
+  background: var(--accent);
+}
+
+.progress-lock-icon {
+  color: var(--warn);
+  flex-shrink: 0;
+}
+
+.progress-banner-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.progress-paused-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--warn);
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+}
+
+.progress-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-elevated);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--ease), border-color var(--ease);
+}
+
+.progress-toggle-btn:hover {
+  background: var(--surface-hover);
+}
+
+.progress-toggle-btn-open {
+  background: var(--surface-active);
+  border-color: var(--line-strong);
+}
+
+/* -------------------------------------------------------------------------
+ * 2. Flush Pop-Down Overlay Sheet (floats over .chat-body-stage without scroll jump)
+ * ------------------------------------------------------------------------- */
+
+.progress-sheet-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 23;
+  background: transparent;
+}
+
+.progress-sheet {
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 16px;
+  z-index: 24;
+  max-height: min(520px, 76%);
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-top: none;
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+  box-shadow: var(--shadow-popover);
+  overflow: hidden;
+}
+
+.progress-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-elevated);
+  flex-shrink: 0;
+}
+
+.progress-sheet-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.progress-sheet-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.progress-sheet-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--ease), color var(--ease), border-color var(--ease);
+}
+
+.progress-sheet-tab:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.progress-sheet-tab-active {
+  background: var(--surface-active);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.progress-sheet-tab-count {
+  font-size: 11px;
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+.progress-sheet-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.progress-sheet-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--ease), border-color var(--ease);
+}
+
+.progress-sheet-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.progress-sheet-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.progress-sheet-btn-paused {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: var(--warn);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.progress-sheet-btn-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+}
+
+.progress-sheet-btn-ghost:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.progress-sheet-body {
+  padding: 16px;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.progress-sheet-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.progress-sheet-grid-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (max-width: 900px) {
+  .progress-sheet-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.progress-panel {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.progress-panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.progress-panel-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+
+.progress-panel-sub {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Climb Chart */
+
+.progress-chart-wrap {
+  width: 100%;
+  min-width: 0;
+}
+
+.progress-chart-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.progress-chart-grid {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.progress-chart-axis {
+  fill: var(--ink-muted);
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+}
+
+.progress-chart-baseline {
+  stroke: var(--ink-muted);
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+  opacity: 0.65;
+}
+
+.progress-chart-baseline-label {
+  fill: var(--ink-muted);
+  font-size: 10px;
+}
+
+.progress-chart-line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.progress-chart-projected {
+  fill: none;
+  stroke: var(--ok);
+  stroke-width: 2;
+  stroke-dasharray: 5 4;
+  stroke-linecap: round;
+}
+
+.progress-chart-point {
+  fill: var(--bg);
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.progress-chart-point-latest {
+  fill: var(--accent);
+  stroke: var(--bg);
+  stroke-width: 2;
+}
+
+.progress-chart-point-projected {
+  fill: var(--bg);
+  stroke: var(--ok);
+  stroke-width: 2;
+}
+
+.progress-chart-callout {
+  fill: var(--ink);
+  font-size: 10.5px;
+  font-weight: 650;
+}
+
+.progress-chart-callout-projected {
+  fill: var(--ok);
+  font-size: 10.5px;
+  font-weight: 650;
+}
+
+/* Active Ideas */
+
+.progress-idea-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.progress-idea-row {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.progress-idea-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.progress-idea-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.progress-idea-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.progress-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--surface-active);
+  color: var(--ink-secondary);
+}
+
+.progress-pill.tone-ok {
+  background: var(--ok-subtle);
+  color: var(--ok);
+}
+
+.progress-pill.tone-warn {
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--warn);
+}
+
+.progress-pill.tone-danger {
+  background: var(--danger-subtle);
+  color: var(--danger);
+}
+
+.progress-pill.tone-accent {
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+
+/* Learnings impact bars */
+
+.progress-learning-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.progress-learning-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.progress-learning-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.progress-learning-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.progress-learning-impact {
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.progress-learning-impact.verdict-proven {
+  color: var(--ok);
+}
+
+.progress-learning-impact.verdict-disproven {
+  color: var(--danger);
+}
+
+.progress-learning-impact.verdict-testing {
+  color: var(--warn);
+}
+
+.progress-learning-impact.verdict-retired {
+  color: var(--ink-muted);
+}
+
+.progress-bar-track {
+  height: 5px;
+  width: 100%;
+  border-radius: 99px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.progress-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--ink-muted);
+  transition: width 220ms ease;
+}
+
+.progress-bar-fill.tone-ok,
+.progress-bar-fill.verdict-proven {
+  background: var(--ok);
+}
+
+.progress-bar-fill.tone-danger,
+.progress-bar-fill.verdict-disproven {
+  background: var(--danger);
+}
+
+.progress-bar-fill.tone-warn,
+.progress-bar-fill.verdict-testing {
+  background: var(--warn);
+}
+
+.progress-bar-fill.tone-accent {
+  background: var(--accent);
+}
+
+.progress-learning-summary {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  line-height: 1.4;
+}
+
+/* Splits / Test integrity funnel */
+
+.progress-split-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.progress-split-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.progress-split-row-sealed {
+  border-color: rgba(245, 158, 11, 0.38);
+  background: rgba(245, 158, 11, 0.05);
+}
+
+.progress-split-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.progress-split-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.progress-split-sub {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.progress-split-meta {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+/* -------------------------------------------------------------------------
+ * 3. Inline Interactive Chat Cards (native inside .msg-row)
+ * ------------------------------------------------------------------------- */
+
+.msg-row-card {
+  align-items: flex-start;
+}
+
+.msg-card-col {
+  flex: 1;
+  min-width: 0;
+  max-width: 720px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.msg-card-col .msg-meta {
+  justify-content: flex-start;
+  margin-bottom: 0;
+}
+
+.msg-card-col .msg-meta .msg-time {
+  margin-left: 0;
+}
+
+.chat-card {
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.chat-card-resolved {
+  border-color: var(--line);
+}
+
+.chat-card-compact {
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.chat-card-compact-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.chat-card-compact-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  line-height: 1.4;
+}
+
+.chat-card-compact-title {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.chat-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.chat-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chat-card-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ink);
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+}
+
+.chat-card-summary {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+/* Comparison visual block (before -> after bars + big gain) */
+
+.chat-card-compare {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(150px, 0.85fr);
+  gap: 16px;
+  align-items: center;
+  padding: 13px 15px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+
+@media (max-width: 680px) {
+  .chat-card-compare {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.chat-card-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.chat-card-bar-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.chat-card-bar-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.chat-card-bar-label {
+  color: var(--ink-secondary);
+  font-weight: 550;
+}
+
+.chat-card-bar-val {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.chat-card-bar-val.tone-ok {
+  color: var(--ok);
+}
+
+.chat-card-bar-val.tone-accent {
+  color: var(--accent);
+}
+
+.chat-card-bar-val.tone-warn {
+  color: var(--warn);
+}
+
+.chat-card-bar-val.tone-danger {
+  color: var(--danger);
+}
+
+.chat-card-delta-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-left: 14px;
+  border-left: 1px solid var(--line);
+}
+
+@media (max-width: 680px) {
+  .chat-card-delta-box {
+    padding-left: 0;
+    padding-top: 10px;
+    border-left: none;
+    border-top: 1px solid var(--line);
+  }
+}
+
+.chat-card-delta-big {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+  color: var(--ink);
+}
+
+.chat-card-delta-big.tone-ok {
+  color: var(--ok);
+}
+
+.chat-card-delta-big.tone-accent {
+  color: var(--accent);
+}
+
+.chat-card-delta-big.tone-warn {
+  color: var(--warn);
+}
+
+.chat-card-delta-big.tone-danger {
+  color: var(--danger);
+}
+
+.chat-card-delta-sub {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-muted);
+}
+
+/* Media Compare Card (side-by-side frames + 0s / 1s / 2.5s scrubber) */
+
+.chat-card-frame-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-xs);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.chat-card-frame-tab {
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--ease), color var(--ease);
+}
+
+.chat-card-frame-tab:hover {
+  color: var(--ink);
+}
+
+.chat-card-frame-tab-active {
+  background: var(--surface-active);
+  color: var(--ink);
+}
+
+.chat-card-media-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 680px) {
+  .chat-card-media-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.chat-card-media-side {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.chat-card-media-frame {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  padding: 0;
+  cursor: pointer;
+  display: block;
+}
+
+.chat-card-media-frame img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.chat-card-media-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 650;
+  background: rgba(12, 13, 16, 0.82);
+  color: var(--ink);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.chat-card-media-badge.tone-ok {
+  color: var(--ok);
+  border-color: rgba(52, 211, 153, 0.35);
+}
+
+.chat-card-media-badge.tone-warn {
+  color: var(--warn);
+}
+
+.chat-card-media-badge.tone-danger {
+  color: var(--danger);
+}
+
+.chat-card-media-caption {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.chat-card-media-label {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.chat-card-media-sub {
+  color: var(--ink-muted);
+  margin-left: 5px;
+  font-weight: 450;
+}
+
+.chat-card-media-metric {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.chat-card-media-metric.tone-ok {
+  color: var(--ok);
+}
+
+/* A/B Pick Card */
+
+.chat-card-ab-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 720px) {
+  .chat-card-ab-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.chat-card-ab-opt {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 11px;
+  min-width: 0;
+}
+
+.chat-card-ab-opt-chosen {
+  border-color: var(--ok);
+  background: rgba(52, 211, 153, 0.06);
+}
+
+.chat-card-ab-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chat-card-ab-label {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.chat-card-ab-meta {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.chat-card-ab-body {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  white-space: pre-wrap;
+}
+
+.chat-card-ab-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chat-card-ab-pick-btn {
+  flex: 1;
+}
+
+/* Technical details disclosure + footer actions */
+
+.chat-card-details {
+  padding: 10px 12px;
+  border-radius: var(--radius-xs);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+}
+
+.chat-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.chat-card-proof-toggle {
+  border: none;
+  background: transparent;
+  padding: 4px 2px;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: color var(--ease);
+}
+
+.chat-card-proof-toggle:hover {
+  color: var(--ink);
+}
+
+.chat-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.chat-card-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 13px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-elevated);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--ease), border-color var(--ease), color var(--ease);
+}
+
+.chat-card-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.chat-card-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.chat-card-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.chat-card-btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.chat-card-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink-secondary);
+}
+
+.chat-card-btn-ghost:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.chat-card-btn-danger {
+  background: var(--danger-subtle);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: var(--danger);
+}
+
+.chat-card-btn-danger:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.22);
+}
+
+.chat-card-resolved-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ok);
+  background: var(--ok-subtle);
+}
+
+.chat-card-error {
+  font-size: 11.5px;
+  color: var(--danger);
+}
+
+/* Modal pop-out container */
+
+.progress-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}

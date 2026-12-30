@@ -8,6 +8,7 @@ import "./styles/skills.css";
 import "./styles/attachments.css";
 import "./styles/broadcast.css";
 import "./styles/sandboxes.css";
+import "./styles/progress.css";
 import { installExternalLinkHandler } from "./api/externalLink";
 import { App } from "./App";
 import { watchTyping } from "./lib/typingPause";

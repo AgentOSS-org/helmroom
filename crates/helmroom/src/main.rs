@@ -5,6 +5,7 @@ mod config;
 mod mcp_bridge;
 mod open_cmd;
 mod pins_cmd;
+mod progress_cmd;
 mod sandbox_cmd;
 mod schedules_cmd;
 mod skills_cmd;
@@ -53,6 +54,7 @@ use crate::open_cmd::{
     OpenOptions, default_open_listen, handle_open_cmd, resolve_helmroomd_binary,
 };
 use crate::pins_cmd::{PinCmd, handle_pin_cmd};
+use crate::progress_cmd::{CardCmd, ProgressCmd, handle_card_cmd, handle_progress_cmd};
 use crate::sandbox_cmd::{SandboxCmd, handle_sandbox_cmd, resolve_sandbox_flag};
 use crate::schedules_cmd::{ScheduleCmd, handle_schedule};
 use crate::skills_cmd::{SkillCmd, handle_skill_cmd};
@@ -223,6 +225,21 @@ enum Commands {
     Pin {
         #[command(subcommand)]
         action: PinCmd,
+    },
+    #[command(
+        about = "Publish, inspect, pause, or clear a mission's structured progress banner and sealed vaults"
+    )]
+    Progress {
+        #[command(subcommand)]
+        action: ProgressCmd,
+    },
+    #[command(
+        visible_alias = "cards",
+        about = "Publish, list, update, or respond to interactive chat cards"
+    )]
+    Card {
+        #[command(subcommand)]
+        action: CardCmd,
     },
     #[command(
         visible_alias = "schedules",
@@ -2545,6 +2562,8 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
             }
         },
         Commands::Pin { action } => handle_pin_cmd(&api, cli.json, action).await,
+        Commands::Progress { action } => handle_progress_cmd(&api, cli.json, action).await,
+        Commands::Card { action } => handle_card_cmd(&api, cli.json, action).await,
         Commands::Schedule { action } => handle_schedule(&api, action, cli.json).await,
         Commands::Sandbox { action } => {
             handle_sandbox_cmd(&api, action, cli.json, cli.token_stdin).await

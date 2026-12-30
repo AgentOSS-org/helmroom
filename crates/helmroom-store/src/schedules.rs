@@ -1502,6 +1502,7 @@ impl CaptainStore {
             relation: ChatRelation::HumanDirect,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         })
     }

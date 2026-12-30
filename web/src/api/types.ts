@@ -1135,7 +1135,195 @@ export interface ChatMessage {
   readonly relation: ChatRelation;
   readonly body: string;
   readonly attachments?: readonly ChatAttachment[];
+  readonly card?: ChatCard | null;
   readonly created_at: number;
+}
+
+export type ProgressTone = "neutral" | "ok" | "warn" | "danger" | "accent";
+export type SparklineKind = "line" | "pips";
+export type LearningVerdict = "proven" | "disproven" | "testing" | "retired";
+export type CardKind = "decision" | "notice" | "media_compare" | "ab_pick";
+export type CardStatus = "open" | "resolved" | "dismissed";
+export type CardActionStyle = "primary" | "subtle" | "ghost" | "danger";
+
+export interface SparklineConfig {
+  readonly kind: SparklineKind;
+  readonly values?: readonly number[];
+  readonly filled?: number;
+  readonly total?: number;
+}
+
+export interface BannerSlot {
+  readonly label: string;
+  readonly value: string;
+  readonly delta?: string | null;
+  readonly tone?: ProgressTone;
+  readonly locked?: boolean;
+}
+
+export interface ChartPoint {
+  readonly label: string;
+  readonly value: number;
+  readonly note?: string | null;
+  readonly projected?: boolean;
+}
+
+export interface ChartBaseline {
+  readonly label: string;
+  readonly value: number;
+  readonly tone?: ProgressTone;
+}
+
+export interface ProgressChart {
+  readonly title: string;
+  readonly subtitle?: string | null;
+  readonly unit?: string | null;
+  readonly y_min?: number | null;
+  readonly y_max?: number | null;
+  readonly points: readonly ChartPoint[];
+  readonly baselines?: readonly ChartBaseline[];
+}
+
+export interface ProgressIdea {
+  readonly id: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly status_label: string;
+  readonly tone?: ProgressTone;
+  readonly details?: string | null;
+}
+
+export interface ProgressLearning {
+  readonly id: string;
+  readonly title: string;
+  readonly impact_label: string;
+  readonly bar_pct: number;
+  readonly verdict: LearningVerdict;
+  readonly details?: string | null;
+}
+
+export interface ProgressSplit {
+  readonly id: string;
+  readonly step: number;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly status_label: string;
+  readonly tone?: ProgressTone;
+  readonly sealed?: boolean;
+  readonly vault_path?: string | null;
+  readonly checksum?: string | null;
+}
+
+export interface MissionProgress {
+  readonly workspace_id: string;
+  readonly mission_id: string;
+  readonly title?: string | null;
+  readonly sparkline?: SparklineConfig | null;
+  readonly slots: readonly BannerSlot[];
+  readonly chart?: ProgressChart | null;
+  readonly ideas?: readonly ProgressIdea[];
+  readonly learnings?: readonly ProgressLearning[];
+  readonly splits?: readonly ProgressSplit[];
+  readonly paused: boolean;
+  readonly updated_by: string;
+  readonly updated_at: number;
+}
+
+export interface MissionProgressResponse {
+  readonly progress: MissionProgress | null;
+}
+
+export interface CardAction {
+  readonly id: string;
+  readonly label: string;
+  readonly style?: CardActionStyle;
+  readonly reply_text?: string | null;
+  readonly open_file_path?: string | null;
+  readonly dismiss?: boolean;
+}
+
+export interface CardBarItem {
+  readonly label: string;
+  readonly value_label: string;
+  readonly pct: number;
+  readonly tone?: ProgressTone;
+}
+
+export interface CardComparison {
+  readonly items: readonly CardBarItem[];
+  readonly highlight_value?: string | null;
+  readonly highlight_caption?: string | null;
+}
+
+export interface MediaFrameSide {
+  readonly path: string;
+  readonly title: string;
+  readonly subtitle?: string | null;
+  readonly stat?: string | null;
+  readonly stat_tone?: ProgressTone;
+  readonly badge?: string | null;
+}
+
+export interface MediaFrameSet {
+  readonly label: string;
+  readonly left: MediaFrameSide;
+  readonly right: MediaFrameSide;
+}
+
+export interface AbOption {
+  readonly id: string;
+  readonly label: string;
+  readonly meta?: string | null;
+  readonly body: string;
+  readonly pick_label?: string | null;
+  readonly flag_label?: string | null;
+  readonly flag_reply_text?: string | null;
+}
+
+export interface CardResponseRecord {
+  readonly action_id?: string | null;
+  readonly option_id?: string | null;
+  readonly label: string;
+  readonly note?: string | null;
+  readonly actor_id: string;
+  readonly responded_at: number;
+}
+
+export interface ChatCard {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly mission_id: string;
+  readonly room_worker_id?: string | null;
+  readonly message_id: string;
+  readonly kind: CardKind;
+  readonly status: CardStatus;
+  readonly tone?: ProgressTone;
+  readonly compact?: boolean;
+  readonly title: string;
+  readonly summary?: string | null;
+  readonly badge_label?: string | null;
+  readonly comparison?: CardComparison | null;
+  readonly frames?: readonly MediaFrameSet[];
+  readonly options?: readonly AbOption[];
+  readonly technical_details?: string | null;
+  readonly actions?: readonly CardAction[];
+  readonly response?: CardResponseRecord | null;
+  readonly created_by: string;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export interface RespondChatCardRequest {
+  readonly action_id?: string | null;
+  readonly option_id?: string | null;
+  readonly flagged?: boolean;
+  readonly note?: string | null;
+  readonly silent?: boolean;
+}
+
+export interface RespondChatCardResponse {
+  readonly card: ChatCard;
+  readonly reply_message?: ChatMessage | null;
 }
 
 export interface TopologyMissionWorkspace {

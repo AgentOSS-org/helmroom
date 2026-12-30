@@ -8391,6 +8391,10 @@ fn build_captain_system_prompt(
         );
     }
     lines.push(
+        "- Progress banner & interactive chat cards (optional; use for hillclimbing, benchmarks, A/B reviews, or visual checks so the human sees plain-English status and clicks decisions directly in chat): `helmroom progress show|set|clear --mission \"$HELMROOM_MISSION_ID\" ...` (supports sealed holdout `vault_path` locks enforced against crewmates) and `helmroom card post|list|update --mission \"$HELMROOM_MISSION_ID\" ...` (`decision`, `notice`, `media_compare`, `ab_pick`)"
+            .to_string(),
+    );
+    lines.push(
         "- Escalate a human decision: `helmroom inbox ask --mission \"$HELMROOM_MISSION_ID\" \"<question>\"`".to_string(),
     );
     lines.push(

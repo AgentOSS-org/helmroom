@@ -124,6 +124,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         30,
         include_str!("../migrations/030_skill_proposal_base_revision.sql"),
     ),
+    (
+        31,
+        include_str!("../migrations/031_mission_progress_and_cards.sql"),
+    ),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
@@ -2393,6 +2397,7 @@ impl CaptainStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
         verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        crate::progress::check_mission_not_paused_tx(&tx, principal, mission_id)?;
 
         let defaults = load_mission_worker_defaults_tx(&tx, &principal.workspace_id, mission_id)?;
         let can_choose_profile = matches!(
@@ -3367,6 +3372,7 @@ impl CaptainStore {
             relation: ChatRelation::ContextCheckpoint,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         })
     }
@@ -6503,8 +6509,11 @@ impl CaptainStore {
         let validated_prefix = if clean_dir.is_empty() {
             String::new()
         } else {
-            validate_shared_rel_path(clean_dir)?
+            let p = validate_shared_rel_path(clean_dir)?;
+            self.enforce_sealed_vault_access(principal, mission_id, &p)?;
+            p
         };
+        let sealed_vaults = self.sealed_vault_paths_for_principal(principal, mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
         if validated_prefix.is_empty() && !disk_root.is_dir() {
             let files = self.list_recorded_shared_files(
@@ -6542,6 +6551,12 @@ impl CaptainStore {
             let Ok(clean_rel) = validate_shared_rel_path(&rel) else {
                 continue;
             };
+            if sealed_vaults
+                .iter()
+                .any(|v| helmroom_core::progress::is_path_inside_vault(&clean_rel, v))
+            {
+                continue;
+            }
             if entry.is_dir {
                 folders.insert(clean_rel);
             } else {
@@ -6617,6 +6632,7 @@ impl CaptainStore {
                 self.list_shared_workspace_adaptive(principal, mission_id, 600)?;
             return Ok((files, folders, lazy));
         }
+        let sealed_vaults = self.sealed_vault_paths_for_principal(principal, mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
         let mut files = BTreeMap::new();
         let mut folders = BTreeSet::new();
@@ -6662,6 +6678,12 @@ impl CaptainStore {
                     let Ok(clean_rel) = validate_shared_rel_path(&rel) else {
                         continue;
                     };
+                    if sealed_vaults
+                        .iter()
+                        .any(|v| helmroom_core::progress::is_path_inside_vault(&clean_rel, v))
+                    {
+                        continue;
+                    }
                     if meta.is_dir() {
                         if is_ignored_workspace_dir(name) {
                             continue;
@@ -6711,8 +6733,9 @@ impl CaptainStore {
     ) -> Result<(Vec<SharedFileMeta>, Vec<String>, usize, bool), CaptainError> {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
+        let sealed_vaults = self.sealed_vault_paths_for_principal(principal, mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
-        let (files, folders, truncated) = if disk_root.is_dir() {
+        let (mut files, mut folders, truncated) = if disk_root.is_dir() {
             // why: an agent's checkout can hold hundreds of thousands of files, and one listing of all of them took hundreds of megabytes that the process then kept
             let (disk_map, folders, truncated) =
                 scan_shared_workspace_disk_bounded(&disk_root, max_files, max_folders);
@@ -6722,6 +6745,18 @@ impl CaptainStore {
             let files = self.list_recorded_shared_files(principal, mission_id, None)?;
             (files, Vec::new(), false)
         };
+        if !sealed_vaults.is_empty() {
+            files.retain(|f| {
+                !sealed_vaults
+                    .iter()
+                    .any(|v| helmroom_core::progress::is_path_inside_vault(&f.path, v))
+            });
+            folders.retain(|d| {
+                !sealed_vaults
+                    .iter()
+                    .any(|v| helmroom_core::progress::is_path_inside_vault(d, v))
+            });
+        }
         let total_files = files.len();
         Ok((files, folders, total_files, truncated))
     }
@@ -6865,6 +6900,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let (db_row, mut read_by) = {
             let conn = self.conn.lock();
             if matches!(principal.actor_type, ActorType::Captain | ActorType::Worker) {
@@ -7039,6 +7075,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let mime_type = infer_shared_file_mime(&rel).to_string();
 
         let disk_root = self.shared_workspace_dir(mission_id);
@@ -7088,6 +7125,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let disk_root = self.shared_workspace_dir(mission_id);
         let not_found = |what: &str| {
             CaptainError::new(
@@ -7131,6 +7169,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let mime_type = infer_shared_file_mime(&rel).to_string();
 
         let disk_root = self.shared_workspace_dir(mission_id);
@@ -7159,6 +7198,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let mime_type = infer_shared_file_mime(&rel).to_string();
 
         let disk_root = self.shared_workspace_dir(mission_id);
@@ -7207,6 +7247,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceWrite)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         if content.len() > 262_144 {
             return Err(CaptainError::new(
                 ErrorCode::InvalidInput,
@@ -7885,6 +7926,7 @@ impl CaptainStore {
             relation,
             body: clean_body,
             attachments,
+            card: None,
             created_at: now,
         })
     }
@@ -7952,6 +7994,7 @@ impl CaptainStore {
             relation: ChatRelation::AgentReply,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         })
     }
@@ -8045,6 +8088,7 @@ impl CaptainStore {
             relation,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         })
     }
@@ -8134,6 +8178,7 @@ impl CaptainStore {
             relation,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         })
     }
@@ -8340,6 +8385,7 @@ impl CaptainStore {
             relation: ChatRelation::AdminInterject,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         };
         Ok((msg, name_a, name_b))
@@ -8495,6 +8541,7 @@ impl CaptainStore {
         for msg in &mut out {
             self.hydrate_chat_attachments(msg);
         }
+        self.hydrate_chat_cards(&principal.workspace_id, &mut out);
         out.reverse();
         Ok((out, has_more))
     }
@@ -9895,6 +9942,7 @@ pub(crate) fn map_chat_row(
             relation: ChatRelation::parse(&rel_s)?,
             body,
             attachments,
+            card: None,
             created_at: Timestamp::from_unix_secs(created),
         })
     })())
@@ -10204,7 +10252,7 @@ fn set_file_mode_0600(_path: &Path) -> Result<(), CaptainError> {
     Ok(())
 }
 
-fn resolve_principal_display_name(
+pub(crate) fn resolve_principal_display_name(
     conn: &Connection,
     principal: &Principal,
     mission_id: &MissionId,

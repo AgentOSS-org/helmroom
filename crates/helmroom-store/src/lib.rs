@@ -5,6 +5,7 @@ mod auth;
 mod db;
 mod hygiene;
 mod pins;
+mod progress;
 mod run_snapshot;
 mod sandbox;
 mod schedules;

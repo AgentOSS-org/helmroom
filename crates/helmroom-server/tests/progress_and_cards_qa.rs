@@ -1,0 +1,678 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use helmroom_core::auth::{ActorType, Principal, Scope};
+use helmroom_core::contract::{
+    CreateMissionRequest, PROTOCOL_HEADER, PROTOCOL_VERSION, SpawnWorkerRequest,
+    WriteWorkspaceFileRequest,
+};
+use helmroom_core::progress::{ChatCard, MissionProgress, RespondChatCardResponse};
+use helmroom_core::provider::ProviderPlan;
+use helmroom_core::types::{Mission, Worker, WorkspaceId};
+use helmroom_server::{AppConfig, AppState, RuntimeMode, Supervisor, build_router};
+use helmroom_store::CaptainStore;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+type TestServerHandle = (
+    String,
+    Arc<AppState>,
+    watch::Sender<bool>,
+    tempfile::TempDir,
+);
+
+async fn spawn_test_server(mode: RuntimeMode) -> Result<TestServerHandle, String> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let store =
+        Arc::new(CaptainStore::open(tmp.path().join("captain.db")).map_err(|e| e.to_string())?);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let url = format!("http://{addr}");
+    let supervisor = Arc::new(Supervisor::new(Arc::clone(&store), mode, url.clone()));
+    if mode == RuntimeMode::SimulatedDemo {
+        supervisor
+            .seed_demo_workspace()
+            .map_err(|e| e.to_string())?;
+    }
+    let (tx, rx) = watch::channel(false);
+    let state = Arc::new(
+        AppState::new(
+            store,
+            supervisor,
+            AppConfig {
+                listen: addr,
+                data_dir: tmp.path().to_path_buf(),
+                assets_dir: None,
+                secure_cookies: false,
+                allow_unbootstrapped_loopback: true,
+            },
+            rx,
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    let router =
+        build_router(Arc::clone(&state)).into_make_service_with_connect_info::<SocketAddr>();
+    let mut shut_rx = tx.subscribe();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = shut_rx.changed().await;
+            })
+            .await;
+    });
+    Ok((url, state, tx, tmp))
+}
+
+#[tokio::test]
+async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
+    let (url, state, tx, _tmp) = spawn_test_server(RuntimeMode::SimulatedDemo)
+        .await
+        .expect("spawn server");
+    let client = reqwest::Client::new();
+
+    // Create a dedicated hillclimber mission as local operator
+    let create_resp = client
+        .post(format!("{url}/v1/missions"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&CreateMissionRequest {
+            project_id: None,
+            captain_name: Some("Remnant".to_string()),
+            captain_avatar: Some("coral".to_string()),
+            title: "Memory Hillclimb".to_string(),
+            goal: "Climb memory benchmark accuracy safely".to_string(),
+            repo_path: String::new(),
+            target_branch: Some("main".to_string()),
+            captain_provider: ProviderPlan::Claude,
+            captain_model: Some("claude-opus-4-6".to_string()),
+            captain_reasoning: None,
+            account_id: None,
+            sandbox_profile_id: None,
+        })
+        .send()
+        .await
+        .expect("create mission");
+    assert_eq!(create_resp.status(), 200);
+    let mission: Mission = create_resp.json().await.expect("mission json");
+    let mid = mission.id.as_str().to_string();
+
+    // 1. Zero-tax default: new mission has progress: null
+    let empty_prog: Value = client
+        .get(format!("{url}/v1/missions/{mid}/progress"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("get empty progress")
+        .json()
+        .await
+        .expect("empty progress json");
+    assert!(empty_prog["progress"].is_null());
+
+    // Mint Captain and Worker tokens to test real authority boundaries
+    let op = Principal::operator(WorkspaceId::default_workspace(), "operator:test");
+    let (_, captain_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "captain-hillclimb",
+            ActorType::Captain,
+            &format!("captain:{mid}"),
+            Some(&mission.id),
+            None,
+            Scope::captain_scopes(),
+            Some(3600),
+        )
+        .expect("mint captain token");
+
+    // Spawn an initial worker while fleet is NOT paused
+    let worker_resp = client
+        .post(format!("{url}/v1/workers"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .json(&SpawnWorkerRequest {
+            mission_id: mission.id.clone(),
+            parent_worker_id: None,
+            name: Some("Scout".to_string()),
+            avatar: None,
+            title: "Explore training split".to_string(),
+            prompt: "Analyze discovery patterns".to_string(),
+            provider: Some(ProviderPlan::Claude),
+            model: Some("claude-opus-4-6".to_string()),
+            reasoning_effort: None,
+            account_id: None,
+            sandbox_profile_id: None,
+        })
+        .send()
+        .await
+        .expect("spawn worker");
+    assert_eq!(worker_resp.status(), 200);
+    let worker: Worker = worker_resp.json().await.expect("worker json");
+
+    let (_, worker_tok) = state
+        .store
+        .mint_token(
+            &op,
+            "worker-scout",
+            ActorType::Worker,
+            &format!("worker:{}", worker.id.as_str()),
+            Some(&mission.id),
+            Some(&worker.id),
+            Scope::worker_scopes(),
+            Some(3600),
+        )
+        .expect("mint worker token");
+
+    // 2. Captain publishes structured MissionProgress with a sealed holdout vault
+    let progress_payload = json!({
+        "title": "Memory Accuracy",
+        "sparkline": { "kind": "line", "values": [48, 52, 56, 61] },
+        "slots": [
+            { "label": "Leaderboard", "value": "#1 of 7", "delta": "61% (+13%)", "tone": "ok" },
+            { "label": "Active experiments", "value": "1 ready · 3 testing", "tone": "accent" },
+            { "label": "Final exams", "value": "5 of 5 sealed", "tone": "warn", "locked": true }
+        ],
+        "chart": {
+            "title": "Accuracy at 100K memory scale",
+            "subtitle": "9.3 ms lookup · 0 leaked deletions",
+            "unit": "%",
+            "points": [
+                { "label": "Dec 23", "value": 48 },
+                { "label": "Dec 27", "value": 55 },
+                { "label": "Today", "value": 61, "note": "61% today" },
+                { "label": "Next", "value": 64, "note": "Next ready ↑", "projected": true }
+            ],
+            "baselines": [
+                { "label": "Best rival (54%)", "value": 54 }
+            ]
+        },
+        "ideas": [
+            {
+                "id": "multihop",
+                "title": "Multi-hop memory",
+                "summary": "Solved 24 more hard questions (+29%) with zero regressions.",
+                "status_label": "Ready for you",
+                "tone": "ok"
+            }
+        ],
+        "learnings": [
+            {
+                "id": "oss-gift",
+                "title": "Concrete proof in first 2 seconds",
+                "impact_label": "Strong win",
+                "bar_pct": 88,
+                "verdict": "proven"
+            }
+        ],
+        "splits": [
+            {
+                "id": "train",
+                "step": 1,
+                "title": "Learn patterns",
+                "subtitle": "256 post pairs · open to researchers",
+                "status_label": "Active",
+                "tone": "ok",
+                "sealed": false
+            },
+            {
+                "id": "holdout",
+                "step": 2,
+                "title": "Final exam",
+                "subtitle": "79 unseen pairs · hidden from agents",
+                "status_label": "Sealed",
+                "tone": "warn",
+                "sealed": true,
+                "vault_path": "study/holdout_vault"
+            }
+        ]
+    });
+
+    // Worker cannot mutate mission progress
+    let worker_set = client
+        .put(format!("{url}/v1/missions/{mid}/progress"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&worker_tok)
+        .json(&progress_payload)
+        .send()
+        .await
+        .expect("worker progress set");
+    assert_eq!(worker_set.status(), 403);
+
+    // Captain publishes mission progress cleanly
+    let cap_set = client
+        .put(format!("{url}/v1/missions/{mid}/progress"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .json(&progress_payload)
+        .send()
+        .await
+        .expect("captain progress set");
+    assert_eq!(cap_set.status(), 200);
+    let saved_prog: MissionProgress = cap_set.json().await.expect("progress json");
+    assert_eq!(saved_prog.payload.slots.len(), 3);
+    assert!(!saved_prog.paused);
+
+    // 3. Sealed holdout vault enforcement at the store/HTTP layer
+    for (rel, body) in [
+        ("study/discovery.jsonl", "{\"id\":1}\n"),
+        (
+            "study/holdout_vault/labels.jsonl",
+            "{\"secret_label\":\"A\"}\n",
+        ),
+        (
+            "study/holdout_vault_public/readme.md",
+            "Public sibling note",
+        ),
+    ] {
+        let wr = client
+            .put(format!("{url}/v1/missions/{mid}/workspace/file"))
+            .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+            .json(&WriteWorkspaceFileRequest {
+                path: rel.to_string(),
+                content: body.to_string(),
+            })
+            .send()
+            .await
+            .expect("write workspace file");
+        assert_eq!(wr.status(), 200, "operator should write {rel}");
+    }
+
+    // Worker CANNOT read, raw-fetch, write, or list inside sealed vault
+    let worker_read_vault = client
+        .get(format!(
+            "{url}/v1/missions/{mid}/workspace/file?path=study/holdout_vault/labels.jsonl"
+        ))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&worker_tok)
+        .send()
+        .await
+        .expect("worker read vault");
+    assert_eq!(worker_read_vault.status(), 403);
+
+    let worker_raw_vault = client
+        .get(format!(
+            "{url}/v1/missions/{mid}/workspace/raw?path=study/holdout_vault/labels.jsonl"
+        ))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&worker_tok)
+        .send()
+        .await
+        .expect("worker raw vault");
+    assert_eq!(worker_raw_vault.status(), 403);
+
+    let worker_write_vault = client
+        .put(format!("{url}/v1/missions/{mid}/workspace/file"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&worker_tok)
+        .json(&WriteWorkspaceFileRequest {
+            path: "study/holdout_vault/tamper.txt".to_string(),
+            content: "nope".to_string(),
+        })
+        .send()
+        .await
+        .expect("worker write vault");
+    assert_eq!(worker_write_vault.status(), 403);
+
+    let worker_dir_vault = client
+        .get(format!(
+            "{url}/v1/missions/{mid}/workspace?dir=study/holdout_vault"
+        ))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&worker_tok)
+        .send()
+        .await
+        .expect("worker dir vault");
+    assert_eq!(worker_dir_vault.status(), 403);
+
+    // Worker search MUST also hide sealed vault files
+    let worker_search: Value = client
+        .get(format!("{url}/v1/missions/{mid}/workspace?q=labels"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&worker_tok)
+        .send()
+        .await
+        .expect("worker search")
+        .json()
+        .await
+        .expect("search json");
+    assert!(
+        worker_search["files"]
+            .as_array()
+            .expect("search files")
+            .is_empty(),
+        "sealed vault leaked into worker search: {worker_search}"
+    );
+
+    // Worker listing & searching MUST filter out sealed vault entries
+    let worker_list: Value = client
+        .get(format!("{url}/v1/missions/{mid}/workspace"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&worker_tok)
+        .send()
+        .await
+        .expect("worker list")
+        .json()
+        .await
+        .expect("list json");
+    let listed_paths: Vec<&str> = worker_list["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert!(listed_paths.contains(&"study/discovery.jsonl"));
+    assert!(listed_paths.contains(&"study/holdout_vault_public/readme.md"));
+    assert!(
+        !listed_paths.iter().any(|p| p.contains("holdout_vault/")),
+        "sealed vault paths leaked into worker listing: {listed_paths:?}"
+    );
+
+    // Worker CAN still read sibling prefix (`holdout_vault_public`) and open discovery file
+    let worker_read_sibling = client
+        .get(format!(
+            "{url}/v1/missions/{mid}/workspace/file?path=study/holdout_vault_public/readme.md"
+        ))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&worker_tok)
+        .send()
+        .await
+        .expect("worker read sibling");
+    assert_eq!(worker_read_sibling.status(), 200);
+
+    // Captain retains access to sealed vault for final evaluation
+    let cap_read_vault = client
+        .get(format!(
+            "{url}/v1/missions/{mid}/workspace/file?path=study/holdout_vault/labels.jsonl"
+        ))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .send()
+        .await
+        .expect("captain read vault");
+    assert_eq!(cap_read_vault.status(), 200);
+
+    // 4. Real fleet pause enforcement
+    let pause_resp = client
+        .post(format!("{url}/v1/missions/{mid}/progress/pause"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "paused": true }))
+        .send()
+        .await
+        .expect("pause fleet");
+    assert_eq!(pause_resp.status(), 200);
+    let paused_prog: MissionProgress = pause_resp.json().await.expect("paused json");
+    assert!(paused_prog.paused);
+
+    // Captain spawn MUST fail closed with 409 Conflict while paused
+    let blocked_spawn = client
+        .post(format!("{url}/v1/workers"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .json(&SpawnWorkerRequest {
+            mission_id: mission.id.clone(),
+            parent_worker_id: None,
+            name: Some("BlockedScout".to_string()),
+            avatar: None,
+            title: "Should fail while paused".to_string(),
+            prompt: "Do not start".to_string(),
+            provider: Some(ProviderPlan::Claude),
+            model: Some("claude-opus-4-6".to_string()),
+            reasoning_effort: None,
+            account_id: None,
+            sandbox_profile_id: None,
+        })
+        .send()
+        .await
+        .expect("blocked spawn");
+    assert_eq!(blocked_spawn.status(), 409);
+
+    // Captain CANNOT unpause once paused by operator
+    let cap_resume = client
+        .post(format!("{url}/v1/missions/{mid}/progress/pause"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .json(&json!({ "paused": false }))
+        .send()
+        .await
+        .expect("captain resume");
+    assert_eq!(cap_resume.status(), 403);
+
+    // Operator resumes fleet, and Captain can spawn again
+    let op_resume = client
+        .post(format!("{url}/v1/missions/{mid}/progress/pause"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "paused": false }))
+        .send()
+        .await
+        .expect("operator resume");
+    assert_eq!(op_resume.status(), 200);
+
+    let resumed_spawn = client
+        .post(format!("{url}/v1/workers"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .json(&SpawnWorkerRequest {
+            mission_id: mission.id.clone(),
+            parent_worker_id: None,
+            name: Some("ResumedScout".to_string()),
+            avatar: None,
+            title: "Runs after resume".to_string(),
+            prompt: "Continue hillclimbing".to_string(),
+            provider: Some(ProviderPlan::Claude),
+            model: Some("claude-opus-4-6".to_string()),
+            reasoning_effort: None,
+            account_id: None,
+            sandbox_profile_id: None,
+        })
+        .send()
+        .await
+        .expect("resumed spawn");
+    assert_eq!(resumed_spawn.status(), 200);
+
+    // 5. Interactive chat cards lifecycle + inline hydration in GET /v1/chat
+    let post_decision = client
+        .post(format!("{url}/v1/missions/{mid}/cards"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .json(&json!({
+            "kind": "decision",
+            "tone": "ok",
+            "title": "Promote multi-hop memory as our new best?",
+            "summary": "Connects facts across separate conversations with zero regressions.",
+            "badge_label": "Passed blind review",
+            "comparison": {
+                "items": [
+                    { "label": "Current best", "value_label": "82 / 300", "pct": 27, "tone": "neutral" },
+                    { "label": "With multi-hop memory", "value_label": "106 / 300", "pct": 35, "tone": "ok" }
+                ],
+                "highlight_value": "+29%",
+                "highlight_caption": "24 more hard questions solved · 0 safety regressions"
+            },
+            "technical_details": "Commit c85286b · MuSiQue 82->106/300 (p=0.00018)",
+            "actions": [
+                { "id": "defer", "label": "Not yet", "style": "subtle", "dismiss": true },
+                { "id": "promote", "label": "Make new best", "style": "primary", "reply_text": "Promote multi-hop memory as our new best build." }
+            ]
+        }))
+        .send()
+        .await
+        .expect("post decision card");
+    assert_eq!(post_decision.status(), 200);
+    let decision_card: ChatCard = post_decision.json().await.expect("decision card json");
+
+    // Verify GET /v1/chat hydrates the card directly on its message
+    let chat_list: Value = client
+        .get(format!("{url}/v1/chat?mission_id={mid}"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("list chat")
+        .json()
+        .await
+        .expect("chat json");
+    let hydrated = chat_list["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .find(|m| m["id"].as_str() == Some(decision_card.message_id.as_str()))
+        .expect("card message present in chat stream");
+    assert_eq!(
+        hydrated["card"]["id"].as_str(),
+        Some(decision_card.id.as_str())
+    );
+    assert_eq!(hydrated["card"]["status"].as_str(), Some("open"));
+
+    // Worker CANNOT respond to a human decision card
+    let worker_resp_card = client
+        .post(format!(
+            "{url}/v1/missions/{mid}/cards/{}/respond",
+            decision_card.id.as_str()
+        ))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&worker_tok)
+        .json(&json!({ "action_id": "promote" }))
+        .send()
+        .await
+        .expect("worker respond card");
+    assert_eq!(worker_resp_card.status(), 403);
+
+    // Operator responds -> resolves card & records human reply
+    let op_resp_card = client
+        .post(format!(
+            "{url}/v1/missions/{mid}/cards/{}/respond",
+            decision_card.id.as_str()
+        ))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "action_id": "promote" }))
+        .send()
+        .await
+        .expect("operator respond card");
+    assert_eq!(op_resp_card.status(), 200);
+    let resolved: RespondChatCardResponse = op_resp_card.json().await.expect("respond json");
+    assert_eq!(resolved.card.status.as_str(), "resolved");
+    assert_eq!(
+        resolved.card.response.as_ref().map(|r| r.label.as_str()),
+        Some("Make new best")
+    );
+    assert!(resolved.reply_message.is_some());
+
+    // 6. MCP parity: tools/list includes all 8 new tools, and MCP can post & respond to ab_pick card
+    let mcp_list: Value = client
+        .post(format!("{url}/mcp"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .expect("mcp tools/list")
+        .json()
+        .await
+        .expect("mcp list json");
+    let tool_names: Vec<&str> = mcp_list["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "progress_get",
+        "progress_set",
+        "progress_clear",
+        "progress_pause",
+        "card_post",
+        "card_list",
+        "card_update",
+        "card_respond",
+    ] {
+        assert!(
+            tool_names.contains(&expected),
+            "MCP tools/list missing {expected}"
+        );
+    }
+
+    let mcp_ab: Value = client
+        .post(format!("{url}/mcp"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "card_post",
+                "arguments": {
+                    "mission_id": mid,
+                    "kind": "ab_pick",
+                    "title": "Which launch opening would you click?",
+                    "badge_label": "Blind pick · 1 of 20",
+                    "options": [
+                        { "id": "a", "label": "Option A", "meta": "20s clip", "body": "Draft A copy", "flag_label": "Feels like AI" },
+                        { "id": "b", "label": "Option B", "meta": "Terminal", "body": "Draft B copy", "flag_label": "Feels like AI" }
+                    ]
+                }
+            }
+        }))
+        .send()
+        .await
+        .expect("mcp card_post")
+        .json()
+        .await
+        .expect("mcp card_post json");
+    assert_eq!(mcp_ab["result"]["isError"], json!(false));
+    let ab_card_id = mcp_ab["result"]["structuredContent"]["id"]
+        .as_str()
+        .expect("ab card id")
+        .to_string();
+
+    let mcp_pick: Value = client
+        .post(format!("{url}/mcp"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "card_respond",
+                "arguments": {
+                    "mission_id": mid,
+                    "card_id": ab_card_id,
+                    "option_id": "b",
+                    "silent": true
+                }
+            }
+        }))
+        .send()
+        .await
+        .expect("mcp card_respond")
+        .json()
+        .await
+        .expect("mcp card_respond json");
+    assert_eq!(mcp_pick["result"]["isError"], json!(false));
+    assert_eq!(
+        mcp_pick["result"]["structuredContent"]["card"]["response"]["option_id"].as_str(),
+        Some("b")
+    );
+
+    // Clear progress returns mission to zero-tax state
+    let clear_resp = client
+        .delete(format!("{url}/v1/missions/{mid}/progress"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .send()
+        .await
+        .expect("clear progress");
+    assert_eq!(clear_resp.status(), 200);
+
+    let after_clear: Value = client
+        .get(format!("{url}/v1/missions/{mid}/progress"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("get cleared progress")
+        .json()
+        .await
+        .expect("cleared json");
+    assert!(after_clear["progress"].is_null());
+
+    let _ = tx.send(true);
+}

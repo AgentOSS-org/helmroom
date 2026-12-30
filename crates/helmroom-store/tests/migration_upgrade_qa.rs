@@ -1857,7 +1857,7 @@ fn migration_028_swaps_the_indexes_keeps_every_row_and_is_idempotent() -> Upgrad
     assert!(!upgraded.contains(&"idx_shared_files_mission".to_string()));
     assert!(!upgraded.contains(&"idx_shared_file_reads_mission".to_string()));
     assert!(upgraded.contains(&"idx_chat_workspace_recent".to_string()));
-    assert_eq!(schema_version(&db_path)?, 30);
+    assert_eq!(schema_version(&db_path)?, 31);
     let recorded: i64 = Connection::open(&db_path)
         .expect("raw sqlite")
         .query_row(
@@ -1885,7 +1885,7 @@ fn migration_028_swaps_the_indexes_keeps_every_row_and_is_idempotent() -> Upgrad
         .expect("forget v28");
     drop(CaptainStore::open(&db_path).expect("apply v28 a second time"));
     assert_eq!(index_names(&db_path)?, upgraded);
-    assert_eq!(schema_version(&db_path)?, 30);
+    assert_eq!(schema_version(&db_path)?, 31);
     assert_eq!(table_rows(&db_path, "shared_files")?, 40);
     assert_eq!(table_rows(&db_path, "shared_file_reads")?, 40);
     assert_eq!(table_rows(&db_path, "chat_messages")?, 40);
@@ -1931,7 +1931,7 @@ fn an_upgrade_over_several_versions_takes_one_backup() -> UpgradeResult<()> {
         mission.id
     );
     drop(store);
-    assert_eq!(schema_version(&db_path)?, 30);
+    assert_eq!(schema_version(&db_path)?, 31);
     assert_eq!(backup_names(dir.path())?, vec!["captain.db.pre-v27.bak"]);
     assert_eq!(
         schema_version(&dir.path().join("captain.db.pre-v27.bak"))?,
@@ -2002,7 +2002,7 @@ fn migration_029_adds_sandboxes_keeps_every_row_and_is_idempotent() -> UpgradeRe
     assert!(!store.has_any_sandbox_profile());
     drop(store);
 
-    assert_eq!(schema_version(&db_path)?, 30);
+    assert_eq!(schema_version(&db_path)?, 31);
     let tables = table_names(&db_path)?;
     assert!(tables.contains(&"sandbox_profiles".to_string()));
     assert!(tables.contains(&"sandbox_instances".to_string()));
@@ -2032,7 +2032,7 @@ fn migration_029_adds_sandboxes_keeps_every_row_and_is_idempotent() -> UpgradeRe
         .execute("DELETE FROM schema_migrations WHERE version = 29", [])
         .expect("forget v29");
     drop(CaptainStore::open(&db_path).expect("apply v29 a second time"));
-    assert_eq!(schema_version(&db_path)?, 30);
+    assert_eq!(schema_version(&db_path)?, 31);
     assert_eq!(table_rows(&db_path, "missions")?, 1);
     assert_eq!(table_rows(&db_path, "sandbox_profiles")?, 0);
     Ok(())
@@ -2171,7 +2171,7 @@ fn migration_030_rebuilds_skill_proposals_keeps_every_row_and_is_idempotent() ->
     assert_eq!(before.len(), 3);
 
     let store = CaptainStore::open(&db_path).expect("upgrade v29 database");
-    assert_eq!(schema_version(&db_path)?, 30);
+    assert_eq!(schema_version(&db_path)?, 31);
     assert_eq!(
         skill_proposal_rows(&db_path, PRE_V30_PROPOSAL_COLUMNS)?,
         before,
@@ -2307,8 +2307,106 @@ fn migration_030_rebuilds_skill_proposals_keeps_every_row_and_is_idempotent() ->
         .execute("DELETE FROM schema_migrations WHERE version = 30", [])
         .expect("forget v30");
     drop(CaptainStore::open(&db_path).expect("apply v30 a second time"));
-    assert_eq!(schema_version(&db_path)?, 30);
+    assert_eq!(schema_version(&db_path)?, 31);
     assert_eq!(skill_proposal_rows(&db_path, v30_columns)?, recorded);
     assert_eq!(std::fs::read(&notes_path)?, b"- newer edit\n");
+    Ok(())
+}
+
+#[test]
+fn migration_031_progress_and_cards_upgrades_cleanly_and_cascades_on_mission_delete()
+-> Result<(), Box<dyn std::error::Error>> {
+    use helmroom_core::progress::{
+        BannerSlot, CardKind, ChatCardPayload, MissionProgressPayload, PostChatCardRequest,
+        ProgressTone, UpsertMissionProgressRequest,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("captain.db");
+    drop(CaptainStore::open(&db_path)?);
+
+    {
+        let raw = Connection::open(&db_path)?;
+        raw.execute_batch(
+            "DROP TABLE IF EXISTS chat_cards;
+             DROP TABLE IF EXISTS mission_progress;
+             DELETE FROM schema_migrations WHERE version >= 31;",
+        )?;
+    }
+
+    let store = CaptainStore::open(&db_path)?;
+    assert_eq!(schema_version(&db_path)?, 31);
+
+    let ws = WorkspaceId::default_workspace();
+    let op = Principal::operator(ws, "operator:tester");
+    let mission = store.create_mission(
+        &op,
+        "Hillclimber",
+        "Climb",
+        "",
+        "main",
+        ProviderPlan::Claude,
+    )?;
+
+    let saved = store.upsert_mission_progress(
+        &op,
+        &mission.id,
+        &UpsertMissionProgressRequest {
+            payload: MissionProgressPayload {
+                title: Some("Benchmark Climb".into()),
+                sparkline: None,
+                slots: vec![BannerSlot {
+                    label: "Leaderboard".into(),
+                    value: "#1 of 7".into(),
+                    delta: Some("+13%".into()),
+                    tone: ProgressTone::Ok,
+                    locked: false,
+                }],
+                chart: None,
+                ideas: Vec::new(),
+                learnings: Vec::new(),
+                splits: Vec::new(),
+            },
+            paused: Some(false),
+        },
+    )?;
+    assert_eq!(saved.payload.slots.len(), 1);
+
+    let (card, _msg) = store.post_chat_card(
+        &op,
+        &mission.id,
+        &PostChatCardRequest {
+            room_worker_id: None,
+            kind: CardKind::Notice,
+            payload: ChatCardPayload {
+                tone: ProgressTone::Neutral,
+                compact: true,
+                title: "Retired idea".into(),
+                summary: Some("Logged so we will not retry it.".into()),
+                badge_label: None,
+                comparison: None,
+                frames: Vec::new(),
+                options: Vec::new(),
+                technical_details: None,
+                actions: Vec::new(),
+            },
+        },
+    )?;
+    let msgs = store.list_chat_messages(&op, &mission.id, None)?;
+    assert!(
+        msgs.iter()
+            .any(|m| m.card.as_ref().is_some_and(|c| c.id == card.id))
+    );
+
+    // Deleting the mission must cascade-delete mission_progress and chat_cards rows cleanly
+    store.delete_mission(&op, &mission.id)?;
+    drop(store);
+
+    let raw = Connection::open(&db_path)?;
+    let prog_count: i64 =
+        raw.query_row("SELECT COUNT(*) FROM mission_progress", [], |r| r.get(0))?;
+    let card_count: i64 = raw.query_row("SELECT COUNT(*) FROM chat_cards", [], |r| r.get(0))?;
+    assert_eq!(prog_count, 0);
+    assert_eq!(card_count, 0);
     Ok(())
 }

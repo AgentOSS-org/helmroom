@@ -55,7 +55,9 @@ import {
 import { useStableCallback } from "../lib/stableCallback";
 import { formatClockTime, formatFullDateTime } from "../lib/timeFormat";
 import { CrewDefaultsPopover } from "./CrewDefaultsPopover";
+import { ChatCardBlock } from "./ChatCardBlock";
 import { MarkdownBody } from "./MarkdownBody";
+import { MissionProgressBanner, MissionProgressSheet } from "./MissionProgressBanner";
 import { Modal } from "./Modal";
 import { PinIcon } from "./PinsPanel";
 import { SandboxIcon, SandboxStateDot } from "./SandboxPicker";
@@ -83,10 +85,12 @@ import {
   type AgentRunStatus,
   type CancelTurnMode,
   type ChatAttachment,
+  type ChatCard,
   type ChatMessage,
   type ChatRelation,
   type LiveModelInfo,
   type Mission,
+  type MissionProgress,
   type ModelSpec,
   type PeerConvoTarget,
   type PeerParticipant,
@@ -94,6 +98,7 @@ import {
   type Project,
   type ProviderPlan,
   type ReasoningEffort,
+  type RespondChatCardRequest,
   type Worker,
   type WorkerDefaults,
 } from "../api/types";
@@ -165,6 +170,9 @@ interface Props {
   readonly sharedDir?: string | undefined;
   readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
   readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
+  readonly onRespondCard?:
+    | ((card: ChatCard, payload: RespondChatCardRequest) => Promise<void>)
+    | undefined;
   readonly pinnedMessageIds?: ReadonlySet<string> | undefined;
   readonly onPinMessage?: ((msg: ChatMessage) => void) | undefined;
   readonly pinsOpen?: boolean | undefined;
@@ -181,6 +189,8 @@ interface Props {
   readonly sandboxPillTone?: SandboxTone | undefined;
   readonly sandboxPillTitle?: string | undefined;
   readonly onOpenSandboxControls?: (() => void) | undefined;
+  readonly missionProgress?: MissionProgress | null | undefined;
+  readonly onTogglePauseFleet?: ((paused: boolean) => Promise<void>) | undefined;
 }
 
 const GAP_DIVIDER_SECS = 45 * 60;
@@ -369,6 +379,9 @@ interface MessageBubbleRowProps {
   readonly sharedDir?: string | undefined;
   readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
   readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
+  readonly onRespondCard?:
+    | ((card: ChatCard, payload: RespondChatCardRequest) => Promise<void>)
+    | undefined;
   readonly captainAvatar: string;
   readonly activeWorkerName: string | null;
   readonly activeWorkerAvatar: string | null;
@@ -382,6 +395,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   sharedDir,
   resolveWorkspaceRawUrl,
   onOpenWorkspaceFile,
+  onRespondCard,
   captainAvatar,
   activeWorkerName,
   activeWorkerAvatar,
@@ -390,6 +404,49 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 }: MessageBubbleRowProps) {
   const isHuman = m.sender_role === "human";
   const timeLabel = formatClockTime(m.created_at);
+  if (m.card) {
+    const isCompactNotice = m.card.kind === "notice" && Boolean(m.card.compact);
+    return (
+      <div className="msg-row msg-row-agent msg-row-card">
+        {!isCompactNotice && (
+          <AvatarPortrait
+            avatarId={
+              m.sender_role === "captain"
+                ? captainAvatar
+                : activeWorkerName && m.sender_name === activeWorkerName && activeWorkerAvatar
+                  ? activeWorkerAvatar
+                  : m.sender_name.toLowerCase()
+            }
+            name={m.sender_name}
+            size={26}
+            isCaptain={m.sender_role === "captain"}
+          />
+        )}
+        <div className="msg-card-col">
+          {!isCompactNotice && (
+            <div className="msg-meta">
+              <span className="msg-sender">{m.sender_name}</span>
+              {timeLabel && (
+                <time
+                  className="msg-time"
+                  dateTime={new Date(m.created_at * 1000).toISOString()}
+                  title={formatFullDateTime(m.created_at)}
+                >
+                  {timeLabel}
+                </time>
+              )}
+            </div>
+          )}
+          <ChatCardBlock
+            card={m.card}
+            resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
+            onOpenWorkspaceFile={onOpenWorkspaceFile}
+            onRespondCard={onRespondCard}
+          />
+        </div>
+      </div>
+    );
+  }
   if (!isHuman && (!m.attachments || m.attachments.length === 0) && isSilentReplyBody(m.body)) {
     return (
       <div className="msg-row msg-row-silent" data-silent-receipt="true">
@@ -1341,6 +1398,9 @@ interface ChatMessageFeedProps {
   readonly sharedDir?: string | undefined;
   readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
   readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
+  readonly onRespondCard?:
+    | ((card: ChatCard, payload: RespondChatCardRequest) => Promise<void>)
+    | undefined;
   readonly pinnedMessageIds?: ReadonlySet<string> | undefined;
   readonly onPinMessage?: ((msg: ChatMessage) => void) | undefined;
   readonly onOpenPeerConvo: (target: PeerConvoTarget) => void;
@@ -1360,6 +1420,7 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
   sharedDir,
   resolveWorkspaceRawUrl,
   onOpenWorkspaceFile,
+  onRespondCard,
   pinnedMessageIds,
   onPinMessage,
   onOpenPeerConvo,
@@ -1499,6 +1560,7 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
               sharedDir={sharedDir}
               resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
               onOpenWorkspaceFile={onOpenWorkspaceFile}
+              onRespondCard={onRespondCard}
               captainAvatar={captainAvatar}
               activeWorkerName={activeWorkerName}
               activeWorkerAvatar={activeWorkerAvatar}
@@ -1794,7 +1856,11 @@ export const ChatRoom = memo(function ChatRoom({
   sandboxPillTone = "muted",
   sandboxPillTitle,
   onOpenSandboxControls,
+  missionProgress = null,
+  onTogglePauseFleet,
+  onRespondCard,
 }: Props) {
+  const [progressSheetOpen, setProgressSheetOpen] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const dragDepthRef = useRef(0);
   const attachSeqRef = useRef(0);
@@ -1860,6 +1926,9 @@ export const ChatRoom = memo(function ChatRoom({
   const missionId = mission?.id ?? null;
   const activeWorkerId = activeWorker?.id ?? null;
   const currentRoomKey = `${missionId ?? ""}:${activeWorkerId ?? "captain"}`;
+  useEffect(() => {
+    setProgressSheetOpen(false);
+  }, [currentRoomKey]);
   // why: never render previous room messages while the newly selected room is loading
   const roomMessagesReady =
     messagesRoomKey === undefined || messagesRoomKey === currentRoomKey;
@@ -2926,6 +2995,8 @@ export const ChatRoom = memo(function ChatRoom({
     }
   }
 
+  const activeMissionProgress = !activeWorker ? (missionProgress ?? null) : null;
+
   const showSandboxPill = Boolean(onOpenSandboxControls) && sandboxPillLabel.length > 0;
   const hasRoomMetaStrip = Boolean(
     onOpenRoomPins || onOpenRoomTimers || onOpenRoomSkills || showSandboxPill,
@@ -3282,7 +3353,19 @@ export const ChatRoom = memo(function ChatRoom({
         )}
       </header>
 
+      <MissionProgressBanner
+        progress={activeMissionProgress}
+        sheetOpen={progressSheetOpen}
+        onToggleSheet={() => setProgressSheetOpen((v) => !v)}
+      />
+
       <div className="chat-body-stage" ref={chatStageRef}>
+        <MissionProgressSheet
+          progress={activeMissionProgress}
+          open={progressSheetOpen}
+          onClose={() => setProgressSheetOpen(false)}
+          onTogglePauseFleet={onTogglePauseFleet}
+        />
         <div className="chat-scroll-pane">
           <div
             className="chat-scroll"
@@ -3394,6 +3477,7 @@ export const ChatRoom = memo(function ChatRoom({
                 sharedDir={sharedDir}
                 resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
                 onOpenWorkspaceFile={onOpenWorkspaceFile}
+                onRespondCard={onRespondCard}
                 pinnedMessageIds={pinnedMessageIds}
                 onPinMessage={onPinMessage}
                 onOpenPeerConvo={onOpenPeerConvo}

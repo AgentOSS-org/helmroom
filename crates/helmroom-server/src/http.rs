@@ -357,6 +357,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/audit", get(list_audit))
         .merge(crate::skills_api::skills_routes())
         .merge(crate::sandbox_api::sandbox_routes())
+        .merge(crate::progress_api::progress_routes())
         .route("/mcp", post(handle_mcp))
         .route("/", get(serve_console_index))
         .route("/assets/{*path}", get(serve_console_asset))
@@ -1111,6 +1112,9 @@ async fn openapi_json() -> Response {
         paths.insert(k.to_string(), v);
     }
     for (k, v) in crate::sandbox_api::sandbox_openapi_entries() {
+        paths.insert(k.to_string(), v);
+    }
+    for (k, v) in crate::progress_api::progress_openapi_entries() {
         paths.insert(k.to_string(), v);
     }
     ok_json(json!({

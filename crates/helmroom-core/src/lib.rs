@@ -7,6 +7,7 @@ pub mod contract;
 pub mod error;
 pub mod pins;
 pub mod platform;
+pub mod progress;
 pub mod provider;
 pub mod sandbox;
 pub mod schedules;
@@ -30,6 +31,16 @@ pub use pins::{
     PinItem, PinScope, UpdatePinRequest, format_context_pins_section, normalize_pin_tag,
     normalize_pin_tags, validate_pin_body, validate_pin_scope_targets, validate_pin_title,
     validate_source_message_id,
+};
+pub use progress::{
+    AbOption, BannerSlot, CardAction, CardActionStyle, CardBarItem, CardComparison, CardId,
+    CardKind, CardResponseRecord, CardStatus, ChartBaseline, ChartPoint, ChatCard, ChatCardPayload,
+    LearningVerdict, ListChatCardsResponse, MediaFrameSet, MediaFrameSide, MissionProgress,
+    MissionProgressPayload, MissionProgressResponse, PauseMissionProgressRequest,
+    PostChatCardRequest, ProgressChart, ProgressIdea, ProgressLearning, ProgressSplit,
+    ProgressTone, RespondChatCardRequest, RespondChatCardResponse, SparklineConfig, SparklineKind,
+    UpdateChatCardRequest, UpsertMissionProgressRequest, is_path_inside_vault,
+    normalize_vault_path,
 };
 pub use provider::{
     HarnessCommand, LiveModelInfo, ModelSpec, ProviderPlan, ProviderStatus, ReasoningEffort,

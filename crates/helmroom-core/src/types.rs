@@ -610,6 +610,8 @@ pub struct ChatMessage {
     pub body: String,
     #[serde(default)]
     pub attachments: Vec<ChatAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<crate::progress::ChatCard>,
     pub created_at: Timestamp,
 }
 

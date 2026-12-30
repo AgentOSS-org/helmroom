@@ -18,16 +18,19 @@ import {
 } from "./api/client";
 import type {
   AuthStatus,
+  ChatCard,
   ChatMessage,
   DaemonConnectionConfig,
   LiveModelInfo,
   Mission,
+  MissionProgress,
   PeerConvoTarget,
   PinItem,
   PlanUsageResponse,
   PlanUsageSummary,
   Project,
   ProviderStatus,
+  RespondChatCardRequest,
   SandboxInstance,
   SandboxKindInfo,
   SandboxProfile,
@@ -61,6 +64,7 @@ import {
 } from "./lib/fleetSync";
 import { createFrameBatcher } from "./lib/frameBatcher";
 import { watchLiveBeat } from "./lib/liveBeat";
+import { sameChatCard } from "./lib/progress";
 import { createDetailRefreshScheduler, detailNeedForEvent } from "./lib/roomDetailSync";
 import {
   applyRunStateEvents,
@@ -210,7 +214,8 @@ function sameChatMessage(a: ChatMessage, b: ChatMessage): boolean {
     a.created_at !== b.created_at ||
     a.relation !== b.relation ||
     a.sender_name !== b.sender_name ||
-    a.recipient_name !== b.recipient_name
+    a.recipient_name !== b.recipient_name ||
+    !sameChatCard(a.card, b.card)
   ) {
     return false;
   }
@@ -517,6 +522,9 @@ export function App() {
   const [sandboxControlsOpen, setSandboxControlsOpen] = useState(false);
   const sandboxProfilesSeqRef = useRef(0);
   const sandboxInstancesSeqRef = useRef(0);
+  const [missionProgress, setMissionProgress] = useState<MissionProgress | null>(null);
+  const missionProgressCacheRef = useRef<Map<string, MissionProgress | null>>(new Map());
+  const missionProgressSeqRef = useRef<Map<string, number>>(new Map());
   const [fileModalOpen, setFileModalOpen] = useState(false);
   const [editingFile, setEditingFile] = useState<SharedFile | null>(null);
   const [leftRailCollapsed, setLeftRailCollapsed] = useState<boolean>(() => {
@@ -1412,18 +1420,40 @@ export function App() {
     [client, cacheRoomPage],
   );
 
+  const refreshMissionProgress = useCallback(
+    async (missionId: string) => {
+      const seq = (missionProgressSeqRef.current.get(missionId) ?? 0) + 1;
+      missionProgressSeqRef.current.set(missionId, seq);
+      try {
+        const res = await client.getMissionProgress(missionId);
+        if (seq < (missionProgressSeqRef.current.get(missionId) ?? 0)) {
+          return;
+        }
+        const next = res.progress ?? null;
+        missionProgressCacheRef.current.set(missionId, next);
+        if (desiredMissionIdRef.current === missionId) {
+          setMissionProgress((prev) => keepIfSameJson(prev, next));
+        }
+      } catch {
+        return;
+      }
+    },
+    [client],
+  );
+
   const refreshActiveRoom = useCallback(
     async (missionId: string, workerId: string | null) => {
       const chatTask = refreshActiveChatOnly(missionId, workerId);
       const detailTask = refreshMissionDetail(missionId);
+      const progressTask = refreshMissionProgress(missionId);
       const usageTask =
         Date.now() - lastPlanUsageFetchAtRef.current >= 2000
           ? refreshPlanUsage()
           : Promise.resolve();
 
-      await Promise.allSettled([chatTask, detailTask, usageTask]);
+      await Promise.allSettled([chatTask, detailTask, progressTask, usageTask]);
     },
-    [refreshActiveChatOnly, refreshMissionDetail, refreshPlanUsage],
+    [refreshActiveChatOnly, refreshMissionDetail, refreshMissionProgress, refreshPlanUsage],
   );
 
   const handleLoadOlderChat = useCallback(async () => {
@@ -1670,6 +1700,9 @@ export function App() {
       setSharedFilesTruncated(false);
       setWorkspaceLazy(false);
       clearWorkerRunStates();
+      setMissionProgress(
+        selectedMissionId ? (missionProgressCacheRef.current.get(selectedMissionId) ?? null) : null,
+      );
     }
     const nextRoomKey = selectedMissionId
       ? `${selectedMissionId}:${activeWorkerId ?? "captain"}`
@@ -1722,6 +1755,7 @@ export function App() {
     let usageTimer: number | null = null;
     let sandboxProfilesTimer: number | null = null;
     let sandboxInstancesTimer: number | null = null;
+    let progressTimer: number | null = null;
     let lastSandboxInstancesSyncAt = 0;
     let lastTopologySyncAt = 0;
     let lostBannerTimer: number | null = null;
@@ -1981,6 +2015,23 @@ export function App() {
       }
     };
 
+    const onProgressChanged = (e: Event) => {
+      const ev = parseSsePayload(e);
+      if (ev?.mission_id && ev.mission_id !== desiredMissionIdRef.current) {
+        missionProgressCacheRef.current.delete(ev.mission_id);
+        return;
+      }
+      if (progressTimer === null) {
+        progressTimer = window.setTimeout(() => {
+          progressTimer = null;
+          const curMissionId = desiredMissionIdRef.current;
+          if (curMissionId) {
+            void refreshMissionProgress(curMissionId);
+          }
+        }, 120);
+      }
+    };
+
     const onSchedulesChanged = () => {
       if (schedulesTimer === null) {
         schedulesTimer = window.setTimeout(() => {
@@ -2053,6 +2104,10 @@ export function App() {
     es.addEventListener("worker.destroyed", onMissionOrWorkerEvent);
     es.addEventListener("chat.message", onChatEvent);
     es.addEventListener("chat.reply", onChatEvent);
+    es.addEventListener("card.posted", onChatEvent);
+    es.addEventListener("card.updated", onChatEvent);
+    es.addEventListener("progress.updated", onProgressChanged);
+    es.addEventListener("progress.cleared", onProgressChanged);
     es.addEventListener("context.compacted", onContextEvent);
     es.addEventListener("context.cleared", onContextEvent);
     es.addEventListener("inbox.asked", onInboxEvent);
@@ -2119,6 +2174,9 @@ export function App() {
       if (sandboxInstancesTimer !== null) {
         window.clearTimeout(sandboxInstancesTimer);
       }
+      if (progressTimer !== null) {
+        window.clearTimeout(progressTimer);
+      }
       es.close();
       runStateBatcher.dispose();
       setSseConnected(false);
@@ -2136,6 +2194,7 @@ export function App() {
     refreshSkills,
     refreshActiveChatOnly,
     refreshMissionDetail,
+    refreshMissionProgress,
     refreshMissionWorkspace,
     refreshPins,
     refreshPlanUsage,
@@ -3022,6 +3081,45 @@ export function App() {
     [client, refreshActiveRoom],
   );
 
+  const handleTogglePauseFleet = useCallback(
+    async (paused: boolean) => {
+      const mid = desiredMissionIdRef.current;
+      if (!mid) {
+        return;
+      }
+      const updated = await client.pauseMissionProgress(mid, paused);
+      missionProgressCacheRef.current.set(mid, updated);
+      if (desiredMissionIdRef.current === mid) {
+        setMissionProgress(updated);
+      }
+    },
+    [client],
+  );
+
+  const handleRespondCard = useCallback(
+    async (card: ChatCard, payload: RespondChatCardRequest) => {
+      const res = await client.respondChatCard(card.mission_id, card.id, payload);
+      const targetRoomKey = `${card.mission_id}:${card.room_worker_id ?? "captain"}`;
+      const prevCached = roomCacheRef.current.get(targetRoomKey);
+      const baseList =
+        prevCached?.messages ??
+        (desiredRoomKeyRef.current === targetRoomKey ? chatMessagesRef.current : []);
+      let nextList: readonly ChatMessage[] = baseList.map((m) =>
+        m.card?.id === res.card.id ? { ...m, card: res.card } : m,
+      );
+      if (res.reply_message) {
+        nextList = mergeChatPages(nextList, [res.reply_message], "latest");
+      }
+      cacheRoomPage(targetRoomKey, nextList, prevCached?.hasMore ?? false);
+      if (desiredRoomKeyRef.current === targetRoomKey) {
+        chatMessagesRef.current = nextList;
+        setChatMessages(nextList);
+      }
+      void refreshActiveChatOnly(card.mission_id, card.room_worker_id ?? null);
+    },
+    [client, cacheRoomPage, refreshActiveChatOnly],
+  );
+
   const handleSendChat = useCallback(
     async (payload: {
       readonly mission_id: string;
@@ -3748,6 +3846,9 @@ export function App() {
                     onClearContext={handleClearContext}
                     onCancelTurn={handleCancelTurn}
                     onSendChat={handleSendChat}
+                    missionProgress={missionProgress}
+                    onTogglePauseFleet={handleTogglePauseFleet}
+                    onRespondCard={handleRespondCard}
                   />
                 )}
 
