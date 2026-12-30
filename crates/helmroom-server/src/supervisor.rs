@@ -8379,8 +8379,15 @@ fn build_captain_system_prompt(
                 .to_string(),
         );
         lines.push(
-            "- Pinned notes (persist key info & commands across turns): `helmroom pin add|list|show|edit|delete ...` (pass `--mission \"$HELMROOM_MISSION_ID\"` to `add` and `list`)"
-                .to_string(),
+            concat!(
+                "- Pinned notes are for durable standing rules, key commands, and lasting reference notes only. ",
+                "Use `helmroom pin add|list|show|edit|delete ...` (pass `--mission \"$HELMROOM_MISSION_ID\"` to `add` and `list`). ",
+                "Never pin transient status boards, handoffs, or task trackers. ",
+                "Keep changing work state and handoffs in workspace files such as `STATUS.md` or `HANDOFF.md`. ",
+                "Update or delete your own obsolete pins as soon as they are no longer needed (`helmroom pin delete <pin_id>`). ",
+                "Human-created pins are protected. Agents may edit or delete only their own pins, ",
+                "and Captains may also manage pins created by their crew.",
+            ).to_string(),
         );
     }
     lines.push(
@@ -11647,6 +11654,27 @@ mod tests {
         assert!(worker_prompt.contains("helmroom schedule create"));
         assert!(worker_prompt.contains("--crewmate \"$HELMROOM_CREWMATE_ID\""));
         assert!(worker_prompt.contains("--in 1m"));
+    }
+
+    #[test]
+    fn captain_prompt_reserves_pins_for_durable_notes_and_teaches_cleanup() {
+        let (_tmp, store, _sup) = setup_live_supervisor();
+        let op = Principal::operator(WorkspaceId::default_workspace(), "local");
+        let mission = store
+            .create_mission(&op, "Pins", "Reference", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let cap_prompt = build_captain_system_prompt(&mission, None, None, None, "", None);
+        assert!(
+            cap_prompt
+                .contains("durable standing rules, key commands, and lasting reference notes only")
+        );
+        assert!(
+            cap_prompt.contains("Never pin transient status boards, handoffs, or task trackers")
+        );
+        assert!(cap_prompt.contains("`STATUS.md` or `HANDOFF.md`"));
+        assert!(cap_prompt.contains("Update or delete your own obsolete pins"));
+        assert!(cap_prompt.contains("helmroom pin delete <pin_id>"));
+        assert!(cap_prompt.contains("Human-created pins are protected"));
     }
 
     fn outcome_from_lines(

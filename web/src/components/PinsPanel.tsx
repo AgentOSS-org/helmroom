@@ -8,6 +8,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from "react";
+import { classifyPinAuthor } from "../lib/pinAuthor";
 import { PanelLeftIcon } from "./Avatars";
 import { MarkdownBody } from "./MarkdownBody";
 import type {
@@ -661,6 +662,7 @@ export function PinsPanel({
   const [requestedPageTab, setRequestedPageTab] = useState<PageScopeTab>("all");
   const [requestedProjectFilter, setRequestedProjectFilter] = useState("");
   const [requestedCaptainFilter, setRequestedCaptainFilter] = useState("");
+  const [authorFilter, setAuthorFilter] = useState("all");
   const [visibilityFilter, setVisibilityFilter] = useState<VisibilityFilter>("all");
 
   const [createForm, setCreateForm] = useState<PinFormState | null>(null);
@@ -824,6 +826,12 @@ export function PinsPanel({
       if (tab !== "all" && pin.scope !== tab) {
         return false;
       }
+      if (authorFilter !== "all") {
+        const human = classifyPinAuthor(pin.pinned_by).kind === "human";
+        if (human !== (authorFilter === "human")) {
+          return false;
+        }
+      }
       if (projectFilter) {
         const pinProjectId =
           pin.scope === "project"
@@ -837,7 +845,7 @@ export function PinsPanel({
       }
       return !captainFilter || pin.mission_id === captainFilter;
     },
-    [projectFilter, captainFilter, missionById],
+    [projectFilter, captainFilter, authorFilter, missionById],
   );
 
   const matchesRoomTab = useCallback(
@@ -1177,6 +1185,18 @@ export function PinsPanel({
     return crew.length > 0 ? crew : Array.from(workerById.values());
   }
 
+  function describeAuthor(pinnedBy: string): string {
+    const author = classifyPinAuthor(pinnedBy);
+    switch (author.kind) {
+      case "captain":
+        return `Pinned by Captain ${missionById.get(author.id)?.captain_name || author.id}`;
+      case "worker":
+        return `Pinned by Crewmate ${workerById.get(author.id)?.name || author.id}`;
+      case "human":
+        return pinnedBy === "local" ? "Pinned by you" : "Human · protected from agent edits";
+    }
+  }
+
   function renderPinItem(pin: PinItem) {
     const isExpanded = Boolean(expandedIds[pin.id]);
     const isConfirmingDelete = confirmDeleteId === pin.id;
@@ -1184,6 +1204,7 @@ export function PinsPanel({
     const scopeBadge = resolveScopeBadge(pin);
     const visibility = resolveVisibilityBadge(pin);
     const promptTitle = describePromptTarget(pin.scope, pin.visible_to_crewmates);
+    const byline = describeAuthor(pin.pinned_by);
     const snippet = buildPinSnippet(pin.body);
     const timeLabel = formatPinTime(pin.updated_at);
 
@@ -1229,8 +1250,11 @@ export function PinsPanel({
               <span className="pin-row-title" title={pin.title}>
                 {pin.title}
               </span>
-              {!isExpanded && snippet.length > 0 && (
-                <span className="pin-row-snippet">{snippet}</span>
+              {!isExpanded && (
+                <span className="pin-row-snippet">
+                  <span className="pin-author" title={byline}>{byline}</span>
+                  {snippet && ` · ${snippet}`}
+                </span>
               )}
             </span>
             {!isExpanded && (
@@ -1362,8 +1386,9 @@ export function PinsPanel({
 
             <div className="pin-detail-footer">
               <span className="pin-card-meta">
-                {timeLabel}
-                {pin.pinned_by ? ` · ${pin.pinned_by}` : ""}
+                <span className="pin-author" title={pin.pinned_by}>{byline}</span>
+                {pin.pinned_by === "local" && " · protected from agent edits"}
+                {timeLabel && ` · ${timeLabel}`}
               </span>
               <div className="pin-card-actions">
                 <button
@@ -1419,7 +1444,11 @@ export function PinsPanel({
   const roomName = activeWorker?.name ?? activeMission?.captain_name ?? "this room";
   const hasTextFilter = searchQuery.trim().length > 0 || selectedTag !== null;
   const hasPageFilter =
-    pageTab !== "all" || projectFilter !== "" || captainFilter !== "" || visibilityFilter !== "all";
+    pageTab !== "all" ||
+    projectFilter !== "" ||
+    captainFilter !== "" ||
+    authorFilter !== "all" ||
+    visibilityFilter !== "all";
   const isFiltered = hasTextFilter || (!isModal && hasPageFilter);
   const pageScopeTabs: readonly PageScopeTab[] = hasWorkerPins
     ? ["all", "mission", "project", "global", "worker"]
@@ -1431,6 +1460,7 @@ export function PinsPanel({
     setRequestedPageTab("all");
     setRequestedProjectFilter("");
     setRequestedCaptainFilter("");
+    setAuthorFilter("all");
     setVisibilityFilter("all");
   }
 
@@ -1572,6 +1602,17 @@ export function PinsPanel({
               {m.captain_name}
             </option>
           ))}
+        </select>
+        <select
+          className="m-input pins-target-select"
+          aria-label="Filter by pin author"
+          data-pins-filter="author"
+          value={authorFilter}
+          onChange={(e) => setAuthorFilter(e.target.value)}
+        >
+          <option value="all">All authors</option>
+          <option value="human">Human / protected</option>
+          <option value="agent">Agents</option>
         </select>
         <div className="pins-visibility-filter" role="group" aria-label="Filter by visibility">
           {VISIBILITY_FILTERS.map((f) => (

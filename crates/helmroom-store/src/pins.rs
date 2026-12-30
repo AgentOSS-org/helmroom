@@ -217,6 +217,94 @@ fn require_pin_visible(
     ))
 }
 
+// Supervisor tokens already use these IDs. Manually minted tokens can use a
+// display label as actor_id, so bind ownership to the authenticated scopes.
+fn pin_creator_id(principal: &Principal) -> Result<String, CaptainError> {
+    let id = principal.actor_id.as_str();
+    let scoped_id = match principal.actor_type {
+        ActorType::Captain => principal
+            .mission_scope
+            .as_ref()
+            .map(|mid| format!("captain:{}", mid.as_str())),
+        ActorType::Worker => principal
+            .worker_scope
+            .as_ref()
+            .map(|wid| format!("worker:{}", wid.as_str())),
+        ActorType::Operator | ActorType::System | ActorType::ExternalAgent => {
+            // Do not let a handle in a reserved namespace confer agent ownership.
+            if id.starts_with("captain:") || id.starts_with("worker:") {
+                return Ok(format!("{}:{id}", principal.actor_type.as_str()));
+            }
+            return Ok(id.to_owned());
+        }
+    };
+    // Never reinterpret a conflicting canonical ID as a display label.
+    scoped_id
+        .filter(|scoped| !is_agent_pin_id(id) || scoped == id)
+        .ok_or_else(|| {
+            CaptainError::new(
+                ErrorCode::Forbidden,
+                "Pin ownership requires a scoped Captain or crewmate token.",
+                "Use your own mission or crewmate token.",
+            )
+        })
+}
+
+fn is_agent_pin_id(id: &str) -> bool {
+    id.starts_with("captain:m-") || id.starts_with("worker:w-")
+}
+
+fn authorize_pin_mutation_owner(
+    tx: &Transaction<'_>,
+    principal: &Principal,
+    existing: &PinItem,
+) -> Result<(), CaptainError> {
+    if matches!(
+        principal.actor_type,
+        ActorType::Operator | ActorType::System
+    ) {
+        return Ok(());
+    }
+    let creator = existing.pinned_by.as_str();
+    if matches!(principal.actor_type, ActorType::Captain | ActorType::Worker)
+        && creator == pin_creator_id(principal)?
+    {
+        return Ok(());
+    }
+
+    // Operators may move pins between missions. Check the creator's actual
+    // membership, not just the pin's current target or its worker: prefix.
+    if principal.actor_type == ActorType::Captain
+        && let Some(mid) = &principal.mission_scope
+        && let Some(wid) = creator.strip_prefix("worker:")
+    {
+        let in_crew: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workers
+                 WHERE workspace_id = ?1 AND mission_id = ?2 AND id = ?3)",
+                params![principal.workspace_id.as_str(), mid.as_str(), wid],
+                |row| row.get(0),
+            )
+            .map_err(map_sql_err)?;
+        if in_crew {
+            return Ok(());
+        }
+    }
+
+    if is_agent_pin_id(creator) {
+        return Err(CaptainError::new(
+            ErrorCode::Forbidden,
+            "This pin belongs to another agent.",
+            "Crewmates can only modify their own pins. Captains can also manage pins created by their own crew.",
+        ));
+    }
+    Err(CaptainError::new(
+        ErrorCode::Forbidden,
+        "Agents cannot edit or delete pins created by a human operator.",
+        "Only a human operator may modify or remove human-created pins. Agents may only edit or delete pins they created.",
+    ))
+}
+
 fn authorize_source_message_visibility(
     principal: &Principal,
     msg: &ChatMessage,
@@ -567,7 +655,7 @@ impl CaptainStore {
             )
         })?;
         let ts = now.unix_secs();
-        let pinned_by = principal.actor_id.clone();
+        let pinned_by = pin_creator_id(principal)?;
 
         tx.execute(
             "INSERT INTO pins (id, workspace_id, scope, project_id, mission_id, worker_id, source_message_id, title, body, tags_json, include_in_agent_context, visible_to_crewmates, pinned_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
@@ -718,6 +806,7 @@ impl CaptainStore {
         )?;
         // why: crewmates may write mission pins, so a blind write must not reveal or unhide a Captain-only pin
         require_pin_visible(&tx, principal, &existing)?;
+        authorize_pin_mutation_owner(&tx, principal, &existing)?;
 
         let next_scope = req.scope.unwrap_or(existing.scope);
         let scope_changed = next_scope != existing.scope;
@@ -918,6 +1007,7 @@ impl CaptainStore {
         )?;
         // why: crewmates may write mission pins, so a blind write must not reveal or unhide a Captain-only pin
         require_pin_visible(&tx, principal, &existing)?;
+        authorize_pin_mutation_owner(&tx, principal, &existing)?;
 
         tx.execute(
             "DELETE FROM pins WHERE workspace_id = ?1 AND id = ?2",
@@ -976,5 +1066,164 @@ impl CaptainStore {
             out.push(row.map_err(map_sql_err)??);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helmroom_core::provider::ProviderPlan;
+
+    fn create_mission_pin(store: &CaptainStore, actor: &Principal, mid: &MissionId) -> PinItem {
+        store
+            .create_pin(
+                actor,
+                &CreatePinRequest {
+                    scope: PinScope::Mission,
+                    mission_id: Some(mid.clone()),
+                    title: "Standing rule".into(),
+                    body: Some("Keep this".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("create visible mission pin")
+    }
+
+    fn assert_forbidden(store: &CaptainStore, actor: &Principal, pin: &PinItem) {
+        let edit = UpdatePinRequest {
+            title: Some("Replacement".into()),
+            ..Default::default()
+        };
+        for err in [
+            store
+                .update_pin(actor, &pin.id, &edit)
+                .expect_err("edit denied"),
+            store.delete_pin(actor, &pin.id).expect_err("delete denied"),
+        ] {
+            assert_eq!(err.code, ErrorCode::Forbidden);
+        }
+        assert_eq!(store.get_pin(actor, &pin.id).expect("unchanged"), *pin);
+    }
+
+    fn edit_and_delete(store: &CaptainStore, actor: &Principal, pin: &PinItem) {
+        let edit = UpdatePinRequest {
+            title: Some("Updated".into()),
+            ..Default::default()
+        };
+        let edited = store.update_pin(actor, &pin.id, &edit).expect("edit");
+        assert_eq!(edited.title, "Updated");
+        assert_eq!(edited.pinned_by, pin.pinned_by);
+        assert_eq!(store.delete_pin(actor, &pin.id).expect("delete"), edited);
+        assert_eq!(
+            store.get_pin(actor, &pin.id).expect_err("gone").code,
+            ErrorCode::NotFound
+        );
+    }
+
+    #[test]
+    fn visible_mission_pins_require_ownership_or_crew_authority() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = CaptainStore::open(tmp.path().join("pins.db")).expect("store");
+        let ws = WorkspaceId::default_workspace();
+        let op = Principal::operator(ws.clone(), "local");
+        let mission = |name| {
+            store
+                .create_mission(&op, name, "goal", "", "main", ProviderPlan::Claude)
+                .expect("mission")
+                .id
+        };
+        let mid = mission("First");
+        let mut captain = Principal::captain(ws.clone(), "cap", mid.clone());
+        captain.token_id = None;
+        let worker = |name, mission: &MissionId| {
+            let w = store
+                .spawn_worker(&op, mission, name, "work", ProviderPlan::Claude)
+                .expect("worker");
+            let mut actor = Principal::worker(ws.clone(), name, mission.clone(), w.id);
+            actor.token_id = None;
+            actor
+        };
+        let first = worker("First", &mid);
+        let second = worker("Second", &mid);
+        let external = Principal::external_agent(
+            ws.clone(),
+            "external",
+            "agent:external",
+            Scope::external_agent_scopes(),
+        );
+        let external = Principal {
+            token_id: None,
+            ..external
+        };
+        let system = Principal {
+            actor_type: ActorType::System,
+            actor_id: "system:service".into(),
+            ..op.clone()
+        };
+
+        for id in [
+            "local",
+            "operator:dub",
+            "system:service",
+            "legacy",
+            "worker:",
+            "captain:unknown",
+        ] {
+            let creator = Principal::operator(ws.clone(), id);
+            let pin = create_mission_pin(&store, &creator, &mid);
+            assert_forbidden(&store, &captain, &pin);
+            assert_forbidden(&store, &first, &pin);
+            assert_forbidden(&store, &external, &pin);
+            edit_and_delete(&store, &op, &pin);
+        }
+        let protected = create_mission_pin(&store, &system, &mid);
+        assert_forbidden(&store, &captain, &protected);
+        edit_and_delete(&store, &system, &protected);
+
+        let cap_pin = create_mission_pin(&store, &captain, &mid);
+        assert_eq!(cap_pin.pinned_by, captain.actor_id);
+        assert_forbidden(&store, &first, &cap_pin);
+        edit_and_delete(&store, &captain, &cap_pin);
+
+        let own = create_mission_pin(&store, &first, &mid);
+        assert_eq!(own.pinned_by, first.actor_id);
+        assert_forbidden(&store, &second, &own);
+        let mismatched = Principal {
+            actor_id: second.actor_id,
+            ..first.clone()
+        };
+        assert_forbidden(&store, &mismatched, &own);
+        let unscoped = Principal {
+            worker_scope: None,
+            ..first.clone()
+        };
+        assert_forbidden(&store, &unscoped, &own);
+        edit_and_delete(&store, &first, &own);
+        for manager in [&captain, &op, &system] {
+            edit_and_delete(&store, manager, &create_mission_pin(&store, &first, &mid));
+        }
+        edit_and_delete(&store, &op, &create_mission_pin(&store, &captain, &mid));
+
+        let other_mid = mission("Other");
+        let other_worker = worker("Other", &other_mid);
+        let other_pin = create_mission_pin(&store, &other_worker, &other_mid);
+        let moved = store
+            .update_pin(
+                &op,
+                &other_pin.id,
+                &UpdatePinRequest {
+                    mission_id: Some(mid.clone()),
+                    ..Default::default()
+                },
+            )
+            .expect("operator moves pin into first mission");
+        assert_forbidden(&store, &captain, &moved);
+        assert_forbidden(&store, &first, &moved);
+
+        let collision = Principal::operator(ws, &first.actor_id);
+        let human = create_mission_pin(&store, &collision, &mid);
+        assert_ne!(human.pinned_by, first.actor_id);
+        assert_forbidden(&store, &first, &human);
+        assert_forbidden(&store, &captain, &human);
     }
 }
