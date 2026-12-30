@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-29
+
+### Added
+- **Skill Proposal Conflict Guard & CLI/MCP Review Commands:** Prevents outdated pending skill proposals from silently overwriting newer approved edits:
+  - Migration `030` records each `update_skill` proposal's base revision (`base_fingerprint` SHA-256 over metadata and every file's path, executable bit, and content hash, plus `base_updated_at`, `superseded_by_proposal_id`, and `outdated_by_proposal_id`) and adds the `'superseded'` status.
+  - A newer update proposal from the same agent for the same skill atomically supersedes that agent's older pending proposal, while proposals from different agents are surfaced as competing and marked outdated when one is approved.
+  - Approval fails closed with `409 E_CONFLICT` when the skill on disk has changed since the proposal was filed, naming the winning proposal and differing paths; explicit `force=true` / `--force` performs an audited overwrite.
+  - Added `helmroom skill proposal show|approve|reject` CLI commands (with `--force`) and `skill_proposal_approve` / `skill_proposal_reject` MCP tools.
+  - Updated the Skills panel to badge competing and outdated proposals above live diffs against the current skill files, require confirmed **Overwrite anyway** for outdated proposals, and link superseded history entries to their replacement.
+- **MCP Registry Endpoint Configuration:** Declared the live remote MCP server endpoint (`https://mcp.helmroom.dev/mcp`) in `release.toml` for automated MCP Registry publishing.
+
+### Changed
+- **Wave 3.5 Web & Desktop (WebKitGTK) Performance — Per-Row Status Store, Lighter Room Sync & Shared Live Beat:**
+  - Moved live agent run statuses out of `App` into `lib/runStateStore.ts` (`useSyncExternalStore`) so each status report redraws only the affected Captain or crewmate row (`CaptainSidebar` draws `205 → 18`, `CrewRail` `190 → 16`, crew-row draws `19,367 → 1,271`, `0` `App` draws per status report).
+  - Reduced redundant active room detail fetches on routine crewmate status events (`69 → 1` reads, `20.2 MB → 0.29 MB`) and wired fleet-wide crew reads to `terminal_limit=48` while keeping accurate `"Past crew"` counts (showing `"…"` until a Captain's full crew is loaded, degrading cleanly on older daemons).
+  - Replaced dozens of independent 60 fps CSS animations on busy indicators (wave bars, status dots, model-state dots, thinking dots, header progress bar, avatar halo) with a single shared 0.8 s beat (`lib/liveBeat.ts`, `opacity`/`transform` only, pausing while typing and on hidden pages).
+  - Measured on Linux WebKitGTK 2.50.4 (32 Captains / 956 crewmates): main-thread CPU idle `11.6% → 1.4%`, busy fleet at rest `85.9% → 11.2%`, and watching a 300 events/s storm `81.3% → 33.5%`; Chrome `busyCaptains` bytes fetched `27.08 MB → 6.71 MB` and keystroke p95 `23.0 ms → 17.8 ms`.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added
