@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-30
+
+### Added
+- **Provider-Native MicroVM Sandbox Onboarding:** **Settings → Sandboxes** now opens on a visual gallery of provider cards (**boat.dev**, **boxd.sh**, **E2B**, **Daytona**, **Fly Sprites**, **Rackbay**, plus **Custom CLI driver** and **Local host opt-out**) instead of a single generic form with a raw JSON box:
+  - Each provider renders a bespoke, minimal quick-connect form that asks only for what is missing (`boat.dev` picks from native `Small`/`Default`/`Large`/`XLarge` machine size cards and auto-stop presets with zero JSON; credentials already present in the daemon environment or a local `boxd` CLI / `helmroom-sandbox-*` driver on `PATH` are auto-detected and usable with nothing typed).
+  - **Test & Connect** probes the provider before saving (`verify_on_create: true`), keeping the form open with the redacted provider answer and hint on failure, and transitioning directly into a **Connected!** step with optional 1-click Project/Captain assignment and an account-auth readiness notice when connected accounts are host-OAuth-only.
+  - Editing a profile uses the same provider-native form with **Test connection** (`probe-preview`) and opt-in **Advanced JSON overrides**, preserving unrecognized keys (`workspace_dir`, `state_dir`, `upload_cli`, etc.).
+  - Added human-administrator endpoints `GET /v1/sandboxes/detect` (read-only env/CLI presence checks, zero secret values or subprocesses), `POST /v1/sandboxes/profiles/probe-preview` (ephemeral connection check against unsaved or stored credentials), and additive `verify_on_create` on `POST /v1/sandboxes/profiles`.
+
+### Fixed
+- **Accurate Official MCP Registry Description:** Updated `[channels.mcp_config].description` in `release.toml` so `dev.helmroom/helmroom` accurately describes `https://mcp.helmroom.dev/mcp` as a hosted Helmroom Q&A/docs desk that logs questions and does not run agents.
+- **Bounded Web Test Object Assertion Errors:** Preloaded `web/test/short-assert.mjs` in `npm test` so failing object/DOM-element comparisons report a concise one-line `AssertionError` instead of serializing full React fiber trees.
+
 ## [1.1.1] - 2026-12-29
 
 ### Added
