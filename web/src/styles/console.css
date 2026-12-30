@@ -4522,25 +4522,6 @@ textarea:focus-visible {
   line-height: 1.5;
 }
 
-.avatar-picker {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.avatar-pick {
-  padding: 2px;
-  border-radius: 12px;
-  border: 2px solid transparent;
-  background: transparent;
-  cursor: pointer;
-}
-
-.avatar-pick-active {
-  border-color: var(--accent);
-}
-
 .modal-actions {
   display: flex;
   justify-content: flex-end;
