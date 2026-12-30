@@ -217,6 +217,8 @@ pub struct Supervisor {
     bg_idle_timeout_secs: AtomicU64,
     post_result_grace_secs: AtomicU64,
     post_end_turn_grace_secs: AtomicU64,
+    /// Shared with the HTTP layer so all mission teardown paths stop their shells.
+    pub(crate) terminals: Arc<crate::terminal::TerminalManager>,
     /// Set once at startup. Unset, or with no profile configured, every turn runs on this machine.
     sandbox_manager: std::sync::OnceLock<Arc<SandboxManager>>,
     /// Turns that currently run inside a sandbox VM, by run id, so a stop can reach them.
@@ -281,6 +283,7 @@ impl Supervisor {
             active_worker_slots: Arc::new(Mutex::new(0)),
             slot_notify: Arc::new(Notify::new()),
             last_published_seq: AtomicI64::new(initial_seq),
+            terminals: Arc::default(),
             sandbox_manager: std::sync::OnceLock::new(),
             sandbox_runs: Arc::new(Mutex::new(HashMap::new())),
             bg_queued_timeout_secs: AtomicU64::new(
@@ -1345,6 +1348,7 @@ impl Supervisor {
         let mid = mission_id.clone();
         // why: a Captain that archives itself kills its own caller, which drops this request; a detached task still stops the rest of the crew
         let stop = tokio::spawn(async move {
+            this.terminals.stop_mission(&mid).await;
             let worker_ids: Vec<WorkerId> = this
                 .store
                 .list_workers(&sys, Some(&mid))
@@ -4363,6 +4367,7 @@ impl Supervisor {
             .map(|manager| manager.instances_of_mission(&mission.workspace_id, &mission.id))
             .unwrap_or_default();
         let deleted = self.store.delete_mission(principal, &mission.id)?;
+        self.terminals.stop_mission(&mission.id).await;
         if let Some(manager) = sandboxes {
             manager.destroy_collected(owned_vms).await;
         }

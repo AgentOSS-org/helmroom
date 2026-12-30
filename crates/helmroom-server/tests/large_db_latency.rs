@@ -305,6 +305,7 @@ async fn hot_endpoints_stay_fast_on_a_large_database() -> TestResult {
             data_dir: tmp.path().to_path_buf(),
             assets_dir: None,
             secure_cookies: false,
+            no_terminal: false,
             allow_unbootstrapped_loopback: true,
         },
         rx,

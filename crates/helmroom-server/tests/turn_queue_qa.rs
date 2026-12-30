@@ -70,6 +70,7 @@ async fn spawn_live_server() -> Result<LiveTestHarness, String> {
                 data_dir: tmp.path().to_path_buf(),
                 assets_dir: None,
                 secure_cookies: false,
+                no_terminal: false,
                 allow_unbootstrapped_loopback: true,
             },
             rx,

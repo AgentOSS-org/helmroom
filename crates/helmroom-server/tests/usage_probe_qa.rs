@@ -356,6 +356,7 @@ async fn reading_usage_keeps_remote_codex_numbers_and_probe_time() {
                 data_dir: r.tmp.path().to_path_buf(),
                 assets_dir: None,
                 secure_cookies: false,
+                no_terminal: false,
                 allow_unbootstrapped_loopback: true,
             },
             rx,

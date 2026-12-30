@@ -55,6 +55,7 @@ async fn spawn_server_with_clock(
                 data_dir: tmp.path().to_path_buf(),
                 assets_dir: None,
                 secure_cookies: false,
+                no_terminal: false,
                 allow_unbootstrapped_loopback: true,
             },
             rx,
