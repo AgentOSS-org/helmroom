@@ -865,25 +865,39 @@ impl CaptainStore {
         &self,
         raw_cookie: &str,
     ) -> Result<Option<Principal>, CaptainError> {
+        Ok(self
+            .resolve_session_cookie_digest(&hash_token(raw_cookie))?
+            .map(|(principal, _, _)| principal))
+    }
+
+    /// Resolve the same cookie by its digest so long-lived transports need
+    /// only retain a fingerprint. Return stable ownership and remaining TTL.
+    pub fn resolve_session_cookie_digest(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(Principal, String, std::time::Duration)>, CaptainError> {
         let now = self.clock.now().unix_secs();
-        let token_hash = hash_token(raw_cookie);
         let conn = self.read_conn();
-        let row: Option<(String, String, i64, Option<i64>)> = conn
+        let row: Option<(String, String, String, i64)> = conn
             .query_row(
-                "SELECT workspace_id, handle, expires_at, revoked_at FROM operator_sessions WHERE token_hash = ?1",
-                params![token_hash],
+                "SELECT s.workspace_id, s.handle, s.operator_id, s.expires_at
+                 FROM operator_sessions s JOIN operators o
+                   ON o.id = s.operator_id AND o.workspace_id = s.workspace_id
+                 WHERE s.token_hash = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2",
+                params![token_hash, now],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(map_sql_err)?;
-        let Some((ws_raw, handle, expires_at, revoked_at)) = row else {
+        let Some((ws_raw, handle, id, expires_at)) = row else {
             return Ok(None);
         };
-        if revoked_at.is_some() || expires_at <= now {
-            return Ok(None);
-        }
         let ws = WorkspaceId::parse(&ws_raw)?;
-        Ok(Some(Principal::operator(ws, handle)))
+        Ok(Some((
+            Principal::operator(ws, handle),
+            id,
+            std::time::Duration::from_secs(expires_at.abs_diff(now)),
+        )))
     }
 
     pub fn revoke_session_cookie(&self, raw_cookie: &str) -> Result<(), CaptainError> {

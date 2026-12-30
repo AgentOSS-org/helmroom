@@ -66,6 +66,8 @@ enum Commands {
             help = "Set Secure flag on session cookies (enable behind HTTPS)"
         )]
         secure_cookies: bool,
+        #[arg(long, help = "Disable the local operator terminal")]
+        no_terminal: bool,
     },
     #[command(about = "Start an ephemeral zero-config simulated 3-worker demo on loopback")]
     Demo {
@@ -228,6 +230,13 @@ fn read_secret_arg(inline: Option<String>, file: Option<PathBuf>) -> Result<Stri
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    #[cfg(windows)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|v| v == "--internal-pty-child")
+    {
+        return helmroom_server::run_pty_child().await;
+    }
     tracing_subscriber::fmt()
         .with_target(false)
         .with_ansi(false)
@@ -349,12 +358,14 @@ async fn run(cli: Cli) -> Result<(), (u8, String)> {
             data_dir,
             assets_dir,
             secure_cookies,
+            no_terminal,
         } => {
             serve_daemon(
                 listen,
                 data_dir,
                 assets_dir,
                 secure_cookies,
+                no_terminal,
                 RuntimeMode::Live,
             )
             .await
@@ -368,8 +379,15 @@ async fn run(cli: Cli) -> Result<(), (u8, String)> {
             }
             let tmp = tempfile::tempdir().map_err(|e| (1u8, format!("tempdir failed: {e}")))?;
             let path = tmp.path().to_path_buf();
-            let res =
-                serve_daemon(listen, path, assets_dir, false, RuntimeMode::SimulatedDemo).await;
+            let res = serve_daemon(
+                listen,
+                path,
+                assets_dir,
+                false,
+                true,
+                RuntimeMode::SimulatedDemo,
+            )
+            .await;
             drop(tmp);
             res
         }
@@ -399,6 +417,7 @@ fn respawn_daemon_detached(
     data_dir: &Path,
     assets_dir: Option<&Path>,
     secure_cookies: bool,
+    no_terminal: bool,
     mode: RuntimeMode,
 ) -> Result<u32, String> {
     let mut cmd = Command::new(exe);
@@ -408,6 +427,9 @@ fn respawn_daemon_detached(
                 .arg(data_dir);
             if let Some(assets) = assets_dir {
                 cmd.arg("--assets-dir").arg(assets);
+            }
+            if no_terminal {
+                cmd.arg("--no-terminal");
             }
             if secure_cookies {
                 cmd.arg("--secure-cookies");
@@ -531,6 +553,7 @@ async fn serve_daemon(
     data_dir: PathBuf,
     assets_dir: Option<PathBuf>,
     secure_cookies: bool,
+    no_terminal: bool,
     mode: RuntimeMode,
 ) -> Result<(), (u8, String)> {
     let initial_exe = std::env::current_exe()
@@ -590,6 +613,7 @@ async fn serve_daemon(
                 data_dir: data_dir.clone(),
                 assets_dir: assets_dir.clone(),
                 secure_cookies,
+                no_terminal,
                 allow_unbootstrapped_loopback: true,
             },
             shutdown_rx,
@@ -616,6 +640,10 @@ async fn serve_daemon(
         );
     }
 
+    #[cfg(windows)]
+    if let Some(path) = &initial_exe {
+        let _ = state.terminals.helper.set(path.clone());
+    }
     let router =
         build_router(Arc::clone(&state)).into_make_service_with_connect_info::<SocketAddr>();
     let mut api_shutdown_rx = shutdown_tx.subscribe();
@@ -644,6 +672,7 @@ async fn serve_daemon(
                     std::future::pending::<()>().await;
                 }
             }
+            state.terminals.begin_shutdown();
             // why: bound graceful drain to 3s so an idle keep-alive socket can never hang daemon restart
             tokio::time::sleep(Duration::from_secs(3)).await;
         } => {
@@ -652,6 +681,7 @@ async fn serve_daemon(
         }
     };
 
+    state.terminals.shutdown().await;
     if state.restart_requested() {
         let exe_path = std::env::current_exe()
             .ok()
@@ -671,6 +701,7 @@ async fn serve_daemon(
             &data_dir,
             assets_dir.as_deref(),
             secure_cookies,
+            no_terminal,
             mode,
         )
         .map_err(|msg| (1u8, msg))?;
