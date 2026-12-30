@@ -31,8 +31,8 @@ use helmroom_core::skills::{
 use helmroom_core::state::{WorkerState, WorkerTransition};
 use helmroom_core::types::{
     AgentRunStatus, ChatAttachment, ChatMessage, ChatRelation, Event, InboxKind, Mission,
-    MissionId, PromptCacheTelemetry, QueuedTurnKind, QueuedTurnSummary, TokenUsage, UsageBucket,
-    Worker, WorkerDefaults, WorkerId, WorkspaceId,
+    MissionId, PromptCacheTelemetry, QueuedTurnKind, QueuedTurnSummary, SandboxRunNote, TokenUsage,
+    UsageBucket, Worker, WorkerDefaults, WorkerId, WorkspaceId,
 };
 use helmroom_store::{
     AccountProbeUpdate, CaptainStore, ChangedSharedFile, NewAgentRun, PersistentAgentRun,
@@ -223,6 +223,9 @@ pub struct Supervisor {
     sandbox_manager: std::sync::OnceLock<Arc<SandboxManager>>,
     /// Turns that currently run inside a sandbox VM, by run id, so a stop can reach them.
     sandbox_runs: Arc<Mutex<HashMap<String, Arc<RemoteRun>>>>,
+    /// Where each sandboxed agent's turn is, or how its VM last failed to start, by run state key.
+    // why: every status of an agent is written through `set_run_state`, which copies this in, so no caller has to know about sandboxes
+    sandbox_notes: Mutex<HashMap<String, SandboxRunNote>>,
 }
 
 struct WorkerSlotGuard {
@@ -286,6 +289,7 @@ impl Supervisor {
             terminals: Arc::default(),
             sandbox_manager: std::sync::OnceLock::new(),
             sandbox_runs: Arc::new(Mutex::new(HashMap::new())),
+            sandbox_notes: Mutex::new(HashMap::new()),
             bg_queued_timeout_secs: AtomicU64::new(
                 env_var_compat(
                     "HELMROOM_BG_IDLE_TIMEOUT_QUEUED_SECS",
@@ -561,6 +565,7 @@ impl Supervisor {
                 last_turn_cache_read_tokens: 0,
                 last_turn_cache_write_tokens: 0,
                 last_turn_input_tokens: 0,
+                sandbox: None,
             },
         );
         let sup = Arc::clone(self);
@@ -971,6 +976,7 @@ impl Supervisor {
                         last_turn_cache_read_tokens: 0,
                         last_turn_cache_write_tokens: 0,
                         last_turn_input_tokens: 0,
+                        sandbox: None,
                     },
                 );
                 // why: after a restart this would start a model turn in every Captain that had a crewmate running
@@ -1068,6 +1074,7 @@ impl Supervisor {
                                     last_turn_cache_read_tokens: 0,
                                     last_turn_cache_write_tokens: 0,
                                     last_turn_input_tokens: 0,
+                                    sandbox: None,
                                 },
                             );
                         }
@@ -1128,6 +1135,7 @@ impl Supervisor {
                                     last_turn_cache_read_tokens: 0,
                                     last_turn_cache_write_tokens: 0,
                                     last_turn_input_tokens: 0,
+                                    sandbox: None,
                                 },
                             );
                         }
@@ -1555,6 +1563,7 @@ impl Supervisor {
                         last_turn_cache_read_tokens: 0,
                         last_turn_cache_write_tokens: 0,
                         last_turn_input_tokens: 0,
+                        sandbox: None,
                     },
                 );
             }
@@ -1597,6 +1606,7 @@ impl Supervisor {
                 .get_node_cache_telemetry(workspace_id, mission_id, worker_id)
                 .unwrap_or_default(),
         );
+        status.sandbox = self.sandbox_note_for(&key, &status);
         let summary = format!("{} ({}): {}", status.phase, status.model, status.detail);
         // why: clients apply `run_status` directly, so events must leave in the same order the states were written
         let mut states = self.run_states.lock();
@@ -1609,6 +1619,28 @@ impl Supervisor {
             SystemClock.now(),
             status,
         );
+    }
+
+    /// The sandbox note a status carries: the stage while a turn runs, and the failure only on the error that follows it.
+    fn sandbox_note_for(&self, key: &str, status: &AgentRunStatus) -> Option<SandboxRunNote> {
+        let notes = self.sandbox_notes.lock();
+        let note = notes.get(key)?;
+        let shown = if note.is_failed() {
+            status.phase == "error"
+        } else {
+            status.is_busy()
+        };
+        shown.then(|| note.clone())
+    }
+
+    /// Records where a sandboxed turn is. The next status written for the agent carries it.
+    pub(crate) fn set_sandbox_note(&self, key: &str, note: SandboxRunNote) {
+        self.sandbox_notes.lock().insert(key.to_string(), note);
+    }
+
+    /// Forgets the sandbox note of an agent, as a new turn starts or its turn ended well.
+    pub(crate) fn clear_sandbox_note(&self, key: &str) {
+        self.sandbox_notes.lock().remove(key);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1946,6 +1978,7 @@ impl Supervisor {
     pub fn clear_run_state(&self, mission_id: &MissionId, worker_id: Option<&WorkerId>) {
         let key = run_state_key(mission_id, worker_id);
         self.run_states.lock().remove(&key);
+        self.sandbox_notes.lock().remove(&key);
     }
 
     #[must_use]
@@ -4125,6 +4158,7 @@ impl Supervisor {
                 last_turn_cache_read_tokens: 0,
                 last_turn_cache_write_tokens: 0,
                 last_turn_input_tokens: 0,
+                sandbox: None,
             };
             self.set_run_state(&mission.workspace_id, &mission.id, None, starting);
             let (cur_state, _) = self.get_mission_run_states(mission, &[]);
@@ -4289,6 +4323,7 @@ impl Supervisor {
                 last_turn_cache_read_tokens: 0,
                 last_turn_cache_write_tokens: 0,
                 last_turn_input_tokens: 0,
+                sandbox: None,
             };
             self.set_run_state(
                 &mission.workspace_id,
@@ -5166,6 +5201,7 @@ impl Supervisor {
                         last_turn_cache_read_tokens: 0,
                         last_turn_cache_write_tokens: 0,
                         last_turn_input_tokens: 0,
+                        sandbox: None,
                     },
                 );
             }
@@ -5365,6 +5401,7 @@ impl Supervisor {
                 last_turn_cache_read_tokens: 0,
                 last_turn_cache_write_tokens: 0,
                 last_turn_input_tokens: 0,
+                sandbox: None,
             },
         );
         let cap_pid = Arc::new(AtomicU32::new(0));
@@ -5442,6 +5479,7 @@ impl Supervisor {
                         last_turn_cache_read_tokens: 0,
                         last_turn_cache_write_tokens: 0,
                         last_turn_input_tokens: 0,
+                        sandbox: None,
                     },
                 );
                 let _ = self.store.append_chat_reply(
@@ -5674,6 +5712,7 @@ impl Supervisor {
                         last_turn_cache_read_tokens: 0,
                         last_turn_cache_write_tokens: 0,
                         last_turn_input_tokens: 0,
+                        sandbox: None,
                     },
                 );
             }
@@ -5945,6 +5984,7 @@ impl Supervisor {
                 last_turn_cache_read_tokens: 0,
                 last_turn_cache_write_tokens: 0,
                 last_turn_input_tokens: 0,
+                sandbox: None,
             },
         );
         let resolved = account_exec
@@ -6021,6 +6061,7 @@ impl Supervisor {
                         last_turn_cache_read_tokens: 0,
                         last_turn_cache_write_tokens: 0,
                         last_turn_input_tokens: 0,
+                        sandbox: None,
                     },
                 );
                 let _ = self.store.append_chat_reply(
@@ -6531,6 +6572,7 @@ impl Supervisor {
                     last_turn_cache_read_tokens: 0,
                     last_turn_cache_write_tokens: 0,
                     last_turn_input_tokens: 0,
+                    sandbox: None,
                 },
             );
         }
@@ -6625,6 +6667,7 @@ impl Supervisor {
                     last_turn_cache_read_tokens: 0,
                     last_turn_cache_write_tokens: 0,
                     last_turn_input_tokens: 0,
+                    sandbox: None,
                 },
             );
         }
@@ -6733,6 +6776,7 @@ impl Supervisor {
                     last_turn_cache_read_tokens: 0,
                     last_turn_cache_write_tokens: 0,
                     last_turn_input_tokens: 0,
+                    sandbox: None,
                 },
             );
 
@@ -6810,6 +6854,7 @@ impl Supervisor {
                             last_turn_cache_read_tokens: 0,
                             last_turn_cache_write_tokens: 0,
                             last_turn_input_tokens: 0,
+                            sandbox: None,
                         },
                     );
                     let _ = sup.store.append_chat_reply(
@@ -7164,6 +7209,7 @@ impl Supervisor {
                     last_turn_cache_read_tokens: 0,
                     last_turn_cache_write_tokens: 0,
                     last_turn_input_tokens: 0,
+                    sandbox: None,
                 },
             );
         }
@@ -8529,6 +8575,7 @@ impl RunStateTarget<'_> {
                 last_turn_cache_read_tokens: 0,
                 last_turn_cache_write_tokens: 0,
                 last_turn_input_tokens: 0,
+                sandbox: None,
             },
         );
     }
@@ -8677,6 +8724,8 @@ struct HarnessRunOutcome {
     turn_result_seen: bool,
     turn_ended_seen: bool,
     exit_code: Option<i32>,
+    /// The turn's sandbox failed: the VM could not be made ready, or the command could not be run in it.
+    sandbox_failed: bool,
 }
 
 impl HarnessRunOutcome {
@@ -8783,7 +8832,8 @@ fn is_codex_thread_lock_conflict(outcome: &HarnessRunOutcome) -> bool {
 }
 
 fn should_retry_without_session(outcome: &HarnessRunOutcome) -> bool {
-    if outcome.succeeded_cleanly() {
+    // why: a VM that could not start says nothing about the session, and a second try would only fail the same way more slowly
+    if outcome.succeeded_cleanly() || outcome.sandbox_failed {
         return false;
     }
     let combined = format!(
@@ -9474,12 +9524,9 @@ async fn tail_detached_harness(
     }
     if owned_child {
         state_target.set("thinking", format!("Thinking ({})...", state_target.model));
-    } else if remote.is_some() {
-        state_target.set(
-            "thinking",
-            format!("Starting in sandbox ({})...", state_target.model),
-        );
     }
+    // why: a sandboxed turn said "Starting VM" when it was launched; the loop below reports each later stage as the task that runs the turn reaches it
+    let mut sandbox_stage = sandbox_seam::TurnStage::StartingVm;
 
     let mut out = HarnessRunOutcome::default();
     let mut emitted_streaming = false;
@@ -9535,6 +9582,15 @@ async fn tail_detached_harness(
     // why: a stop reaches a VM turn through its cancel signal while output may still be on its way; once stopped from outside, nothing more is read, so late output cannot mark the agent as busy again
     let mut stopped_from_outside = false;
     loop {
+        if let Some(remote) = remote.as_ref()
+            && !remote.cancel.is_cancelled()
+        {
+            let stage = remote.stage();
+            if stage != sandbox_stage {
+                sandbox_stage = stage;
+                sandbox_seam::report_stage(state_target, remote, stage);
+            }
+        }
         if let Some(remote) = remote.as_ref()
             && remote.cancel.is_cancelled()
         {
@@ -9733,6 +9789,9 @@ async fn tail_detached_harness(
         kill_process_tree(pid, false).await;
     }
     out.stderr_raw = off_the_async_path(|| read_stderr_capped(stderr_path));
+    if let Some(remote) = remote.as_ref() {
+        sandbox_seam::settle_outcome(state_target, remote, provider, &mut out);
+    }
     record_post_run_disk_activity(workdir, pre_files.as_ref(), &observed_paths, state_target);
     if lost_process {
         DetachedTailOutcome::ProcessLost
@@ -9913,14 +9972,19 @@ async fn run_harness_once_in_sandbox(
     )?;
     // why: callers put a timeout on this future or drop it when the client goes away, and the command in the VM must not outlive it
     let _stop = sandbox_seam::CancelOnDrop(remote.cancel.clone());
-    state_target.set("thinking", format!("Thinking ({})...", state_target.model));
 
     let mut out = HarnessRunOutcome::default();
     let mut emitted_streaming = false;
     let mut stdout_file: Option<std::fs::File> = None;
     let mut pending: Vec<u8> = Vec::new();
+    let mut sandbox_stage = sandbox_seam::TurnStage::StartingVm;
     loop {
         let done = remote.done.is_cancelled();
+        let stage = remote.stage();
+        if stage != sandbox_stage && !done {
+            sandbox_stage = stage;
+            sandbox_seam::report_stage(state_target, &remote, stage);
+        }
         off_the_async_path(|| {
             drain_stdout_file(
                 &mut stdout_file,
@@ -9945,6 +10009,7 @@ async fn run_harness_once_in_sandbox(
     }
     out.exit_code = read_exit_code_off_path(&handle.exit_path);
     out.stderr_raw = off_the_async_path(|| read_stderr_capped(&handle.stderr_path));
+    sandbox_seam::settle_outcome(state_target, &remote, provider, &mut out);
     record_post_run_disk_activity(workdir, Some(&pre_files), &observed_paths, state_target);
     Ok(out)
 }
@@ -10291,6 +10356,23 @@ fn strip_host_provider_envs_std(cmd: &mut std::process::Command) {
     }
 }
 
+/// True for lower-cased error text in which a provider CLI says it is not signed in, or that its credential was refused.
+fn looks_like_auth_failure(lower: &str) -> bool {
+    lower.contains("unauthorized")
+        || lower.contains("unauthenticated")
+        || lower.contains("invalid api key")
+        || lower.contains("invalid_api_key")
+        || lower.contains("authentication failed")
+        || lower.contains("auth failed")
+        || lower.contains("not logged in")
+        || lower.contains("login required")
+        || lower.contains("token expired")
+        || lower.contains("re-authenticate")
+        || lower.contains("status 401")
+        || lower.contains("http 401")
+        || lower.contains("error 401")
+}
+
 /// Maps known provider CLI failure text to a concrete user-actionable recovery hint.
 fn diagnose_harness_failure(
     resumed_session: bool,
@@ -10341,20 +10423,7 @@ fn diagnose_harness_failure(
         );
     }
 
-    if lower.contains("unauthorized")
-        || lower.contains("unauthenticated")
-        || lower.contains("invalid api key")
-        || lower.contains("invalid_api_key")
-        || lower.contains("authentication failed")
-        || lower.contains("auth failed")
-        || lower.contains("not logged in")
-        || lower.contains("login required")
-        || lower.contains("token expired")
-        || lower.contains("re-authenticate")
-        || lower.contains("status 401")
-        || lower.contains("http 401")
-        || lower.contains("error 401")
-    {
+    if looks_like_auth_failure(&lower) {
         return Some(
             "Account credentials are missing or expired. Reconnect this seat in Settings -> Plans & Usage.",
         );
@@ -11265,6 +11334,7 @@ mod tests {
                 last_turn_cache_read_tokens: 0,
                 last_turn_cache_write_tokens: 0,
                 last_turn_input_tokens: 0,
+                sandbox: None,
             },
         );
         sup.agent_inboxes
@@ -11395,6 +11465,7 @@ mod tests {
                 last_turn_cache_read_tokens: 0,
                 last_turn_cache_write_tokens: 0,
                 last_turn_input_tokens: 0,
+                sandbox: None,
             },
         );
 

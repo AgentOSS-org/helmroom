@@ -63,7 +63,22 @@ echo '{"type":"system","subtype":"init","session_id":"sess-host-1"}'
 echo '{"type":"result","subtype":"success","session_id":"sess-host-1","result":"REPLY_FROM_THE_HOST"}'
 "#;
 
+/// A provider CLI that finds no login in the guest, as one does when its account lives in files on the host.
+const GUEST_CLI_SIGNED_OUT: &str = r#"#!/bin/bash
+printf '%s\n' "$*" >> "__LOG__/calls.txt"
+echo "Invalid API key · Please run /login" >&2
+exit 1
+"#;
+
+/// What a proxy in front of a provider answers while the provider is down.
+const BAD_GATEWAY_PAGE: &str = "<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n<center><h1>502 Bad Gateway</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n";
+
 async fn rig() -> Rig {
+    rig_with(GUEST_CLI, SEAT_TOKEN).await
+}
+
+/// `seat_secret` empty makes the seat one that is signed in on the host only, with nothing to hand to a VM.
+async fn rig_with(guest_cli: &str, seat_secret: &str) -> Rig {
     let daemon = daemon::start(RuntimeMode::Live).await;
     let rack = fake_rackbay::start().await;
     let root = daemon.data_dir().join("rig");
@@ -78,7 +93,7 @@ async fn rig() -> Rig {
     write_script(
         &guest_bin,
         "claude",
-        &GUEST_CLI.replace("__LOG__", &guest_log.display().to_string()),
+        &guest_cli.replace("__LOG__", &guest_log.display().to_string()),
     );
     let host_cli = write_script(
         &host_bin,
@@ -86,7 +101,7 @@ async fn rig() -> Rig {
         &HOST_CLI.replace("__LOG__", &host_log.display().to_string()),
     );
     rack.state.lock().path_prefix.push(guest_bin);
-    daemon.register_claude_seat(&host_cli, SEAT_TOKEN).await;
+    daemon.register_claude_seat(&host_cli, seat_secret).await;
     Rig {
         guest_workspace: root.join("guest").join("workspace"),
         guest_state: root.join("guest").join("state"),
@@ -154,6 +169,22 @@ impl Rig {
             },
         )
         .await;
+    }
+
+    async fn captain_run_state(&self, mission_id: &str) -> Value {
+        let (_, detail) = self.daemon.get(&format!("/v1/missions/{mission_id}")).await;
+        detail["captain_run_state"].clone()
+    }
+
+    /// The first reply in the Captain's room that contains `needle`.
+    async fn reply_with(&self, mission_id: &str, needle: &str) -> String {
+        self.wait_for_reply(mission_id, None, needle).await;
+        self.daemon
+            .chat_bodies(mission_id, None)
+            .await
+            .into_iter()
+            .find(|body| body.contains(needle))
+            .expect("the reply that was waited for")
     }
 
     async fn wait_for_captain_idle(&self, mission_id: &str) {
@@ -673,4 +704,396 @@ async fn a_turn_never_falls_back_to_the_host() {
     assert_eq!(rig.host_calls(), 1);
     assert_eq!(rig.guest_calls().len(), 1);
     assert_eq!(rig.rack.vm_ids().len(), 1);
+}
+
+/// What a room is told about a sandboxed turn, in the order it was told: the phase, the detail, and the sandbox stage.
+fn stage_notes(
+    events: &mut tokio::sync::broadcast::Receiver<helmroom_core::types::Event>,
+    mission_id: &str,
+) -> (Vec<(String, String, String)>, Vec<String>) {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut states = Vec::new();
+    let mut kinds = Vec::new();
+    loop {
+        let event = match events.try_recv() {
+            Ok(event) => event,
+            Err(TryRecvError::Lagged(_)) => continue,
+            Err(_) => break,
+        };
+        if event.mission_id.as_ref().map(|id| id.as_str()) != Some(mission_id) {
+            continue;
+        }
+        kinds.push(event.kind.clone());
+        if let Some(status) = event.run_status.filter(|_| event.kind == "agent.state") {
+            let stage = status.sandbox.map(|note| note.stage).unwrap_or_default();
+            states.push((status.phase, status.detail, stage));
+        }
+    }
+    (states, kinds)
+}
+
+#[tokio::test]
+async fn a_sandboxed_turn_says_where_it_is_while_it_runs() {
+    let rig = rig().await;
+    let profile_id = rig.profile("Rack", "shared_captain").await;
+    let mission = rig.daemon.create_mission("Boxed", Some(&profile_id)).await;
+    let mission_id = mission["id"].as_str().expect("mission id").to_string();
+    let shared = rig.daemon.shared_dir(&mission_id);
+    std::fs::create_dir_all(shared.join("notes")).expect("notes dir");
+    std::fs::write(shared.join("notes/input.txt"), "copied before the turn\n").expect("input");
+    // why: a slow start and a slow first copy keep each stage up long enough to be seen, as a real provider does
+    rig.rack.state.lock().slow_ms = 700;
+    let mut events = rig.daemon.state.supervisor.subscribe_events();
+
+    rig.daemon.send_chat(&mission_id, None, "Do the work").await;
+    // The room's own state says so while the VM is still being started, not only once the turn is over.
+    let starting = wait_for(
+        "the room to say the VM is starting",
+        TURN_TIMEOUT,
+        || async {
+            let state = rig.captain_run_state(&mission_id).await;
+            (state["sandbox"]["stage"] == "starting_vm").then_some(state)
+        },
+    )
+    .await;
+    assert_eq!(starting["phase"], "starting");
+    assert_eq!(starting["sandbox"]["provider"], "Rackbay");
+    assert!(
+        starting["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("Starting VM in Rackbay")),
+        "{starting}"
+    );
+    assert!(
+        rig.guest_calls().is_empty(),
+        "the stage was reported before the agent ran"
+    );
+
+    rig.wait_for_reply(&mission_id, None, "REPLY_FROM_INSIDE_THE_VM")
+        .await;
+    rig.wait_for_captain_idle(&mission_id).await;
+    let (states, kinds) = stage_notes(&mut events, &mission_id);
+    let first = |stage: &str, detail: &str| {
+        states
+            .iter()
+            .position(|(_, said, at)| at == stage && said.starts_with(detail))
+            .unwrap_or_else(|| panic!("no {stage:?} status saying {detail:?} in {states:#?}"))
+    };
+    let starting_at = first("starting_vm", "Starting VM in Rackbay");
+    let copying_at = first("copying", "Copying workspace");
+    let running_at = first("running", "Running Boxed in Rackbay");
+    assert!(
+        starting_at < copying_at && copying_at < running_at,
+        "{states:#?}"
+    );
+    assert_eq!(states[starting_at].0, "starting");
+    assert_eq!(states[copying_at].0, "starting");
+    assert_eq!(states[running_at].0, "thinking");
+    // Every status of the busy turn says it runs in the VM, and the idle one after it says nothing about one.
+    for (phase, detail, stage) in &states[running_at..] {
+        if phase == "idle" {
+            assert_eq!(stage, "", "an idle room still names a stage: {detail}");
+        } else {
+            assert_eq!(stage, "running", "{phase}: {detail}");
+        }
+    }
+    let last = states.last().expect("a last status");
+    assert_eq!((last.0.as_str(), last.2.as_str()), ("idle", ""), "{last:?}");
+    assert!(
+        !states
+            .iter()
+            .any(|(_, detail, _)| detail.starts_with("Starting in sandbox")),
+        "{states:#?}"
+    );
+
+    // The VM row reaches the console while the turn is still running, so the room's pill has something to show.
+    let created_at = kinds
+        .iter()
+        .position(|kind| kind == "sandbox.instance.created")
+        .unwrap_or_else(|| panic!("the new VM was never announced: {kinds:?}"));
+    let done_at = kinds
+        .iter()
+        .rposition(|kind| kind == "agent.state")
+        .expect("a last status");
+    let running_event_at = kinds
+        .iter()
+        .enumerate()
+        .filter(|(_, kind)| *kind == "agent.state")
+        .nth(running_at)
+        .map(|(index, _)| index)
+        .expect("the running status among the events");
+    assert!(
+        created_at < done_at && created_at < running_event_at,
+        "the VM was announced only after the turn: {kinds:?}"
+    );
+    let idle = rig.captain_run_state(&mission_id).await;
+    assert!(idle.get("sandbox").is_none(), "{idle}");
+}
+
+#[tokio::test]
+async fn a_vm_that_cannot_start_is_said_plainly_and_the_agent_is_not_blamed() {
+    let rig = rig().await;
+    let profile_id = rig.profile("Rack", "shared_captain").await;
+    let mission = rig.daemon.create_mission("Boxed", Some(&profile_id)).await;
+    let mission_id = mission["id"].as_str().expect("mission id").to_string();
+
+    // The provider is down behind its proxy: the room says that, in words.
+    rig.rack.state.lock().create_reply = Some((
+        502,
+        "text/html".to_string(),
+        BAD_GATEWAY_PAGE.as_bytes().to_vec(),
+    ));
+    rig.daemon
+        .send_chat(&mission_id, None, "Try to start")
+        .await;
+    let outage = rig.reply_with(&mission_id, "could not start").await;
+    assert_eq!(
+        outage,
+        "Rackbay could not start Boxed's VM (temporarily unavailable, HTTP 502).\n\nSuggested fix: Try again in a moment. If it keeps failing, check Rackbay's status page. Nothing ran on this machine instead."
+    );
+    let state = wait_for(
+        "the failed start in the room's state",
+        TURN_TIMEOUT,
+        || async {
+            let state = rig.captain_run_state(&mission_id).await;
+            (state["phase"] == "error").then_some(state)
+        },
+    )
+    .await;
+    assert_eq!(state["sandbox"]["stage"], "failed", "{state}");
+    assert_eq!(state["sandbox"]["provider"], "Rackbay");
+    assert_eq!(
+        state["sandbox"]["detail"],
+        "Rackbay: temporarily unavailable, HTTP 502"
+    );
+    assert!(
+        state["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("Rackbay could not start Boxed's VM")),
+        "{state}"
+    );
+
+    // The key is refused: the room says that, and never repeats what the provider echoed.
+    rig.rack.state.lock().create_reply = Some((
+        401,
+        "application/json".to_string(),
+        json!({ "error": { "code": "E_UNAUTHORIZED", "message": format!("rejected credential Bearer {FAKE_TOKEN}") } })
+            .to_string()
+            .into_bytes(),
+    ));
+    rig.daemon
+        .send_chat(&mission_id, None, "Try once more")
+        .await;
+    let refused = rig.reply_with(&mission_id, "credential rejected").await;
+    assert_eq!(
+        refused,
+        "Rackbay could not start Boxed's VM (credential rejected, HTTP 401).\n\nSuggested fix: Check the Rackbay credential on the profile in Settings -> Sandboxes, then send your message again. Nothing ran on this machine instead."
+    );
+
+    // Neither failure reads like the agent's CLI crashed, and neither shows what came over the wire.
+    for body in rig.daemon.chat_bodies(&mission_id, None).await {
+        let lower = body.to_ascii_lowercase();
+        for never in [
+            "exit code",
+            "returned an error",
+            "claude (",
+            "<html",
+            "<title",
+            "<center",
+            "nginx",
+            "{\"",
+            "reconnect this seat",
+        ] {
+            assert!(!lower.contains(never), "the chat shows {never:?}: {body}");
+        }
+        assert!(!body.contains(FAKE_TOKEN), "the chat shows the credential");
+    }
+    assert_eq!(rig.host_calls(), 0, "a failed start ran the turn here");
+    assert!(rig.guest_calls().is_empty());
+    assert!(rig.daemon.instances(&mission_id).await.is_empty());
+
+    // Once the provider is back, the same Captain runs in a VM and the failure is no longer shown.
+    rig.rack.state.lock().create_reply = None;
+    rig.daemon
+        .send_chat(&mission_id, None, "Now it works")
+        .await;
+    rig.wait_for_reply(&mission_id, None, "REPLY_FROM_INSIDE_THE_VM")
+        .await;
+    rig.wait_for_captain_idle(&mission_id).await;
+    let idle = rig.captain_run_state(&mission_id).await;
+    assert!(idle.get("sandbox").is_none(), "{idle}");
+    assert_eq!(rig.guest_calls().len(), 1);
+    assert_eq!(rig.host_calls(), 0);
+}
+
+#[tokio::test]
+async fn a_seat_signed_in_on_this_machine_only_is_explained_inside_a_vm() {
+    let rig = rig_with(GUEST_CLI_SIGNED_OUT, "").await;
+    let profile_id = rig.profile("Rack", "shared_captain").await;
+    let mission = rig.daemon.create_mission("Boxed", Some(&profile_id)).await;
+    let mission_id = mission["id"].as_str().expect("mission id").to_string();
+
+    rig.daemon
+        .send_chat(&mission_id, None, "Please sign in")
+        .await;
+    let reply = rig
+        .reply_with(&mission_id, "signed in on this machine only")
+        .await;
+    assert_eq!(
+        reply,
+        "Claude could not sign in inside Rackbay.\nInvalid API key · Please run /login\n\nSuggested fix: This Claude account is signed in on this machine only, so it cannot be used inside Rackbay. Add a transferable token account or run this agent on this machine."
+    );
+    // why: the seat works on this machine, so sending someone to reconnect it would send them in a circle
+    for body in rig.daemon.chat_bodies(&mission_id, None).await {
+        assert!(!body.contains("Reconnect this seat"), "{body}");
+        assert!(!body.contains("missing or expired"), "{body}");
+    }
+    assert!(
+        !rig.guest_calls().is_empty(),
+        "the provider CLI did run in the VM"
+    );
+    assert_eq!(rig.host_calls(), 0, "the turn moved onto this machine");
+    // The VM itself started, so this is not shown as a VM that failed to start.
+    let state = wait_for(
+        "the failed turn in the room's state",
+        TURN_TIMEOUT,
+        || async {
+            let state = rig.captain_run_state(&mission_id).await;
+            (state["phase"] == "error").then_some(state)
+        },
+    )
+    .await;
+    assert!(state.get("sandbox").is_none(), "{state}");
+}
+
+#[tokio::test]
+async fn a_copy_keeps_its_name_and_a_port_never_replaces_the_vm_address() {
+    let rig = rig().await;
+    let profile_id = rig.profile("Rack", "shared_captain").await;
+    let mission = rig.daemon.create_mission("Boxed", Some(&profile_id)).await;
+    let mission_id = mission["id"].as_str().expect("mission id").to_string();
+    rig.daemon.send_chat(&mission_id, None, "Warm up").await;
+    rig.wait_for_reply(&mission_id, None, "REPLY_FROM_INSIDE_THE_VM")
+        .await;
+    rig.wait_for_captain_idle(&mission_id).await;
+    let instances = rig.daemon.instances(&mission_id).await;
+    let instance_id = instances[0]["id"].as_str().expect("id").to_string();
+    let vm_id = instances[0]["provider_vm_id"]
+        .as_str()
+        .expect("vm")
+        .to_string();
+
+    // A provider that names copies itself does not rename the copy someone named.
+    rig.rack.state.lock().fork_ignores_name = true;
+    let (status, copy) = rig
+        .daemon
+        .post(
+            &format!("/v1/sandboxes/instances/{instance_id}/fork"),
+            &json!({ "name": "Try-New-Schema" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{copy}");
+    assert_eq!(copy["provider_vm_name"], "try-new-schema");
+    let copy_id = copy["id"].as_str().expect("copy id").to_string();
+    let copy_vm = copy["provider_vm_id"]
+        .as_str()
+        .expect("copy vm")
+        .to_string();
+    assert_eq!(
+        rig.rack.state.lock().vms[&copy_vm]["name"],
+        format!("copy-of-{vm_id}"),
+        "the rack named the copy its own way"
+    );
+    let asked = rig
+        .rack
+        .state
+        .lock()
+        .created_with
+        .iter()
+        .filter_map(|body| body.get("body"))
+        .filter_map(|body| body["name"].as_str().map(str::to_string))
+        .next_back();
+    assert_eq!(
+        asked.as_deref(),
+        Some("try-new-schema"),
+        "the provider is still asked for the name"
+    );
+    // The name is still there after everything that reads the VM back from the provider.
+    for action in ["pause", "resume"] {
+        let (status, after) = rig
+            .daemon
+            .post(
+                &format!("/v1/sandboxes/instances/{copy_id}/{action}"),
+                &json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{action}: {after}");
+        assert_eq!(
+            after["provider_vm_name"], "try-new-schema",
+            "after {action}"
+        );
+    }
+    let listed = rig.daemon.instances(&mission_id).await;
+    let listed_copy = listed
+        .iter()
+        .find(|instance| instance["id"] == copy_id.as_str())
+        .expect("the copy is listed");
+    assert_eq!(listed_copy["provider_vm_name"], "try-new-schema");
+    // A copy nobody named takes whatever the provider called it.
+    let (status, unnamed) = rig
+        .daemon
+        .post(
+            &format!("/v1/sandboxes/instances/{instance_id}/fork"),
+            &json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{unnamed}");
+    assert_eq!(unnamed["provider_vm_name"], format!("copy-of-{vm_id}"));
+
+    // The VM has an address of its own. Opening ports gives each port an address and leaves that one alone.
+    let primary = "https://vm-0001.rack.example.test/";
+    let id = helmroom_core::sandbox::SandboxInstanceId::parse(&instance_id).expect("instance id");
+    rig.daemon
+        .state
+        .store
+        .update_sandbox_instance(
+            &helmroom_core::types::WorkspaceId::default_workspace(),
+            &id,
+            &helmroom_store::SandboxInstanceUpdate {
+                preview_url: Some(Some(primary.to_string())),
+                ..helmroom_store::SandboxInstanceUpdate::default()
+            },
+        )
+        .expect("set the VM address");
+    let mut port_urls = Vec::new();
+    for port in [3000, 8080] {
+        let (status, exposed) = rig
+            .daemon
+            .post(
+                &format!("/v1/sandboxes/instances/{instance_id}/expose-port"),
+                &json!({ "port": port, "public": false }),
+            )
+            .await;
+        assert!(status.is_success(), "expose {port}: {status} {exposed}");
+        assert_eq!(exposed["port"], port);
+        let url = exposed["url"].as_str().expect("port url").to_string();
+        assert!(url.ends_with(&format!("/preview/{vm_id}/{port}/")), "{url}");
+        port_urls.push(url);
+        let (status, after) = rig
+            .daemon
+            .get(&format!("/v1/sandboxes/instances/{instance_id}"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{after}");
+        assert_eq!(
+            after["preview_url"], primary,
+            "exposing port {port} replaced the VM's own address"
+        );
+    }
+    assert_ne!(port_urls[0], port_urls[1]);
+    let listed = rig.daemon.instances(&mission_id).await;
+    let own = listed
+        .iter()
+        .find(|instance| instance["id"] == instance_id.as_str())
+        .expect("the VM is listed");
+    assert_eq!(own["preview_url"], primary);
 }
