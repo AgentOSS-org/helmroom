@@ -1,4 +1,4 @@
-import type { Mission, Worker } from "../../src/api/types";
+import type { AgentRunStatus, Mission, Worker } from "../../src/api/types";
 import { CONNECTED_PLAN } from "./fixtures";
 
 /** One request the console made. */
@@ -12,6 +12,33 @@ export interface DaemonCall {
 export interface CrewRead {
   readonly missionId: string | null;
   readonly lite: boolean;
+}
+
+/** One read of every crewmate in the fleet, with what it asked the daemon to leave out. */
+export interface FleetCrewRead {
+  readonly lite: boolean;
+  /** The number of finished crewmates asked for, or null when the read asked for all of them. */
+  readonly terminalLimit: number | null;
+  readonly activeOnly: boolean;
+}
+
+function isFinished(w: Worker): boolean {
+  return w.state === "merged" || w.state === "aborted" || w.state === "failed";
+}
+
+/** Drops finished crewmates beyond the `limit` most recently updated ones, as the daemon does from 1.1.0. */
+function keepRecentFinished(workers: readonly Worker[], limit: number): readonly Worker[] {
+  const finished = workers.filter(isFinished);
+  if (finished.length <= limit) {
+    return workers;
+  }
+  const kept = new Set(
+    [...finished]
+      .sort((a, b) => b.updated_at - a.updated_at || a.id.localeCompare(b.id))
+      .slice(0, limit)
+      .map((w) => w.id),
+  );
+  return workers.filter((w) => !isFinished(w) || kept.has(w.id));
 }
 
 /** The console's live event stream, held open so a test can push events down it. */
@@ -77,8 +104,21 @@ export interface FakeDaemon {
   readonly crewReads: () => CrewRead[];
   /** How many times `path` was read. */
   readonly readsOf: (path: string) => number;
+  /** The reads of every crewmate in the fleet among `calls`, in order. */
+  readonly fleetCrewReads: () => FleetCrewRead[];
   readonly forget: () => void;
   readonly setCrew: (missionId: string, crew: readonly Worker[]) => void;
+  /** Replaces one Captain's row, as a later read of it would bring. */
+  readonly setMission: (mission: Mission) => void;
+  /** Sets the run states the daemon reports: Captains by Captain id, crewmates by crewmate id. */
+  readonly setRunStates: (states: {
+    readonly captains?: Readonly<Record<string, AgentRunStatus>>;
+    readonly workers?: Readonly<Record<string, AgentRunStatus>>;
+  }) => void;
+  /** False makes the daemon ignore `terminal_limit` and `active_only`, as one older than 1.1.0 does. */
+  readonly setHonorsCrewLimit: (honors: boolean) => void;
+  /** Holds back the answer to every later read of `path` until the returned function is called. */
+  readonly hold: (path: string) => () => void;
   /** The stream the console has open now. */
   readonly stream: () => FakeEventSource;
 }
@@ -93,6 +133,11 @@ export function installFakeDaemon(
 ): FakeDaemon {
   const calls: DaemonCall[] = [];
   const fleet = new Map(crews);
+  const rows = new Map(missions.map((m) => [m.id, m]));
+  let captainRunStates: Readonly<Record<string, AgentRunStatus>> = {};
+  let workerRunStates: Readonly<Record<string, AgentRunStatus>> = {};
+  let honorsCrewLimit = true;
+  const gates = new Map<string, Promise<void>>();
 
   const answer = (method: string, url: URL): Response => {
     const path = url.pathname;
@@ -116,7 +161,11 @@ export function installFakeDaemon(
       return json({ projects: [] });
     }
     if (path === "/v1/missions") {
-      return json({ missions, run_states: {}, open_inbox_counts: {} });
+      return json({
+        missions: missions.map((m) => rows.get(m.id) ?? m),
+        run_states: captainRunStates,
+        open_inbox_counts: {},
+      });
     }
     if (path === "/v1/providers") {
       return json({ mode: "live", providers: [] });
@@ -135,21 +184,42 @@ export function installFakeDaemon(
     }
     if (path === "/v1/workers") {
       const missionId = url.searchParams.get("mission_id");
-      return json({
-        workers: missionId ? (fleet.get(missionId) ?? []) : Array.from(fleet.values()).flat(),
-      });
+      let workers = missionId ? (fleet.get(missionId) ?? []) : Array.from(fleet.values()).flat();
+      if (honorsCrewLimit) {
+        const limit = url.searchParams.get("terminal_limit");
+        if (url.searchParams.get("active_only") === "1") {
+          workers = keepRecentFinished(workers, 0);
+        } else if (limit !== null) {
+          workers = keepRecentFinished(workers, Number(limit));
+        }
+      }
+      if (url.searchParams.get("lite") === "1") {
+        // why: a light read leaves every prompt out, as the daemon's does
+        workers = workers.map((w) => (w.prompt.length > 0 ? { ...w, prompt: "" } : w));
+      }
+      return json({ workers });
     }
     if (path === "/v1/chat") {
       return json({ messages: [], has_more: false });
     }
     const detail = /^\/v1\/missions\/([^/]+)$/.exec(path);
-    const mission = detail ? missions.find((m) => m.id === detail[1]) : undefined;
+    const mission = detail ? rows.get(detail[1]!) : undefined;
     if (mission) {
+      const crew = fleet.get(mission.id) ?? [];
+      const crewStates: Record<string, AgentRunStatus> = {};
+      for (const w of crew) {
+        const st = workerRunStates[w.id];
+        if (st) {
+          crewStates[w.id] = st;
+        }
+      }
       return json({
         mission,
-        workers: fleet.get(mission.id) ?? [],
+        workers: crew,
         chat_messages: [],
         shared_files: [],
+        ...(captainRunStates[mission.id] ? { captain_run_state: captainRunStates[mission.id] } : {}),
+        worker_run_states: crewStates,
       });
     }
     return json({ error: { code: "E_NOT_FOUND", message: `No route for ${path}.`, hint: "" } }, 404);
@@ -159,7 +229,9 @@ export function installFakeDaemon(
     const url = new URL(String(input), "http://127.0.0.1");
     const method = init?.method ?? "GET";
     calls.push({ method, path: url.pathname, query: url.searchParams });
-    return Promise.resolve(answer(method, url));
+    const gate = gates.get(url.pathname);
+    // why: the answer is made when the gate opens, as a slow daemon answers with what it holds then
+    return gate ? gate.then(() => answer(method, url)) : Promise.resolve(answer(method, url));
   };
   Object.defineProperty(globalThis, "fetch", { value: fetchStub, configurable: true, writable: true });
   Object.defineProperty(globalThis, "EventSource", {
@@ -175,11 +247,47 @@ export function installFakeDaemon(
         .filter((c) => c.method === "GET" && c.path === "/v1/workers")
         .map((c) => ({ missionId: c.query.get("mission_id"), lite: c.query.get("lite") === "1" })),
     readsOf: (path) => calls.filter((c) => c.method === "GET" && c.path === path).length,
+    fleetCrewReads: () =>
+      calls
+        .filter(
+          (c) => c.method === "GET" && c.path === "/v1/workers" && c.query.get("mission_id") === null,
+        )
+        .map((c) => {
+          const limit = c.query.get("terminal_limit");
+          return {
+            lite: c.query.get("lite") === "1",
+            terminalLimit: limit === null ? null : Number(limit),
+            activeOnly: c.query.get("active_only") === "1",
+          };
+        }),
     forget: () => {
       calls.length = 0;
     },
     setCrew: (missionId, crew) => {
       fleet.set(missionId, crew);
+    },
+    setMission: (mission) => {
+      rows.set(mission.id, mission);
+    },
+    setRunStates: (states) => {
+      captainRunStates = states.captains ?? captainRunStates;
+      workerRunStates = states.workers ?? workerRunStates;
+    },
+    setHonorsCrewLimit: (honors) => {
+      honorsCrewLimit = honors;
+    },
+    hold: (path) => {
+      let open = () => {};
+      gates.set(
+        path,
+        new Promise<void>((resolve) => {
+          open = resolve;
+        }),
+      );
+      return () => {
+        gates.delete(path);
+        open();
+      };
     },
     stream: () => {
       const open = FakeEventSource.instances.filter((es) => es.readyState !== FakeEventSource.CLOSED);

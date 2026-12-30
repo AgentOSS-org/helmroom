@@ -26,6 +26,9 @@ export function pageProbe() {
     textareaStyleWrites: 0,
     // why: WebKit carries every MessageChannel message through its network process, which would add that process's load to each measurement; a run sets this to use timers instead
     timersOnly: false,
+    // why: looking at every row after every commit costs time of its own, so a run asks for it and its latencies are not compared
+    countRows: false,
+    rowDraws: { captainRows: 0, crewRows: 0 },
   });
 
   // why: React hands a component's outermost element a new props object each time that component draws, and leaves it alone when the component is skipped
@@ -72,8 +75,30 @@ export function pageProbe() {
     }
     inputSinceCommit = false;
   };
+  // why: a list draws its rows itself in one build and each row draws itself in another; either way a row that was drawn has a new props object on its element
+  const WATCHED_ROWS = {
+    captainRows: "aside.left-rail [data-mission-id]",
+    crewRows: "aside.right-rail .crew-tree-item",
+  };
+  const lastRowProps = new WeakMap();
+  const noteRowDraws = (count) => {
+    if (!B.countRows || propsKey === null) {
+      return;
+    }
+    for (const name of Object.keys(WATCHED_ROWS)) {
+      for (const el of document.querySelectorAll(WATCHED_ROWS[name])) {
+        const props = el[propsKey] ?? null;
+        if (count && lastRowProps.has(el) && lastRowProps.get(el) !== props) {
+          B.rowDraws[name] += 1;
+        }
+        lastRowProps.set(el, props);
+      }
+    }
+  };
   /** Starts a fresh count of how often each watched component draws. */
   B.resetRenderCounts = () => {
+    B.rowDraws = { captainRows: 0, crewRows: 0 };
+    noteRowDraws(false);
     for (const name of Object.keys(WATCHED)) {
       B.renderCounts[name] = 0;
       const props = readProps(WATCHED[name]);
@@ -131,6 +156,7 @@ export function pageProbe() {
     onCommitFiberRoot() {
       B.commits += 1;
       noteRenders();
+      noteRowDraws(true);
     },
     onCommitFiberUnmount() {},
     onPostCommitFiberRoot() {},
@@ -320,7 +346,7 @@ export function pageProbe() {
         deliver(ev);
       }
     };
-    const phases = ["thinking", "tool", "streaming"];
+    const phases = cfg.phases ?? ["thinking", "tool", "streaming"];
     const nowSecs = () => Math.floor(Date.now() / 1000);
     const make = (n) => {
       const h = Math.imul(n + 1, 2654435761) >>> 0;

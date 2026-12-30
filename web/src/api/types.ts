@@ -1681,7 +1681,7 @@ export interface DeleteSkillFileResponse {
 }
 
 export type SkillProposalKind = "create_skill" | "update_skill";
-export type SkillProposalStatus = "pending" | "approved" | "rejected";
+export type SkillProposalStatus = "pending" | "approved" | "rejected" | "superseded";
 
 export interface SkillProposalFileChange {
   readonly path: string;
@@ -1722,6 +1722,19 @@ export interface SkillProposalSummary {
   readonly review_note: string;
   readonly created_at: number;
   readonly updated_at: number;
+  // why: the fields below are absent on daemons older than the proposal conflict guard, so each one is optional
+  readonly base_fingerprint?: string | null;
+  readonly base_updated_at?: number | null;
+  readonly superseded_by_proposal_id?: string | null;
+  readonly outdated_by_proposal_id?: string | null;
+  readonly is_stale?: boolean;
+  readonly stale_reason?: string | null;
+  readonly competing_pending_count?: number;
+}
+
+export interface ApproveSkillProposalPayload {
+  readonly note?: string;
+  readonly force?: boolean;
 }
 
 export interface ListSkillProposalsResponse {

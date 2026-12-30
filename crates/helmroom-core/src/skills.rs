@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::clock::Timestamp;
 use crate::error::{CaptainError, ErrorCode};
@@ -363,6 +364,7 @@ pub enum SkillProposalStatus {
     Pending,
     Approved,
     Rejected,
+    Superseded,
 }
 
 impl SkillProposalStatus {
@@ -372,6 +374,7 @@ impl SkillProposalStatus {
             Self::Pending => "pending",
             Self::Approved => "approved",
             Self::Rejected => "rejected",
+            Self::Superseded => "superseded",
         }
     }
 
@@ -380,10 +383,11 @@ impl SkillProposalStatus {
             "pending" => Ok(Self::Pending),
             "approved" => Ok(Self::Approved),
             "rejected" => Ok(Self::Rejected),
+            "superseded" => Ok(Self::Superseded),
             other => Err(CaptainError::new(
                 ErrorCode::InvalidInput,
                 format!("Unknown skill proposal status '{other}'."),
-                "Use one of: pending, approved, rejected.",
+                "Use one of: pending, approved, rejected, superseded.",
             )),
         }
     }
@@ -429,6 +433,15 @@ pub struct ReviewSkillProposalRequest {
     pub note: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApproveSkillProposalRequest {
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Applies an update even though the skill changed after the proposal was written.
+    #[serde(default)]
+    pub force: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillProposalSummary {
     pub id: SkillProposalId,
@@ -449,6 +462,61 @@ pub struct SkillProposalSummary {
     pub review_note: String,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    /// Fingerprint of the target skill when an update proposal was written; absent on proposals from before it was recorded.
+    #[serde(default)]
+    pub base_fingerprint: Option<String>,
+    #[serde(default)]
+    pub base_updated_at: Option<Timestamp>,
+    #[serde(default)]
+    pub superseded_by_proposal_id: Option<SkillProposalId>,
+    /// The approved proposal that changed the target skill while this one was still pending.
+    #[serde(default)]
+    pub outdated_by_proposal_id: Option<SkillProposalId>,
+    /// True on a pending update whose target skill no longer matches what the proposal was written against.
+    #[serde(default)]
+    pub is_stale: bool,
+    #[serde(default)]
+    pub stale_reason: Option<String>,
+    /// How many other pending proposals target the same skill.
+    #[serde(default)]
+    pub competing_pending_count: usize,
+}
+
+/// One file of a skill as it enters the skill's revision fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SkillRevisionFile {
+    pub rel_path: String,
+    pub executable: bool,
+    pub content_sha256: String,
+}
+
+fn hash_revision_field(hasher: &mut Sha256, bytes: &[u8]) {
+    // why: a length before each field keeps two different field lists from hashing the same bytes
+    hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+    hasher.update(bytes);
+}
+
+/// The SHA-256 of a skill's name, description, global flag and files, as lowercase hex.
+/// The order the files are passed in does not change the result.
+#[must_use]
+pub fn compute_skill_revision_fingerprint(
+    skill: &SkillSummary,
+    files_on_disk: &[SkillRevisionFile],
+) -> String {
+    let mut files: Vec<&SkillRevisionFile> = files_on_disk.iter().collect();
+    files.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(b"helmroom-skill-revision-v1");
+    hash_revision_field(&mut hasher, skill.name.as_bytes());
+    hash_revision_field(&mut hasher, skill.description.as_bytes());
+    hasher.update([u8::from(skill.default_global)]);
+    hasher.update(u64::try_from(files.len()).unwrap_or(u64::MAX).to_be_bytes());
+    for file in files {
+        hash_revision_field(&mut hasher, file.rel_path.as_bytes());
+        hasher.update([u8::from(file.executable)]);
+        hash_revision_field(&mut hasher, file.content_sha256.as_bytes());
+    }
+    hex::encode(hasher.finalize())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2049,6 +2117,183 @@ mod tests {
                 .is_empty(),
                 "{command}"
             );
+        }
+    }
+
+    fn revision_skill(name: &str, description: &str, default_global: bool) -> SkillSummary {
+        SkillSummary {
+            id: SkillId::parse("skl-12345678").expect("id"),
+            workspace_id: WorkspaceId::default_workspace(),
+            slug: "website-hook".to_string(),
+            name: name.to_string(),
+            description: description.to_string(),
+            default_global,
+            source_path: String::new(),
+            disk_path: String::new(),
+            file_count: 0,
+            total_bytes: 0,
+            created_by: "dub".to_string(),
+            created_at: Timestamp::from_unix_secs(1_700_000_000),
+            updated_at: Timestamp::from_unix_secs(1_700_000_000),
+            attachments: Vec::new(),
+            pull_count: 0,
+            last_pulled_at: None,
+            pulls: Vec::new(),
+        }
+    }
+
+    fn revision_file(rel_path: &str, executable: bool, content: &str) -> SkillRevisionFile {
+        SkillRevisionFile {
+            rel_path: rel_path.to_string(),
+            executable,
+            content_sha256: crate::security::sha256_hex(content.as_bytes()),
+        }
+    }
+
+    #[test]
+    fn skill_revision_fingerprint_is_deterministic_and_tracks_every_input() {
+        let skill = revision_skill("Website Hook", "Site architecture", true);
+        let files = vec![
+            revision_file("SKILL.md", false, "# Website Hook\n"),
+            revision_file("principles-log.md", false, "- rule one\n"),
+            revision_file("scripts/check.sh", true, "#!/bin/sh\n"),
+        ];
+        let base = compute_skill_revision_fingerprint(&skill, &files);
+        assert_eq!(base.len(), 64);
+        assert!(base.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(base, compute_skill_revision_fingerprint(&skill, &files));
+
+        let mut reversed = files.clone();
+        reversed.reverse();
+        assert_eq!(
+            base,
+            compute_skill_revision_fingerprint(&skill, &reversed),
+            "the order files are listed in must not matter"
+        );
+
+        // why: fields that never reach the fingerprint must not make an unchanged skill look edited
+        let mut touched = skill.clone();
+        touched.updated_at = Timestamp::from_unix_secs(1_800_000_000);
+        touched.file_count = 9;
+        touched.pull_count = 4;
+        assert_eq!(base, compute_skill_revision_fingerprint(&touched, &files));
+
+        let variants = [
+            compute_skill_revision_fingerprint(
+                &revision_skill("Website Hooks", "Site architecture", true),
+                &files,
+            ),
+            compute_skill_revision_fingerprint(
+                &revision_skill("Website Hook", "Site architecture v2", true),
+                &files,
+            ),
+            compute_skill_revision_fingerprint(
+                &revision_skill("Website Hook", "Site architecture", false),
+                &files,
+            ),
+            compute_skill_revision_fingerprint(&skill, &files[..2]),
+            compute_skill_revision_fingerprint(
+                &skill,
+                &[
+                    files[0].clone(),
+                    revision_file("principles-log.md", false, "- rule one\n- rule two\n"),
+                    files[2].clone(),
+                ],
+            ),
+            compute_skill_revision_fingerprint(
+                &skill,
+                &[
+                    files[0].clone(),
+                    files[1].clone(),
+                    revision_file("scripts/check.sh", false, "#!/bin/sh\n"),
+                ],
+            ),
+            compute_skill_revision_fingerprint(
+                &skill,
+                &[
+                    files[0].clone(),
+                    revision_file("principles.md", false, "- rule one\n"),
+                    files[2].clone(),
+                ],
+            ),
+        ];
+        let distinct: BTreeSet<&String> = variants.iter().chain([&base]).collect();
+        assert_eq!(
+            distinct.len(),
+            variants.len() + 1,
+            "each change to name, description, global flag, file set, content, mode, or path gives a new fingerprint"
+        );
+
+        // why: without a length before each field these two skills would hash the same bytes
+        assert_ne!(
+            compute_skill_revision_fingerprint(&revision_skill("ab", "c", false), &[]),
+            compute_skill_revision_fingerprint(&revision_skill("a", "bc", false), &[]),
+        );
+    }
+
+    #[test]
+    fn skill_proposal_status_and_review_payloads_stay_backward_compatible() {
+        assert_eq!(SkillProposalStatus::Superseded.as_str(), "superseded");
+        assert_eq!(
+            SkillProposalStatus::parse(" Superseded ").expect("parse superseded"),
+            SkillProposalStatus::Superseded
+        );
+        assert_eq!(
+            serde_json::to_value(SkillProposalStatus::Superseded).expect("status json"),
+            serde_json::json!("superseded")
+        );
+
+        let plain: ApproveSkillProposalRequest =
+            serde_json::from_str(r#"{ "note": "ok" }"#).expect("approve without force");
+        assert!(!plain.force, "force must default to off");
+        let empty: ApproveSkillProposalRequest =
+            serde_json::from_str("{}").expect("empty approve body");
+        assert!(!empty.force && empty.note.is_none());
+        let forced: ApproveSkillProposalRequest =
+            serde_json::from_str(r#"{ "force": true }"#).expect("approve with force");
+        assert!(forced.force);
+
+        // why: a proposal written by a daemon from before these fields existed must still load
+        let legacy: SkillProposalSummary = serde_json::from_value(serde_json::json!({
+            "id": "sp-12345678",
+            "workspace_id": "default",
+            "kind": "update_skill",
+            "target_skill_id": "skl-12345678",
+            "slug": "website-hook",
+            "name": "Website Hook",
+            "description": "",
+            "default_global": true,
+            "files": [],
+            "rationale": "",
+            "proposed_by": "worker:w-1",
+            "mission_id": null,
+            "worker_id": null,
+            "status": "pending",
+            "reviewed_by": null,
+            "review_note": "",
+            "created_at": 1_700_000_000,
+            "updated_at": 1_700_000_000
+        }))
+        .expect("legacy proposal json");
+        assert!(legacy.base_fingerprint.is_none());
+        assert!(legacy.base_updated_at.is_none());
+        assert!(legacy.superseded_by_proposal_id.is_none());
+        assert!(legacy.outdated_by_proposal_id.is_none());
+        assert!(!legacy.is_stale);
+        assert!(legacy.stale_reason.is_none());
+        assert_eq!(legacy.competing_pending_count, 0);
+
+        let roundtrip = serde_json::to_value(&legacy).expect("serialize proposal");
+        for field in [
+            "base_fingerprint",
+            "base_updated_at",
+            "superseded_by_proposal_id",
+            "outdated_by_proposal_id",
+            "is_stale",
+            "stale_reason",
+            "competing_pending_count",
+        ] {
+            assert!(roundtrip.get(field).is_some(), "{field} is always sent");
         }
     }
 }

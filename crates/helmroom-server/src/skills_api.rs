@@ -10,15 +10,17 @@ use axum::routing::{get, post};
 use helmroom_core::auth::{ActorType, Principal};
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::skills::{
-    ApproveSkillProposalResponse, CreateSkillProposalRequest, CreateSkillRequest,
-    DeleteSkillFileResponse, DeleteSkillResponse, DiscoverSkillsResponse, ImportSkillRequest,
-    InitialSkillFile, ListSkillFilesResponse, ListSkillProposalsResponse, ListSkillsResponse,
-    ReviewSkillProposalRequest, SkillAttachmentRequest, SkillAttachmentResponse,
-    SkillAttachmentScope, SkillDetailResponse, SkillProposalFileChange, SkillProposalKind,
-    SkillProposalStatus, UpdateSkillRequest, WriteSkillFileRequest,
+    ApproveSkillProposalRequest, ApproveSkillProposalResponse, CreateSkillProposalRequest,
+    CreateSkillRequest, DeleteSkillFileResponse, DeleteSkillResponse, DiscoverSkillsResponse,
+    ImportSkillRequest, InitialSkillFile, ListSkillFilesResponse, ListSkillProposalsResponse,
+    ListSkillsResponse, ReviewSkillProposalRequest, SkillAttachmentRequest,
+    SkillAttachmentResponse, SkillAttachmentScope, SkillDetailResponse, SkillProposalFileChange,
+    SkillProposalKind, SkillProposalStatus, SkillProposalSummary, UpdateSkillRequest,
+    WriteSkillFileRequest,
 };
 use helmroom_core::types::{MissionId, ProjectId, WorkerId};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::http::{
@@ -42,6 +44,7 @@ struct AttachQuery {
 #[derive(Debug, Default, Deserialize)]
 struct ListProposalsQuery {
     status: Option<String>,
+    id: Option<String>,
 }
 
 pub fn skills_routes() -> Router<Arc<AppState>> {
@@ -99,13 +102,13 @@ pub fn skills_openapi_entries() -> Vec<(&'static str, Value)> {
         (
             "/v1/skills/proposals",
             json!({
-                "get": { "summary": "List agent skill proposals (optional ?status=pending|approved|rejected)" },
+                "get": { "summary": "List agent skill proposals (optional ?status=pending|approved|rejected|superseded, or ?id= for one proposal); pending proposals report is_stale, stale_reason and competing_pending_count" },
                 "post": { "summary": "Propose a new skill or update to an existing skill for human review" }
             }),
         ),
         (
             "/v1/skills/proposals/{id}/approve",
-            json!({ "post": { "summary": "Approve and apply a pending skill proposal to disk (operator only)" } }),
+            json!({ "post": { "summary": "Approve and apply a pending skill proposal to disk (operator only); an update whose skill changed since it was proposed returns 409 unless the body sets force=true" } }),
         ),
         (
             "/v1/skills/proposals/{id}/reject",
@@ -637,9 +640,28 @@ async fn list_skill_proposals(
         Ok(s) => s,
         Err(err) => return err_response(err),
     };
-    match state.store.list_skill_proposals(&principal, status_filter) {
+    match list_proposals_filtered(&state, &principal, status_filter, query.id.as_deref()) {
         Ok(proposals) => ok_json(ListSkillProposalsResponse { proposals }),
         Err(err) => err_response(err),
+    }
+}
+
+/// Lists proposals, or the single one named by `id`; that one is left out when it does not match the status filter.
+fn list_proposals_filtered(
+    state: &Arc<AppState>,
+    principal: &Principal,
+    status_filter: Option<SkillProposalStatus>,
+    id: Option<&str>,
+) -> Result<Vec<SkillProposalSummary>, CaptainError> {
+    match id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(proposal_id) => {
+            let proposal = state.store.get_skill_proposal(principal, proposal_id)?;
+            Ok(Some(proposal)
+                .filter(|p| status_filter.is_none_or(|status| p.status == status))
+                .into_iter()
+                .collect())
+        }
+        None => state.store.list_skill_proposals(principal, status_filter),
     }
 }
 
@@ -668,15 +690,17 @@ async fn create_skill_proposal(
     }
 }
 
-fn parse_optional_review_req(body: &Bytes) -> Result<ReviewSkillProposalRequest, CaptainError> {
+fn parse_optional_review_req<T: DeserializeOwned + Default>(
+    body: &Bytes,
+) -> Result<T, CaptainError> {
     if body.is_empty() {
-        return Ok(ReviewSkillProposalRequest::default());
+        return Ok(T::default());
     }
     serde_json::from_slice(body).map_err(|err| {
         CaptainError::new(
             ErrorCode::InvalidInput,
             format!("Invalid proposal review payload: {err}"),
-            "Send `{ \"note\": \"optional review note\" }` or an empty body.",
+            "Send `{ \"note\": \"optional review note\" }` or an empty body; approve also accepts `\"force\": true`.",
         )
     })
 }
@@ -698,13 +722,13 @@ async fn approve_skill_proposal(
         Ok(p) => p,
         Err(err) => return err_response(err),
     };
-    let req = match parse_optional_review_req(&body) {
+    let req: ApproveSkillProposalRequest = match parse_optional_review_req(&body) {
         Ok(r) => r,
         Err(err) => return err_response(err),
     };
     match state
         .store
-        .approve_skill_proposal(&principal, &id, req.note.as_deref())
+        .approve_skill_proposal(&principal, &id, req.note.as_deref(), req.force)
     {
         Ok((proposal, skill)) => {
             state.supervisor.publish_latest_events(&principal, 0);
@@ -731,7 +755,7 @@ async fn reject_skill_proposal(
         Ok(p) => p,
         Err(err) => return err_response(err),
     };
-    let req = match parse_optional_review_req(&body) {
+    let req: ReviewSkillProposalRequest = match parse_optional_review_req(&body) {
         Ok(r) => r,
         Err(err) => return err_response(err),
     };
@@ -760,6 +784,21 @@ fn mcp_req_skill_key(args: &Value) -> Result<&str, CaptainError> {
                 ErrorCode::InvalidInput,
                 "Missing required string argument 'skill' (slug or skill ID).",
                 "Provide `skill` (e.g. `rust-qa` or `skl-...`) in MCP tool arguments.",
+            )
+        })
+}
+
+fn mcp_req_proposal_id(args: &Value) -> Result<&str, CaptainError> {
+    args.get("proposal_id")
+        .or_else(|| args.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CaptainError::new(
+                ErrorCode::InvalidInput,
+                "Missing required string argument 'proposal_id'.",
+                "Provide `proposal_id` (e.g. `sp-1a2b3c4d`) in MCP tool arguments.",
             )
         })
 }
@@ -976,8 +1015,33 @@ pub fn dispatch_skills_mcp_tool(
                 .filter(|s| !s.is_empty())
                 .map(SkillProposalStatus::parse)
                 .transpose()?;
-            let proposals = state.store.list_skill_proposals(principal, status_filter)?;
+            let id = args
+                .get("proposal_id")
+                .or_else(|| args.get("id"))
+                .and_then(Value::as_str);
+            let proposals = list_proposals_filtered(state, principal, status_filter, id)?;
             serde_json::to_value(ListSkillProposalsResponse { proposals }).map_err(map_ser_err)
+        })()),
+        "skill_proposal_approve" => Some((|| {
+            let proposal_id = mcp_req_proposal_id(args)?;
+            let note = args.get("note").and_then(Value::as_str);
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let (proposal, skill) =
+                state
+                    .store
+                    .approve_skill_proposal(principal, proposal_id, note, force)?;
+            state.supervisor.publish_latest_events(principal, 0);
+            serde_json::to_value(ApproveSkillProposalResponse { proposal, skill })
+                .map_err(map_ser_err)
+        })()),
+        "skill_proposal_reject" => Some((|| {
+            let proposal_id = mcp_req_proposal_id(args)?;
+            let note = args.get("note").and_then(Value::as_str);
+            let proposal = state
+                .store
+                .reject_skill_proposal(principal, proposal_id, note)?;
+            state.supervisor.publish_latest_events(principal, 0);
+            serde_json::to_value(proposal).map_err(map_ser_err)
         })()),
         "skill_write_file" => Some((|| {
             let key = mcp_req_skill_key(args)?;
@@ -1129,11 +1193,37 @@ pub fn skills_mcp_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "skill_proposals",
-            "description": "List skill proposals pending or reviewed by a human operator.",
+            "description": "List skill proposals pending or reviewed by a human operator. Pending proposals report is_stale, stale_reason and competing_pending_count.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "status": { "type": "string", "enum": ["pending", "approved", "rejected"] }
+                    "status": { "type": "string", "enum": ["pending", "approved", "rejected", "superseded"] },
+                    "proposal_id": { "type": "string", "description": "Return only this proposal" }
+                }
+            }
+        }),
+        json!({
+            "name": "skill_proposal_approve",
+            "description": "Approve and apply a pending skill proposal (human operator only). An update whose skill changed after the proposal was created fails with E_CONFLICT unless force is true.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["proposal_id"],
+                "properties": {
+                    "proposal_id": { "type": "string" },
+                    "note": { "type": "string" },
+                    "force": { "type": "boolean", "description": "Replace the newer changes on disk with this proposal's files" }
+                }
+            }
+        }),
+        json!({
+            "name": "skill_proposal_reject",
+            "description": "Reject a pending skill proposal (human operator only).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["proposal_id"],
+                "properties": {
+                    "proposal_id": { "type": "string" },
+                    "note": { "type": "string" }
                 }
             }
         }),

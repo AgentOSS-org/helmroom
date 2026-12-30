@@ -4,6 +4,7 @@ import type {
   AgentRunStatus,
   ApplySystemUpdateRequest,
   ApplySystemUpdateResponse,
+  ApproveSkillProposalPayload,
   ApproveSkillProposalResponse,
   AuthFlowStatus,
   AuthStatus,
@@ -503,9 +504,19 @@ export class CaptainClient {
     return this.request("GET", "/v1/topology");
   }
 
+  /**
+   * `activeOnly` leaves out every finished crewmate (merged, spun down or failed); `terminalLimit`
+   * keeps at most that many, the most recently updated ones, and `activeOnly` wins when both are set.
+   * A daemon older than 1.1.0 ignores both and answers with every crewmate, so a caller must cope
+   * with getting more than it asked for.
+   */
   listWorkers(
     missionId?: string,
-    opts?: { readonly lite?: boolean },
+    opts?: {
+      readonly lite?: boolean;
+      readonly terminalLimit?: number;
+      readonly activeOnly?: boolean;
+    },
   ): Promise<{ readonly workers: readonly Worker[] }> {
     const params = new URLSearchParams();
     if (missionId) {
@@ -513,6 +524,16 @@ export class CaptainClient {
     }
     if (opts?.lite) {
       params.set("lite", "1");
+    }
+    if (opts?.activeOnly) {
+      params.set("active_only", "1");
+    } else if (
+      opts?.terminalLimit !== undefined &&
+      Number.isSafeInteger(opts.terminalLimit) &&
+      opts.terminalLimit >= 0
+    ) {
+      // why: the daemon rejects a limit that is not a whole number, so anything else is left off and every crewmate comes back
+      params.set("terminal_limit", String(opts.terminalLimit));
     }
     const qs = params.toString();
     return this.request("GET", `/v1/workers${qs ? `?${qs}` : ""}`);
@@ -1428,11 +1449,20 @@ export class CaptainClient {
     return this.request("POST", "/v1/skills/proposals", payload);
   }
 
-  approveSkillProposal(id: string, note?: string): Promise<ApproveSkillProposalResponse> {
+  /** Applies a pending proposal. `force` replaces a skill that changed after the proposal was written; without it the daemon answers 409. */
+  approveSkillProposal(
+    id: string,
+    note?: string,
+    options?: { readonly force?: boolean },
+  ): Promise<ApproveSkillProposalResponse> {
+    const payload: ApproveSkillProposalPayload = {
+      ...(note && note.trim().length > 0 ? { note: note.trim() } : {}),
+      ...(options?.force === true ? { force: true } : {}),
+    };
     return this.request(
       "POST",
       `/v1/skills/proposals/${encodeURIComponent(id)}/approve`,
-      note && note.trim().length > 0 ? { note: note.trim() } : {},
+      payload,
     );
   }
 

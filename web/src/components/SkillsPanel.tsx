@@ -12,6 +12,22 @@ import { PanelLeftIcon } from "./Avatars";
 import { MarkdownBody } from "./MarkdownBody";
 import { Modal } from "./Modal";
 import type { CaptainClient } from "../api/client";
+import {
+  COMPETING_PROPOSALS_NOTE,
+  LIVE_DIFF_NOTE,
+  STALE_BADGE_LABEL,
+  competingPendingCount,
+  competingProposalsLabel,
+  countProposalsWithStatus,
+  describeApproveConflict,
+  describeProposalOutcome,
+  filterProposals,
+  isProposalConflictError,
+  isProposalStale,
+  proposalReviewAction,
+  proposalStaleReason,
+  type ProposalFilter,
+} from "../lib/skillProposals";
 import type {
   DiscoveredLocalSkill,
   Mission,
@@ -49,7 +65,6 @@ const SKILL_FILE_MAX_BYTES = 1_048_576;
 
 type LeftTab = "skills" | "proposals";
 type SkillScopeFilter = "visible" | "all";
-type ProposalFilter = "pending" | "all" | "approved" | "rejected";
 
 interface VisibilityBadge {
   readonly kind: "global" | "project" | "captain" | "crewmate";
@@ -394,6 +409,8 @@ export function SkillsPanel({
   >({});
   const [reviewNote, setReviewNote] = useState("");
   const [reviewingProposal, setReviewingProposal] = useState(false);
+  const [overwriteConfirmId, setOverwriteConfirmId] = useState<string | null>(null);
+  const [refusedApprovalId, setRefusedApprovalId] = useState<string | null>(null);
   const [proposalBannerErr, setProposalBannerErr] = useState<string | null>(null);
   const [proposalBannerOk, setProposalBannerOk] = useState<{
     readonly text: string;
@@ -432,26 +449,30 @@ export function SkillsPanel({
   const [deletingFile, setDeletingFile] = useState(false);
 
   const pendingProposalsCount = useMemo(
-    () => proposals.filter((p) => p.status === "pending").length,
+    () => countProposalsWithStatus(proposals, "pending"),
+    [proposals],
+  );
+  const supersededProposalsCount = useMemo(
+    () => countProposalsWithStatus(proposals, "superseded"),
     [proposals],
   );
 
-  const filteredProposals = useMemo(() => {
-    if (proposalFilter === "all") {
-      return proposals;
-    }
-    return proposals.filter((p) => p.status === proposalFilter);
-  }, [proposals, proposalFilter]);
+  const filteredProposals = useMemo(
+    () => filterProposals(proposals, proposalFilter),
+    [proposals, proposalFilter],
+  );
 
-  const loadProposals = useCallback(async () => {
+  const loadProposals = useCallback(async (): Promise<readonly SkillProposalSummary[] | null> => {
     setLoadingProposals(true);
     try {
       const res = await client.listSkillProposals();
       setProposals(res.proposals);
+      return res.proposals;
     } catch (eObj) {
       setProposalBannerErr(
         eObj instanceof Error ? eObj.message : "Failed loading skill proposals.",
       );
+      return null;
     } finally {
       setLoadingProposals(false);
     }
@@ -533,6 +554,11 @@ export function SkillsPanel({
           )
         : [],
     [selectedProposal, baseFiles],
+  );
+  // why: the overwrite confirmation names only the files that exist now, since those are what a forced approval replaces
+  const overwrittenPaths = useMemo(
+    () => proposalDiffs.filter((d) => d.existingContent !== null).map((d) => d.change.path),
+    [proposalDiffs],
   );
   const expandedPaths = useMemo(
     () =>
@@ -1245,26 +1271,64 @@ export function SkillsPanel({
     }
   }
 
-  async function handleApproveProposal(proposal: SkillProposalSummary) {
+  function selectProposal(proposalId: string) {
+    setSelectedProposalId(proposalId);
+    setReviewNote("");
+    setOverwriteConfirmId(null);
+    setRefusedApprovalId(null);
+    setProposalBannerErr(null);
+    setProposalBannerOk(null);
+  }
+
+  /** Opens a proposal named by another one, widening the filter when the current one hides it. */
+  function openReferencedProposal(proposalId: string) {
+    if (!proposals.some((p) => p.id === proposalId)) {
+      return;
+    }
+    if (!filteredProposals.some((p) => p.id === proposalId)) {
+      setProposalFilter("all");
+    }
+    selectProposal(proposalId);
+  }
+
+  async function handleApproveProposal(proposal: SkillProposalSummary, force = false) {
     if (reviewingProposal) {
       return;
     }
     setReviewingProposal(true);
     setProposalBannerErr(null);
     setProposalBannerOk(null);
+    setRefusedApprovalId(null);
     try {
-      const res = await client.approveSkillProposal(proposal.id, reviewNote);
+      const res = await client.approveSkillProposal(proposal.id, reviewNote, { force });
       setReviewNote("");
       await Promise.all([onRefreshSkills(), loadProposals()]);
       setProposalBannerOk({
-        text: `Approved and applied "${res.skill.name}" (${res.skill.slug}).`,
+        text: force
+          ? `Overwrote "${res.skill.name}" (${res.skill.slug}) with this proposal.`
+          : `Approved and applied "${res.skill.name}" (${res.skill.slug}).`,
         skillId: res.skill.id,
       });
     } catch (eObj) {
-      setProposalBannerErr(
-        eObj instanceof Error ? eObj.message : "Failed approving skill proposal.",
-      );
+      const message = eObj instanceof Error ? eObj.message : "Failed approving skill proposal.";
+      if (isProposalConflictError(eObj)) {
+        // why: the skill changed between the last refresh and this click, so the reviewer needs the current diff, not an error code
+        const [, loaded] = await Promise.allSettled([onRefreshSkills(), loadProposals()]);
+        const fresh = loaded.status === "fulfilled" ? loaded.value : null;
+        const outcome = describeApproveConflict(
+          fresh?.find((p) => p.id === proposal.id) ?? null,
+          message,
+        );
+        if (outcome.becameStale) {
+          setRefusedApprovalId(proposal.id);
+        } else {
+          setProposalBannerErr(outcome.message);
+        }
+      } else {
+        setProposalBannerErr(message);
+      }
     } finally {
+      setOverwriteConfirmId(null);
       setReviewingProposal(false);
     }
   }
@@ -1276,6 +1340,8 @@ export function SkillsPanel({
     setReviewingProposal(true);
     setProposalBannerErr(null);
     setProposalBannerOk(null);
+    setOverwriteConfirmId(null);
+    setRefusedApprovalId(null);
     try {
       const rejected = await client.rejectSkillProposal(proposal.id, reviewNote);
       setReviewNote("");
@@ -1456,6 +1522,34 @@ export function SkillsPanel({
       </article>
     );
   }
+
+  // why: reviewing the last open proposal empties the queue, and the result of that review must still be shown
+  const proposalOutcomeBanners = (
+    <>
+      {proposalBannerErr && (
+        <div className="m-banner m-banner-err skills-inline-banner">{proposalBannerErr}</div>
+      )}
+      {proposalBannerOk && (
+        <div className="m-banner skills-inline-banner proposal-ok-banner">
+          <span>{proposalBannerOk.text}</span>
+          {proposalBannerOk.skillId && (
+            <button
+              type="button"
+              className="skills-copy-btn"
+              onClick={() => {
+                if (proposalBannerOk.skillId) {
+                  setSelectedSkillId(proposalBannerOk.skillId);
+                  setActiveTab("skills");
+                }
+              }}
+            >
+              Open skill
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
 
   return (
     <>
@@ -1698,7 +1792,11 @@ export function SkillsPanel({
                           ["all", `All (${proposals.length})`],
                           ["approved", "Approved"],
                           ["rejected", "Rejected"],
-                        ] as const
+                          // why: most libraries never have a replaced proposal, and a fifth pill would only crowd the bar
+                          ...(supersededProposalsCount > 0 || proposalFilter === "superseded"
+                            ? ([["superseded", `Superseded (${supersededProposalsCount})`]] as const)
+                            : []),
+                        ] as readonly (readonly [ProposalFilter, string])[]
                       ).map(([key, label]) => (
                         <button
                           key={key}
@@ -1880,17 +1978,14 @@ export function SkillsPanel({
                   ) : (
                     filteredProposals.map((prop) => {
                       const active = prop.id === selectedProposalId;
+                      const competing = competingPendingCount(prop);
                       return (
                         <button
                           key={prop.id}
                           type="button"
+                          data-proposal-id={prop.id}
                           className={`skill-list-item ${active ? "skill-list-item-active" : ""}`}
-                          onClick={() => {
-                            setSelectedProposalId(prop.id);
-                            setReviewNote("");
-                            setProposalBannerErr(null);
-                            setProposalBannerOk(null);
-                          }}
+                          onClick={() => selectProposal(prop.id)}
                         >
                           <div className="skill-list-item-top">
                             <span className="skill-list-name">{prop.name || prop.slug}</span>
@@ -1903,10 +1998,21 @@ export function SkillsPanel({
                           <span className="skill-list-slug">
                             {prop.kind === "create_skill" ? "New skill" : "Update"} · {prop.slug}
                           </span>
+                          {prop.status === "superseded" && (
+                            <span className="proposal-stale-ref">
+                              {describeProposalOutcome(prop)}
+                            </span>
+                          )}
                           {prop.rationale && (
                             <span className="skill-list-desc">{prop.rationale}</span>
                           )}
                           <div className="skill-list-badges">
+                            {isProposalStale(prop) && (
+                              <span className="proposal-stale-badge">Outdated</span>
+                            )}
+                            {competing > 0 && (
+                              <span className="proposal-conflict-badge">{competing} competing</span>
+                            )}
                             {prop.default_global && (
                               <span className="skill-badge skill-badge-global">Global</span>
                             )}
@@ -1926,14 +2032,17 @@ export function SkillsPanel({
             <main className="skills-detail-pane">
               {activeTab === "proposals" ? (
                 !selectedProposal ? (
-                  <div className="skills-detail-empty">
-                    <h3>Agent Skill Proposals</h3>
-                    <p>
-                      Captains and crewmates can propose new global or shared skills and updates to
-                      existing skills via <code>helmroom skill propose</code>. Review diffs here and
-                      approve or reject in one click.
-                    </p>
-                  </div>
+                  <>
+                    {proposalOutcomeBanners}
+                    <div className="skills-detail-empty">
+                      <h3>Agent Skill Proposals</h3>
+                      <p>
+                        Captains and crewmates can propose new global or shared skills and updates
+                        to existing skills via <code>helmroom skill propose</code>. Review diffs
+                        here and approve or reject in one click.
+                      </p>
+                    </div>
+                  </>
                 ) : (
                   <div className="proposal-detail-shell">
                     <header className="proposal-detail-header">
@@ -1959,6 +2068,9 @@ export function SkillsPanel({
                             >
                               {selectedProposal.status}
                             </span>
+                            {isProposalStale(selectedProposal) && (
+                              <span className="proposal-stale-badge">{STALE_BADGE_LABEL}</span>
+                            )}
                           </div>
                           {selectedProposal.description && (
                             <p className="skills-detail-desc">{selectedProposal.description}</p>
@@ -1992,22 +2104,54 @@ export function SkillsPanel({
                             onChange={(e) => setReviewNote(e.target.value)}
                             aria-label="Review note"
                           />
-                          <button
-                            type="button"
-                            className="btn-pill btn-pill-accent"
-                            disabled={reviewingProposal}
-                            onClick={() => void handleApproveProposal(selectedProposal)}
-                          >
-                            {reviewingProposal ? "Applying..." : "Approve & Apply"}
-                          </button>
+                          {proposalReviewAction(selectedProposal) === "overwrite" ? (
+                            <button
+                              type="button"
+                              className="btn-pill btn-pill-ghost"
+                              data-action="overwrite-proposal"
+                              disabled={reviewingProposal || overwriteConfirmId === selectedProposal.id}
+                              onClick={() => setOverwriteConfirmId(selectedProposal.id)}
+                            >
+                              Overwrite anyway
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn-pill btn-pill-accent"
+                              data-action="approve-proposal"
+                              disabled={reviewingProposal}
+                              onClick={() => void handleApproveProposal(selectedProposal)}
+                            >
+                              {reviewingProposal ? "Applying..." : "Approve & Apply"}
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="btn-pill btn-pill-danger"
+                            data-action="reject-proposal"
                             disabled={reviewingProposal}
                             onClick={() => void handleRejectProposal(selectedProposal)}
                           >
                             Reject
                           </button>
+                        </div>
+                      ) : selectedProposal.status === "superseded" ? (
+                        <div className="proposal-reviewed-bar">
+                          <span>{describeProposalOutcome(selectedProposal)}</span>
+                          {selectedProposal.superseded_by_proposal_id && (
+                            <button
+                              type="button"
+                              className="btn-pill btn-pill-ghost"
+                              data-action="open-superseding-proposal"
+                              onClick={() =>
+                                openReferencedProposal(
+                                  selectedProposal.superseded_by_proposal_id ?? "",
+                                )
+                              }
+                            >
+                              View {selectedProposal.superseded_by_proposal_id}
+                            </button>
+                          )}
                         </div>
                       ) : (
                         <div className="proposal-reviewed-bar">
@@ -2033,30 +2177,85 @@ export function SkillsPanel({
                             )}
                         </div>
                       )}
+
+                      {isProposalStale(selectedProposal) &&
+                        overwriteConfirmId === selectedProposal.id && (
+                          <div className="proposal-stale-confirm" role="alertdialog" aria-label="Confirm overwrite">
+                            <span className="proposal-stale-confirm-text">
+                              Replace the current <strong>{selectedProposal.slug}</strong> with this
+                              older proposal?
+                              {overwrittenPaths.length > 0 && (
+                                <>
+                                  {" "}
+                                  The current version of{" "}
+                                  <span className="mono">{overwrittenPaths.join(", ")}</span> will be
+                                  lost.
+                                </>
+                              )}
+                            </span>
+                            <span className="proposal-stale-confirm-actions">
+                              <button
+                                type="button"
+                                className="btn-pill btn-pill-danger"
+                                data-action="confirm-overwrite-proposal"
+                                disabled={reviewingProposal}
+                                onClick={() => void handleApproveProposal(selectedProposal, true)}
+                              >
+                                {reviewingProposal ? "Overwriting..." : "Overwrite current skill"}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-pill btn-pill-ghost"
+                                data-action="cancel-overwrite-proposal"
+                                disabled={reviewingProposal}
+                                onClick={() => setOverwriteConfirmId(null)}
+                              >
+                                Keep current
+                              </button>
+                            </span>
+                          </div>
+                        )}
                     </header>
 
-                    {proposalBannerErr && (
-                      <div className="m-banner m-banner-err skills-inline-banner">
-                        {proposalBannerErr}
+                    {proposalOutcomeBanners}
+
+                    {competingProposalsLabel(selectedProposal) && (
+                      <div
+                        className="m-banner m-banner-warn skills-inline-banner proposal-conflict-banner"
+                        role="status"
+                      >
+                        <strong>{competingProposalsLabel(selectedProposal)}</strong>
+                        <span>{COMPETING_PROPOSALS_NOTE}</span>
                       </div>
                     )}
-                    {proposalBannerOk && (
-                      <div className="m-banner skills-inline-banner proposal-ok-banner">
-                        <span>{proposalBannerOk.text}</span>
-                        {proposalBannerOk.skillId && (
-                          <button
-                            type="button"
-                            className="skills-copy-btn"
-                            onClick={() => {
-                              if (proposalBannerOk.skillId) {
-                                setSelectedSkillId(proposalBannerOk.skillId);
-                                setActiveTab("skills");
+                    {isProposalStale(selectedProposal) && (
+                      <div
+                        className="m-banner m-banner-warn skills-inline-banner proposal-stale-banner"
+                        role="alert"
+                      >
+                        <div className="proposal-stale-banner-head">
+                          <strong>
+                            {refusedApprovalId === selectedProposal.id
+                              ? `Not applied. ${STALE_BADGE_LABEL}`
+                              : STALE_BADGE_LABEL}
+                          </strong>
+                          {selectedProposal.outdated_by_proposal_id && (
+                            <button
+                              type="button"
+                              className="skills-copy-btn"
+                              data-action="open-outdating-proposal"
+                              onClick={() =>
+                                openReferencedProposal(
+                                  selectedProposal.outdated_by_proposal_id ?? "",
+                                )
                               }
-                            }}
-                          >
-                            Open skill
-                          </button>
-                        )}
+                            >
+                              View {selectedProposal.outdated_by_proposal_id}
+                            </button>
+                          )}
+                        </div>
+                        <span>{proposalStaleReason(selectedProposal)}</span>
+                        <span className="proposal-stale-banner-note">{LIVE_DIFF_NOTE}</span>
                       </div>
                     )}
 

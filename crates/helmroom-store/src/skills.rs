@@ -6,16 +6,17 @@ use helmroom_core::auth::{ActorType, Principal, Scope};
 use helmroom_core::clock::Timestamp;
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::platform::{expand_home, user_home_dir};
-use helmroom_core::security::sanitize_user_text;
+use helmroom_core::security::{sanitize_user_text, sha256_hex};
 use helmroom_core::skills::{
     AttachedSkillRef, CreateSkillProposalRequest, CreateSkillRequest, DiscoveredLocalSkill,
     ImportSkillRequest, MAX_SKILL_PROPOSAL_REVIEW_NOTE_BYTES, MAX_SKILL_REL_PATH_DEPTH,
     SKILL_FILE_MAX_BYTES, SKILL_TOTAL_MAX_BYTES, SkillAttachment, SkillAttachmentScope,
     SkillFileContent, SkillFileMeta, SkillId, SkillProposalFileChange, SkillProposalId,
-    SkillProposalKind, SkillProposalStatus, SkillProposalSummary, SkillPullRecord, SkillSummary,
-    UpdateSkillRequest, default_skill_md_template, disambiguate_skill_slug,
-    parse_skill_md_frontmatter, resolve_create_skill_slug, slugify_skill_name,
-    validate_skill_proposal_request, validate_skill_rel_path, validate_skill_slug,
+    SkillProposalKind, SkillProposalStatus, SkillProposalSummary, SkillPullRecord,
+    SkillRevisionFile, SkillSummary, UpdateSkillRequest, compute_skill_revision_fingerprint,
+    default_skill_md_template, disambiguate_skill_slug, parse_skill_md_frontmatter,
+    resolve_create_skill_slug, slugify_skill_name, validate_skill_proposal_request,
+    validate_skill_rel_path, validate_skill_slug,
 };
 use helmroom_core::types::{InboxId, InboxKind, MissionId, ProjectId, WorkerId, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -33,7 +34,8 @@ pub const MAX_SKILL_TOTAL_BYTES: u64 = SKILL_TOTAL_MAX_BYTES;
 const MAX_DISCOVER_ENTRIES_PER_ROOT: usize = 100;
 const MAX_SLUG_DISAMBIGUATION_SUFFIX: u32 = 99;
 const SKILL_SELECT_COLS: &str = "id, workspace_id, slug, name, description, default_global, source_path, file_count, total_bytes, created_by, created_at, updated_at";
-const SKILL_PROPOSAL_SELECT_COLS: &str = "id, workspace_id, kind, target_skill_id, slug, name, description, default_global, files_json, rationale, proposed_by, mission_id, worker_id, status, reviewed_by, review_note, created_at, updated_at";
+const SKILL_PROPOSAL_SELECT_COLS: &str = "id, workspace_id, kind, target_skill_id, slug, name, description, default_global, files_json, rationale, proposed_by, mission_id, worker_id, status, reviewed_by, review_note, created_at, updated_at, base_fingerprint, base_updated_at, superseded_by_proposal_id, outdated_by_proposal_id";
+const STALE_CONFLICT_MAX_LISTED_PATHS: usize = 12;
 
 impl CaptainStore {
     #[must_use]
@@ -1528,7 +1530,7 @@ impl CaptainStore {
             }
         }
 
-        let (target_skill_id, final_slug, final_name, final_desc, final_global, final_files) =
+        let (target_skill_id, final_slug, final_name, final_desc, final_global, final_files, base) =
             match validated.kind {
                 SkillProposalKind::CreateSkill => {
                     let slug = validated.slug.ok_or_else(|| {
@@ -1566,7 +1568,7 @@ impl CaptainStore {
                     let name = validated.name.unwrap_or(parsed.name);
                     let desc = validated.description.unwrap_or(parsed.description);
                     let default_global = validated.default_global.unwrap_or(false);
-                    (None, slug, name, desc, default_global, files)
+                    (None, slug, name, desc, default_global, files, None)
                 }
                 SkillProposalKind::UpdateSkill => {
                     let target_key = validated.target_skill_key.ok_or_else(|| {
@@ -1597,6 +1599,8 @@ impl CaptainStore {
                         .or_else(|| parsed_md.map(|p| p.description))
                         .unwrap_or_else(|| target.description.clone());
                     let default_global = validated.default_global.unwrap_or(target.default_global);
+                    // why: approval compares this against the skill as it is then, so an update written against an older version cannot silently replace a newer one
+                    let base = read_live_skill_revision(&skills_root, &target)?;
                     (
                         Some(target.id),
                         target.slug,
@@ -1604,13 +1608,28 @@ impl CaptainStore {
                         desc,
                         default_global,
                         validated.files,
+                        Some((base.fingerprint, target.updated_at)),
                     )
                 }
             };
 
+        let superseded_ids = match (validated.kind, target_skill_id.as_ref()) {
+            (SkillProposalKind::UpdateSkill, Some(target_id)) => supersede_same_author_updates_tx(
+                &tx,
+                principal,
+                target_id,
+                &final_slug,
+                mission_id.as_ref(),
+                worker_id.as_ref(),
+                &proposal_id,
+                now,
+            )?,
+            _ => Vec::new(),
+        };
+
         let files_json = serde_json::to_string(&final_files).map_err(map_proposal_json_err)?;
         tx.execute(
-            "INSERT INTO skill_proposals (id, workspace_id, kind, target_skill_id, slug, name, description, default_global, files_json, rationale, proposed_by, mission_id, worker_id, status, reviewed_by, review_note, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'pending', NULL, '', ?14, ?14)",
+            "INSERT INTO skill_proposals (id, workspace_id, kind, target_skill_id, slug, name, description, default_global, files_json, rationale, proposed_by, mission_id, worker_id, status, reviewed_by, review_note, created_at, updated_at, base_fingerprint, base_updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'pending', NULL, '', ?14, ?14, ?15, ?16)",
             params![
                 proposal_id.as_str(),
                 principal.workspace_id.as_str(),
@@ -1626,6 +1645,8 @@ impl CaptainStore {
                 mission_id.as_ref().map(MissionId::as_str),
                 worker_id.as_ref().map(WorkerId::as_str),
                 now.unix_secs(),
+                base.as_ref().map(|(fingerprint, _)| fingerprint.as_str()),
+                base.as_ref().map(|(_, updated_at)| updated_at.unix_secs()),
             ],
         )
         .map_err(map_sql_err)?;
@@ -1641,6 +1662,14 @@ impl CaptainStore {
             } else {
                 format!(" Rationale: {}", truncate_chars(&validated.rationale, 240))
             };
+            let replaces_suffix = if superseded_ids.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " Replaces {} from the same agent.",
+                    superseded_ids.join(", ")
+                )
+            };
             let inbox_question = match validated.kind {
                 SkillProposalKind::CreateSkill => format!(
                     "Skill proposal ({}): Create {scope_tag}skill '{}' ({}) with {} file(s).{rationale_suffix} Review in Skills > Proposals.",
@@ -1650,7 +1679,7 @@ impl CaptainStore {
                     final_files.len(),
                 ),
                 SkillProposalKind::UpdateSkill => format!(
-                    "Skill proposal ({}): Update skill '{}' ({}) ({} file change(s)).{rationale_suffix} Review in Skills > Proposals.",
+                    "Skill proposal ({}): Update skill '{}' ({}) ({} file change(s)).{rationale_suffix}{replaces_suffix} Review in Skills > Proposals.",
                     proposal_id.as_str(),
                     final_name,
                     final_slug,
@@ -1717,7 +1746,24 @@ impl CaptainStore {
         )?;
         tx.commit().map_err(map_sql_err)?;
 
-        load_skill_proposal_conn(&conn, &principal.workspace_id, &proposal_id)
+        load_annotated_skill_proposal_conn(
+            &conn,
+            &skills_root,
+            &principal.workspace_id,
+            &proposal_id,
+        )
+    }
+
+    pub fn get_skill_proposal(
+        &self,
+        principal: &Principal,
+        proposal_id: &str,
+    ) -> Result<SkillProposalSummary, CaptainError> {
+        principal.require_scope(Scope::WorkspaceRead)?;
+        let pid = SkillProposalId::parse(proposal_id)?;
+        let skills_root = self.skills_dir();
+        let conn = self.read_conn();
+        load_annotated_skill_proposal_conn(&conn, &skills_root, &principal.workspace_id, &pid)
     }
 
     pub fn list_skill_proposals(
@@ -1726,6 +1772,7 @@ impl CaptainStore {
         status_filter: Option<SkillProposalStatus>,
     ) -> Result<Vec<SkillProposalSummary>, CaptainError> {
         principal.require_scope(Scope::WorkspaceRead)?;
+        let skills_root = self.skills_dir();
         let conn = self.read_conn();
         let mut out = Vec::new();
         if let Some(status) = status_filter {
@@ -1759,14 +1806,17 @@ impl CaptainStore {
                 out.push(row.map_err(map_sql_err)??);
             }
         }
+        annotate_pending_proposals(&conn, &skills_root, &principal.workspace_id, &mut out)?;
         Ok(out)
     }
 
+    /// Applies a pending proposal. An update whose skill changed after the proposal was written is refused with a conflict unless `force` is set.
     pub fn approve_skill_proposal(
         &self,
         principal: &Principal,
         proposal_id: &str,
         note: Option<&str>,
+        force: bool,
     ) -> Result<(SkillProposalSummary, SkillSummary), CaptainError> {
         require_operator_or_system(
             principal,
@@ -1790,18 +1840,15 @@ impl CaptainStore {
 
         let proposal = load_skill_proposal_conn(&tx, &principal.workspace_id, &pid)?;
         if proposal.status != SkillProposalStatus::Pending {
-            return Err(CaptainError::new(
-                ErrorCode::Conflict,
-                format!(
-                    "Skill proposal '{}' is already {}.",
-                    pid.as_str(),
-                    proposal.status.as_str()
-                ),
+            return Err(proposal_not_pending_conflict(
+                &proposal,
                 "Only pending skill proposals may be approved.",
             ));
         }
 
-        let (applied_skill_id, applied_slug, created_new_dir) = match proposal.kind {
+        let (applied_skill_id, applied_slug, created_new_dir, forced_overwrite) = match proposal
+            .kind
+        {
             SkillProposalKind::CreateSkill => {
                 let final_slug = resolve_available_slug_tx(
                     &tx,
@@ -1938,7 +1985,7 @@ impl CaptainStore {
                     let _ = safe_remove_skill_dir(&skills_root, &final_slug);
                     return Err(err);
                 }
-                (new_skill_id, final_slug, true)
+                (new_skill_id, final_slug, true, false)
             }
             SkillProposalKind::UpdateSkill => {
                 let target_lookup = proposal
@@ -1952,6 +1999,20 @@ impl CaptainStore {
                     &principal.workspace_id,
                     target_lookup,
                 )?;
+                let live = read_live_skill_revision(&skills_root, &target)?;
+                let staleness = update_proposal_staleness(
+                    &tx,
+                    &principal.workspace_id,
+                    &proposal,
+                    &target,
+                    &live,
+                )?;
+                if let Some(ref stale) = staleness
+                    && !force
+                {
+                    return Err(stale_proposal_conflict(&proposal, &target, stale));
+                }
+
                 let skill_dir = skills_root.join(&target.slug);
                 let folder = WritableSkillFolder::open(&skill_dir, true)?;
 
@@ -2093,8 +2154,31 @@ impl CaptainStore {
                     ),
                     now,
                 )?;
-                (target.id, target.slug, false)
+
+                let mut applied = target.clone();
+                applied.name = next_name;
+                applied.description = next_desc;
+                applied.default_global = next_global;
+                if read_live_skill_revision(&skills_root, &applied)?.fingerprint != live.fingerprint
+                {
+                    // why: recorded now, while it is certain which proposals were still open, so each one can later name the approval that outdated it
+                    tx.execute(
+                        "UPDATE skill_proposals SET outdated_by_proposal_id = ?1 WHERE workspace_id = ?2 AND target_skill_id = ?3 AND kind = 'update_skill' AND status = 'pending' AND id != ?1",
+                        params![
+                            pid.as_str(),
+                            principal.workspace_id.as_str(),
+                            target.id.as_str(),
+                        ],
+                    )
+                    .map_err(map_sql_err)?;
+                }
+                (target.id, target.slug, false, staleness.is_some())
             }
+        };
+        let forced_suffix = if forced_overwrite {
+            " (forced overwrite over changed base)"
+        } else {
+            ""
         };
 
         let finalize_res: Result<(), CaptainError> = (|| {
@@ -2119,7 +2203,10 @@ impl CaptainStore {
                 principal.actor_type,
                 &principal.actor_id,
                 "skill.proposal.approved",
-                &format!("Approved skill proposal {} ({applied_slug})", pid.as_str()),
+                &format!(
+                    "Approved skill proposal {} ({applied_slug}){forced_suffix}",
+                    pid.as_str()
+                ),
                 now,
             )?;
             insert_audit_tx(
@@ -2130,7 +2217,7 @@ impl CaptainStore {
                 "skill.proposal.approved",
                 pid.as_str(),
                 &format!(
-                    "approved {} proposal by {} -> skill {} ({applied_slug})",
+                    "approved {} proposal by {} -> skill {} ({applied_slug}){forced_suffix}",
                     proposal.kind.as_str(),
                     proposal.proposed_by,
                     applied_skill_id.as_str()
@@ -2189,13 +2276,8 @@ impl CaptainStore {
 
         let proposal = load_skill_proposal_conn(&tx, &principal.workspace_id, &pid)?;
         if proposal.status != SkillProposalStatus::Pending {
-            return Err(CaptainError::new(
-                ErrorCode::Conflict,
-                format!(
-                    "Skill proposal '{}' is already {}.",
-                    pid.as_str(),
-                    proposal.status.as_str()
-                ),
+            return Err(proposal_not_pending_conflict(
+                &proposal,
                 "Only pending skill proposals may be rejected.",
             ));
         }
@@ -2343,6 +2425,10 @@ fn map_skill_proposal_row(
     let review_note: String = r.get(15)?;
     let created_at: i64 = r.get(16)?;
     let updated_at: i64 = r.get(17)?;
+    let base_fingerprint: Option<String> = r.get(18)?;
+    let base_updated_at: Option<i64> = r.get(19)?;
+    let superseded_by_raw: Option<String> = r.get(20)?;
+    let outdated_by_raw: Option<String> = r.get(21)?;
 
     Ok((|| {
         let files: Vec<SkillProposalFileChange> =
@@ -2361,6 +2447,16 @@ fn map_skill_proposal_row(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(WorkerId::parse)
+            .transpose()?;
+        let superseded_by_proposal_id = superseded_by_raw
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(SkillProposalId::parse)
+            .transpose()?;
+        let outdated_by_proposal_id = outdated_by_raw
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(SkillProposalId::parse)
             .transpose()?;
         Ok(SkillProposalSummary {
             id: SkillProposalId::parse(&id_raw)?,
@@ -2381,8 +2477,377 @@ fn map_skill_proposal_row(
             review_note,
             created_at: Timestamp::from_unix_secs(created_at),
             updated_at: Timestamp::from_unix_secs(updated_at),
+            base_fingerprint: base_fingerprint.filter(|s| !s.trim().is_empty()),
+            base_updated_at: base_updated_at.map(Timestamp::from_unix_secs),
+            superseded_by_proposal_id,
+            outdated_by_proposal_id,
+            is_stale: false,
+            stale_reason: None,
+            competing_pending_count: 0,
         })
     })())
+}
+
+fn load_annotated_skill_proposal_conn(
+    conn: &Connection,
+    skills_root: &Path,
+    workspace_id: &WorkspaceId,
+    proposal_id: &SkillProposalId,
+) -> Result<SkillProposalSummary, CaptainError> {
+    let mut proposals = [load_skill_proposal_conn(conn, workspace_id, proposal_id)?];
+    annotate_pending_proposals(conn, skills_root, workspace_id, &mut proposals)?;
+    let [proposal] = proposals;
+    Ok(proposal)
+}
+
+fn proposal_not_pending_conflict(proposal: &SkillProposalSummary, hint: &str) -> CaptainError {
+    let replaced_by = proposal
+        .superseded_by_proposal_id
+        .as_ref()
+        .map(|id| format!(" by {}", id.as_str()))
+        .unwrap_or_default();
+    CaptainError::new(
+        ErrorCode::Conflict,
+        format!(
+            "Skill proposal '{}' is already {}{replaced_by}.",
+            proposal.id.as_str(),
+            proposal.status.as_str()
+        ),
+        hint,
+    )
+}
+
+/// Marks the proposer's own older pending updates to the same skill as replaced by the one being filed.
+/// Another agent's pending update is left alone: it stays open and is reported as competing.
+#[allow(clippy::too_many_arguments)]
+fn supersede_same_author_updates_tx(
+    tx: &rusqlite::Transaction<'_>,
+    principal: &Principal,
+    target_skill_id: &SkillId,
+    slug: &str,
+    mission_id: Option<&MissionId>,
+    worker_id: Option<&WorkerId>,
+    new_proposal_id: &SkillProposalId,
+    now: Timestamp,
+) -> Result<Vec<String>, CaptainError> {
+    let older: Vec<String> = {
+        // why: an operator can file on behalf of several agents under one actor id, so the mission and crewmate must match as well
+        let mut stmt = tx
+            .prepare(
+                "SELECT id FROM skill_proposals WHERE workspace_id = ?1 AND kind = 'update_skill' AND status = 'pending' AND target_skill_id = ?2 AND proposed_by = ?3 AND mission_id IS ?4 AND worker_id IS ?5 ORDER BY created_at ASC, id ASC",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    principal.workspace_id.as_str(),
+                    target_skill_id.as_str(),
+                    principal.actor_id,
+                    mission_id.map(MissionId::as_str),
+                    worker_id.map(WorkerId::as_str),
+                ],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(map_sql_err)?;
+        rows.collect::<Result<_, _>>().map_err(map_sql_err)?
+    };
+    let note = format!(
+        "Superseded by newer proposal {} from the same agent",
+        new_proposal_id.as_str()
+    );
+    for old_id in &older {
+        tx.execute(
+            "UPDATE skill_proposals SET status = 'superseded', superseded_by_proposal_id = ?1, review_note = ?2, updated_at = ?3 WHERE workspace_id = ?4 AND id = ?5 AND status = 'pending'",
+            params![
+                new_proposal_id.as_str(),
+                note,
+                now.unix_secs(),
+                principal.workspace_id.as_str(),
+                old_id,
+            ],
+        )
+        .map_err(map_sql_err)?;
+        // why: the web app reloads its proposal list on skill.updated, so the replaced proposal leaves the pending queue at once
+        insert_event_tx(
+            tx,
+            &principal.workspace_id,
+            mission_id,
+            worker_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "skill.updated",
+            &format!(
+                "Skill proposal {old_id} for '{slug}' superseded by {} from the same agent",
+                new_proposal_id.as_str()
+            ),
+            now,
+        )?;
+        insert_audit_tx(
+            tx,
+            &principal.workspace_id,
+            principal.actor_type,
+            &principal.actor_id,
+            "skill.proposal.superseded",
+            old_id,
+            &format!(
+                "superseded by {} from the same agent ({slug})",
+                new_proposal_id.as_str()
+            ),
+            now,
+        )?;
+    }
+    Ok(older)
+}
+
+/// A skill as it is right now: its revision fingerprint and the files behind it.
+struct LiveSkillRevision {
+    fingerprint: String,
+    files: Vec<SkillRevisionFile>,
+}
+
+fn read_live_skill_revision(
+    skills_root: &Path,
+    skill: &SkillSummary,
+) -> Result<LiveSkillRevision, CaptainError> {
+    let skill_dir = skills_root.join(&skill.slug);
+    let mut files = Vec::new();
+    if skill_dir.exists() {
+        let folder = open_skill_folder(&skill_dir)?;
+        let mut listed = list_skill_files_on_disk(&skill_dir)?;
+        listed.sort_by(|a, b| a.path.cmp(&b.path));
+        // why: a folder edited by hand can hold far more than the API allows, and the proposal list is re-read every few seconds
+        let mut unread_budget = MAX_SKILL_TOTAL_BYTES;
+        for meta in listed {
+            let opened = match folder.open_regular_strict(&meta.path) {
+                Ok(opened) => opened,
+                // why: the file was removed between the listing and this read
+                Err(ScopedFsError::NotFound) => continue,
+                Err(err) => return Err(skill_fs_error(&meta.path, "read", err)),
+            };
+            let executable = opened.executable;
+            let content_sha256 = if opened.len > MAX_SKILL_FILE_BYTES || opened.len > unread_budget
+            {
+                // why: an oversized file is told apart by size and modification time instead of being read in full
+                sha256_hex(format!("unread:{}:{}", opened.len, opened.mtime_nanos()).as_bytes())
+            } else {
+                unread_budget -= opened.len;
+                let bytes = opened
+                    .read_prefix(MAX_SKILL_FILE_BYTES + 1)
+                    .map_err(|err| skill_fs_error(&meta.path, "read", ScopedFsError::Io(err)))?;
+                sha256_hex(&bytes)
+            };
+            files.push(SkillRevisionFile {
+                rel_path: meta.path,
+                executable,
+                content_sha256,
+            });
+        }
+    }
+    Ok(LiveSkillRevision {
+        fingerprint: compute_skill_revision_fingerprint(skill, &files),
+        files,
+    })
+}
+
+/// Why a pending update no longer matches the skill it was written against.
+struct ProposalStaleness {
+    reason: String,
+    differing_paths: Vec<String>,
+}
+
+fn update_proposal_staleness(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    proposal: &SkillProposalSummary,
+    target: &SkillSummary,
+    live: &LiveSkillRevision,
+) -> Result<Option<ProposalStaleness>, CaptainError> {
+    let changed = match proposal.base_fingerprint.as_deref() {
+        Some(base) => base != live.fingerprint,
+        // why: a proposal filed before base fingerprints were recorded can only be compared by time
+        None => target.updated_at > proposal.created_at,
+    };
+    if !changed {
+        return Ok(None);
+    }
+    let newer_approved: Option<String> = match proposal.outdated_by_proposal_id.as_ref() {
+        Some(id) => Some(id.as_str().to_string()),
+        // why: an approval from before that was recorded can only be placed by time, and only a later second proves it came after this proposal
+        None if proposal.base_fingerprint.is_none() => conn
+            .query_row(
+                "SELECT id FROM skill_proposals WHERE workspace_id = ?1 AND target_skill_id = ?2 AND status = 'approved' AND updated_at > ?3 AND id != ?4 ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                params![
+                    workspace_id.as_str(),
+                    target.id.as_str(),
+                    proposal.created_at.unix_secs(),
+                    proposal.id.as_str(),
+                ],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?,
+        None => None,
+    };
+    let reason = match newer_approved {
+        Some(id) => format!("Skill was updated by {id} after this proposal was created."),
+        None => "Skill was edited after this proposal was created.".to_string(),
+    };
+    let differing_paths = proposal
+        .files
+        .iter()
+        .filter(|change| {
+            let current = live.files.iter().find(|f| f.rel_path == change.path);
+            match (current, change.content.as_deref()) {
+                (current, _) if change.delete => current.is_some(),
+                (Some(current), Some(content)) => {
+                    current.executable != change.executable
+                        || current.content_sha256 != sha256_hex(content.as_bytes())
+                }
+                _ => true,
+            }
+        })
+        .map(|change| change.path.clone())
+        .collect();
+    Ok(Some(ProposalStaleness {
+        reason,
+        differing_paths,
+    }))
+}
+
+fn stale_proposal_conflict(
+    proposal: &SkillProposalSummary,
+    target: &SkillSummary,
+    stale: &ProposalStaleness,
+) -> CaptainError {
+    let paths = if stale.differing_paths.is_empty() {
+        String::new()
+    } else {
+        let listed: Vec<&str> = stale
+            .differing_paths
+            .iter()
+            .take(STALE_CONFLICT_MAX_LISTED_PATHS)
+            .map(String::as_str)
+            .collect();
+        let more = stale.differing_paths.len() - listed.len();
+        let more_suffix = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        format!(
+            " Proposed paths that differ from the current files on disk: {}{more_suffix}.",
+            listed.join(", ")
+        )
+    };
+    CaptainError::new(
+        ErrorCode::Conflict,
+        format!(
+            "Skill proposal '{}' is outdated and was not applied to '{}'. {}{paths}",
+            proposal.id.as_str(),
+            target.slug,
+            stale.reason
+        ),
+        "Inspect the live diff against the current skill and pass force=true (or click 'Overwrite anyway') only if you intend to replace the newer changes.",
+    )
+}
+
+/// Pending proposals compete when they would change the same skill, or create the same slug.
+fn proposal_competition_key(
+    kind: SkillProposalKind,
+    target_skill_id: Option<&str>,
+    slug: &str,
+) -> (SkillProposalKind, String) {
+    let key = match kind {
+        SkillProposalKind::UpdateSkill => target_skill_id.unwrap_or(slug),
+        SkillProposalKind::CreateSkill => slug,
+    };
+    (kind, key.to_string())
+}
+
+/// Fills in what a reviewer needs to know about each pending proposal: how many others target the same skill, and whether the skill changed since an update was written.
+fn annotate_pending_proposals(
+    conn: &Connection,
+    skills_root: &Path,
+    workspace_id: &WorkspaceId,
+    proposals: &mut [SkillProposalSummary],
+) -> Result<(), CaptainError> {
+    if !proposals
+        .iter()
+        .any(|p| p.status == SkillProposalStatus::Pending)
+    {
+        return Ok(());
+    }
+
+    let mut pending_per_key: BTreeMap<(SkillProposalKind, String), usize> = BTreeMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT kind, target_skill_id, slug FROM skill_proposals WHERE workspace_id = ?1 AND status = 'pending'",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![workspace_id.as_str()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(map_sql_err)?;
+        for row in rows {
+            let (kind_raw, target_raw, slug) = row.map_err(map_sql_err)?;
+            let key = proposal_competition_key(
+                SkillProposalKind::parse(&kind_raw)?,
+                target_raw.as_deref().filter(|s| !s.trim().is_empty()),
+                &slug,
+            );
+            *pending_per_key.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    // why: several pending updates often target one skill, and its files are hashed once for all of them
+    let mut live_by_target: BTreeMap<
+        String,
+        Result<Option<(SkillSummary, LiveSkillRevision)>, String>,
+    > = BTreeMap::new();
+    for proposal in proposals
+        .iter_mut()
+        .filter(|p| p.status == SkillProposalStatus::Pending)
+    {
+        let target_key = proposal.target_skill_id.as_ref().map(SkillId::as_str);
+        let key = proposal_competition_key(proposal.kind, target_key, &proposal.slug);
+        proposal.competing_pending_count = pending_per_key
+            .get(&key)
+            .copied()
+            .unwrap_or(1)
+            .saturating_sub(1);
+        if proposal.kind != SkillProposalKind::UpdateSkill {
+            continue;
+        }
+
+        let lookup = target_key.unwrap_or(proposal.slug.as_str()).to_string();
+        if !live_by_target.contains_key(&lookup) {
+            let loaded = match find_skill_row_conn(conn, workspace_id, &lookup)? {
+                Some(target) => read_live_skill_revision(skills_root, &target)
+                    .map(|live| Some((target, live)))
+                    .map_err(|err| err.message),
+                None => Ok(None),
+            };
+            live_by_target.insert(lookup.clone(), loaded);
+        }
+        let stale_reason = match live_by_target.get(&lookup) {
+            Some(Ok(Some((target, live)))) => {
+                update_proposal_staleness(conn, workspace_id, proposal, target, live)?
+                    .map(|stale| stale.reason)
+            }
+            Some(Ok(None)) | None => Some("The target skill no longer exists.".to_string()),
+            // why: a skill that cannot be read cannot be shown to match, and the reviewer should see that before approving
+            Some(Err(detail)) => Some(format!("The current skill could not be read: {detail}")),
+        };
+        proposal.is_stale = stale_reason.is_some();
+        proposal.stale_reason = stale_reason;
+    }
+    Ok(())
 }
 
 fn map_proposal_json_err(err: impl std::fmt::Display) -> CaptainError {
@@ -2638,30 +3103,37 @@ fn resolve_skills_for_node_conn(
     Ok(out)
 }
 
+/// The skill's own row, without its attachments or pull history.
+fn find_skill_row_conn(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    id_or_slug: &str,
+) -> Result<Option<SkillSummary>, CaptainError> {
+    conn.query_row(
+        &format!(
+            "SELECT {SKILL_SELECT_COLS} FROM skills WHERE workspace_id = ?1 AND (id = ?2 OR slug = ?2)"
+        ),
+        params![workspace_id.as_str(), id_or_slug],
+        map_skill_row,
+    )
+    .optional()
+    .map_err(map_sql_err)?
+    .transpose()
+}
+
 fn load_skill_summary_conn(
     conn: &Connection,
     skills_root: &Path,
     workspace_id: &WorkspaceId,
     id_or_slug: &str,
 ) -> Result<SkillSummary, CaptainError> {
-    let mut skill = conn
-        .query_row(
-            &format!(
-                "SELECT {SKILL_SELECT_COLS} FROM skills WHERE workspace_id = ?1 AND (id = ?2 OR slug = ?2)"
-            ),
-            params![workspace_id.as_str(), id_or_slug],
-            map_skill_row,
+    let mut skill = find_skill_row_conn(conn, workspace_id, id_or_slug)?.ok_or_else(|| {
+        CaptainError::new(
+            ErrorCode::NotFound,
+            format!("Skill '{id_or_slug}' not found."),
+            "Run `helmroom skill list` to inspect available skills.",
         )
-        .optional()
-        .map_err(map_sql_err)?
-        .transpose()?
-        .ok_or_else(|| {
-            CaptainError::new(
-                ErrorCode::NotFound,
-                format!("Skill '{id_or_slug}' not found."),
-                "Run `helmroom skill list` to inspect available skills.",
-            )
-        })?;
+    })?;
     skill.disk_path = skills_root.join(&skill.slug).display().to_string();
     skill.attachments = load_skill_attachments_conn(conn, workspace_id, &skill.id)?;
     let pulls = load_skill_pulls_conn(conn, workspace_id, &skill.id)?;
@@ -3952,7 +4424,7 @@ mod tests {
 
         assert_eq!(
             store
-                .approve_skill_proposal(&worker_principal, proposal.id.as_str(), None)
+                .approve_skill_proposal(&worker_principal, proposal.id.as_str(), None, false)
                 .expect_err("crewmate cannot approve")
                 .code,
             ErrorCode::Forbidden
@@ -3966,7 +4438,7 @@ mod tests {
         );
 
         let (approved, created_skill) = store
-            .approve_skill_proposal(&op, proposal.id.as_str(), Some("Looks great"))
+            .approve_skill_proposal(&op, proposal.id.as_str(), Some("Looks great"), false)
             .expect("human approves create proposal");
         assert_eq!(approved.status, SkillProposalStatus::Approved);
         assert_eq!(approved.reviewed_by.as_deref(), Some("dub"));
@@ -3984,7 +4456,7 @@ mod tests {
 
         assert_eq!(
             store
-                .approve_skill_proposal(&op, proposal.id.as_str(), None)
+                .approve_skill_proposal(&op, proposal.id.as_str(), None, false)
                 .expect_err("double approve must conflict")
                 .code,
             ErrorCode::Conflict
@@ -4023,7 +4495,7 @@ mod tests {
         assert!(update_prop.default_global);
 
         let (approved_upd, updated_skill) = store
-            .approve_skill_proposal(&op, update_prop.id.as_str(), Some("Applied"))
+            .approve_skill_proposal(&op, update_prop.id.as_str(), Some("Applied"), false)
             .expect("human approves update proposal");
         assert_eq!(approved_upd.status, SkillProposalStatus::Approved);
         assert!(updated_skill.default_global);
@@ -4069,5 +4541,735 @@ mod tests {
         assert!(pending_only.is_empty());
         let all = store.list_skill_proposals(&op, None).expect("list all");
         assert_eq!(all.len(), 3);
+    }
+
+    const BASE_SKILL_MD: &str =
+        "---\nname: Website Hook\ndescription: Site architecture\n---\n# Website Hook\nv1\n";
+    const BASE_PRINCIPLES: &str = "- principle one\n";
+
+    fn proposal_store() -> (
+        tempfile::TempDir,
+        CaptainStore,
+        Principal,
+        std::sync::Arc<helmroom_core::clock::FixedClock>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = std::sync::Arc::new(helmroom_core::clock::FixedClock::new(1_760_000_000));
+        let store = CaptainStore::open_with_clock(
+            dir.path().join("captain.db"),
+            std::sync::Arc::clone(&clock) as std::sync::Arc<dyn helmroom_core::clock::Clock>,
+        )
+        .expect("open store");
+        let op = Principal::operator(WorkspaceId::default_workspace(), "dub");
+        (dir, store, op, clock)
+    }
+
+    fn crewmate(
+        store: &CaptainStore,
+        op: &Principal,
+        mission: &MissionId,
+        title: &str,
+    ) -> Principal {
+        let worker = store
+            .spawn_worker(op, mission, title, "Improve skills", ProviderPlan::Claude)
+            .expect("spawn crewmate");
+        let (token_id, _) = store
+            .mint_token(
+                op,
+                &format!("tok-{}", worker.id.as_str()),
+                ActorType::Worker,
+                &format!("worker:{}", worker.id.as_str()),
+                Some(mission),
+                Some(&worker.id),
+                Scope::worker_scopes(),
+                Some(3600),
+            )
+            .expect("mint crewmate token");
+        Principal::worker(
+            WorkspaceId::default_workspace(),
+            token_id,
+            mission.clone(),
+            worker.id,
+        )
+    }
+
+    fn website_hook_skill(store: &CaptainStore, op: &Principal) -> SkillSummary {
+        store
+            .create_skill(
+                op,
+                &CreateSkillRequest {
+                    slug: Some("website-hook".to_string()),
+                    name: Some("Website Hook".to_string()),
+                    description: Some("Site architecture".to_string()),
+                    skill_md: Some(BASE_SKILL_MD.to_string()),
+                    default_global: true,
+                    files: vec![InitialSkillFile {
+                        path: "principles-log.md".to_string(),
+                        content: BASE_PRINCIPLES.to_string(),
+                        executable: false,
+                    }],
+                },
+            )
+            .expect("create website-hook")
+    }
+
+    fn update_request(target: &str, files: &[(&str, &str)]) -> CreateSkillProposalRequest {
+        CreateSkillProposalRequest {
+            kind: SkillProposalKind::UpdateSkill,
+            target_skill_id: Some(target.to_string()),
+            slug: None,
+            name: None,
+            description: None,
+            default_global: None,
+            files: files
+                .iter()
+                .map(|(path, content)| SkillProposalFileChange {
+                    path: (*path).to_string(),
+                    content: Some((*content).to_string()),
+                    executable: false,
+                    delete: false,
+                })
+                .collect(),
+            rationale: Some("Keep the skill current".to_string()),
+            mission_id: None,
+            worker_id: None,
+        }
+    }
+
+    fn disk_bytes(store: &CaptainStore, slug: &str, rel: &str) -> Vec<u8> {
+        fs::read(store.skills_dir().join(slug).join(rel)).expect("read skill file from disk")
+    }
+
+    fn pending_by_id(
+        store: &CaptainStore,
+        op: &Principal,
+        id: &SkillProposalId,
+    ) -> SkillProposalSummary {
+        store
+            .list_skill_proposals(op, Some(SkillProposalStatus::Pending))
+            .expect("list pending")
+            .into_iter()
+            .find(|p| &p.id == id)
+            .expect("proposal is still pending")
+    }
+
+    #[test]
+    fn a_newer_update_from_the_same_agent_supersedes_its_older_pending_one() {
+        let (_dir, store, op, _clock) = proposal_store();
+        let mission = store
+            .create_mission(&op, "M1", "Ship", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let agent_a = crewmate(&store, &op, &mission.id, "Agent A");
+        let agent_b = crewmate(&store, &op, &mission.id, "Agent B");
+        let skill = website_hook_skill(&store, &op);
+
+        let first = store
+            .create_skill_proposal(
+                &agent_a,
+                &update_request("website-hook", &[("SKILL.md", "# Website Hook\nA v2\n")]),
+            )
+            .expect("agent A first update");
+        assert_eq!(first.status, SkillProposalStatus::Pending);
+        assert_eq!(first.competing_pending_count, 0);
+        assert_eq!(first.base_updated_at, Some(skill.updated_at));
+        let base = first.base_fingerprint.clone().expect("base fingerprint");
+        assert_eq!(base.len(), 64);
+
+        let second = store
+            .create_skill_proposal(
+                &agent_a,
+                &update_request("website-hook", &[("SKILL.md", "# Website Hook\nA v3\n")]),
+            )
+            .expect("agent A second update");
+        assert_eq!(second.status, SkillProposalStatus::Pending);
+        assert_eq!(second.base_fingerprint.as_deref(), Some(base.as_str()));
+        assert_eq!(
+            second.competing_pending_count, 0,
+            "the replaced proposal is no longer pending, so nothing competes"
+        );
+
+        let replaced = store
+            .get_skill_proposal(&op, first.id.as_str())
+            .expect("load replaced proposal");
+        assert_eq!(replaced.status, SkillProposalStatus::Superseded);
+        assert_eq!(replaced.superseded_by_proposal_id, Some(second.id.clone()));
+        assert_eq!(
+            replaced.review_note,
+            format!(
+                "Superseded by newer proposal {} from the same agent",
+                second.id.as_str()
+            )
+        );
+        assert!(replaced.reviewed_by.is_none(), "no human reviewed it");
+        assert!(!replaced.is_stale);
+
+        let other_agent = store
+            .create_skill_proposal(
+                &agent_b,
+                &update_request("website-hook", &[("SKILL.md", "# Website Hook\nB v2\n")]),
+            )
+            .expect("agent B update");
+        assert_eq!(other_agent.competing_pending_count, 1);
+        let still_open = pending_by_id(&store, &op, &second.id);
+        assert_eq!(
+            still_open.competing_pending_count, 1,
+            "another agent's proposal competes instead of replacing"
+        );
+        assert!(still_open.superseded_by_proposal_id.is_none());
+
+        // why: an operator filing for two different crewmates shares one actor id, and those are still two authors
+        let mut on_behalf_a = update_request("website-hook", &[("SKILL.md", "op for A\n")]);
+        on_behalf_a.mission_id = Some(mission.id.clone());
+        on_behalf_a.worker_id = agent_a.worker_scope.clone();
+        let mut on_behalf_b = update_request("website-hook", &[("SKILL.md", "op for B\n")]);
+        on_behalf_b.mission_id = Some(mission.id.clone());
+        on_behalf_b.worker_id = agent_b.worker_scope;
+        let op_for_a = store
+            .create_skill_proposal(&op, &on_behalf_a)
+            .expect("operator files for A");
+        let op_for_b = store
+            .create_skill_proposal(&op, &on_behalf_b)
+            .expect("operator files for B");
+        on_behalf_a.files[0].content = Some("op for A, revised\n".to_string());
+        let op_for_a_again = store
+            .create_skill_proposal(&op, &on_behalf_a)
+            .expect("operator files for A again");
+
+        let pending: BTreeSet<String> = store
+            .list_skill_proposals(&op, Some(SkillProposalStatus::Pending))
+            .expect("list pending")
+            .into_iter()
+            .map(|p| p.id.as_str().to_string())
+            .collect();
+        let expected: BTreeSet<String> = [
+            &second.id,
+            &other_agent.id,
+            &op_for_b.id,
+            &op_for_a_again.id,
+        ]
+        .into_iter()
+        .map(|id| id.as_str().to_string())
+        .collect();
+        assert_eq!(pending, expected);
+        let superseded = store
+            .list_skill_proposals(&op, Some(SkillProposalStatus::Superseded))
+            .expect("list superseded");
+        let superseded_pairs: BTreeSet<(String, String)> = superseded
+            .iter()
+            .map(|p| {
+                (
+                    p.id.as_str().to_string(),
+                    p.superseded_by_proposal_id
+                        .as_ref()
+                        .map(|id| id.as_str().to_string())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            superseded_pairs,
+            BTreeSet::from([
+                (
+                    first.id.as_str().to_string(),
+                    second.id.as_str().to_string()
+                ),
+                (
+                    op_for_a.id.as_str().to_string(),
+                    op_for_a_again.id.as_str().to_string()
+                ),
+            ])
+        );
+
+        let inbox = store
+            .list_inbox(&op, Some(&mission.id), true)
+            .expect("mission inbox");
+        assert!(
+            inbox.iter().any(|item| {
+                item.question.contains(op_for_a_again.id.as_str())
+                    && item.question.contains(&format!(
+                        "Replaces {} from the same agent.",
+                        op_for_a.id.as_str()
+                    ))
+            }),
+            "the inbox item for the newer proposal names the one it replaces"
+        );
+
+        for (label, result) in [
+            (
+                "approve",
+                store
+                    .approve_skill_proposal(&op, first.id.as_str(), None, true)
+                    .map(|_| ()),
+            ),
+            (
+                "reject",
+                store
+                    .reject_skill_proposal(&op, first.id.as_str(), None)
+                    .map(|_| ()),
+            ),
+        ] {
+            let err = result.expect_err("a superseded proposal cannot be reviewed");
+            assert_eq!(err.code, ErrorCode::Conflict, "{label}");
+            assert!(
+                err.message.contains("already superseded")
+                    && err.message.contains(second.id.as_str()),
+                "{label}: {}",
+                err.message
+            );
+        }
+        assert_eq!(
+            disk_bytes(&store, "website-hook", "SKILL.md"),
+            BASE_SKILL_MD.as_bytes(),
+            "nothing was applied"
+        );
+
+        let events = store.list_events_since(&op, 0, 500).expect("events");
+        assert!(
+            events.iter().any(|e| e.kind == "skill.updated"
+                && e.summary.contains(first.id.as_str())
+                && e.summary.contains(second.id.as_str())),
+            "superseding publishes skill.updated so open review panels reload"
+        );
+        let audit = store.list_audit(&op, 500).expect("audit");
+        assert!(audit.iter().any(|a| a.action == "skill.proposal.superseded"
+            && a.target_id == first.id.as_str()
+            && a.summary.contains(second.id.as_str())));
+
+        // why: two proposals to create the same slug do not overwrite each other, so neither is replaced
+        let create_twice = CreateSkillProposalRequest {
+            kind: SkillProposalKind::CreateSkill,
+            target_skill_id: None,
+            slug: Some("fresh-skill".to_string()),
+            name: Some("Fresh Skill".to_string()),
+            description: None,
+            default_global: None,
+            files: vec![],
+            rationale: None,
+            mission_id: None,
+            worker_id: None,
+        };
+        let create_one = store
+            .create_skill_proposal(&agent_a, &create_twice)
+            .expect("first create proposal");
+        let create_two = store
+            .create_skill_proposal(&agent_a, &create_twice)
+            .expect("second create proposal");
+        assert_eq!(create_two.competing_pending_count, 1);
+        let create_one_now = pending_by_id(&store, &op, &create_one.id);
+        assert_eq!(create_one_now.competing_pending_count, 1);
+        assert!(!create_one_now.is_stale && create_one_now.base_fingerprint.is_none());
+    }
+
+    #[test]
+    fn approving_an_outdated_update_fails_closed_until_forced() {
+        let (_dir, store, op, _clock) = proposal_store();
+        let mission = store
+            .create_mission(&op, "M1", "Ship", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let agent_a = crewmate(&store, &op, &mission.id, "Agent A");
+        let agent_b = crewmate(&store, &op, &mission.id, "Agent B");
+        website_hook_skill(&store, &op);
+
+        let older_md = "---\nname: Website Hook\ndescription: Site architecture\n---\n# Website Hook\nolder edit\n";
+        let older_log = "- principle one\n- principle two\n";
+        let newer_md = "---\nname: Website Hook\ndescription: Site architecture, full ladder\n---\n# Website Hook\nolder edit\nplus the newer superset\n";
+        let newer_log = "- principle one\n- principle two\n- principle three\n";
+        let newer_notes = "# Notes\nOnly in the newer proposal.\n";
+
+        let older = store
+            .create_skill_proposal(
+                &agent_a,
+                &update_request(
+                    "website-hook",
+                    &[("SKILL.md", older_md), ("principles-log.md", older_log)],
+                ),
+            )
+            .expect("older proposal");
+        let newer = store
+            .create_skill_proposal(
+                &agent_b,
+                &update_request(
+                    "website-hook",
+                    &[
+                        ("SKILL.md", newer_md),
+                        ("principles-log.md", newer_log),
+                        ("references/notes.md", newer_notes),
+                    ],
+                ),
+            )
+            .expect("newer proposal");
+        assert_eq!(older.base_fingerprint, newer.base_fingerprint);
+        for id in [&older.id, &newer.id] {
+            let open = pending_by_id(&store, &op, id);
+            assert_eq!(open.competing_pending_count, 1);
+            assert!(!open.is_stale && open.stale_reason.is_none());
+        }
+
+        // why: this is the order that lost data: the newer superset first, the older one a second later
+        let (_, after_newer) = store
+            .approve_skill_proposal(&op, newer.id.as_str(), None, false)
+            .expect("approve the newer proposal");
+        assert_eq!(after_newer.description, "Site architecture, full ladder");
+
+        let outdated = pending_by_id(&store, &op, &older.id);
+        assert!(outdated.is_stale);
+        assert_eq!(outdated.outdated_by_proposal_id, Some(newer.id.clone()));
+        assert_eq!(
+            outdated.stale_reason.as_deref(),
+            Some(
+                format!(
+                    "Skill was updated by {} after this proposal was created.",
+                    newer.id.as_str()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(outdated.competing_pending_count, 0);
+        assert_eq!(
+            store
+                .get_skill_proposal(&op, older.id.as_str())
+                .expect("get one proposal"),
+            outdated
+        );
+
+        let err = store
+            .approve_skill_proposal(&op, older.id.as_str(), Some("late approve"), false)
+            .expect_err("an outdated update must not apply without force");
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert_eq!(err.code.http_status(), 409);
+        assert!(err.message.contains(older.id.as_str()), "{}", err.message);
+        assert!(err.message.contains(newer.id.as_str()), "{}", err.message);
+        assert!(
+            err.message.contains(
+                "Proposed paths that differ from the current files on disk: SKILL.md, principles-log.md."
+            ),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            err.hint,
+            "Inspect the live diff against the current skill and pass force=true (or click 'Overwrite anyway') only if you intend to replace the newer changes."
+        );
+
+        assert_eq!(
+            disk_bytes(&store, "website-hook", "SKILL.md"),
+            newer_md.as_bytes()
+        );
+        assert_eq!(
+            disk_bytes(&store, "website-hook", "principles-log.md"),
+            newer_log.as_bytes()
+        );
+        assert_eq!(
+            disk_bytes(&store, "website-hook", "references/notes.md"),
+            newer_notes.as_bytes()
+        );
+        assert_eq!(
+            store.get_skill(&op, "website-hook").expect("skill"),
+            after_newer,
+            "a refused approval leaves the skill row untouched"
+        );
+        assert_eq!(
+            pending_by_id(&store, &op, &older.id).status,
+            SkillProposalStatus::Pending,
+            "a refused approval leaves the proposal open for a decision"
+        );
+
+        let (forced, after_forced) = store
+            .approve_skill_proposal(&op, older.id.as_str(), Some("replace on purpose"), true)
+            .expect("force applies the outdated update");
+        assert_eq!(forced.status, SkillProposalStatus::Approved);
+        assert_eq!(after_forced.description, "Site architecture");
+        assert_eq!(
+            disk_bytes(&store, "website-hook", "SKILL.md"),
+            older_md.as_bytes()
+        );
+        assert_eq!(
+            disk_bytes(&store, "website-hook", "principles-log.md"),
+            older_log.as_bytes()
+        );
+        assert_eq!(
+            disk_bytes(&store, "website-hook", "references/notes.md"),
+            newer_notes.as_bytes(),
+            "a forced update only writes the files it names"
+        );
+
+        let audit = store.list_audit(&op, 500).expect("audit");
+        let approvals: Vec<&str> = audit
+            .iter()
+            .filter(|a| a.action == "skill.proposal.approved")
+            .map(|a| a.summary.as_str())
+            .collect();
+        assert_eq!(approvals.len(), 2);
+        assert_eq!(
+            approvals
+                .iter()
+                .filter(|s| s.ends_with("(forced overwrite over changed base)"))
+                .count(),
+            1,
+            "only the forced approval is recorded as an overwrite: {approvals:?}"
+        );
+        assert!(
+            store
+                .list_skill_proposals(&op, Some(SkillProposalStatus::Pending))
+                .expect("list pending")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn force_changes_nothing_for_an_update_whose_skill_is_unchanged() {
+        let (_dir, store, op, _clock) = proposal_store();
+        let mission = store
+            .create_mission(&op, "M1", "Ship", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let agent = crewmate(&store, &op, &mission.id, "Agent A");
+        website_hook_skill(&store, &op);
+
+        let proposal = store
+            .create_skill_proposal(
+                &agent,
+                &update_request("website-hook", &[("principles-log.md", "- rewritten\n")]),
+            )
+            .expect("proposal");
+        store
+            .approve_skill_proposal(&op, proposal.id.as_str(), None, true)
+            .expect("approve with force on a current proposal");
+        let audit = store.list_audit(&op, 500).expect("audit");
+        assert!(
+            audit
+                .iter()
+                .filter(|a| a.action == "skill.proposal.approved")
+                .all(|a| !a.summary.contains("forced overwrite")),
+            "an approval that replaced nothing newer is not recorded as an overwrite"
+        );
+    }
+
+    #[test]
+    fn edits_outside_the_proposal_queue_make_a_pending_update_outdated() {
+        let (_dir, store, op, _clock) = proposal_store();
+        let mission = store
+            .create_mission(&op, "M1", "Ship", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let agent = crewmate(&store, &op, &mission.id, "Agent A");
+        website_hook_skill(&store, &op);
+        store
+            .create_skill(
+                &op,
+                &CreateSkillRequest {
+                    slug: Some("other-skill".to_string()),
+                    name: Some("Other Skill".to_string()),
+                    description: None,
+                    skill_md: None,
+                    default_global: false,
+                    files: vec![],
+                },
+            )
+            .expect("create other skill");
+
+        let proposal = store
+            .create_skill_proposal(
+                &agent,
+                &update_request("website-hook", &[("principles-log.md", "- rewritten\n")]),
+            )
+            .expect("proposal");
+        let unrelated = store
+            .create_skill_proposal(
+                &agent,
+                &update_request("other-skill", &[("notes.md", "- note\n")]),
+            )
+            .expect("proposal on another skill");
+        let edited_reason = Some("Skill was edited after this proposal was created.".to_string());
+
+        store
+            .write_skill_file(
+                &op,
+                "website-hook",
+                "principles-log.md",
+                "- hand edit\n",
+                None,
+            )
+            .expect("operator edits a file");
+        let after_file_edit = pending_by_id(&store, &op, &proposal.id);
+        assert!(after_file_edit.is_stale);
+        assert_eq!(after_file_edit.stale_reason, edited_reason);
+        let other = pending_by_id(&store, &op, &unrelated.id);
+        assert!(
+            !other.is_stale,
+            "an edit to one skill leaves others current"
+        );
+        assert_eq!(other.competing_pending_count, 0);
+        let err = store
+            .approve_skill_proposal(&op, proposal.id.as_str(), None, false)
+            .expect_err("outdated after a direct file edit");
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(
+            err.message
+                .contains("Skill was edited after this proposal was created.")
+                && err.message.contains("principles-log.md"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            disk_bytes(&store, "website-hook", "principles-log.md"),
+            b"- hand edit\n"
+        );
+
+        // why: the fingerprint describes content, so putting the file back makes the proposal current again
+        let log_path = store.skills_dir().join("website-hook/principles-log.md");
+        fs::write(&log_path, BASE_PRINCIPLES).expect("restore the file by hand");
+        assert!(!pending_by_id(&store, &op, &proposal.id).is_stale);
+
+        fs::write(store.skills_dir().join("website-hook/added.md"), "new\n")
+            .expect("add a file by hand");
+        assert!(
+            pending_by_id(&store, &op, &proposal.id).is_stale,
+            "a file added on disk without the API is noticed"
+        );
+        fs::remove_file(store.skills_dir().join("website-hook/added.md")).expect("remove it");
+        assert!(!pending_by_id(&store, &op, &proposal.id).is_stale);
+
+        store
+            .update_skill(
+                &op,
+                "website-hook",
+                &UpdateSkillRequest {
+                    description: Some("Site architecture, renamed".to_string()),
+                    ..UpdateSkillRequest::default()
+                },
+            )
+            .expect("operator edits the description");
+        let after_meta_edit = pending_by_id(&store, &op, &proposal.id);
+        assert!(after_meta_edit.is_stale);
+        assert_eq!(after_meta_edit.stale_reason, edited_reason);
+
+        store
+            .delete_skill(&op, "website-hook")
+            .expect("operator deletes the skill");
+        let orphaned = pending_by_id(&store, &op, &proposal.id);
+        assert!(orphaned.is_stale);
+        assert_eq!(
+            orphaned.stale_reason.as_deref(),
+            Some("The target skill no longer exists.")
+        );
+        assert_eq!(
+            store
+                .approve_skill_proposal(&op, proposal.id.as_str(), None, true)
+                .expect_err("nothing left to update")
+                .code,
+            ErrorCode::NotFound
+        );
+
+        store
+            .approve_skill_proposal(&op, unrelated.id.as_str(), None, false)
+            .expect("the untouched skill still takes its update without force");
+    }
+
+    #[test]
+    fn a_proposal_without_a_base_fingerprint_is_checked_by_time() {
+        let (_dir, store, op, clock) = proposal_store();
+        let mission = store
+            .create_mission(&op, "M1", "Ship", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let agent_a = crewmate(&store, &op, &mission.id, "Agent A");
+        let agent_b = crewmate(&store, &op, &mission.id, "Agent B");
+        website_hook_skill(&store, &op);
+
+        let legacy = store
+            .create_skill_proposal(
+                &agent_a,
+                &update_request("website-hook", &[("principles-log.md", "- legacy edit\n")]),
+            )
+            .expect("proposal filed before base fingerprints");
+        store
+            .lock_conn()
+            .execute(
+                "UPDATE skill_proposals SET base_fingerprint = NULL, base_updated_at = NULL WHERE id = ?1",
+                params![legacy.id.as_str()],
+            )
+            .expect("strip the recorded base");
+        let before = pending_by_id(&store, &op, &legacy.id);
+        assert!(before.base_fingerprint.is_none() && before.base_updated_at.is_none());
+        assert!(
+            !before.is_stale,
+            "the skill has not been updated since the proposal was created"
+        );
+
+        clock.advance(1);
+        let newer = store
+            .create_skill_proposal(
+                &agent_b,
+                &update_request("website-hook", &[("principles-log.md", "- newer edit\n")]),
+            )
+            .expect("newer proposal");
+        store
+            .approve_skill_proposal(&op, newer.id.as_str(), None, false)
+            .expect("approve newer proposal");
+        assert_eq!(
+            pending_by_id(&store, &op, &legacy.id).outdated_by_proposal_id,
+            Some(newer.id.clone())
+        );
+        // why: an approval made by a daemon from before v30 left no such record, and must still be found by time
+        store
+            .lock_conn()
+            .execute(
+                "UPDATE skill_proposals SET outdated_by_proposal_id = NULL WHERE id = ?1",
+                params![legacy.id.as_str()],
+            )
+            .expect("strip the recorded approval");
+
+        let after = pending_by_id(&store, &op, &legacy.id);
+        assert!(after.is_stale);
+        assert_eq!(
+            after.stale_reason.as_deref(),
+            Some(
+                format!(
+                    "Skill was updated by {} after this proposal was created.",
+                    newer.id.as_str()
+                )
+                .as_str()
+            )
+        );
+        let err = store
+            .approve_skill_proposal(&op, legacy.id.as_str(), None, false)
+            .expect_err("a legacy proposal older than the skill fails closed");
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(err.message.contains(newer.id.as_str()), "{}", err.message);
+        assert_eq!(
+            disk_bytes(&store, "website-hook", "principles-log.md"),
+            b"- newer edit\n"
+        );
+
+        store
+            .approve_skill_proposal(&op, legacy.id.as_str(), None, true)
+            .expect("force applies the legacy proposal");
+        assert_eq!(
+            disk_bytes(&store, "website-hook", "principles-log.md"),
+            b"- legacy edit\n"
+        );
+    }
+
+    #[test]
+    fn a_file_too_large_to_read_is_fingerprinted_by_its_size() {
+        let (_dir, store, op, _clock) = proposal_store();
+        let mission = store
+            .create_mission(&op, "M1", "Ship", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let agent = crewmate(&store, &op, &mission.id, "Agent A");
+        website_hook_skill(&store, &op);
+        let big = store.skills_dir().join("website-hook/assets.bin");
+        let oversized = usize::try_from(MAX_SKILL_FILE_BYTES).expect("limit fits") + 1;
+        fs::write(&big, vec![b'x'; oversized]).expect("place an oversized file by hand");
+
+        let proposal = store
+            .create_skill_proposal(
+                &agent,
+                &update_request("website-hook", &[("principles-log.md", "- rewritten\n")]),
+            )
+            .expect("a skill holding an oversized file still takes proposals");
+        assert!(proposal.base_fingerprint.is_some());
+        assert!(!pending_by_id(&store, &op, &proposal.id).is_stale);
+
+        fs::write(&big, vec![b'x'; oversized + 1]).expect("grow the oversized file");
+        assert!(pending_by_id(&store, &op, &proposal.id).is_stale);
     }
 }
