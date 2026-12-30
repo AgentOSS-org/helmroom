@@ -19,6 +19,8 @@ pub const SANDBOX_VM_REF_MAX_LEN: usize = 128;
 pub const SANDBOX_GUEST_PATH_MAX_LEN: usize = 4096;
 pub const SANDBOX_CUSTOM_CLI_PREFIX: &str = "helmroom-sandbox-";
 pub const MAX_SANDBOX_PROFILES_PER_WORKSPACE: usize = 64;
+/// The most driver programs `GET /v1/sandboxes/detect` lists for `custom_cli`.
+pub const MAX_DISCOVERED_SANDBOX_CLIS: usize = 32;
 
 fn invalid(message: impl Into<String>, hint: impl Into<String>) -> CaptainError {
     CaptainError::new(ErrorCode::InvalidInput, message, hint)
@@ -194,6 +196,22 @@ impl SandboxKind {
             Self::Daytona => "DAYTONA_API_KEY",
             Self::FlySprites => "SPRITES_TOKEN",
             Self::CustomCli => "HELMROOM_SANDBOX_TOKEN",
+        }
+    }
+
+    /// The provider's own command-line program, when it has one worth looking for on the Helmroom host.
+    // why: boxd is driven through its CLI, and boat's CLI is where a person creates an API key; neither is ever run to find out
+    #[must_use]
+    pub const fn detect_cli_binary(self) -> Option<&'static str> {
+        match self {
+            Self::Boxd => Some("boxd"),
+            Self::Boat => Some("boat"),
+            Self::Local
+            | Self::Rackbay
+            | Self::E2b
+            | Self::Daytona
+            | Self::FlySprites
+            | Self::CustomCli => None,
         }
     }
 
@@ -578,6 +596,10 @@ pub struct CreateSandboxProfileRequest {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub is_default: bool,
+    /// True reaches the provider first and saves the profile only when that worked, with the result stored on it.
+    // why: left out of the JSON when false, so a request without it is byte for byte what it was before the field existed
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_on_create: bool,
 }
 
 impl std::fmt::Debug for CreateSandboxProfileRequest {
@@ -587,6 +609,7 @@ impl std::fmt::Debug for CreateSandboxProfileRequest {
             .field("kind", &self.kind)
             .field("endpoint_url", &self.endpoint_url)
             .field("has_secret", &!self.secret_value.is_empty())
+            .field("verify_on_create", &self.verify_on_create)
             .finish_non_exhaustive()
     }
 }
@@ -681,6 +704,81 @@ pub struct SandboxProbeResponse {
     pub version: Option<String>,
     pub capabilities: SandboxCapabilities,
     pub probed_at: Timestamp,
+}
+
+/// Checks a backend with settings that are not saved yet: a new profile before it is created, or an edit before it is stored.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProbeSandboxPreviewRequest {
+    pub kind: SandboxKind,
+    #[serde(default)]
+    pub endpoint_url: String,
+    /// Write-only. Used for this one check and never stored.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub secret_value: String,
+    #[serde(default)]
+    pub auth_env_var: String,
+    #[serde(default)]
+    pub cli_command: String,
+    #[serde(default)]
+    pub extra_config_json: String,
+    /// The saved profile being edited. Its stored credential is used when none is typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_profile_id: Option<SandboxProfileId>,
+    /// True leaves the stored credential of `existing_profile_id` out, as saving with it cleared would.
+    #[serde(default)]
+    pub clear_secret: bool,
+}
+
+impl std::fmt::Debug for ProbeSandboxPreviewRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProbeSandboxPreviewRequest")
+            .field("kind", &self.kind)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("has_secret", &!self.secret_value.is_empty())
+            .field("existing_profile_id", &self.existing_profile_id)
+            .field("clear_secret", &self.clear_secret)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a check with unsaved settings found. Nothing about it is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxProbePreviewResponse {
+    pub kind: SandboxKind,
+    pub ok: bool,
+    pub detail: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Fixed per kind; for `custom_cli`, what the driver reported in this check.
+    pub capabilities: SandboxCapabilities,
+}
+
+/// What the daemon can tell about one backend before a profile for it exists.
+///
+/// Presence only: no value of any environment variable is ever part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxProviderDetection {
+    pub kind: SandboxKind,
+    /// The environment variable that conventionally carries this backend's credential.
+    pub auth_env_var: String,
+    /// True when that variable is set, and not blank, in the daemon's environment.
+    pub auth_env_present: bool,
+    /// The provider's own program that was looked for on the daemon's `PATH`, when it has one.
+    #[serde(default)]
+    pub cli_binary: Option<String>,
+    #[serde(default)]
+    pub cli_installed: bool,
+    /// `custom_cli` only: the driver programs found on the daemon's `PATH`, by file name.
+    #[serde(default)]
+    pub discovered_clis: Vec<String>,
+    /// A few words a console can show as it is, such as `BOAT_API_KEY detected in daemon env`; empty when nothing was found.
+    #[serde(default)]
+    pub ready_hint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxDetectResponse {
+    pub providers: Vec<SandboxProviderDetection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1706,6 +1804,7 @@ mod tests {
             extra_config_json: String::new(),
             enabled: None,
             is_default: false,
+            verify_on_create: false,
         };
         assert!(!format!("{req:?}").contains("supersecret"));
         let update = UpdateSandboxProfileRequest {
@@ -1713,5 +1812,62 @@ mod tests {
             ..UpdateSandboxProfileRequest::default()
         };
         assert!(!format!("{update:?}").contains("supersecret"));
+        let preview: ProbeSandboxPreviewRequest = serde_json::from_value(serde_json::json!({
+            "kind": "boat",
+            "secret_value": "boat_supersecret",
+        }))
+        .unwrap_or_else(|err| panic!("preview request: {err}"));
+        assert!(!format!("{preview:?}").contains("supersecret"));
+    }
+
+    #[test]
+    fn verify_on_create_is_off_unless_asked_for_and_absent_from_the_wire_when_off() {
+        let minimal = serde_json::json!({ "name": "Rack", "kind": "rackbay" });
+        let parsed: CreateSandboxProfileRequest =
+            serde_json::from_value(minimal).unwrap_or_else(|err| panic!("create request: {err}"));
+        assert!(!parsed.verify_on_create);
+        let wire = serde_json::to_value(&parsed).unwrap_or_default();
+        assert!(
+            wire.get("verify_on_create").is_none(),
+            "a request that does not verify serializes as it did before the field existed: {wire}"
+        );
+
+        let asked: CreateSandboxProfileRequest = serde_json::from_value(
+            serde_json::json!({ "name": "Rack", "kind": "rackbay", "verify_on_create": true }),
+        )
+        .unwrap_or_else(|err| panic!("create request: {err}"));
+        assert!(asked.verify_on_create);
+        assert_eq!(
+            serde_json::to_value(&asked).unwrap_or_default()["verify_on_create"],
+            true
+        );
+    }
+
+    #[test]
+    fn a_preview_request_needs_only_its_kind() {
+        let parsed: ProbeSandboxPreviewRequest =
+            serde_json::from_value(serde_json::json!({ "kind": "e2b" }))
+                .unwrap_or_else(|err| panic!("preview request: {err}"));
+        assert_eq!(parsed.kind, SandboxKind::E2b);
+        assert!(parsed.endpoint_url.is_empty() && parsed.secret_value.is_empty());
+        assert!(parsed.auth_env_var.is_empty() && parsed.cli_command.is_empty());
+        assert!(parsed.extra_config_json.is_empty());
+        assert!(parsed.existing_profile_id.is_none() && !parsed.clear_secret);
+        // An id that is not a profile id is refused while the body is read, before anything is looked up.
+        let bad: Result<ProbeSandboxPreviewRequest, _> = serde_json::from_value(
+            serde_json::json!({ "kind": "e2b", "existing_profile_id": "../etc" }),
+        );
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn only_boxd_and_boat_have_a_program_worth_looking_for() {
+        assert_eq!(SandboxKind::Boxd.detect_cli_binary(), Some("boxd"));
+        assert_eq!(SandboxKind::Boat.detect_cli_binary(), Some("boat"));
+        for kind in SandboxKind::ALL {
+            if !matches!(kind, SandboxKind::Boxd | SandboxKind::Boat) {
+                assert_eq!(kind.detect_cli_binary(), None, "{kind:?}");
+            }
+        }
     }
 }

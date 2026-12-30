@@ -95,6 +95,14 @@ Settings in `extra_config_json`:
 
 Any key that ends in `_url` is held to the same rules as `endpoint_url`.
 
+### Setting one up
+
+Three routes let a console set up a profile with as little typing as the provider allows. All three are for human administrators.
+
+- **What the host already has.** `GET /v1/sandboxes/detect` reports, for every kind except `local`, whether the kind's default credential variable is set in the daemon's environment, whether the provider's own program is on the daemon's `PATH` (`boxd` for boxd, `boat` for boat), and which custom drivers (`helmroom-sandbox-*`) are installed. It only looks: it starts no program, uses no network and never returns the value of a variable. A variable counts as set when it holds text that is not blank. A program counts when it is a regular file the daemon's user may execute (on Windows: a `.exe`, and for a program only a person runs or a custom driver also a `.cmd`). Only absolute `PATH` folders are read. Custom drivers are listed by file name, sorted, each once, at most 32, and only when a profile could store that name as `cli_command`.
+- **A check before saving.** `POST /v1/sandboxes/profiles/probe-preview` reaches a provider with settings that are not saved and reports what it answered. It stores nothing: no profile, no probe result, no audit entry. The settings are checked exactly as a saved profile's are. The credential is, in this order: `secret_value` from the request; else the credential stored on `existing_profile_id`, unless `clear_secret` is true; else the daemon's environment variable (`auth_env_var`, or the kind's default). `existing_profile_id` must name a profile of the same `kind`, so a stored credential is never sent to another kind of provider.
+- **Save only what works.** `POST /v1/sandboxes/profiles` with `"verify_on_create": true` first checks every field (and that the name is free), then reaches the provider once with exactly what would be saved. If the provider does not answer, nothing is saved, not even the encryption key file, and the reply is `422` `E_PROVIDER_UNAVAILABLE` with the provider's answer as the message. If it answers, the profile is saved together with the probe result (`last_probe_ok`, `last_probe_detail`, `last_probed_at`, and for `custom_cli` the abilities the driver reported) in one write. Without the flag, or with it set to false, a profile is saved without contacting its provider, as before. A `local` profile has nothing to verify and ignores the flag.
+
 ### Topology
 
 - **`shared_captain`**: one VM per Captain. The Captain and all of its crewmates run in it and share its files, as they share one workspace on the host.
@@ -161,7 +169,9 @@ The provider CLI's own session files stay in the guest, in the home folder of th
 
 **The credential is sealed.** `secret_value` is encrypted with ChaCha20-Poly1305 before it reaches the database. The 32-byte key lives in `sandbox-secrets.key` in the daemon's data folder, readable by the daemon's user only, and is created the first time a credential is stored. The profile id is bound into the encryption, so a sealed value copied onto another profile does not open. The database, its backups and support bundles therefore never hold the credential in the clear. The key file is never regenerated: if it is lost, store the credentials again. A profile with no stored credential reads it from the daemon's environment (`auth_env_var`), which keeps it out of the database altogether.
 
-**The credential never travels to people or agents.** It is not in any API response, CLI output, MCP result, event, audit entry or log line. Provider error text is scrubbed of it before it is stored or shown.
+**The credential never travels to people or agents.** It is not in any API response, CLI output, MCP result, event, audit entry or log line. Provider error text is scrubbed of it before it is stored or shown. This holds for a check of unsaved settings and for a profile that was refused because its provider did not answer: the credential in the request is used for that one call and is neither stored nor repeated.
+
+**Looking at the host tells presence, never content.** `GET /v1/sandboxes/detect` answers whether a credential variable is set and which programs exist. It returns no value, runs nothing it finds and contacts no provider, and like every profile route it refuses agents.
 
 **Nothing from the host's login state enters a VM.** The guest never receives `~/.ssh`, `~/.claude`, a provider config folder, or the daemon's environment. The provider CLI in the guest gets only:
 
@@ -197,8 +207,10 @@ All routes use the usual protocol header and authentication. Request bodies are 
 | Method and path | Who | Body | Returns |
 | --- | --- | --- | --- |
 | `GET /v1/sandboxes/kinds` | anyone signed in | – | `{ "kinds": [SandboxKindInfo] }` |
+| `GET /v1/sandboxes/detect` | human admin | – | `{ "providers": [SandboxProviderDetection] }` |
 | `GET /v1/sandboxes/profiles` | human admin | – | `{ "profiles": [SandboxProfile] }` |
-| `POST /v1/sandboxes/profiles` | human admin | `CreateSandboxProfileRequest` | `201` `SandboxProfile` |
+| `POST /v1/sandboxes/profiles` | human admin | `CreateSandboxProfileRequest` | `201` `SandboxProfile`; with `verify_on_create`, `422` and nothing saved when the provider did not answer |
+| `POST /v1/sandboxes/profiles/probe-preview` | human admin | `ProbeSandboxPreviewRequest` | `SandboxProbePreviewResponse`; nothing is stored |
 | `GET /v1/sandboxes/profiles/{id}` | human admin | – | `SandboxProfile` |
 | `PATCH /v1/sandboxes/profiles/{id}` | human admin | `UpdateSandboxProfileRequest` | `SandboxProfile` |
 | `DELETE /v1/sandboxes/profiles/{id}` | human admin | – | `{ "deleted": true, "id": "sbx-…" }`; `409` while in use |
@@ -262,6 +274,8 @@ In the `PATCH` bodies, leaving the field out keeps the value and `null` clears i
 
 // CreateSandboxProfileRequest: name and kind are required; the rest as in SandboxProfile,
 // plus the write-only "secret_value". "enabled" defaults to true.
+// "verify_on_create": true reaches the provider first and saves nothing unless it answered;
+// the saved profile then carries the probe result. It defaults to false.
 // UpdateSandboxProfileRequest: every field optional. "secret_value": "" removes the stored
 // credential. The numeric fields and "extra_config_json" accept null / "" to clear.
 // "kind" cannot be changed.
@@ -293,6 +307,35 @@ In the `PATCH` bodies, leaving the field out keeps the value and `null` clears i
   "detail": "…", "version": "0.9.0", "capabilities": { … }, "probed_at": 1798495533
 }
 
+// ProbeSandboxPreviewRequest: only "kind" is required.
+{
+  "kind": "boat",
+  "endpoint_url": "",                // "" uses the provider's default address
+  "secret_value": "",                // write-only; used for this one call and never stored
+  "auth_env_var": "",
+  "cli_command": "",
+  "extra_config_json": "",
+  "existing_profile_id": null,       // an edit: use this profile's stored credential when none is typed
+  "clear_secret": false              // an edit that removes the stored credential: do not use it
+}
+
+// SandboxProbePreviewResponse
+{
+  "kind": "boat", "ok": true,
+  "detail": "boat is reachable and accepted the API key.", "version": null, "capabilities": { … }
+}
+
+// SandboxProviderDetection, one per kind except local
+{
+  "kind": "boxd",
+  "auth_env_var": "BOXD_TOKEN",      // the name that was looked for; its value is never returned
+  "auth_env_present": false,
+  "cli_binary": "boxd",              // null for a kind without a program of its own
+  "cli_installed": true,
+  "discovered_clis": [],             // custom_cli only: ["helmroom-sandbox-mycloud", …]
+  "ready_hint": "boxd CLI found on PATH"   // "" when the host has nothing for this kind
+}
+
 // SandboxKindInfo
 {
   "kind": "e2b", "display_name": "E2B", "capabilities": { … }, "uses_cli": false,
@@ -301,7 +344,7 @@ In the `PATCH` bodies, leaving the field out keeps the value and `null` clears i
 }
 ```
 
-A probe that cannot reach the provider still answers `200` with `"ok": false` and the reason in `detail`; the result is also stored on the profile (`last_probe_*`).
+A probe that cannot reach the provider still answers `200` with `"ok": false` and the reason in `detail`; the result is also stored on the profile (`last_probe_*`). A check of unsaved settings (`probe-preview`) answers the same way and stores nothing. Only a create with `verify_on_create` turns a provider that did not answer into an error, `422` `E_PROVIDER_UNAVAILABLE`, because the profile it was asked to save does not exist afterwards.
 
 ## CLI
 
@@ -327,7 +370,7 @@ helmroom mission update … (--sandbox <sbx-id|default> | --no-sandbox)
 helmroom project update … (--sandbox <sbx-id|default> | --no-sandbox)
 ```
 
-Every command takes `--json`. The credential is read from an environment variable of the CLI (`--secret-env`) or from one line of standard input (`--secret-stdin`); there is no flag that takes the value itself, so it never lands in shell history or a process listing. The `profile` commands are for human administrators.
+Every command takes `--json`. The credential is read from an environment variable of the CLI (`--secret-env`) or from one line of standard input (`--secret-stdin`); there is no flag that takes the value itself, so it never lands in shell history or a process listing. The `profile` commands are for human administrators. `profile add` saves a profile without contacting its provider and `profile probe` checks it, so a script can add a profile for a provider that is not up yet.
 
 ## MCP
 
@@ -343,7 +386,7 @@ Open consoles are told about every change through the event stream:
 | `sandbox.instance.created`, `sandbox.instance.updated`, `sandbox.instance.destroyed` | A VM was started, changed state, or was destroyed, including by a turn. |
 | `mission.updated`, `worker.profile_updated` | The profile of a Captain or crewmate was changed. |
 
-The audit log records `sandbox.profile.create|update|delete|probe`, `sandbox.assign.mission|worker` and `sandbox.instance.*` with the acting person or agent.
+The audit log records `sandbox.profile.create|update|delete|probe`, `sandbox.assign.mission|worker` and `sandbox.instance.*` with the acting person or agent. A profile saved with `verify_on_create` records both its `create` and its `probe`. Looking at the host and checking unsaved settings change nothing and record nothing.
 
 ## Limits
 
@@ -356,7 +399,8 @@ The audit log records `sandbox.profile.create|update|delete|probe`, `sandbox.ass
 | Stored credential | 8 KiB |
 | `extra_config_json` | 16 KiB |
 | Waiting for a VM to run | 240 seconds |
-| Probe | 45 seconds |
+| Probe, also of unsaved settings and before a verified create | 45 seconds |
+| Custom drivers listed by `GET /v1/sandboxes/detect` | 32 |
 | Destroy | 90 seconds |
 | One prompt argument in a guest command | 24 KiB; longer prompts are written to a file in the workspace, as on the host |
 

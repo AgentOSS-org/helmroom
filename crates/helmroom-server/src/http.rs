@@ -780,7 +780,7 @@ where
 /// Runs a whole request that writes on the blocking pool, so a busy database writer, a provider check that
 /// walks PATH, or a slow disk never holds an async worker and with it every other request and SSE stream.
 // why: the request keeps running after a client disconnects, so a message is never stored without its turn being queued
-fn on_blocking_pool<Fut>(work: Fut) -> impl Future<Output = Response>
+pub(crate) fn on_blocking_pool<Fut>(work: Fut) -> impl Future<Output = Response>
 where
     Fut: Future<Output = Response> + Send + 'static,
 {

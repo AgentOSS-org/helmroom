@@ -5,6 +5,7 @@ pub mod boat;
 pub mod boxd;
 pub mod custom_cli;
 pub mod daytona;
+pub mod detect;
 pub mod e2b;
 pub mod http_util;
 pub mod manager;
