@@ -73,7 +73,7 @@ A profile says which backend to use and how to reach it.
 | `idle_pause_secs`, `ttl_secs` | Ask the provider to pause an idle VM, or to end it after a fixed time. |
 | `topology` | `shared_captain` (default) or `isolated_per_agent`, see below. |
 | `network_isolated` | Ask the provider for a VM with no outbound network. |
-| `callback_url` | The address of this Helmroom daemon *as seen from inside the VM*. Leave empty when VMs cannot reach the daemon. |
+| `callback_url` | The address of this Helmroom daemon *as seen from inside the VM*. Leave empty when VMs cannot reach the daemon; the profile's agents then work in [Solo mode](#solo-mode). |
 | `extra_config_json` | Driver settings as a JSON object, see below. |
 | `enabled` | A disabled profile cannot be assigned, and agents assigned to it do not run. |
 | `is_default` | Marks the profile the CLI resolves `--sandbox default` to. It is not applied to anything by itself. |
@@ -97,7 +97,18 @@ Any key that ends in `_url` is held to the same rules as `endpoint_url`.
 
 ### Setting one up
 
-In the console, **Settings → Sandboxes** starts with one card per provider. A card says what the host already has for it, such as `BOAT_API_KEY ready` or `boxd CLI ready`. Choosing a card opens a short form that asks only for what is still missing: usually one API key, and nothing at all when the daemon already has it. **Test & Connect** saves the profile only when the provider answers, and **Save without testing** saves it as it is. The profile is named after its provider (`boat.dev`, then `boat.dev 2`); the name and the less common settings are under **More options**. Right after connecting, the profile can be assigned to a project or a Captain. Editing a profile shows the same form, a **Test connection** button that saves nothing, and the driver settings as JSON under **Advanced JSON overrides**.
+In the console, **Settings → Sandboxes** starts with one card per provider, the ones the host is already set up for first. A card says what the host has for it, such as `BOAT_API_KEY ready` or `boxd CLI ready`. Choosing a card opens a short form that asks only for what is still missing: usually one API key, and nothing at all when the daemon already has it. **Test & Connect** saves the profile only when the provider answers, and **Save without testing** saves it as it is. While the test runs the form is locked and says what it is waiting for. The profile is named after its provider (`boat.dev`, then `boat.dev 2`); the name and the less common settings are under **More options**, grouped as **VM** and **Connection**.
+
+Right after connecting, the profile can be given to a project or a Captain: picking one turns the main button into **Use for <name>**, and a Captain's room can be opened from there. Until a profile is given to something, agents keep running on this machine, and the step says so. Editing a profile shows the same form, a **Test connection** button that saves nothing, and the driver settings as JSON under **Advanced JSON overrides**. A test result belongs to the settings it tested: changing any field withdraws it.
+
+What the console tells you before the first turn:
+
+- **Which accounts work in a VM.** A VM gets an account's credential only as an explicit variable (see [Security model](#security-model)), so an account that is signed in on this machine only cannot be used inside one. The console lists this per provider, for the agents that would use the profile, such as `Claude ✓ ready for MicroVMs` and `Codex ✗ signed in on this machine only`. For Claude the credential to add is a setup token (`claude setup-token`), not an API key.
+- **Solo mode**, when the profile has no callback URL, see [Solo mode](#solo-mode).
+- **A `boxd` profile needs the `boxd` CLI on the daemon's host.** Without it the form shows how to install it and a **Check again** button, and **Test & Connect** stays off until the program is found. A token does not replace the program: Helmroom reaches boxd only through it.
+- **The image needs the agent's CLI.** A key the provider accepts says nothing about the image, see [The guest](#the-guest).
+
+A profile card shows the last test as **Reachable**, **Key rejected** (the provider answered `401` or `403`), **Unavailable** (it answered `5xx`), **Unreachable** (no answer), or **Not tested yet**. A profile that is still in use cannot be deleted from its card; the card names what uses it and offers to move those to another profile first.
 
 Three routes let a console set up a profile with as little typing as the provider allows, and any other client can use them too. All three are for human administrators.
 
@@ -110,6 +121,12 @@ Three routes let a console set up a profile with as little typing as the provide
 - **`shared_captain`**: one VM per Captain. The Captain and all of its crewmates run in it and share its files, as they share one workspace on the host.
 - **`isolated_per_agent`**: one VM per agent. A crewmate's VM starts as a **fork** of its parent's VM (its parent crewmate's, else its Captain's) when the backend can fork and the parent has one; otherwise it starts fresh from the profile's image. The shared workspace is still copied in and out of each VM, so finished work meets on the host.
 
+### Solo mode
+
+An agent talks to Helmroom (to spawn a crewmate, message another agent, read its inbox) through the `helmroom` CLI or MCP, and both need the daemon's address. Inside a VM that address is the profile's `callback_url`. A profile without one therefore runs its agents in **Solo mode**: they can work in the workspace and reply, but they cannot spawn crewmates or message others until a callback URL is set.
+
+The console says so wherever the profile is in use: on the step after connecting, on the profile's card, in the sandbox controls, and in the room of a Captain or crewmate that runs in such a VM, each with a link to the field. A Captain created in Solo mode greets with what it can do there and does not promise a crew.
+
 ## Who runs where
 
 The profile that applies to an agent is the first one set, in this order:
@@ -119,7 +136,7 @@ The profile that applies to an agent is the first one set, in this order:
 3. its project's default profile,
 4. none: the Helmroom host.
 
-A profile of kind `local` is an explicit "run on the host". Clearing a level (`null`) falls back to the next one.
+A profile of kind `local` is an explicit "run on the host". Clearing a level (`null`) falls back to the next one. The console calls the host **This machine**: an agent with no profile reads `This machine`, and one kept there by a `local` profile `This machine (always)`.
 
 Rules that keep an agent where it was put:
 
@@ -127,7 +144,7 @@ Rules that keep an agent where it was put:
 - An agent may choose a profile for a crewmate **it spawns**, and only an enabled one that is not `local`.
 - A crewmate starts with the profile its parent crewmate was given, so an agent that was moved into a VM cannot spawn its way back out.
 - A **disabled** profile is not skipped in favour of the next level. The agent's turn is refused with an error that says so. Helmroom never moves a sandboxed agent onto the host on its own, and neither does a provider failure: a VM that cannot be created fails the turn.
-- A profile that is still assigned, or still has VMs, cannot be deleted.
+- A profile that is still assigned, or still has VMs, cannot be deleted. The refusal names only what really uses it, such as `still in use by 1 project and 2 VMs`.
 
 ## What happens in a turn
 
@@ -136,6 +153,12 @@ Rules that keep an agent where it was put:
 3. **Run.** The provider CLI is started in the guest workspace through the driver's `exec_stream`. Its standard output and error are appended to the turn's run files as they arrive, so the reply streams as usual.
 4. **Copy out.** Files that are new or changed in the guest are downloaded into the shared workspace. This also happens when the turn was stopped or failed, so no work is lost. A file deleted in the guest is deleted on the host only if the host copy is unchanged since the last copy. If more than half of the tracked files (and more than 25) are missing in the guest at once, none are deleted, because that looks like a broken guest and not like an agent's work.
 5. **Finish.** The exit code is written and the turn ends like any other. Exit code `70` means the sandbox itself failed, `130` that the turn was stopped, `124` that the command ran out of time.
+
+**The room follows along.** The agent's run status says where the turn is, and changes as the turn reaches each step: `Starting VM in <provider>...`, `Copying workspace...`, then `Running <agent> in <provider>...`. The same status carries a `sandbox` note (see [Shapes](#shapes)) with the stage as a word, so a console can show **Starting** and **Running** without reading the sentence. The VM's row is published as soon as it exists or changes state, not when the turn ends.
+
+**A VM that could not be made ready is reported as that.** When the turn fails before the provider CLI ever ran (exit code `70`), the reply does not blame the CLI. It reads `<provider> could not start <agent>'s VM (<what went wrong, in a few words>).`, followed by what to do about it. The run status keeps `"stage": "failed"` with the same few words until the agent's next turn, so the room shows **VM start failed** next to the failed turn and never **Ready**. Such a turn is not retried with a fresh session: the session was not the problem.
+
+**An account that cannot enter the VM says so.** When the agent's account is signed in on this machine only, no credential of it reaches the VM (see [Security model](#security-model)). If its CLI then fails to sign in, the reply says `This <Provider> account is signed in on this machine only, so it cannot be used inside <sandbox>. Add a transferable token account or run this agent on this machine.` and does not ask you to reconnect the seat.
 
 **Stopping** a turn (stop, cancel, spin-down, destroy) kills the command in the guest together with everything it started, and waits up to 30 seconds for it to be gone before the stop is reported. Output that arrives after a stop is ignored.
 
@@ -198,7 +221,7 @@ Variables that point at folders on the host (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, 
 - **Captain archived or deleted:** every VM of the crew is destroyed, manual copies included.
 - **Profile changed for an agent:** the VM under the old profile stays listed until it is destroyed by hand or with its Captain.
 - **A destroy the provider refuses** leaves the instance listed as `failed` with the reason, so it can be retried. When the instance goes away with its Captain anyway, the VM id is logged.
-- **Manual fork** (`POST …/fork`) creates a copy no agent runs in (`detached: true`). It can be inspected, exposed and destroyed.
+- **Manual fork** (`POST …/fork`) creates a copy no agent runs in (`detached: true`). It can be inspected, exposed and destroyed. A copy made with a `name` is listed under that name, in lower case; where the provider's own fork call takes no name (boat), Helmroom renames the copy in a second call, and keeps the name on its own row even if that fails.
 - **Restore** puts the VM's own state back (installed packages, home folder, provider sessions). The shared workspace on the host stays the truth: after a restore, the next turn copies every workspace file into the VM again, and files that only exist in the restored VM come back to the host. No host file is overwritten with an older one.
 - **Daemon restart during a sandboxed turn:** the turn is recorded as interrupted and the next message starts a new one. The command in the guest may run on until the provider's own limits end it; destroy the VM to be sure.
 
@@ -224,7 +247,7 @@ All routes use the usual protocol header and authentication. Request bodies are 
 | `POST /v1/sandboxes/instances/{id}/fork` | scoped | `{ "name": string \| null }` | `201` `SandboxInstance` (detached) |
 | `POST /v1/sandboxes/instances/{id}/snapshot` | scoped | `{ "name": string \| null }` | `{ "instance_id", "snapshot_id", "name" }` |
 | `POST /v1/sandboxes/instances/{id}/restore` | scoped | `{ "snapshot_id": string }` | `SandboxInstance` |
-| `POST /v1/sandboxes/instances/{id}/expose-port` | scoped; `public: true` human only | `{ "port": 1-65535, "public": bool }` | `{ "instance_id", "port", "url", "public" }` |
+| `POST /v1/sandboxes/instances/{id}/expose-port` | scoped; `public: true` human only | `{ "port": 1-65535, "public": bool }` | `{ "instance_id", "port", "url", "public" }`; the instance's `preview_url` stays as it was |
 | `POST /v1/sandboxes/instances/{id}/destroy` | scoped | none | `{ "destroyed": true, "id": "sbi-…" }` |
 | `PATCH /v1/workers/{id}/sandbox` | human operator | `{ "sandbox_profile_id": "sbx-…" \| null }` | `Worker` |
 
@@ -303,6 +326,17 @@ In the `PATCH` bodies, leaving the field out keeps the value and `null` clears i
   "updated_at": 1798495533
 }
 
+// "provider_vm_name": for a copy made with a "name", that name, whatever the provider calls the VM.
+// "preview_url": the VM's own address. Exposing a port never changes it; the port's address is
+// only in the reply to that call.
+
+// The "sandbox" note on an agent's run status (AgentRunStatus). Absent for an agent on this machine.
+{
+  "stage": "running",                // starting_vm | copying | running while a turn runs; failed after a VM that could not start
+  "provider": "boat",                // the provider's display name
+  "detail": ""                       // failed only: one plain line, such as "boat: temporarily unavailable, HTTP 502"
+}
+
 // SandboxProbeResponse
 {
   "profile_id": "sbx-…", "kind": "rackbay", "ok": true,
@@ -348,6 +382,29 @@ In the `PATCH` bodies, leaving the field out keeps the value and `null` clears i
 
 A probe that cannot reach the provider still answers `200` with `"ok": false` and the reason in `detail`; the result is also stored on the profile (`last_probe_*`). A check of unsaved settings (`probe-preview`) answers the same way and stores nothing. Only a create with `verify_on_create` turns a provider that did not answer into an error, `422` `E_PROVIDER_UNAVAILABLE`, because the profile it was asked to save does not exist afterwards.
 
+### What a provider's refusal looks like
+
+When a hosted provider refuses a call or cannot be reached, the text Helmroom reports (a probe's `detail`, an error's `message`, an instance's `last_error`) has two lines:
+
+```text
+boat rejected this API key.
+Checking the boat API key failed: HTTP 401 Unauthorized: invalid api key
+```
+
+The first line says what happened in plain words and is what a console shows. The second names the call, the status and the provider's own words, and is for the details. Neither line ever holds markup or a raw JSON body: an HTML status page is reduced to its title or dropped, and a JSON answer to its message and code. Both are scrubbed of the credential.
+
+| The provider | First line |
+| --- | --- |
+| answered `401` | `<provider> rejected this API key.` (or `token`, as the provider calls it) |
+| answered `403` | `<provider> denied access for this account or key.` |
+| answered `500`, `502`, `503` or `504` | `<provider> is temporarily unavailable (HTTP <code>). Try again in a moment.` |
+| could not be reached | `Could not reach <provider>.` |
+| did not answer in time | `<provider> did not respond in time.` |
+
+The hint that comes with an error follows the cause: a refused key asks you to check or regenerate it, an outage only asks you to try again and never to make a new key.
+
+`<provider>` is the kind's `display_name` from `GET /v1/sandboxes/kinds`.
+
 ## CLI
 
 ```text
@@ -385,7 +442,7 @@ Open consoles are told about every change through the event stream:
 | Kind | When |
 | --- | --- |
 | `sandbox.profile.created`, `sandbox.profile.updated`, `sandbox.profile.deleted` | A profile changed. |
-| `sandbox.instance.created`, `sandbox.instance.updated`, `sandbox.instance.destroyed` | A VM was started, changed state, or was destroyed, including by a turn. |
+| `sandbox.instance.created`, `sandbox.instance.updated`, `sandbox.instance.destroyed` | A VM was started, changed state, or was destroyed, including by a turn. A turn publishes these as they happen, while it still runs. |
 | `mission.updated`, `worker.profile_updated` | The profile of a Captain or crewmate was changed. |
 
 The audit log records `sandbox.profile.create|update|delete|probe`, `sandbox.assign.mission|worker` and `sandbox.instance.*` with the acting person or agent. A profile saved with `verify_on_create` records both its `create` and its `probe`. Looking at the host and checking unsaved settings change nothing and record nothing.
