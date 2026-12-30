@@ -437,8 +437,10 @@
   background: var(--cta-bg-hover);
 }
 
+/* why: switched off like the primary pill, so its label can still be read */
 .avatar-custom-apply:disabled {
-  opacity: 0.4;
+  background: color-mix(in srgb, var(--cta-bg) 38%, var(--surface-elevated));
+  color: var(--ink-secondary);
   cursor: not-allowed;
 }
 

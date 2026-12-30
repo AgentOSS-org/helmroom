@@ -4441,8 +4441,11 @@ summary:focus-visible {
   background: var(--cta-bg-hover);
 }
 
+/* why: the switched-off look of the primary pill, a quieter fill under a label that can still be read. Fading
+   the whole button left the label at 2:1, and it is the only word on the button while a Captain is made. */
 .capy-create-btn:disabled {
-  opacity: 0.4;
+  background: color-mix(in srgb, var(--cta-bg) 38%, var(--surface-elevated));
+  color: var(--ink-secondary);
   cursor: not-allowed;
 }
 

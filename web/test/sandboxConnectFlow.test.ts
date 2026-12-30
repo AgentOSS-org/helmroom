@@ -902,7 +902,7 @@ describe("connecting a provider", () => {
     assert.ok(key?.querySelector(".sbx-cred-bad"), "the line no longer looks fine");
     assert.equal(
       key?.querySelector("#sbx-secret-error")?.textContent,
-      "boat.dev did not accept the key in BOAT_API_KEY. Enter a different one, or restart the daemon with one that works.",
+      "The key in BOAT_API_KEY was not accepted. Enter a different one, or restart the daemon with one that works.",
     );
     assert.equal(run.action("type-sandbox-secret")?.getAttribute("aria-describedby"), "sbx-secret-error");
     assert.equal(foot.textContent.includes("Fix the marked fields"), false, "the form itself has no mistake");
@@ -1356,7 +1356,7 @@ describe("connecting a provider", () => {
     const said = run.host.querySelector("#sbx-secret-error");
     assert.equal(
       said?.textContent,
-      "boat.dev did not accept this key. Check that all of it was copied, or create a new one.",
+      "This key was not accepted. Check that all of it was copied, or create a new one.",
     );
     assert.equal(said?.getAttribute("role"), "alert");
     assertFocused(key, "the keyboard is on the key that has to change");
@@ -2060,7 +2060,7 @@ describe("editing a profile", () => {
     assertAbsent(key, ".sbx-cred-mark", "no tick beside a key that was just refused");
     assert.equal(
       key?.querySelector("#sbx-secret-error")?.textContent,
-      "boat.dev did not accept the stored key. Replace it with a new one.",
+      "The stored key was not accepted. Replace it with a new one.",
     );
     assert.equal(run.action("replace-sandbox-secret")?.getAttribute("aria-describedby"), "sbx-secret-error");
     assert.equal(run.closed.count, 0);

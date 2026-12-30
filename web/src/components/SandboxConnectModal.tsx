@@ -100,21 +100,21 @@ function credentialRefusedText(
   if (form.kind === "local") {
     return null;
   }
-  const title = sandboxProviderTitle(form.kind);
+  // why: the daemon's own sentence, shown with this one, already names the provider, in its own word for it
   const noun = sandboxCredentialNoun(form.kind) === "API key" ? "key" : "token";
   const source = sandboxCredentialSource(form, detection, hasStoredSecret);
   if (source === "typed") {
-    return `${title} did not accept this ${noun}. Check that all of it was copied, or create a new one.`;
+    return `This ${noun} was not accepted. Check that all of it was copied, or create a new one.`;
   }
   if (source === "stored") {
-    return `${title} did not accept the stored ${noun}. Replace it with a new one.`;
+    return `The stored ${noun} was not accepted. Replace it with a new one.`;
   }
   if (form.kind === "boxd" || form.kind === "custom_cli") {
     return null;
   }
   const variable = sandboxCredentialEnvVar(form, kinds, detection);
   if ((source === "env" || source === "unknown") && variable) {
-    return `${title} did not accept the ${noun} in ${variable}. Enter a different one, or restart the daemon with one that works.`;
+    return `The ${noun} in ${variable} was not accepted. Enter a different one, or restart the daemon with one that works.`;
   }
   return null;
 }

@@ -10,6 +10,7 @@ const read = (name: string): string =>
 
 const TOKENS = read("tokens.css");
 const CONSOLE = read("console.css");
+const CAPTAIN_EDIT = read("captain-edit.css");
 const SANDBOX_FILES = [
   "sandboxes.css",
   "sandbox-connect.css",
@@ -245,6 +246,25 @@ describe("what can be read in the dark and the light theme", () => {
         contrast(faded, resting) >= 1.5,
         `${theme}: a switched-off primary button must not look like one that can be pressed`,
       );
+    });
+
+    it(`${theme}: the label of the other filled buttons while they are switched off`, () => {
+      // why: Create Captain says "Creating..." while it is switched off, and that is the only word on what is going on
+      for (const [css, selector] of [
+        [CONSOLE, ".capy-create-btn:disabled"],
+        [CAPTAIN_EDIT, ".avatar-custom-apply:disabled"],
+      ] as const) {
+        const off = rule(css, selector);
+        const fill = off.get("background");
+        const label = off.get("color");
+        assert.ok(fill && label, `${selector} has a fill and a label colour of its own`);
+        assert.equal(off.get("opacity"), undefined, `${selector} is not faded as a whole`);
+        assertReads(theme, tokens, label, [fill], TEXT);
+        assert.ok(
+          contrast(colourOf(fill, tokens), colourOf("var(--cta-bg)", tokens)) >= 1.5,
+          `${theme}: ${selector} must not look like a button that can be pressed`,
+        );
+      }
     });
 
     it(`${theme}: helper text on every surface it is set on`, () => {
