@@ -18,7 +18,7 @@ use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{get, patch, post, put};
 use helmroom_core::auth::{ActorType, Principal, Scope};
 use helmroom_core::clock::{Clock, SystemClock};
 use helmroom_core::contract::{
@@ -66,8 +66,10 @@ use crate::updater::UpdaterConfig;
 
 mod stream;
 mod thumbnail;
+mod validators;
 
 use stream::events_stream;
+use validators::Validator;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
 
@@ -98,6 +100,8 @@ type CachedUpdateCheck = Option<(Instant, helmroom_core::update::SystemUpdateChe
 
 pub struct AppState {
     pub store: Arc<CaptainStore>,
+    streams: stream::Streams,
+    validator_epoch: uuid::Uuid,
     pub supervisor: Arc<Supervisor>,
     pub auth_flows: Arc<AuthFlowManager>,
     pub model_cache: Arc<LiveModelCache>,
@@ -156,6 +160,8 @@ impl AppState {
         let terminals = Arc::clone(&supervisor.terminals);
         Ok(Self {
             terminals,
+            streams: stream::Streams::default(),
+            validator_epoch: uuid::Uuid::new_v4(),
             store,
             supervisor,
             usage_refresher,
@@ -311,7 +317,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/chat/pair", get(list_pair_chat))
         .route("/v1/chat/pair/interject", post(interject_pair_chat))
         .route("/v1/workers", get(list_workers).post(spawn_worker))
-        .route("/v1/workers/{id}", delete(destroy_worker))
+        .route("/v1/workers/{id}", get(get_worker).delete(destroy_worker))
         .route("/v1/workers/{id}/profile", patch(update_worker_profile))
         .route("/v1/workers/{id}/assign", post(assign_worker))
         .route("/v1/workers/{id}/compact", post(compact_worker_context))
@@ -365,6 +371,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(crate::scheduler::http_list_schedule_runs),
         )
         .route("/v1/events", get(events_stream))
+        .route("/v1/events/focus", post(stream::set_focus))
         .route("/v1/events/recent", get(events_recent))
         .route("/v1/audit", get(list_audit))
         .merge(crate::skills_api::skills_routes())
@@ -544,13 +551,13 @@ async fn tauri_cors_layer(req: Request, next: Next) -> Response {
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
             HeaderValue::from_static(
-                "Authorization, Content-Type, Range, Last-Event-ID, X-Helmroom-Protocol, X-Captain-Protocol, Mcp-Session-Id",
+                "Authorization, Content-Type, Range, Last-Event-ID, If-None-Match, X-Helmroom-Protocol, X-Captain-Protocol, Mcp-Session-Id",
             ),
         );
         headers.insert(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
             HeaderValue::from_static(
-                "X-Helmroom-Protocol, X-Captain-Protocol, Accept-Ranges, Content-Range, Content-Length",
+                "X-Helmroom-Protocol, X-Captain-Protocol, Accept-Ranges, Content-Range, Content-Length, ETag",
             ),
         );
         headers.insert(header::VARY, HeaderValue::from_static("Origin"));
@@ -570,7 +577,7 @@ async fn tauri_cors_layer(req: Request, next: Next) -> Response {
         headers.insert(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
             HeaderValue::from_static(
-                "X-Helmroom-Protocol, X-Captain-Protocol, Accept-Ranges, Content-Range, Content-Length",
+                "X-Helmroom-Protocol, X-Captain-Protocol, Accept-Ranges, Content-Range, Content-Length, ETag",
             ),
         );
         headers.insert(header::VARY, HeaderValue::from_static("Origin"));
@@ -1134,7 +1141,7 @@ async fn openapi_json() -> Response {
         ),
         (
             "/v1/workers/{id}",
-            json!({ "delete": { "summary": "Hard-kill and permanently remove crewmate and descendant subtree" } }),
+            json!({ "get": { "summary": "Get one crewmate including the full prompt" }, "delete": { "summary": "Hard-kill and permanently remove crewmate and descendant subtree" } }),
         ),
         (
             "/v1/workers/{id}/merge",
@@ -1166,8 +1173,14 @@ async fn openapi_json() -> Response {
         (
             "/v1/events",
             json!({ "get": { "summary": "Live events with replay and resync on lost history", "parameters":[
-                {"name":"Last-Event-ID","in":"header","schema":{"type":"integer"}}
+                {"name":"Last-Event-ID","in":"header","schema":{"type":"integer"}},
+                {"name":"focus_mission","in":"query","schema":{"type":"string"}},
+                {"name":"batch_ms","in":"query","schema":{"type":"integer","minimum":0,"maximum":200}}
             ] } }),
+        ),
+        (
+            "/v1/events/focus",
+            json!({ "post": { "summary": "Set or clear the focused mission on an open stream" } }),
         ),
         (
             "/v1/audit",
@@ -2625,13 +2638,22 @@ fn count_open_inbox(
 }
 
 async fn list_missions(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    blocking_read(state, headers, |state, principal| {
-        let missions = state.store.list_missions(principal)?;
-        Ok(ok_json(ListMissionsResponse {
-            run_states: state.supervisor.get_all_captain_run_states(&missions),
-            open_inbox_counts: count_open_inbox(state, principal),
-            missions,
-        }))
+    blocking_read(state, headers.clone(), move |state, principal| {
+        principal.require_scope(Scope::MissionRead)?;
+        Validator::new(
+            state,
+            principal,
+            &headers,
+            &("missions", state.supervisor.live_pids(None)),
+        )?
+        .respond(|| {
+            let missions = state.store.list_missions(principal)?;
+            Ok(ok_json(ListMissionsResponse {
+                run_states: state.supervisor.get_all_captain_run_states(&missions),
+                open_inbox_counts: count_open_inbox(state, principal),
+                missions,
+            }))
+        })
     })
     .await
 }
@@ -2908,46 +2930,65 @@ async fn get_mission(
     Query(q): Query<MissionDetailQuery>,
     headers: HeaderMap,
 ) -> Response {
-    blocking_read(state, headers, move |state, principal| {
+    blocking_read(state, headers.clone(), move |state, principal| {
         let store = &state.store;
         let mid = MissionId::parse(&id)?;
-        let mission = store.get_mission(principal, &mid)?;
-        let inbox = store.list_inbox(principal, Some(&mid), false)?;
-        let messages = store.list_mission_messages(principal, &mid)?;
-        let shared_dir = store.shared_workspace_dir(&mid).display().to_string();
         // why: web console room refreshes pass lite=true so SSE ticks do not scan tens of thousands of workspace files on every event
         let is_lite = matches!(
             q.lite.as_deref().map(str::trim),
             Some("1" | "true" | "TRUE" | "yes")
         );
-        let workers = if is_lite {
-            store.list_workers_lite(principal, Some(&mid))?
+        let validator = if is_lite {
+            principal.require_scope(Scope::MissionRead)?;
+            principal.require_scope(Scope::InboxRead)?;
+            principal.require_scope(Scope::WorkerRead)?;
+            Some(Validator::new(
+                state,
+                principal,
+                &headers,
+                &("mission-lite", &mid, state.supervisor.live_pids(Some(&mid))),
+            )?)
         } else {
-            store.list_workers(principal, Some(&mid))?
+            None
         };
-        let (chat_messages, shared_files, shared_folders, shared_files_truncated) = if is_lite {
-            (Vec::new(), Vec::new(), Vec::new(), false)
-        } else {
-            let chat_messages = store.list_chat_messages(principal, &mid, None)?;
-            let (files, folders, _total, truncated) =
-                store.list_shared_workspace_with_stats(principal, &mid)?;
-            (chat_messages, files, folders, truncated)
+        let mission = store.get_mission(principal, &mid)?;
+        let load = || {
+            let inbox = store.list_inbox(principal, Some(&mid), false)?;
+            let messages = store.list_mission_messages(principal, &mid)?;
+            let shared_dir = store.shared_workspace_dir(&mid).display().to_string();
+            let workers = if is_lite {
+                store.list_workers_lite(principal, Some(&mid))?
+            } else {
+                store.list_workers(principal, Some(&mid))?
+            };
+            let (chat_messages, shared_files, shared_folders, shared_files_truncated) = if is_lite {
+                (Vec::new(), Vec::new(), Vec::new(), false)
+            } else {
+                let chat_messages = store.list_chat_messages(principal, &mid, None)?;
+                let (files, folders, _total, truncated) =
+                    store.list_shared_workspace_with_stats(principal, &mid)?;
+                (chat_messages, files, folders, truncated)
+            };
+            let (captain_run_state, worker_run_states) =
+                state.supervisor.get_mission_run_states(&mission, &workers);
+            Ok(ok_json(MissionDetailResponse {
+                mission,
+                workers,
+                inbox,
+                messages,
+                chat_messages,
+                shared_files,
+                shared_folders,
+                shared_dir: helmroom_core::security::redact_secrets(&shared_dir),
+                shared_files_truncated,
+                captain_run_state: Some(captain_run_state),
+                worker_run_states,
+            }))
         };
-        let (captain_run_state, worker_run_states) =
-            state.supervisor.get_mission_run_states(&mission, &workers);
-        Ok(ok_json(MissionDetailResponse {
-            mission,
-            workers,
-            inbox,
-            messages,
-            chat_messages,
-            shared_files,
-            shared_folders,
-            shared_dir: helmroom_core::security::redact_secrets(&shared_dir),
-            shared_files_truncated,
-            captain_run_state: Some(captain_run_state),
-            worker_run_states,
-        }))
+        match validator {
+            Some(tag) => tag.respond(load),
+            None => load(),
+        }
     })
     .await
 }
@@ -3400,7 +3441,7 @@ struct MissionFilterQuery {
     only_open: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 struct ListWorkersQuery {
     mission_id: Option<String>,
     #[serde(default)]
@@ -3413,28 +3454,43 @@ struct ListWorkersQuery {
     terminal_limit: Option<usize>,
 }
 
+async fn get_worker(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    blocking_read(state, headers, move |state, principal| {
+        let worker = state.store.get_worker(principal, &WorkerId::parse(&id)?)?;
+        Ok(ok_json(json!({ "worker": worker })))
+    })
+    .await
+}
+
 async fn list_workers(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ListWorkersQuery>,
     headers: HeaderMap,
 ) -> Response {
-    blocking_read(state, headers, move |state, principal| {
+    blocking_read(state, headers.clone(), move |state, principal| {
         let mid = q.mission_id.as_deref().map(MissionId::parse).transpose()?;
-        let mut workers = if is_truthy_query_flag(q.lite.as_deref()) {
-            state.store.list_workers_lite(principal, mid.as_ref())?
-        } else {
-            state.store.list_workers(principal, mid.as_ref())?
-        };
-        // why: both filters are opt-in, so a caller that sends neither still gets every crewmate
-        let terminal_limit = if is_truthy_query_flag(q.active_only.as_deref()) {
-            Some(0)
-        } else {
-            q.terminal_limit
-        };
-        if let Some(limit) = terminal_limit {
-            keep_recent_finished_workers(&mut workers, limit);
-        }
-        Ok(ok_json(ListWorkersResponse { workers }))
+        principal.require_scope(Scope::WorkerRead)?;
+        Validator::new(state, principal, &headers, &("workers", &q))?.respond(|| {
+            let mut workers = if is_truthy_query_flag(q.lite.as_deref()) {
+                state.store.list_workers_lite(principal, mid.as_ref())?
+            } else {
+                state.store.list_workers(principal, mid.as_ref())?
+            };
+            // why: both filters are opt-in, so a caller that sends neither still gets every crewmate
+            let terminal_limit = if is_truthy_query_flag(q.active_only.as_deref()) {
+                Some(0)
+            } else {
+                q.terminal_limit
+            };
+            if let Some(limit) = terminal_limit {
+                keep_recent_finished_workers(&mut workers, limit);
+            }
+            Ok(ok_json(ListWorkersResponse { workers }))
+        })
     })
     .await
 }
@@ -6223,12 +6279,12 @@ async fn events_recent(
 fn is_stream_session_alive(
     store: &CaptainStore,
     token_id: Option<&str>,
-    raw_cookie: Option<&str>,
+    cookie_digest: Option<&str>,
 ) -> bool {
     token_id.is_none_or(|tid| store.is_token_alive(tid).unwrap_or(false))
-        && raw_cookie.is_none_or(|cookie| {
+        && cookie_digest.is_none_or(|cookie| {
             store
-                .resolve_session_cookie(cookie)
+                .resolve_session_cookie_digest(cookie)
                 .is_ok_and(|p| p.is_some())
         })
 }

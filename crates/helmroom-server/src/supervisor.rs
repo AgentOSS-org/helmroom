@@ -204,6 +204,7 @@ pub struct Supervisor {
     captain_pids: Mutex<HashMap<MissionId, u32>>,
     active_worker_tasks: Arc<Mutex<HashMap<WorkerId, ActiveWorkerTask>>>,
     run_states: Mutex<HashMap<String, AgentRunStatus>>,
+    run_revision: AtomicU64,
     agent_inboxes: Arc<Mutex<HashMap<String, AgentInbox>>>,
     inbox_seq: AtomicU64,
     pending_crew_reports: Mutex<HashMap<MissionId, PendingCaptainWake>>,
@@ -278,6 +279,7 @@ impl Supervisor {
             captain_pids: Mutex::new(HashMap::new()),
             active_worker_tasks: Arc::new(Mutex::new(HashMap::new())),
             run_states: Mutex::new(HashMap::new()),
+            run_revision: AtomicU64::new(0),
             agent_inboxes: Arc::new(Mutex::new(HashMap::new())),
             inbox_seq: AtomicU64::new(1),
             pending_crew_reports: Mutex::new(HashMap::new()),
@@ -1167,6 +1169,8 @@ impl Supervisor {
     }
 
     fn bump_stop_epoch(&self, key: &str) {
+        // Callers hold the inbox lock while discarding queued turns.
+        self.run_revision.fetch_add(1, Ordering::Release);
         *self.stop_epochs.lock().entry(key.to_string()).or_insert(0) += 1;
     }
 
@@ -1614,9 +1618,12 @@ impl Supervisor {
         // why: clients apply `run_status` directly, so events must leave in the same order the states were written
         let mut states = self.run_states.lock();
         let busy = status.is_busy();
-        let was_busy = states
-            .insert(key, status.clone())
-            .is_some_and(|old| old.is_busy());
+        let old = states.insert(key, status.clone());
+        self.run_revision.fetch_add(1, Ordering::Release);
+        let transition = old
+            .as_ref()
+            .is_none_or(|prev| prev.phase != status.phase || prev.started_at != status.started_at);
+        let was_busy = old.is_some_and(|old| old.is_busy());
         self.emit_run_state_event(
             workspace_id,
             mission_id,
@@ -1624,6 +1631,7 @@ impl Supervisor {
             summary,
             SystemClock.now(),
             status,
+            transition,
         );
         drop(states);
         if was_busy != busy {
@@ -1668,8 +1676,10 @@ impl Supervisor {
         summary: String,
         created_at: Timestamp,
         status: AgentRunStatus,
+        transition: bool,
     ) {
-        self.events_tx.send(
+        self.events_tx.status(
+            &run_state_key(mission_id, worker_id),
             Event {
                 // Like usage updates, a preview has no durable replay position.
                 seq: 0,
@@ -1689,7 +1699,7 @@ impl Supervisor {
                 created_at,
                 run_status: Some(status),
             },
-            false,
+            transition,
         );
     }
 
@@ -1706,6 +1716,7 @@ impl Supervisor {
         let Some(st) = states.get_mut(&key).filter(|st| st.is_busy()) else {
             return;
         };
+        self.run_revision.fetch_add(1, Ordering::Release);
         st.last_activity_at = Some(now);
         let new_preview =
             preview.filter(|p| !p.is_empty() && st.last_output_preview.as_ref() != Some(p));
@@ -1717,7 +1728,15 @@ impl Supervisor {
             st.updated_at = now;
             let summary = format!("{} ({}): {}", st.phase, st.model, st.detail);
             let status = st.clone();
-            self.emit_run_state_event(workspace_id, mission_id, worker_id, summary, now, status);
+            self.emit_run_state_event(
+                workspace_id,
+                mission_id,
+                worker_id,
+                summary,
+                now,
+                status,
+                false,
+            );
         }
     }
 
@@ -1785,6 +1804,7 @@ impl Supervisor {
         let key = run_state_key(mission_id, worker_id);
         let (total, human, auto, items) = self.queue_snapshot(&key);
         let mut states = self.run_states.lock();
+        self.run_revision.fetch_add(1, Ordering::Release);
         if let Some(st) = states.get_mut(&key) {
             st.queued_turns = total;
             st.queued_human_turns = human;
@@ -1802,6 +1822,7 @@ impl Supervisor {
                 summary,
                 SystemClock.now(),
                 status,
+                false,
             );
         }
     }
@@ -1995,9 +2016,41 @@ impl Supervisor {
         st
     }
 
+    pub(crate) fn run_revision(&self) -> u64 {
+        self.run_revision.load(Ordering::Acquire)
+    }
+
+    /// PID liveness is computed on reads and may change without a state
+    /// write. Check only the agents included by this view, outside the lock.
+    pub(crate) fn live_pids(&self, mission: Option<&MissionId>) -> Vec<u32> {
+        let mut pids: Vec<_> = self
+            .run_states
+            .lock()
+            .iter()
+            .filter(|(key, state)| {
+                state.is_busy()
+                    && match mission {
+                        Some(mid) => key
+                            .split_once(':')
+                            .is_some_and(|(id, _)| id == mid.as_str()),
+                        None => key.ends_with(":captain"),
+                    }
+            })
+            .filter_map(|(_, state)| state.pid)
+            .collect();
+        pids.retain(|pid| is_os_pid_or_group_alive(*pid));
+        pids.sort_unstable();
+        pids
+    }
+
     pub fn clear_run_state(&self, mission_id: &MissionId, worker_id: Option<&WorkerId>) {
         let key = run_state_key(mission_id, worker_id);
-        self.run_states.lock().remove(&key);
+        {
+            let mut states = self.run_states.lock();
+            states.remove(&key);
+            self.events_tx.clear_status(&key);
+            self.run_revision.fetch_add(1, Ordering::Release);
+        }
         self.sandbox_notes.lock().remove(&key);
         self.notify_pending_reports(mission_id);
     }
@@ -2371,7 +2424,7 @@ impl Supervisor {
                     self.notify_pending_reports(mid);
                 }
                 *cursor = event.seq;
-                self.events_tx.send(event, true);
+                self.events_tx.send(event, Some(&self.store));
             }
             if !more {
                 break;

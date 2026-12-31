@@ -2941,7 +2941,7 @@ impl LiveUsageRefresher {
                 created_at: SystemClock.now(),
                 run_status: None,
             },
-            false,
+            None,
         );
         true
     }

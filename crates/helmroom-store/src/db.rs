@@ -266,6 +266,9 @@ pub struct CaptainStore {
     // why: fields drop in order, and only a writable last connection can checkpoint and remove the WAL, so readers must close before `conn`
     pub(crate) read_pool: Vec<Mutex<Connection>>,
     read_cursor: AtomicUsize,
+    reader_generation: AtomicUsize,
+    // Only IDs, never message bodies. Older events and replay use the original wire format.
+    live_chat: Mutex<BTreeMap<i64, (String, Option<String>)>>,
     mission_snapshots: [Mutex<Option<MissionSnapshot>>; READ_POOL_SIZE],
     /// Opened on first use and only ever used for passive checkpoints.
     pub(crate) checkpoint_conn: Mutex<Option<Connection>>,
@@ -326,6 +329,8 @@ impl CaptainStore {
         let mut store = Self {
             read_pool: Vec::new(),
             read_cursor: AtomicUsize::new(0),
+            reader_generation: AtomicUsize::new(0),
+            live_chat: Mutex::default(),
             mission_snapshots: std::array::from_fn(|_| Mutex::new(None)),
             checkpoint_conn: Mutex::new(None),
             bulk_lane: Mutex::new(()),
@@ -362,8 +367,27 @@ impl CaptainStore {
             let mut conn = reader.lock();
             *self.mission_snapshots[index].lock() = None;
             *conn = fresh;
+            if index == 0 {
+                self.reader_generation.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(())
+    }
+
+    /// Compare data_version on a single WAL reader, including across reader
+    /// replacement. Single-connection stores also need their own total_changes.
+    pub fn data_revision(&self) -> Result<(usize, i64, u64), CaptainError> {
+        let conn = self.read_pool.first().unwrap_or(&self.conn).lock();
+        let version = conn
+            .prepare_cached("PRAGMA data_version")
+            .map_err(map_sql_err)?
+            .query_row([], |row| row.get(0))
+            .map_err(map_sql_err)?;
+        Ok((
+            self.reader_generation.load(Ordering::Relaxed),
+            version,
+            conn.total_changes(),
+        ))
     }
 
     pub(crate) fn open_reader(&self) -> Result<Connection, CaptainError> {
@@ -3073,12 +3097,31 @@ impl CaptainStore {
         principal: &Principal,
         worker_id: &WorkerId,
     ) -> Result<Worker, CaptainError> {
+        self.worker_by_id(principal, worker_id, false)
+    }
+
+    pub fn get_worker_lite(
+        &self,
+        principal: &Principal,
+        worker_id: &WorkerId,
+    ) -> Result<Worker, CaptainError> {
+        self.worker_by_id(principal, worker_id, true)
+    }
+
+    fn worker_by_id(
+        &self,
+        principal: &Principal,
+        worker_id: &WorkerId,
+        lite: bool,
+    ) -> Result<Worker, CaptainError> {
         principal.require_scope(Scope::WorkerRead)?;
         let conn = self.read_conn();
-        static SQL: LazyLock<String> = LazyLock::new(|| {
-            format!("SELECT {WORKER_SELECT_COLS} FROM workers WHERE workspace_id = ?1 AND id = ?2")
+        static SQL: LazyLock<[String; 2]> = LazyLock::new(|| {
+            [WORKER_SELECT_COLS, WORKER_LITE_SELECT_COLS].map(|cols| {
+                format!("SELECT {cols} FROM workers WHERE workspace_id = ?1 AND id = ?2")
+            })
         });
-        conn.prepare_cached(&SQL)
+        conn.prepare_cached(&SQL[usize::from(lite)])
             .map_err(map_sql_err)?
             .query_row(
                 params![principal.workspace_id.as_str(), worker_id.as_str()],
@@ -6423,6 +6466,30 @@ impl CaptainStore {
         kind: &str,
         summary: &str,
     ) -> Result<(), CaptainError> {
+        self.append_linked_event(
+            workspace_id,
+            mission_id,
+            worker_id,
+            actor_type,
+            actor_id,
+            kind,
+            summary,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_linked_event(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: Option<&MissionId>,
+        worker_id: Option<&WorkerId>,
+        actor_type: ActorType,
+        actor_id: &str,
+        kind: &str,
+        summary: &str,
+        message_id: Option<&str>,
+    ) -> Result<(), CaptainError> {
         let now = self.clock.now();
         let mut conn = self.conn.lock();
         let tx = conn
@@ -6439,8 +6506,68 @@ impl CaptainStore {
             summary,
             now,
         )?;
+        if let Some(id) = message_id {
+            let seq = tx.last_insert_rowid();
+            self.commit_chat_event(tx, seq, id, None)
+        } else {
+            tx.commit().map_err(map_sql_err)
+        }
+    }
+
+    // A publisher on a different connection may see the event as soon as
+    // COMMIT returns. Hold the link lock across that boundary so it can never
+    // pick the wrong message from a busy room, even with identical timestamps.
+    pub(crate) fn commit_chat_event(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        seq: i64,
+        id: &str,
+        mirror_id: Option<&str>,
+    ) -> Result<(), CaptainError> {
+        let mut links = self.live_chat.lock();
         tx.commit().map_err(map_sql_err)?;
+        links.insert(seq, (id.to_owned(), mirror_id.map(str::to_owned)));
+        if links.len() > 4096 {
+            links.pop_first();
+        }
         Ok(())
+    }
+
+    /// Look up the primary row by its exact ID. The mirrored copy, if present,
+    /// has a separate cursor even though both copies share the same body.
+    pub fn live_chat_message(
+        &self,
+        principal: &Principal,
+        seq: i64,
+    ) -> Result<Option<(ChatMessage, Option<String>)>, CaptainError> {
+        if principal.require_scope(Scope::MissionRead).is_err() {
+            principal.require_scope(Scope::WorkerRead)?;
+        }
+        let Some((id, mirror)) = self.live_chat.lock().get(&seq).cloned() else {
+            return Ok(None);
+        };
+        static SQL: LazyLock<String> = LazyLock::new(|| {
+            format!("SELECT {CHAT_SELECT_COLS} FROM chat_messages WHERE workspace_id=?1 AND id=?2")
+        });
+        let conn = self.read_conn();
+        let Some(mut msg) = conn
+            .prepare_cached(&SQL)
+            .map_err(map_sql_err)?
+            .query_row(params![principal.workspace_id.as_str(), id], map_chat_row)
+            .optional()
+            .map_err(map_sql_err)?
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        Self::hydrate_chat_cards_on_conn(
+            &conn,
+            &principal.workspace_id,
+            std::slice::from_mut(&mut msg),
+        );
+        drop(conn);
+        self.hydrate_chat_attachments(&mut msg);
+        Ok(Some((msg, mirror)))
     }
 
     pub fn record_audit(
@@ -8238,8 +8365,10 @@ impl CaptainStore {
         )
         .map_err(map_sql_err)?;
 
+        let mirror_id = mirror_sender_room
+            .as_ref()
+            .map(|_| format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]));
         if let Some((mirror_mid, mirror_wid)) = mirror_sender_room {
-            let mirror_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
             tx.execute(
                 "INSERT INTO chat_messages (id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
@@ -8301,6 +8430,7 @@ impl CaptainStore {
             ),
             now,
         )?;
+        let seq = tx.last_insert_rowid();
         insert_audit_tx(
             &tx,
             &principal.workspace_id,
@@ -8311,7 +8441,7 @@ impl CaptainStore {
             &format!("relation={}", relation.as_str()),
             now,
         )?;
-        tx.commit().map_err(map_sql_err)?;
+        self.commit_chat_event(tx, seq, &msg_id, mirror_id.as_deref())?;
 
         Ok(ChatMessage {
             id: msg_id,
@@ -8380,7 +8510,8 @@ impl CaptainStore {
             &format!("{sender_name}: {}", truncate_chars(&clean_body, 120)),
             now,
         )?;
-        tx.commit().map_err(map_sql_err)?;
+        let seq = tx.last_insert_rowid();
+        self.commit_chat_event(tx, seq, &msg_id, None)?;
         Ok(ChatMessage {
             id: msg_id,
             workspace_id: workspace_id.clone(),
@@ -8474,7 +8605,8 @@ impl CaptainStore {
             ),
             now,
         )?;
-        tx.commit().map_err(map_sql_err)?;
+        let seq = tx.last_insert_rowid();
+        self.commit_chat_event(tx, seq, &target_msg_id, Some(&sender_msg_id))?;
         Ok(ChatMessage {
             id: target_msg_id,
             workspace_id: workspace_id.clone(),
@@ -8564,7 +8696,8 @@ impl CaptainStore {
             ),
             now,
         )?;
-        tx.commit().map_err(map_sql_err)?;
+        let seq = tx.last_insert_rowid();
+        self.commit_chat_event(tx, seq, &target_msg_id, Some(&sender_msg_id))?;
         Ok(ChatMessage {
             id: target_msg_id,
             workspace_id: workspace_id.clone(),
@@ -8770,7 +8903,13 @@ impl CaptainStore {
             ),
             now,
         )?;
-        tx.commit().map_err(map_sql_err)?;
+        let seq = tx.last_insert_rowid();
+        self.commit_chat_event(
+            tx,
+            seq,
+            &msg_a_id,
+            (mission_a != mission_b || worker_a != worker_b).then_some(msg_b_id.as_str()),
+        )?;
 
         let msg = ChatMessage {
             id: msg_a_id,

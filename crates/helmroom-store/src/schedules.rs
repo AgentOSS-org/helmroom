@@ -1485,7 +1485,8 @@ impl CaptainStore {
             &format!("{sender_name}: {}", truncate_chars(prompt, 120)),
             now,
         )?;
-        tx.commit().map_err(map_sql_err)?;
+        let seq = tx.last_insert_rowid();
+        self.commit_chat_event(tx, seq, &msg_id, None)?;
 
         Ok(ChatMessage {
             id: msg_id,
