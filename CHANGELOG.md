@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-30
+
+### Added
+- **Integrated VSCode-Style Bottom Terminal (``Ctrl+` ``):** Pop up a collapsible, resizable, multi-tab host terminal directly beneath any Captain or peer chat room while keeping the Captain sidebar and right Crew/Workspace rail visible:
+  - **Local operator PTY daemon (`helmroomd`):** Cross-platform `portable-pty` backend (Linux/macOS `openpty` + Windows ConPTY) behind `axum` WebSockets (`helmroom.pty.v1`) with 1 MiB VT-boundary-safe scrollback replay across hide/reopen/reloads, bounded flow control, process-group / Windows Job Object cleanup on kill, mission teardown, and daemon shutdown, plus `--no-terminal` off switch.
+  - **Fail-closed operator security:** Categorically denies any `Authorization` header (Captain, crewmate, worker, or operator bearer tokens), proxy headers, non-loopback binds, demo mode, and MCP/CLI access (`403`). Enforces strict loopback `ConnectInfo`, exact `Host` + same-origin `Origin`, custom `X-Helmroom-Terminal: 1` header, single-use 10 s `Sec-WebSocket-Protocol` upgrade tickets, scrubbed shell environments, and verified `helmroom_session` operator cookies on bootstrapped installs.
+  - **Zero-cost-when-closed web drawer:** Lazy-loaded `@xterm/xterm` + `@xterm/addon-fit` chunk (`~98 kB` gzipped) that fetches zero bytes and mounts zero DOM nodes/sockets/timers while closed; imperative `ArrayBuffer` rendering paused while typing (`typingPause.ts`), drag/keyboard resize splitter, maximize/restore preserving drafts and chat scroll anchors, `×` Hide (keeps running shells alive) vs confirmed Kill, multiline paste confirmation, and WCAG AA verified dark/light 16-color ANSI palettes (32/32 pairings).
+- **Hub Plate Captain Icons (80 Icons × 10 Enamel Colors):** Replaced generic Captain icons with an 80-icon cohesive Hub Plate system across 8 categories where every icon carries Helmroom's wheel hub and pairs with any of 10 maritime enamel colors (`<id>` or `<id>@<color>`), backed by a searchable keyboard-accessible picker with live color preview and backwards compatibility for all 16 legacy IDs and `emoji:` avatars.
+- **Pin Human Ownership Guard & Anti-Junk Hygiene:** Protects human-created Pins (`local`, `operator:`, `system:`, or unrecognized creators) fail-closed with `403 Forbidden` against agent edits or deletions across HTTP, CLI, and MCP, while allowing crewmates to manage their own pins and Captains to manage their own and verified crew pins. Added anti-junk Pin hygiene guidance to Captain prompts and author provenance badges + author filtering in the Pins panel.
+
 ### Changed
 - **MicroVM Sandbox UX Craft Pass — Honest Status, Plain Errors, Keyboard-Safe Dialogs:**
   - **The room follows a sandboxed turn.** Run statuses carry an additive `sandbox` note (`starting_vm` → `copying` → `running`, or `failed`), and VM rows are published while the turn still runs, so the room pill reads **Starting** and **Running** live instead of **Ready** until the turn ends. A VM that could not be made ready is reported as that (`boat could not start Atlas's VM (temporarily unavailable, HTTP 502).`), never as `Claude (claude, exit code 70) returned an error`, and the pill reads **VM start failed** next to the failed turn.
@@ -19,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Every dialog keeps the keyboard.** `Modal` traps `Tab` / `Shift+Tab`, makes the page behind it inert, moves focus in on open and back to the opener on close, lets an inner confirmation take `Escape` first, and takes a `closeDisabled` prop for work in flight, which shows the close button switched off. Destroy confirmations focus **Cancel**, and Pause ↔ Resume hands focus to its replacement.
   - **Contrast, text scale and narrow windows.** Primary buttons, helper text, field borders and the close button and labels of a dialog meet WCAG AA in both themes; machine size cards wrap instead of colliding at 125% and 150% text size; below 900 px the Settings navigation is one row of tabs, so the provider gallery is above the fold at 760×720. No new continuous animations.
   - **Fewer reads.** The connect flow reuses one `GET /v1/sandboxes/detect` reading and the daemon's own answer to a save, instead of reading detection and the profile list again.
+
+### Fixed
+- **Closable Dead Chat File Notice & Workspace Folder Links:** Clicking a missing shared-file link in chat now displays a calm, immediately dismissible notice (`×`, `Escape`, room switch, or opening another file) with a **Browse workspace** action instead of a stuck error bar. Clicking a shared workspace **folder** path (such as `flagship/v2-console`) now reveals, expands, scrolls to, and highlights that folder in the right-hand Workspace rail instead of reporting "not found"; the daemon also returns `400 E_INVALID_INPUT` for folder reads while keeping workspace-escape links reported as not found. Placed the chat file inspector inside the columns so it no longer overlaps top bars, and made file-pane error banners and in-flight loads cleanly dismissible via `×` and `Escape`.
 
 ## [1.2.0] - 2026-12-30
 
