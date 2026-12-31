@@ -1,4 +1,4 @@
-import type { AgentRunStatus, PromptCacheTelemetry, TopologyResponse } from "../api/types";
+import type { AgentRunStatus, PromptCacheTelemetry } from "../api/types";
 import { isRunStateBusy } from "../utils/workerActivity";
 
 export type RunStateMap = Readonly<Record<string, AgentRunStatus>>;
@@ -115,20 +115,12 @@ export function foldWorkerRunStates(
   );
 }
 
-/** Applies every event to a fleet map snapshot. Returns `prev` when nothing changes. */
-export function foldTopologyRunStates(
-  prev: TopologyResponse | null,
+/** Applies crewmate events of every Captain, in order. Returns `prev` when nothing changes. */
+export function foldEveryWorkerRunState(
+  prev: RunStateMap,
   events: readonly RunStateEvent[],
-): TopologyResponse | null {
-  if (!prev) {
-    return prev;
-  }
-  const captains = foldCaptainRunStates(prev.captain_run_states, events);
-  const workers = applyStatuses(prev.worker_run_states, events, (ev) => ev.workerId);
-  if (captains === prev.captain_run_states && workers === prev.worker_run_states) {
-    return prev;
-  }
-  return { ...prev, captain_run_states: captains, worker_run_states: workers };
+): RunStateMap {
+  return applyStatuses(prev, events, (ev) => ev.workerId);
 }
 
 /**

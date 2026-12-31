@@ -1,4 +1,5 @@
-import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import {
   ForwardFinder,
   classifyTableColumns,
@@ -7,6 +8,16 @@ import {
   type MdChunk,
   type ParsedMarkdown,
 } from "../lib/markdownBlocks";
+import { createListHeights, useSkippingRows } from "../lib/rowHeights";
+import {
+  firstOnScreen,
+  holdPlace,
+  isAtNewest,
+  keepAtNewest,
+  restorePlace,
+} from "../lib/scrollAnchor";
+import { SCROLL_HOLD_MS, isInteracting } from "../lib/typingPause";
+import { WorkspacePicture } from "./WorkspacePicture";
 
 export interface MarkdownBodyProps {
   readonly text: string;
@@ -14,9 +25,12 @@ export interface MarkdownBodyProps {
   readonly sharedDir?: string | undefined;
   readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
   readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
+  /** Shows pictures from their originals, for a document that is open to be read. */
+  readonly originalPictures?: boolean;
 }
 
 interface InlineContext {
+  readonly originalPictures: boolean;
   readonly missionId?: string | undefined;
   readonly sharedDir?: string | undefined;
   readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
@@ -368,12 +382,17 @@ function InlineMediaCard({
   );
 }
 
+/** How tall `.md-inline-img` lets a picture get. */
+const INLINE_PICTURE_MAX_PX = 420;
+
 function InlineImageCard({
   src,
   alt,
+  original,
   workspaceRelPath,
   onOpenWorkspaceFile,
 }: {
+  readonly original: boolean;
   readonly src: string;
   readonly alt: string;
   readonly workspaceRelPath?: string | null;
@@ -405,13 +424,13 @@ function InlineImageCard({
           }
         }}
       >
-        <img
+        <WorkspacePicture
           className="md-inline-img"
-          src={src}
+          rawUrl={src}
           alt={alt || workspaceRelPath || "Shared image"}
-          loading="lazy"
-          referrerPolicy="no-referrer"
-          onError={() => setFailed(true)}
+          maxHeight={INLINE_PICTURE_MAX_PX}
+          original={original}
+          onFail={() => setFailed(true)}
         />
       </button>
       {(alt || workspaceRelPath) && (
@@ -616,6 +635,7 @@ function renderInline(text: string, keyPrefix: string, ctx: InlineContext): Reac
                   key={`${keyPrefix}-img-${tokIdx++}`}
                   src={resolvedSrc}
                   alt={alt}
+                  original={ctx.originalPictures}
                   workspaceRelPath={wsRel}
                   onOpenWorkspaceFile={ctx.onOpenWorkspaceFile}
                 />,
@@ -846,15 +866,13 @@ const TAIL_CHUNKS_AT_MOUNT = 2;
 const EDGE_CHUNKS_PER_STEP = 3;
 const EMPTY_CHUNK_SET: ReadonlySet<number> = new Set<number>();
 
-/**
- * Building a body piece by piece changes heights above the reader after first paint.
- * Only do it where the browser skips off-screen chunks and keeps the reader's place when one resizes.
- */
+/** Building a body piece by piece only pays where the browser can leave out the pieces that are off screen. */
 const BUILDS_PROGRESSIVELY =
   typeof CSS !== "undefined" &&
   typeof CSS.supports === "function" &&
-  CSS.supports("content-visibility", "auto") &&
-  CSS.supports("overflow-anchor", "auto");
+  CSS.supports("content-visibility", "auto");
+
+const chunkHeights = createListHeights(2048, 4);
 
 function runWhenIdle(run: () => void): () => void {
   if (typeof window.requestIdleCallback === "function") {
@@ -865,28 +883,83 @@ function runWhenIdle(run: () => void): () => void {
   return () => window.clearTimeout(id);
 }
 
+/** Runs `run` in idle time, and not while the user types or scrolls: what is off screen can wait for them. */
+function runWhenCalm(run: () => void): () => void {
+  let cancel = () => {};
+  const attempt = () => {
+    if (isInteracting()) {
+      const id = window.setTimeout(attempt, SCROLL_HOLD_MS);
+      cancel = () => window.clearTimeout(id);
+      return;
+    }
+    cancel = runWhenIdle(run);
+  };
+  attempt();
+  return () => cancel();
+}
+
+function scrollerOf(el: Element): Element | null {
+  for (let node = el.parentElement; node !== null; node = node.parentElement) {
+    if (node.scrollHeight > node.clientHeight && /auto|scroll/.test(getComputedStyle(node).overflowY)) {
+      return node;
+    }
+  }
+  return null;
+}
+
+/**
+ * Runs `change`, which gives chunks of this body their real height, without moving what the reader sees.
+ * why: a chunk that is built above the reader is rarely as tall as was guessed, and the desktop app's web
+ * view does not make up for the difference by itself
+ */
+function keepReaderPlace(root: HTMLElement, change: () => void): void {
+  const scroller = scrollerOf(root);
+  // why: a reader at the newest message stays at it, also when the parts above turn out shorter than was guessed
+  if (scroller && isAtNewest(scroller)) {
+    change();
+    keepAtNewest(scroller);
+    return;
+  }
+  const part =
+    scroller && (firstOnScreen(scroller, root.children) ?? root.closest("[data-row-id]")?.nextElementSibling);
+  if (!scroller || !part) {
+    change();
+    return;
+  }
+  const held = holdPlace(scroller, part);
+  change();
+  restorePlace(scroller, held);
+}
+
 interface MarkdownChunkProps {
   readonly blocks: readonly MdBlock[];
   readonly chunk: MdChunk;
+  readonly rowId: string;
   readonly index: number;
   readonly built: boolean;
   readonly ctx: InlineContext;
 }
 
+// why: a bubble is as wide as what is in it, and chunks that are left out must still fill it
+const BUILT_CHUNK_STYLE = { containIntrinsicWidth: "4000px" } as const;
+
 const MarkdownChunk = memo(function MarkdownChunk({
   blocks,
   chunk,
+  rowId,
   index,
   built,
   ctx,
 }: MarkdownChunkProps) {
   if (!built) {
-    // why: an empty box has no height of its own once it is on screen, so reserve the estimate until its blocks exist
+    // why: an empty box has no height of its own once it is on screen, so its place is kept until its blocks exist, at its real height when it was measured before
+    const height =
+      chunkHeights.store.get(rowId, chunkHeights.lastWidth) || chunk.estimatedHeightPx;
     return (
       <div
         className="md-chunk md-chunk-pending"
         data-md-chunk={index}
-        style={{ height: `${chunk.estimatedHeightPx}px` }}
+        style={{ height: `${height}px` }}
       />
     );
   }
@@ -898,7 +971,8 @@ const MarkdownChunk = memo(function MarkdownChunk({
     <div
       className="md-chunk"
       data-md-chunk={index}
-      style={{ containIntrinsicSize: `auto 4000px auto ${chunk.estimatedHeightPx}px` }}
+      data-row-id={rowId}
+      style={BUILT_CHUNK_STYLE}
     >
       {rendered}
     </div>
@@ -914,22 +988,36 @@ interface ChunkedMarkdownProps {
  * Renders a very long body as chunks the browser can skip while they are off screen.
  * The two ends are built first, since a chat shows the end of a message and a document
  * its start; the rest is built during idle time, or at once when scrolled near.
- * Browsers that cannot do this safely get every chunk at once.
+ * Each chunk is laid out once, and may be left out only after its exact height is known.
+ * Browsers that cannot leave chunks out get every chunk at once.
  */
 function ChunkedMarkdown({ parsed, ctx }: ChunkedMarkdownProps) {
   const total = parsed.chunks.length;
   const [step, setStep] = useState(0);
   const [near, setNear] = useState<ReadonlySet<number>>(EMPTY_CHUNK_SET);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const keepPlace = useCallback((change: () => void) => {
+    if (rootRef.current) {
+      keepReaderPlace(rootRef.current, change);
+    } else {
+      change();
+    }
+  }, []);
   const head = HEAD_CHUNKS_AT_MOUNT + step * EDGE_CHUNKS_PER_STEP;
   const tail = TAIL_CHUNKS_AT_MOUNT + step * EDGE_CHUNKS_PER_STEP;
   const complete = !BUILDS_PROGRESSIVELY || head + tail >= total;
+  const drawn = useMemo(() => ({ step, near }), [step, near]);
+  useSkippingRows(rootRef, drawn, chunkHeights, keepPlace);
+
+  function build(change: () => void) {
+    keepPlace(() => flushSync(change));
+  }
 
   useEffect(() => {
     if (complete) {
       return;
     }
-    return runWhenIdle(() => setStep((cur) => cur + 1));
+    return runWhenCalm(() => build(() => setStep((cur) => cur + 1)));
   }, [complete, step]);
 
   useEffect(() => {
@@ -947,7 +1035,7 @@ function ChunkedMarkdown({ parsed, ctx }: ChunkedMarkdownProps) {
           }
         }
         if (hits.length > 0) {
-          setNear((prev) => new Set([...prev, ...hits]));
+          build(() => setNear((prev) => new Set([...prev, ...hits])));
         }
       },
       { rootMargin: "1200px 0px" },
@@ -965,6 +1053,7 @@ function ChunkedMarkdown({ parsed, ctx }: ChunkedMarkdownProps) {
           key={index}
           blocks={parsed.blocks}
           chunk={chunk}
+          rowId={`${parsed.id}:${index}`}
           index={index}
           built={complete || index < head || index >= total - tail || near.has(index)}
           ctx={ctx}
@@ -980,11 +1069,18 @@ export const MarkdownBody = memo(function MarkdownBody({
   sharedDir,
   resolveWorkspaceRawUrl,
   onOpenWorkspaceFile,
+  originalPictures = false,
 }: MarkdownBodyProps) {
   const parsed = useMemo(() => getParsedMarkdown(text), [text]);
   const ctx = useMemo<InlineContext>(
-    () => ({ missionId, sharedDir, resolveWorkspaceRawUrl, onOpenWorkspaceFile }),
-    [missionId, sharedDir, resolveWorkspaceRawUrl, onOpenWorkspaceFile],
+    () => ({
+      missionId,
+      sharedDir,
+      resolveWorkspaceRawUrl,
+      onOpenWorkspaceFile,
+      originalPictures,
+    }),
+    [missionId, sharedDir, resolveWorkspaceRawUrl, onOpenWorkspaceFile, originalPictures],
   );
   if (parsed.blocks.length === 0) {
     return null;

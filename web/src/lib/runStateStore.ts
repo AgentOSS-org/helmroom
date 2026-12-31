@@ -2,6 +2,14 @@ import { useCallback, useSyncExternalStore } from "react";
 import type { AgentRunStatus } from "../api/types";
 import { isRunStateBusy } from "../utils/workerActivity";
 import {
+  CHAT_HEADER_LANE,
+  LEFT_RAIL_LANE,
+  RIGHT_RAIL_LANE,
+  createLaneListeners,
+  pageLanes,
+  type PaintLane,
+} from "./paintLanes";
+import {
   foldCaptainRunStates,
   foldWorkerRunStates,
   reconcileRunStates,
@@ -11,26 +19,40 @@ import {
 } from "./runStatus";
 
 // why: live status reports arrive many times a second; held here and not in the console's own state, a
-// report redraws only the row or badge that shows that one agent, and nothing above it
+// report redraws only the row or badge that shows that one agent, and nothing above it.
+// A new value is in place at once; whoever shows it is told in the frame of their part of the page
+// (lib/paintLanes.ts), so a batch of reports never repaints both rails and the room in one frame
 
 type Listener = () => void;
+/** The listeners of one value, by their number in `listeners`. */
+type Slots = Set<number>;
+
+const listeners = createLaneListeners(pageLanes);
 
 const EMPTY_STATES: RunStateMap = Object.freeze({});
 
 /** Every Captain's run status, keyed by Captain id. */
 let captainStates: RunStateMap = EMPTY_STATES;
-/** The open Captain's crew, keyed by crewmate id. Other Captains' crews are not held. */
+/** The open Captain's crew, keyed by crewmate id. */
 let workerStates: RunStateMap = EMPTY_STATES;
+let openMissionId: string | null = null;
+/**
+ * The crews of other Captains whose rooms were open before, by Captain id, kept up to date by the same reports.
+ * why: going back to a Captain then shows its crew's statuses in the first frame
+ */
+const heldCrews = new Map<string, RunStateMap>();
+/** Most crews kept besides the open one. */
+const MAX_HELD_CREWS = 40;
 /** The busy crewmates among `workerStates`. Replaced only when a crewmate starts or stops being busy. */
 let busyWorkerStates: RunStateMap = EMPTY_STATES;
 let anyBusy = false;
 
-const captainListeners = new Map<string, Set<Listener>>();
-const workerListeners = new Map<string, Set<Listener>>();
-const captainMapListeners = new Set<Listener>();
-const workerMapListeners = new Set<Listener>();
-const busyWorkerListeners = new Set<Listener>();
-const anyBusyListeners = new Set<Listener>();
+const captainListeners = new Map<string, Slots>();
+const workerListeners = new Map<string, Slots>();
+const captainMapListeners: Slots = new Set();
+const workerMapListeners: Slots = new Set();
+const busyWorkerListeners: Slots = new Set();
+const anyBusyListeners: Slots = new Set();
 
 function someBusy(states: RunStateMap): boolean {
   for (const key in states) {
@@ -63,20 +85,20 @@ function deriveBusyWorkers(prevBusy: RunStateMap, workers: RunStateMap): RunStat
   return next ?? EMPTY_STATES;
 }
 
-function notifyAll(listeners: ReadonlySet<Listener>): void {
-  for (const listener of listeners) {
-    listener();
+function markAll(slots: ReadonlySet<number>): void {
+  for (const slot of slots) {
+    listeners.mark(slot);
   }
 }
 
-function notifyChangedKeys(
-  listenersByKey: ReadonlyMap<string, ReadonlySet<Listener>>,
+function markChangedKeys(
+  slotsByKey: ReadonlyMap<string, ReadonlySet<number>>,
   prev: RunStateMap,
   next: RunStateMap,
 ): void {
-  for (const [key, listeners] of listenersByKey) {
+  for (const [key, slots] of slotsByKey) {
     if (prev[key] !== next[key]) {
-      notifyAll(listeners);
+      markAll(slots);
     }
   }
 }
@@ -97,19 +119,20 @@ function commit(nextCaptains: RunStateMap, nextWorkers: RunStateMap): void {
   anyBusy = someBusy(nextCaptains) || busyWorkerStates !== EMPTY_STATES;
   // why: every value is in place before anyone is told, so a listener that reads another value sees this update whole
   if (nextCaptains !== prevCaptains) {
-    notifyChangedKeys(captainListeners, prevCaptains, nextCaptains);
-    notifyAll(captainMapListeners);
+    markChangedKeys(captainListeners, prevCaptains, nextCaptains);
+    markAll(captainMapListeners);
   }
   if (nextWorkers !== prevWorkers) {
-    notifyChangedKeys(workerListeners, prevWorkers, nextWorkers);
-    notifyAll(workerMapListeners);
+    markChangedKeys(workerListeners, prevWorkers, nextWorkers);
+    markAll(workerMapListeners);
   }
   if (busyWorkerStates !== prevBusyWorkers) {
-    notifyAll(busyWorkerListeners);
+    markAll(busyWorkerListeners);
   }
   if (anyBusy !== prevAnyBusy) {
-    notifyAll(anyBusyListeners);
+    markAll(anyBusyListeners);
   }
+  listeners.send();
 }
 
 function withStatus(states: RunStateMap, key: string, status: AgentRunStatus): RunStateMap {
@@ -118,16 +141,44 @@ function withStatus(states: RunStateMap, key: string, status: AgentRunStatus): R
 
 /**
  * Applies a batch of live status reports. Captain reports are kept for every Captain; crewmate reports
- * only for the crew of `activeMissionId`, the Captain whose room is open.
+ * for the Captain whose room is open and for those whose room was open before.
  */
-export function applyRunStateEvents(
-  events: readonly RunStateEvent[],
-  activeMissionId: string | null,
-): void {
+export function applyRunStateEvents(events: readonly RunStateEvent[]): void {
+  for (const [missionId, crew] of heldCrews) {
+    heldCrews.set(missionId, foldWorkerRunStates(crew, events, missionId));
+  }
   commit(
     foldCaptainRunStates(captainStates, events),
-    foldWorkerRunStates(workerStates, events, activeMissionId),
+    foldWorkerRunStates(workerStates, events, openMissionId),
   );
+}
+
+/**
+ * Says whose room is open, or null for none, and brings back that crew's statuses when they are held.
+ * Call it in the same step that opens the room, so the crew is drawn once with its statuses in place.
+ */
+export function openCrewRunStates(missionId: string | null): void {
+  if (missionId === openMissionId) {
+    return;
+  }
+  if (openMissionId !== null) {
+    heldCrews.delete(openMissionId);
+    heldCrews.set(openMissionId, workerStates);
+    if (heldCrews.size > MAX_HELD_CREWS) {
+      heldCrews.delete(heldCrews.keys().next().value!);
+    }
+  }
+  openMissionId = missionId;
+  const held = missionId === null ? undefined : heldCrews.get(missionId);
+  if (missionId !== null) {
+    heldCrews.delete(missionId);
+  }
+  commit(captainStates, held ?? EMPTY_STATES);
+}
+
+/** Forgets the crews held for later, for when reports may have been missed. */
+export function forgetHeldCrews(): void {
+  heldCrews.clear();
 }
 
 /** Replaces every Captain's status with a fresh read. A Captain the read leaves out is forgotten. */
@@ -135,9 +186,11 @@ export function reconcileCaptainRunStates(snapshot: RunStateMap): void {
   commit(reconcileRunStates(captainStates, snapshot), workerStates);
 }
 
-/** Replaces the open Captain's crew statuses with a fresh read. */
-export function reconcileWorkerRunStates(snapshot: RunStateMap): void {
-  commit(captainStates, reconcileRunStates(workerStates, snapshot));
+/** Replaces one Captain's crew statuses with a fresh read. The read is dropped when that Captain's room is no longer open. */
+export function reconcileWorkerRunStates(missionId: string, snapshot: RunStateMap): void {
+  if (missionId === openMissionId) {
+    commit(captainStates, reconcileRunStates(workerStates, snapshot));
+  }
 }
 
 export function setCaptainRunState(missionId: string, status: AgentRunStatus): void {
@@ -148,13 +201,24 @@ export function setWorkerRunState(workerId: string, status: AgentRunStatus): voi
   commit(captainStates, withStatus(workerStates, workerId, status));
 }
 
-/** Forgets the crew statuses, for when another Captain's room opens. */
-export function clearWorkerRunStates(): void {
-  commit(captainStates, EMPTY_STATES);
+/** Forgets the status of a crewmate that has finished or is gone. */
+export function forgetWorkerRunState(workerId: string): void {
+  if (workerStates[workerId] !== undefined) {
+    const { [workerId]: _gone, ...rest } = workerStates;
+    commit(captainStates, rest);
+  }
+  for (const [missionId, crew] of heldCrews) {
+    if (crew[workerId] !== undefined) {
+      const { [workerId]: _gone, ...rest } = crew;
+      heldCrews.set(missionId, rest);
+    }
+  }
 }
 
 /** Forgets everything, for when the console closes. */
 export function resetRunStates(): void {
+  heldCrews.clear();
+  openMissionId = null;
   commit(EMPTY_STATES, EMPTY_STATES);
 }
 
@@ -164,6 +228,14 @@ export function getCaptainRunState(missionId: string | null | undefined): AgentR
 
 export function getWorkerRunState(workerId: string | null | undefined): AgentRunStatus | null {
   return workerId ? (workerStates[workerId] ?? null) : null;
+}
+
+/** The live status of the room's agent: the crewmate when there is one, else the Captain. */
+export function getRoomRunState(
+  missionId: string | null | undefined,
+  workerId: string | null | undefined,
+): AgentRunStatus | null {
+  return workerId ? getWorkerRunState(workerId) : getCaptainRunState(missionId);
 }
 
 export function getCaptainRunStates(): RunStateMap {
@@ -188,58 +260,74 @@ export function isAnyAgentBusy(): boolean {
 }
 
 function subscribeKey(
-  listenersByKey: Map<string, Set<Listener>>,
+  slotsByKey: Map<string, Slots>,
   key: string,
+  lane: PaintLane,
   listener: Listener,
 ): () => void {
-  let set = listenersByKey.get(key);
+  let set = slotsByKey.get(key);
   if (!set) {
     set = new Set();
-    listenersByKey.set(key, set);
+    slotsByKey.set(key, set);
   }
-  set.add(listener);
+  const slot = listeners.add(lane, listener);
+  set.add(slot);
   return () => {
-    const cur = listenersByKey.get(key);
+    listeners.remove(slot);
+    const cur = slotsByKey.get(key);
     if (!cur) {
       return;
     }
-    cur.delete(listener);
+    cur.delete(slot);
     if (cur.size === 0) {
-      listenersByKey.delete(key);
+      slotsByKey.delete(key);
     }
   };
 }
 
-function subscribeSet(listeners: Set<Listener>, listener: Listener): () => void {
-  listeners.add(listener);
+function subscribeSet(slots: Slots, lane: PaintLane, listener: Listener): () => void {
+  const slot = listeners.add(lane, listener);
+  slots.add(slot);
   return () => {
-    listeners.delete(listener);
+    slots.delete(slot);
+    listeners.remove(slot);
   };
+}
+
+/** Tells everyone who is still waiting for their frame, for a caller that must see the page up to date now. */
+export function flushRunStateListeners(): void {
+  pageLanes.flush();
 }
 
 const NO_SUBSCRIPTION = (): (() => void) => () => {};
 const NO_STATUS = (): AgentRunStatus | null => null;
 const NO_STATES = (): RunStateMap => EMPTY_STATES;
 
-/** One Captain's status. Draws again only when that Captain's status changes. */
-export function useCaptainRunState(missionId: string | null | undefined): AgentRunStatus | null {
+/** One Captain's status. Draws again only when that Captain's status changes, in the frame of `lane`. */
+export function useCaptainRunState(
+  missionId: string | null | undefined,
+  lane: PaintLane = LEFT_RAIL_LANE,
+): AgentRunStatus | null {
   const id = missionId || null;
   const subscribe = useCallback(
     (onChange: Listener) =>
-      id === null ? NO_SUBSCRIPTION() : subscribeKey(captainListeners, id, onChange),
-    [id],
+      id === null ? NO_SUBSCRIPTION() : subscribeKey(captainListeners, id, lane, onChange),
+    [id, lane],
   );
   const read = useCallback(() => getCaptainRunState(id), [id]);
   return useSyncExternalStore(subscribe, read, NO_STATUS);
 }
 
-/** One crewmate's status. Draws again only when that crewmate's status changes. */
-export function useWorkerRunState(workerId: string | null | undefined): AgentRunStatus | null {
+/** One crewmate's status. Draws again only when that crewmate's status changes, in the frame of `lane`. */
+export function useWorkerRunState(
+  workerId: string | null | undefined,
+  lane: PaintLane = RIGHT_RAIL_LANE,
+): AgentRunStatus | null {
   const id = workerId || null;
   const subscribe = useCallback(
     (onChange: Listener) =>
-      id === null ? NO_SUBSCRIPTION() : subscribeKey(workerListeners, id, onChange),
-    [id],
+      id === null ? NO_SUBSCRIPTION() : subscribeKey(workerListeners, id, lane, onChange),
+    [id, lane],
   );
   const read = useCallback(() => getWorkerRunState(id), [id]);
   return useSyncExternalStore(subscribe, read, NO_STATUS);
@@ -249,24 +337,57 @@ export function useWorkerRunState(workerId: string | null | undefined): AgentRun
 export function useRoomRunState(
   missionId: string | null | undefined,
   workerId: string | null | undefined,
+  lane: PaintLane = CHAT_HEADER_LANE,
 ): AgentRunStatus | null {
-  const captain = useCaptainRunState(workerId ? null : missionId);
-  const worker = useWorkerRunState(workerId);
+  const captain = useCaptainRunState(workerId ? null : missionId, lane);
+  const worker = useWorkerRunState(workerId, lane);
   return workerId ? worker : captain;
 }
 
-/** See `getBusyCrewRunStates`. Pass false where the answer is not shown, and nothing is listened for. */
-export function useBusyCrewRunStates(enabled = true): RunStateMap {
+/**
+ * One value worked out from the status of whoever a room belongs to. Draws again only when `pick`
+ * answers something else, so a part of the room that asks a yes-or-no question sleeps through the
+ * reports that do not change the answer. `pick` must be a function made once, and return a plain value.
+ */
+export function useRoomRunValue<T extends string | number | boolean | null | undefined>(
+  missionId: string | null | undefined,
+  workerId: string | null | undefined,
+  pick: (status: AgentRunStatus | null) => T,
+  lane: PaintLane = CHAT_HEADER_LANE,
+): T {
+  const captainId = workerId ? null : missionId || null;
+  const crewId = workerId || null;
   const subscribe = useCallback(
     (onChange: Listener) =>
-      enabled ? subscribeSet(busyWorkerListeners, onChange) : NO_SUBSCRIPTION(),
-    [enabled],
+      crewId !== null
+        ? subscribeKey(workerListeners, crewId, lane, onChange)
+        : captainId !== null
+          ? subscribeKey(captainListeners, captainId, lane, onChange)
+          : NO_SUBSCRIPTION(),
+    [captainId, crewId, lane],
+  );
+  const read = useCallback(
+    () => pick(crewId !== null ? getWorkerRunState(crewId) : getCaptainRunState(captainId)),
+    [captainId, crewId, pick],
+  );
+  return useSyncExternalStore(subscribe, read, () => pick(null));
+}
+
+/** See `getBusyCrewRunStates`. Pass false where the answer is not shown, and nothing is listened for. */
+export function useBusyCrewRunStates(
+  enabled = true,
+  lane: PaintLane = RIGHT_RAIL_LANE,
+): RunStateMap {
+  const subscribe = useCallback(
+    (onChange: Listener) =>
+      enabled ? subscribeSet(busyWorkerListeners, lane, onChange) : NO_SUBSCRIPTION(),
+    [enabled, lane],
   );
   return useSyncExternalStore(subscribe, enabled ? getBusyCrewRunStates : NO_STATES, NO_STATES);
 }
 
 const subscribeAnyBusy = (onChange: Listener): (() => void) =>
-  subscribeSet(anyBusyListeners, onChange);
+  subscribeSet(anyBusyListeners, CHAT_HEADER_LANE, onChange);
 const NOT_BUSY = (): boolean => false;
 
 /** Whether any Captain, or any crewmate of the open Captain, is busy. Draws again only when that flips. */
@@ -278,7 +399,7 @@ export function useAnyAgentBusy(): boolean {
 export function useCaptainRunStates(enabled = true): RunStateMap {
   const subscribe = useCallback(
     (onChange: Listener) =>
-      enabled ? subscribeSet(captainMapListeners, onChange) : NO_SUBSCRIPTION(),
+      enabled ? subscribeSet(captainMapListeners, CHAT_HEADER_LANE, onChange) : NO_SUBSCRIPTION(),
     [enabled],
   );
   return useSyncExternalStore(subscribe, enabled ? getCaptainRunStates : NO_STATES, NO_STATES);
@@ -288,7 +409,7 @@ export function useCaptainRunStates(enabled = true): RunStateMap {
 export function useWorkerRunStates(enabled = true): RunStateMap {
   const subscribe = useCallback(
     (onChange: Listener) =>
-      enabled ? subscribeSet(workerMapListeners, onChange) : NO_SUBSCRIPTION(),
+      enabled ? subscribeSet(workerMapListeners, CHAT_HEADER_LANE, onChange) : NO_SUBSCRIPTION(),
     [enabled],
   );
   return useSyncExternalStore(subscribe, enabled ? getWorkerRunStates : NO_STATES, NO_STATES);
@@ -299,24 +420,30 @@ const RUN_HEALTH_TICK_MS = 5000;
 
 let healthTick = 0;
 let healthTimer: ReturnType<typeof setInterval> | null = null;
-const healthListeners = new Set<Listener>();
+const healthListeners: Slots = new Set();
 
-function subscribeHealthTick(listener: Listener): () => void {
-  healthListeners.add(listener);
+function subscribeHealthTick(lane: PaintLane, listener: Listener): () => void {
+  const stop = subscribeSet(healthListeners, lane, listener);
   if (healthTimer === null) {
     healthTimer = setInterval(() => {
       healthTick += 1;
-      notifyAll(healthListeners);
+      markAll(healthListeners);
+      listeners.send();
     }, RUN_HEALTH_TICK_MS);
   }
   return () => {
-    healthListeners.delete(listener);
+    stop();
     if (healthListeners.size === 0 && healthTimer !== null) {
       clearInterval(healthTimer);
       healthTimer = null;
     }
   };
 }
+
+// why: subscribing again on every draw would be wasted work, so each lane has one function made once
+const HEALTH_TICK_BY_LANE = ([0, 1, 2, 3] as const).map(
+  (lane) => (listener: Listener) => subscribeHealthTick(lane, listener),
+);
 
 const readHealthTick = (): number => healthTick;
 const NO_TICK = (): number => 0;
@@ -325,9 +452,9 @@ const NO_TICK = (): number => 0;
  * Draws the caller again every few seconds while `enabled`.
  * why: a stalled agent sends no reports, so the row that says how long it has been quiet has to look at the clock itself
  */
-export function useRunHealthTick(enabled: boolean): void {
+export function useRunHealthTick(enabled: boolean, lane: PaintLane = LEFT_RAIL_LANE): void {
   useSyncExternalStore(
-    enabled ? subscribeHealthTick : NO_SUBSCRIPTION,
+    enabled ? HEALTH_TICK_BY_LANE[lane]! : NO_SUBSCRIPTION,
     enabled ? readHealthTick : NO_TICK,
     NO_TICK,
   );

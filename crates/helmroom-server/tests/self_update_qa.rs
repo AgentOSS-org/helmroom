@@ -453,9 +453,28 @@ async fn signed_upgrade_installs_real_binaries_on_every_platform() -> Result<(),
     let names = [format!("helmroom{exe}"), format!("helmroomd{exe}")];
 
     let stage = tempfile::tempdir()?;
-    for name in &names {
-        fs::copy(env!("CARGO_BIN_EXE_helmroomd"), stage.path().join(name))?;
+    let staged = stage.path().join(&names[1]);
+    fs::copy(env!("CARGO_BIN_EXE_helmroomd"), &staged)?;
+    // Linux debug builds carry enough DWARF for two copies to exceed the
+    // updater's 128 MiB archive limit. Strip only the fixture, as releases do.
+    #[cfg(target_os = "linux")]
+    {
+        match Command::new("strip")
+            .arg("--strip-debug")
+            .arg(&staged)
+            .output()
+        {
+            Ok(out) => assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            // Small builds can still run this test on hosts without binutils.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
     }
+    fs::copy(&staged, stage.path().join(&names[0]))?;
     let archive_path = stage.path().join(&archive_name);
     let out = Command::new(helmroom_core::platform::tar_program())
         .arg(if cfg!(windows) { "-acf" } else { "-czf" })

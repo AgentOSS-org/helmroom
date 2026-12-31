@@ -172,7 +172,7 @@ impl Report {
     }
 }
 
-fn is_daemon_lock_held(data_dir: &Path) -> bool {
+pub(crate) fn is_daemon_lock_held(data_dir: &Path) -> bool {
     File::open(data_dir.join(DAEMON_LOCK_FILE))
         .is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))
 }

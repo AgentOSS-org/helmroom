@@ -11,6 +11,7 @@ import type {
   BroadcastChatRequest,
   BroadcastChatResponse,
   ChatAttachment,
+  ChatCard,
   ChatMessage,
   CreateMissionRequest,
   CreatePinPayload,
@@ -39,6 +40,9 @@ import type {
   LocalProfileCandidate,
   Mission,
   MissionDetail,
+  MissionProgress,
+  MissionProgressResponse,
+  MissionRoleRoutingResponse,
   OverlapPolicy,
   PinItem,
   PinScope,
@@ -52,7 +56,11 @@ import type {
   ReasoningEffort,
   ReorderMissionsResponse,
   ReorderProjectsResponse,
+  RespondChatCardRequest,
+  RespondChatCardResponse,
   RestartDaemonResponse,
+  RoleProfileOverride,
+  RoleRoutingConfig,
   RunNowScheduleResponse,
   SandboxDetectResponse,
   SandboxExposedPortResponse,
@@ -60,6 +68,7 @@ import type {
   SandboxProbePreviewResponse,
   SandboxProbeResponse,
   SandboxProfile,
+  MissionSandboxPolicy,
   SandboxSnapshotResponse,
   ScheduleKind,
   ScheduleRun,
@@ -160,6 +169,16 @@ export class CaptainApiError extends Error {
     this.hint = hint;
     this.status = status;
   }
+}
+
+/** True for the daemon's answer that it has no such thing, which is also how an older daemon answers a newer request. */
+export function isNotFound(err: unknown): boolean {
+  return err instanceof CaptainApiError && err.status === 404;
+}
+
+/** True when the daemon does not know the request at all: an older one answers a newer route with 404, or 405 when it knows the path for something else. */
+export function isUnknownRoute(err: unknown): boolean {
+  return err instanceof CaptainApiError && (err.status === 404 || err.status === 405);
 }
 
 function daemonUnreachableError(): CaptainApiError {
@@ -717,14 +736,24 @@ export class CaptainClient {
     );
   }
 
+  /** Reads one crewmate with its whole prompt. Daemons up to 1.3.0 answer 405. */
+  getWorker(workerId: string): Promise<{ readonly worker: Worker }> {
+    return this.request("GET", `/v1/workers/${encodeURIComponent(workerId)}`);
+  }
+
   destroyWorker(workerId: string): Promise<DestroyWorkerResponse> {
     return this.request("DELETE", `/v1/workers/${encodeURIComponent(workerId)}`);
   }
 
+  /**
+   * Reads the newest messages of a room; with `beforeId` the ones just before that message, and with
+   * `afterId` the ones after it, oldest first. Daemons up to 1.3.0 ignore `afterId` and answer with the
+   * newest messages, that message among them.
+   */
   listChat(
     missionId: string,
     workerId: string | null,
-    opts?: { readonly limit?: number; readonly beforeId?: string },
+    opts?: { readonly limit?: number; readonly beforeId?: string; readonly afterId?: string },
   ): Promise<{ readonly messages: readonly ChatMessage[]; readonly has_more?: boolean }> {
     const parts = [`mission_id=${encodeURIComponent(missionId)}`];
     if (workerId) {
@@ -735,6 +764,8 @@ export class CaptainClient {
     }
     if (opts?.beforeId) {
       parts.push(`before_id=${encodeURIComponent(opts.beforeId)}`);
+    } else if (opts?.afterId) {
+      parts.push(`after_id=${encodeURIComponent(opts.afterId)}`);
     }
     return this.request("GET", `/v1/chat?${parts.join("&")}`);
   }
@@ -1652,13 +1683,124 @@ export class CaptainClient {
     );
   }
 
+  updateSandboxPolicy(missionId: string, policy: MissionSandboxPolicy): Promise<Mission> {
+    return this.request("PATCH", `/v1/missions/${encodeURIComponent(missionId)}/sandbox-policy`, policy);
+  }
+
   updateWorkerSandbox(workerId: string, sandboxProfileId: string | null): Promise<Worker> {
     return this.request("PATCH", `/v1/workers/${encodeURIComponent(workerId)}/sandbox`, {
       sandbox_profile_id: sandboxProfileId,
     });
   }
 
-  eventsUrl(): string {
-    return `${this.baseUrl}/v1/events`;
+  getMissionProgress(missionId: string): Promise<MissionProgressResponse> {
+    return this.request(
+      "GET",
+      `/v1/missions/${encodeURIComponent(missionId)}/progress`,
+    );
+  }
+
+  pauseMissionProgress(missionId: string, paused: boolean): Promise<MissionProgress> {
+    return this.request(
+      "POST",
+      `/v1/missions/${encodeURIComponent(missionId)}/progress/pause`,
+      { paused },
+    );
+  }
+
+  updateMissionRoleProfiles(
+    missionId: string,
+    roleProfiles: readonly RoleProfileOverride[],
+  ): Promise<MissionProgress> {
+    return this.request(
+      "PATCH",
+      `/v1/missions/${encodeURIComponent(missionId)}/progress/role-profiles`,
+      { role_profiles: roleProfiles },
+    );
+  }
+
+  getMissionRoleRouting(missionId: string): Promise<MissionRoleRoutingResponse> {
+    return this.request(
+      "GET",
+      `/v1/missions/${encodeURIComponent(missionId)}/role-routing`,
+    );
+  }
+
+  putMissionRoleRouting(
+    missionId: string,
+    config: RoleRoutingConfig,
+  ): Promise<MissionRoleRoutingResponse> {
+    return this.request(
+      "PUT",
+      `/v1/missions/${encodeURIComponent(missionId)}/role-routing`,
+      config,
+    );
+  }
+
+  enableMissionHillclimb(missionId: string): Promise<Mission> {
+    return this.request(
+      "POST",
+      `/v1/missions/${encodeURIComponent(missionId)}/hillclimb`,
+      { enabled: true },
+    );
+  }
+
+  clearMissionProgress(missionId: string): Promise<{ readonly cleared: boolean }> {
+    return this.request(
+      "DELETE",
+      `/v1/missions/${encodeURIComponent(missionId)}/progress`,
+    );
+  }
+
+  listChatCards(
+    missionId: string,
+    filter?: { readonly worker_id?: string; readonly status?: string },
+  ): Promise<{ readonly cards: readonly ChatCard[] }> {
+    const params = new URLSearchParams();
+    if (filter?.worker_id) {
+      params.set("worker_id", filter.worker_id);
+    }
+    if (filter?.status) {
+      params.set("status", filter.status);
+    }
+    const qs = params.toString();
+    return this.request(
+      "GET",
+      `/v1/missions/${encodeURIComponent(missionId)}/cards${qs ? `?${qs}` : ""}`,
+    );
+  }
+
+  respondChatCard(
+    missionId: string,
+    cardId: string,
+    payload: RespondChatCardRequest,
+  ): Promise<RespondChatCardResponse> {
+    return this.request(
+      "POST",
+      `/v1/missions/${encodeURIComponent(missionId)}/cards/${encodeURIComponent(cardId)}/respond`,
+      payload,
+    );
+  }
+
+  /**
+   * Where the live events come from. `batchMs` asks for events that happen that close together to come
+   * as one, and `focusMission` says whose agents are watched word by word. A daemon that knows neither
+   * ignores both.
+   */
+  eventsUrl(opts?: { readonly batchMs?: number; readonly focusMission?: string | null }): string {
+    const params = new URLSearchParams();
+    if (opts?.batchMs) {
+      params.set("batch_ms", String(opts.batchMs));
+    }
+    if (opts?.focusMission) {
+      params.set("focus_mission", opts.focusMission);
+    }
+    const qs = params.toString();
+    return `${this.baseUrl}/v1/events${qs ? `?${qs}` : ""}`;
+  }
+
+  /** Tells an open event stream which Captain is on screen now, or that none is. */
+  async focusEvents(streamId: string, missionId: string | null): Promise<void> {
+    await this.request("POST", "/v1/events/focus", { stream_id: streamId, mission_id: missionId });
   }
 }

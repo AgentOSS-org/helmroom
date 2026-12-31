@@ -26,6 +26,8 @@ const { applyFleetWorkers, applyMissionWorkers, reconcileRowsById, replaceMissio
 );
 const { setRoomDraft } = await import("../src/lib/chatComposerStore");
 const { useRoomPeople } = await import("../src/lib/useRoomPeople");
+const { applyRunStateEvents, resetRunStates } = await import("../src/lib/runStateStore");
+const { resetRoomUi } = await import("../src/lib/roomUiState");
 renders.watch("ChatRoom", ChatRoom);
 renders.watch("ChatComposer", ChatComposer);
 
@@ -37,6 +39,8 @@ afterEach(async () => {
   }
   // drafts outlive a room on purpose; each test starts with an empty box
   setRoomDraft(`${OPEN}:captain`, "");
+  resetRunStates();
+  resetRoomUi();
 });
 
 type RoomProps = ComponentProps<typeof ChatRoom>;
@@ -50,7 +54,6 @@ interface FleetState {
   readonly missions: readonly Mission[];
   readonly workersByMission: WorkersByMission;
   readonly messages: readonly ChatMessage[];
-  readonly runStatus: AgentRunStatus | null;
   readonly onSendChat: RoomProps["onSendChat"];
   readonly onCancelTurn: NonNullable<RoomProps["onCancelTurn"]>;
 }
@@ -108,7 +111,6 @@ async function mountRoom() {
         created_at: 1_800_000_010,
       }),
     ],
-    runStatus: null,
     onSendChat: async (payload) => {
       sent.push(payload);
     },
@@ -130,7 +132,6 @@ async function mountRoom() {
       breadcrumbs: people.breadcrumbs,
       messages: fleet.messages,
       messagesRoomKey: `${OPEN}:captain`,
-      runStatus: fleet.runStatus,
       onSendChat: fleet.onSendChat,
       onCancelTurn: fleet.onCancelTurn,
     });
@@ -161,6 +162,16 @@ async function mountRoom() {
       });
     },
   };
+}
+
+/** Sends live status reports of the open Captain through the store, and runs the frames that show them. */
+async function reportStatus(...reports: readonly Partial<AgentRunStatus>[]): Promise<void> {
+  await act(async () => {
+    for (const over of reports) {
+      applyRunStateEvents([{ missionId: OPEN, workerId: null, status: makeRunStatus(over) }]);
+    }
+    win.runFrames();
+  });
 }
 
 /** One Captain's crew as a later read returns it, with one crewmate now in another state. */
@@ -290,33 +301,54 @@ describe("the chat room is tied to its own Captain's crew only", () => {
 });
 
 describe("the message box is cut off from everything but its own draft", () => {
-  it("does not draw for live status reports, however many arrive", async () => {
+  it("does not draw for live status reports, however many arrive, and neither does the room", async () => {
     const room = await mountRoom();
-    await room.change((prev) => ({ ...prev, runStatus: makeRunStatus({ detail: "Starting" }) }));
+    await reportStatus({ detail: "Starting" });
     renders.reset();
     const phases = ["thinking", "tool", "streaming"];
     for (let i = 0; i < 60; i += 1) {
-      await room.change((prev) => ({
-        ...prev,
-        runStatus: makeRunStatus({
-          phase: phases[i % phases.length]!,
-          detail: `Running step ${i}`,
-          updated_at: 1_800_000_000 + i,
-          last_output_preview: `Output chunk ${i}`,
-        }),
-      }));
+      await reportStatus({
+        phase: phases[i % phases.length]!,
+        detail: `Running step ${i}`,
+        updated_at: 1_800_000_000 + i,
+        last_output_preview: `Output chunk ${i}`,
+      });
     }
-    assert.equal(renders.count("ChatRoom"), 60, "the room shows each status");
+    assert.equal(renders.count("ChatRoom"), 0, "no status draws the room");
     assert.equal(renders.count("ChatComposer"), 0);
+    assert.match(room.host.querySelector(".model-state-label")?.textContent ?? "", /^Running step 59/);
+    const card = room.host.querySelector("[data-chat-thinking-indicator]");
+    assert.match(card?.querySelector(".thinking-label")?.textContent ?? "", /Running step 59$/);
+    assert.equal(card?.querySelector(".thinking-preview-line")?.textContent, "Output chunk 59");
+  });
+
+  it("draws nothing but the message box while the user types during live status reports", async () => {
+    const room = await mountRoom();
+    await reportStatus({ phase: "thinking" });
+    renders.reset();
+    const keys = "typed while the Captain works";
+    for (let i = 0; i < keys.length; i += 1) {
+      await act(async () => {
+        typeText(room.box, keys[i]!);
+      });
+      await reportStatus({ phase: "tool", detail: `Running step ${i}`, last_output_preview: `line ${i}` });
+    }
+    assert.equal(room.box.value, keys);
+    assert.equal(renders.count("ChatRoom"), 0);
+    assert.equal(renders.count("ChatComposer"), keys.length, "one draw for each letter");
   });
 
   it("draws once when the room turns busy and once when it turns idle", async () => {
     const room = await mountRoom();
-    await room.change((prev) => ({ ...prev, runStatus: makeRunStatus({ phase: "thinking" }) }));
+    await reportStatus({ phase: "thinking" });
     assert.equal(renders.count("ChatComposer"), 1);
     assert.match(room.box.placeholder, /queued next/);
-    await room.change((prev) => ({ ...prev, runStatus: makeRunStatus({ phase: "idle", session_active: false }) }));
+    assert.ok(room.host.querySelector(".header-progress-busy"));
+    await reportStatus({ phase: "idle", session_active: false });
     assert.equal(renders.count("ChatComposer"), 2);
+    assert.equal(room.host.querySelector(".header-progress-bar"), null);
+    assert.equal(room.host.querySelector("[data-chat-thinking-indicator]"), null);
+    assert.equal(renders.count("ChatRoom"), 0);
   });
 
   it("does not draw for incoming messages, a re-read Captain row, or new handler functions from the app", async () => {

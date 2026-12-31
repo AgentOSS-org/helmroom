@@ -125,7 +125,7 @@ function pageDriver(cfg) {
       await pause(50);
     }
   };
-  const box = () => document.querySelector("textarea.composer-input");
+  const box = () => __bench.find("textarea.composer-input");
   const setDraft = (text) => {
     const el = box();
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(el, text);
@@ -161,15 +161,16 @@ function pageDriver(cfg) {
       const style = document.createElement("style");
       style.textContent = "*, *::before, *::after { animation: none !important; }";
       document.head.appendChild(style);
-      // the indicators that follow the shared beat (src/lib/liveBeat.ts) run no animation, so its mark is kept off the root
-      const root = document.documentElement;
-      const setAttribute = root.setAttribute.bind(root);
-      root.setAttribute = (name, value) => {
+      // the indicators that follow the shared beat (src/lib/liveBeat.ts) run no animation, so its mark is kept off every region of the page
+      const setAttribute = Element.prototype.setAttribute;
+      Element.prototype.setAttribute = function setAttributeButBeat(name, value) {
         if (name !== "data-live-beat") {
-          setAttribute(name, value);
+          setAttribute.call(this, name, value);
         }
       };
-      root.removeAttribute("data-live-beat");
+      for (const el of document.querySelectorAll("[data-live-beat]")) {
+        el.removeAttribute("data-live-beat");
+      }
     }
     if (cfg.scenarios[0]?.keys === false) {
       // why: a freshly loaded page is still busy with itself, which a scenario where nothing happens would count as its own

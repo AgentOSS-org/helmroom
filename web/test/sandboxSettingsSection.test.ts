@@ -188,7 +188,11 @@ function clientFor(daemon: Daemon): SectionProps["client"] {
     async updateSandboxProfile(id: string, body: UpdateSandboxProfileRequest): Promise<SandboxProfile> {
       daemon.updated.push({ id, body });
       answer();
-      return makeProfile({ id, enabled: body.enabled ?? true });
+      return makeProfile({
+        id,
+        enabled: body.enabled ?? true,
+        extra_config_json: body.extra_config_json ?? "",
+      });
     },
     async probeSandboxProfile(id: string): Promise<unknown> {
       daemon.probed.push(id);
@@ -789,6 +793,181 @@ describe("accounts that cannot sign in inside a MicroVM", () => {
   it("says nothing while the accounts are not known yet", async () => {
     const run = await openSection({ accounts: undefined });
     assert.equal(run.host.querySelector("[data-sandbox-accounts]"), null);
+  });
+});
+
+describe("a profile that copies this machine's CLI logins into its VMs", () => {
+  const hostOnly = (provider: ProviderAccount["provider"], id: string) =>
+    makeAccount({ id, provider, env_var_name: "", has_secret: false, config_dir: "" });
+  /** What the daemon found: a login it can copy for the Codex account `acc-x`. */
+  const found: SandboxDetectResponse = {
+    ...hostWith(true),
+    cli_logins: {
+      codex: {
+        available: true,
+        syncable: true,
+        state: "syncable",
+        reason: "",
+        fix: "",
+        accounts: [{ account_id: "acc-x", state: "syncable", reason: "", fix: "" }],
+      },
+    },
+  };
+  const codexCaptain = () =>
+    makeMission("m-1", { captain_name: "Nova", captain_provider: "codex", sandbox_profile_id: "sbx-1" });
+
+  it("says so on its card, and on no other", async () => {
+    const run = await openSection({
+      profiles: [
+        makeProfile(),
+        makeProfile({ id: "sbx-2", name: "Lab", extra_config_json: '{"sync_cli_logins":true}' }),
+        makeProfile({
+          id: "sbx-3",
+          name: "Bench",
+          extra_config_json: '{"sync_cli_logins":true,"sync_cli_providers":["codex","claude"]}',
+        }),
+        // why: only the JSON value true turns the copy on, as in the daemon
+        makeProfile({ id: "sbx-4", name: "Word", extra_config_json: '{"sync_cli_logins":"true"}' }),
+      ],
+    });
+    assert.equal(run.card("sbx-1").querySelector("[data-sandbox-cli-logins]"), null);
+    assert.equal(run.card("sbx-4").querySelector("[data-sandbox-cli-logins]"), null);
+    const every = run.card("sbx-2").querySelector("[data-sandbox-cli-logins]");
+    assert.equal(every?.textContent, "CLI logins synced");
+    assert.equal(every?.getAttribute("data-sandbox-cli-logins"), "synced");
+    assert.equal(
+      every?.getAttribute("title"),
+      "Copies the local CLI login of Codex, Claude, Grok and Gemini CLI from this machine into this profile's VMs before a turn, one way.",
+    );
+    assert.equal(
+      run.card("sbx-3").querySelector("[data-sandbox-cli-logins]")?.getAttribute("title"),
+      "Copies the local CLI login of Codex and Claude from this machine into this profile's VMs before a turn, one way.",
+    );
+  });
+
+  it("turns the copy on from the card, for an agent that signs in on this machine", async () => {
+    const run = await openSection({
+      detect: found,
+      missions: [codexCaptain()],
+      accounts: [hostOnly("codex", "acc-x")],
+    });
+    const note = run.card().querySelector("[data-sandbox-accounts]");
+    assert.ok(note, "the card says that its agent cannot sign in");
+    const enable = run.action("enable-sandbox-login-sync", note);
+    assert.equal(enable?.textContent, "Enable CLI login sync on boat.dev");
+    assert.match(
+      note.querySelector(".sbx-login-offer-hint")?.textContent ?? "",
+      /^Copies the CLI login file of Codex from this machine into this profile's VMs \(mode 0600\)/,
+    );
+    // why: the button is the advice, so the same thing is not said in a sentence above it
+    assert.equal(note.querySelector("[data-sandbox-account-fix]"), null);
+    // why: turning it off again belongs to the profile's own form, where the providers can be picked too
+    assert.equal(run.action("disable-sandbox-login-sync", run.card()), null);
+
+    await press(enable);
+    assert.deepEqual(run.daemon.updated, [
+      { id: "sbx-1", body: { extra_config_json: '{"sync_cli_logins":true}' } },
+    ]);
+    assert.deepEqual(
+      run.saved.map((profile) => [profile.id, profile.extra_config_json]),
+      [["sbx-1", '{"sync_cli_logins":true}']],
+    );
+    assert.deepEqual(run.reads, { all: 0, profiles: 0, instances: 0, detect: 0 });
+
+    // The page hands the card the stored profile. Its agent can sign in now, so the card has nothing left to say.
+    await run.update({ profiles: run.saved });
+    assert.equal(run.card().querySelector("[data-sandbox-accounts]"), null);
+    assert.equal(run.card().querySelector("[data-sandbox-cli-logins]")?.textContent, "CLI logins synced");
+  });
+
+  it("moves the keyboard to Edit when the button that was pressed goes away", async () => {
+    const run = await openSection({
+      detect: found,
+      missions: [codexCaptain()],
+      accounts: [hostOnly("codex", "acc-x")],
+    });
+    const enable = run.action("enable-sandbox-login-sync", run.card());
+    assert.ok(enable);
+    enable.focus();
+    await press(enable);
+    await run.update({ profiles: run.saved });
+    assert.equal(run.action("enable-sandbox-login-sync", run.card()), null);
+    // why: Edit is where the copy is turned off again, and a keyboard left on nothing starts over at the top of the page
+    assertFocused(run.action("edit-sandbox-profile", run.card()));
+  });
+
+  it("keeps every other driver setting of the profile when it does", async () => {
+    const run = await openSection({
+      detect: found,
+      profiles: [makeProfile({ extra_config_json: '{"type":"large","note":"mine"}' })],
+      missions: [codexCaptain()],
+      accounts: [hostOnly("codex", "acc-x")],
+    });
+    await press(run.action("enable-sandbox-login-sync", run.card()));
+    assert.deepEqual(run.daemon.updated, [
+      { id: "sbx-1", body: { extra_config_json: '{"type":"large","note":"mine","sync_cli_logins":true}' } },
+    ]);
+  });
+
+  it("shows a refusal on the card and claims nothing", async () => {
+    const run = await openSection({
+      detect: found,
+      missions: [codexCaptain()],
+      accounts: [hostOnly("codex", "acc-x")],
+    });
+    run.daemon.refuse = new CaptainApiError("E_FORBIDDEN", "Only an administrator can do that.", "", 403);
+    await press(run.action("enable-sandbox-login-sync", run.card()));
+    assert.match(run.card().textContent, /Only an administrator can do that\./);
+    assert.deepEqual(run.saved, []);
+    assert.equal(run.card().querySelector("[data-sandbox-cli-logins]"), null);
+    assert.equal(
+      run.action("enable-sandbox-login-sync", run.card())?.textContent,
+      "Enable CLI login sync on boat.dev",
+    );
+  });
+
+  it("offers no switch where the daemon found no login to copy", async () => {
+    // why: turning the copy on for a login that is not there would read as a fix and sign no agent in
+    const run = await openSection({
+      detect: hostWith(true),
+      missions: [codexCaptain()],
+      accounts: [hostOnly("codex", "acc-x")],
+    });
+    const note = run.card().querySelector("[data-sandbox-accounts]");
+    assert.ok(note);
+    assert.equal(run.action("enable-sandbox-login-sync", note), null);
+    assert.match(note.textContent, /Run its agents on this machine, or use a VM image where codex is already signed in\./);
+  });
+
+  it("keeps a sign-in through a daemon marked as one, on a profile that copies logins", async () => {
+    const reason = "Antigravity (agy) uses a local daemon and cannot be synced as a standalone auth file.";
+    const fix = "Run this agent on this machine, or use a VM image where `agy` is already signed in.";
+    const run = await openSection({
+      detect: {
+        ...found,
+        cli_logins: {
+          ...found.cli_logins,
+          gemini: {
+            available: false,
+            syncable: false,
+            state: "local_daemon_only",
+            reason,
+            fix,
+            accounts: [{ account_id: "acc-g", state: "local_daemon_only", reason, fix }],
+          },
+        },
+      },
+      profiles: [makeProfile({ extra_config_json: '{"sync_cli_logins":true}' })],
+      missions: [
+        makeMission("m-1", { captain_name: "Nova", captain_provider: "gemini", sandbox_profile_id: "sbx-1" }),
+      ],
+      accounts: [hostOnly("gemini", "acc-g")],
+    });
+    const line = run.card().querySelector('[data-sandbox-account="gemini"]');
+    assert.equal(line?.getAttribute("data-state"), "local_daemon");
+    assert.equal(line?.textContent, "✗ Gemini Antigravity (agy): local daemon on this machine only");
+    assert.equal(run.action("enable-sandbox-login-sync", run.card()), null);
+    assert.equal(run.card().querySelector("[data-sandbox-login-on]"), null, "nothing of Gemini's is copied");
   });
 });
 

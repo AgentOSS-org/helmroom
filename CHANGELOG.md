@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-31
+
+Helmroom can now run a room that improves something step by step against a benchmark, and you decide where each Captain's crew runs.
+
+### New
+- **Hillclimb rooms.** Turn on Hillclimb in a Captain's header for work that is measured and repeated. A sheet at the top shows the benchmarks, the ideas tried and the brief. It cannot be turned off again for that room. The Crew menu there sets which models agents may start as scout, researcher, implementer, reviewer or evaluator, and whether every free model is allowed.
+- **Cards in the chat.** Captains and crew can post decisions, notices, media comparisons and A/B picks. Your click is saved and wakes the room.
+- **Choose where a Captain's crew runs.** The new Switchboard turns sandbox VMs on or off for each Captain, sets which VM providers to use and in what order, spreads work across them or moves on when one fails, and limits how many VMs there are. On the command line: `helmroom sandbox policy show` and `helmroom sandbox policy set`.
+- **A guided setup on one screen.** Installing Helmroom in a terminal now goes straight into its setup. One screen shows the AI coding tools it found, the address, your project folder and where Helmroom opens. Enter saves that and starts Helmroom, and any row can be changed first. After that you can add Helmroom to Claude Code, Codex and Cursor. Run `helmroom setup` again whenever you like, or `helmroom setup --non-interactive` in a script.
+- **Updates tell you what is new.** `helmroom update` now shows a "What's new" link to the release notes before and after it installs, and says when a running Helmroom still needs a restart. If a package manager installed Helmroom, it shows the command to upgrade with instead of replacing the files. `helmroomd update` does the same on a computer that only has `helmroomd`.
+- **Use this machine's CLI logins inside sandbox VMs.** Turn on **Sync local CLI logins into VMs** on a sandbox profile, and the login file of an agent's Codex, Claude, Grok or Gemini CLI account is copied into that profile's VMs before its turn, so a subscription that is signed in here works there without a second sign-in. It is off until you turn it on and then holds for every Captain and crewmate on the profile. Only that one file is copied, one way, and never into the synced workspace. Antigravity (`agy`) keeps its login in a local daemon, so it cannot be copied. What is copied, the checks and the limits are in `docs/SANDBOXES.md`.
+
+### Changed
+- The Linux desktop app tries smoother scrolling and falls back to the previous display mode on the next launch if it crashes. On all desktops, you can keep working while links open and downloads save.
+- Large rooms open faster and use less memory. When you reconnect, Helmroom can catch up on missed updates and show smaller previews of shared images.
+- Opening a crewmate’s room uses less data. Busy crews also send fewer updates while you’re reading another room.
+- **Smoother and quicker to use with a busy crew:** Scrolling and typing stay smooth while many agents are working, and switching between Captains and crewmates shows the room right away without anything jumping around. Going back to a room also brings you back to where you were reading.
+- **Rooms and messages appear right away:** A message you send is in the chat the moment you press Enter, and the rooms you use most open without waiting. Long crew lists also scroll smoothly.
+- **Help and status that fit on one screen.** `helmroom --help` now shows the commands most people need in two groups, and `helmroom help --all` lists every command. The new `helmroom status` says whether Helmroom is running and which AI tools are ready. Typing only `helmroom` opens the setup the first time and your command room after that. You can type `helmroom captain` where you used to type `helmroom mission`, and everything you already use keeps working.
+- `helmroom open` now opens the desktop app only for the usual address, `http://127.0.0.1:7710`. Any other address opens in your browser, because the app would show a different Helmroom.
+
 ## [1.3.0] - 2026-12-30
 
 ### Added

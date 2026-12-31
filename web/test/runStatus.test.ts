@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { AgentRunStatus, QueuedTurnSummary, TopologyResponse } from "../src/api/types";
+import type { AgentRunStatus, QueuedTurnSummary } from "../src/api/types";
 import {
   foldCaptainRunStates,
-  foldTopologyRunStates,
+  foldEveryWorkerRunState,
   foldWorkerRunStates,
   reconcileRunStates,
   runStateEventKey,
@@ -255,43 +255,22 @@ describe("folding run state events", () => {
   });
 });
 
-describe("foldTopologyRunStates", () => {
-  const topology = (): TopologyResponse => ({
-    projects: [],
-    missions: [],
-    workers: [],
-    captain_run_states: { "m-1": status() },
-    worker_run_states: { "w-1": status() },
-    open_inbox_counts: {},
-    workspaces: [],
-    recent_signals: [],
-  });
-
-  it("stays null while no map snapshot is loaded", () => {
-    assert.equal(
-      foldTopologyRunStates(null, [{ missionId: "m-1", workerId: null, status: status() }]),
-      null,
-    );
-  });
-
-  it("updates Captains and crewmates of every Captain", () => {
-    const prev = topology();
-    const next = foldTopologyRunStates(prev, [
+describe("foldEveryWorkerRunState", () => {
+  it("updates crewmates of every Captain and leaves Captains out", () => {
+    const prev = { "w-1": status() };
+    const next = foldEveryWorkerRunState(prev, [
       { missionId: "m-1", workerId: null, status: status({ phase: "tool" }) },
       { missionId: "m-7", workerId: "w-70", status: status({ phase: "streaming" }) },
     ]);
-    assert.ok(next);
-    assert.notEqual(next, prev);
-    assert.equal(next.captain_run_states["m-1"]?.phase, "tool");
-    assert.equal(next.worker_run_states["w-70"]?.phase, "streaming");
-    assert.equal(next.worker_run_states["w-1"], prev.worker_run_states["w-1"]);
-    assert.equal(next.missions, prev.missions);
+    assert.deepEqual(Object.keys(next).sort(), ["w-1", "w-70"]);
+    assert.equal(next["w-70"]?.phase, "streaming");
+    assert.equal(next["w-1"], prev["w-1"]);
   });
 
-  it("returns the same snapshot when nothing changed", () => {
-    const prev = topology();
+  it("returns the same map when nothing changed", () => {
+    const prev = { "w-1": status() };
     assert.equal(
-      foldTopologyRunStates(prev, [
+      foldEveryWorkerRunState(prev, [
         { missionId: "m-1", workerId: null, status: status() },
         { missionId: "m-1", workerId: "w-1", status: status() },
       ]),

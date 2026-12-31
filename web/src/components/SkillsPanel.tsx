@@ -44,6 +44,8 @@ import type {
 
 interface Props {
   readonly client: CaptainClient;
+  /** True while live events arrive; proposals are then read when one says so, and not every few seconds. */
+  readonly live?: boolean;
   readonly skills: readonly SkillSummary[];
   readonly skillsDir: string;
   readonly skillsRevision: number;
@@ -347,6 +349,7 @@ function defaultExpandedPaths(files: readonly SkillProposalFileChange[]): Readon
 
 export function SkillsPanel({
   client,
+  live = false,
   skills,
   skillsDir,
   skillsRevision,
@@ -487,14 +490,19 @@ export function SkillsPanel({
       void loadProposals();
     };
     window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [loadProposals]);
+
+  useEffect(() => {
+    if (live) {
+      return;
+    }
+    // why: with no live events nothing else says that a proposal has come in
     const timer = window.setInterval(() => {
       void loadProposals();
     }, 15_000);
-    return () => {
-      window.removeEventListener("focus", onFocus);
-      window.clearInterval(timer);
-    };
-  }, [loadProposals]);
+    return () => window.clearInterval(timer);
+  }, [live, loadProposals]);
 
   useEffect(() => {
     if (

@@ -349,3 +349,98 @@ async fn a_chat_message_is_answered_quickly_while_bookkeeping_and_upkeep_write()
     assert_eq!(sent, 60, "every message was stored");
     Ok(())
 }
+
+/// Run this same test against either version. Earlier daemons ignore the stream
+/// query and lack the single-worker route and validators.
+#[tokio::test]
+#[ignore = "four-second live wire measurement"]
+async fn feed_wire_sizes() -> TestResult {
+    use helmroom_core::types::AgentRunStatus;
+    let (url, state, shutdown, _tmp) = spawn_test_server().await?;
+    let mut agents = Vec::new();
+    let mut crew = Vec::new();
+    for i in 0..6 {
+        let mission = add_mission(&state.store, &format!("Captain {i}"))?;
+        for j in 0..if i == 0 { 80 } else { 5 } {
+            let worker = add_worker(&state.store, &mission, &format!("Crew {i}-{j}"))?;
+            if j < 5 {
+                agents.push(worker.clone());
+            }
+            if i == 0 {
+                crew.push(worker);
+            }
+        }
+    }
+    let client = reqwest::Client::new();
+    let mid = crew[0].mission_id.as_str();
+    let list = format!("{url}/v1/workers?mission_id={mid}");
+    let all = client.get(&list).send().await?.error_for_status()?;
+    let tag = all.headers().get("etag").cloned();
+    eprintln!("80 workers {} B", all.bytes().await?.len());
+    if let Some(tag) = tag {
+        let one = client
+            .get(format!("{url}/v1/workers/{}", crew[0].id.as_str()))
+            .send()
+            .await?
+            .error_for_status()?;
+        eprintln!("One worker {} B", one.bytes().await?.len());
+        let poll = client.get(list).header("if-none-match", tag).send().await?;
+        assert_eq!(poll.status(), StatusCode::NOT_MODIFIED);
+        let header_bytes: usize = poll
+            .headers()
+            .iter()
+            .map(|(k, v)| k.as_str().len() + v.len() + 4)
+            .sum();
+        eprintln!(
+            "304 body {} B, HTTP/1.1 response {} B",
+            poll.bytes().await?.len(),
+            header_bytes + "HTTP/1.1 304 Not Modified\r\n\r\n".len()
+        );
+    }
+    let mut streams = Vec::new();
+    for query in [String::new(), format!("?batch_ms=30&focus_mission={mid}")] {
+        let mut resp = client
+            .get(format!("{url}/v1/events{query}"))
+            .send()
+            .await?
+            .error_for_status()?;
+        streams.push(tokio::spawn(async move {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await? {
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok::<_, reqwest::Error>(bytes)
+        }));
+    }
+    let mut ticks = tokio::time::interval(Duration::from_millis(200));
+    for tick in 0..20 {
+        ticks.tick().await;
+        for worker in &agents {
+            let mut status =
+                AgentRunStatus::idle(worker.provider, &worker.model, true, worker.updated_at);
+            status.phase = "thinking".into();
+            status.last_output_preview = Some(format!("tick {tick} {}", "x".repeat(100)));
+            state.supervisor.set_run_state(
+                &worker.workspace_id,
+                &worker.mission_id,
+                Some(&worker.id),
+                status,
+            );
+        }
+    }
+    // Include the trailing flush, even if the last tick arrived just after a deadline.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    shutdown.send(true)?;
+    for stream in streams {
+        let bytes = tokio::time::timeout(Duration::from_secs(5), stream).await???;
+        let frames = std::str::from_utf8(&bytes)?.matches("\n\n").count();
+        eprintln!(
+            "4s input, 30 agents at 5Hz: {frames} frames, {} B",
+            bytes.len()
+        );
+    }
+    Ok(())
+}
+
+#[path = "daemon_load_qa/feed.rs"]
+mod feed;

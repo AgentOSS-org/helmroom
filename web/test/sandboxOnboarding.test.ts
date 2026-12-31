@@ -4,6 +4,9 @@ import { describe, it } from "node:test";
 import { PROVIDER_PLANS } from "../src/api/types";
 import type {
   ProviderPlan,
+  SandboxCliLoginState,
+  SandboxCliLoginStatus,
+  SandboxCliLogins,
   SandboxDetectResponse,
   SandboxKind,
   SandboxKindInfo,
@@ -16,6 +19,8 @@ import {
   SANDBOX_BOXD_INSTALL_COMMAND,
   SANDBOX_BOXD_LOGIN_COMMAND,
   SANDBOX_BOXD_SITE_URL,
+  SANDBOX_CLI_LOGIN_SYNC_HELP,
+  SANDBOX_CLI_LOGIN_SYNC_LABEL,
   SANDBOX_EXTRA_INPUT_ID,
   SANDBOX_FORWARDED_ACCOUNT_ENV_VARS,
   SANDBOX_NO_ACCOUNTS_TEXT,
@@ -37,6 +42,10 @@ import {
   sandboxAssignTargets,
   sandboxBoxdCliMissing,
   sandboxCliDisplayName,
+  sandboxCliLoginNotes,
+  sandboxCliLoginProviderLabel,
+  sandboxCliLoginSyncOffer,
+  sandboxCliLoginSyncTitle,
   sandboxConnectedHeadline,
   sandboxCredentialCopy,
   sandboxCredentialEnvVar,
@@ -68,18 +77,26 @@ import {
   withSandboxProfileName,
 } from "../src/utils/sandboxOnboarding";
 import {
+  SANDBOX_CLI_LOGIN_PROVIDERS,
+  SANDBOX_CLI_LOGIN_SYNC_OFF,
   SANDBOX_KINDS,
   buildUpdateSandboxProfileRequest,
   emptySandboxProfileForm,
   parseSandboxExtraConfig,
+  readSandboxCliLoginSync,
   readSandboxNativeSettings,
   sandboxCapabilitiesForKind,
+  sandboxCliLoginSyncAllows,
   sandboxProfileToForm,
   sandboxRackbayCpuClass,
   sandboxRackbayCpuSetting,
+  toggleSandboxCliLoginProvider,
+  validateSandboxExtraConfig,
   validateSandboxProfileForm,
+  writeSandboxCliLoginSync,
   writeSandboxExtraSettings,
   writeSandboxNativeSettings,
+  type SandboxCliLoginSync,
   type SandboxProfileFormValues,
 } from "../src/utils/sandboxes";
 
@@ -1241,8 +1258,9 @@ describe("accounts that can sign in inside a VM", () => {
     ]);
   });
 
+  // why: the list lives with the code that copies a login into a VM, since both decide what of an account enters one
   const daemonSource = new URL(
-    "../../crates/helmroom-server/src/supervisor_sandbox.rs",
+    "../../crates/helmroom-server/src/sandbox/auth_sync.rs",
     import.meta.url,
   );
 
@@ -1436,6 +1454,62 @@ describe("accounts that can sign in inside a VM", () => {
       "openrouter",
     ]);
     assert.deepEqual(sandboxProfileAgentProviders("sbx-9", projects, missions, workers), []);
+  });
+
+  it("counts the agents of a Captain's pool for every profile a turn of theirs may run in", () => {
+    const pool = (
+      scope: "captain_and_crew" | "crew_only" | "captain_only",
+      ids: readonly string[],
+    ) => ({
+      mode: "on" as const,
+      profile_ids: ids,
+      routing: "failover_order" as const,
+      scope,
+      max_parallel: null,
+      fallback: "fail_closed" as const,
+    });
+    const off = { ...pool("captain_and_crew", []), mode: "off" as const };
+    const inherit = { ...pool("captain_and_crew", []), mode: "inherit" as const };
+    const projects = [{ id: "p-1", sandbox_profile_id: "sbx-3" }];
+    const missions = [
+      // The daemon keeps the first profile of a pool as the Captain's own, so the second one is only named by the policy.
+      captain("m-1", "claude", {
+        sandbox_profile_id: "sbx-1",
+        sandbox_policy: pool("captain_and_crew", ["sbx-1", "sbx-2"]),
+      }),
+      captain("m-2", "codex", {
+        sandbox_profile_id: "sbx-1",
+        sandbox_policy: pool("crew_only", ["sbx-1", "sbx-2"]),
+      }),
+      captain("m-3", "grok", {
+        sandbox_profile_id: "sbx-2",
+        sandbox_policy: pool("captain_only", ["sbx-2"]),
+      }),
+      captain("m-4", "opencode", { project_id: "p-1", sandbox_policy: off }),
+      captain("m-5", "openrouter", { project_id: "p-1", sandbox_policy: inherit }),
+    ];
+    const workers = [
+      { mission_id: "m-1", provider: "gemini" as const, sandbox_profile_id: null },
+      { mission_id: "m-2", provider: "opencode-go" as const, sandbox_profile_id: null },
+      // A crewmate outside the policy's reach runs on this machine, and one with a profile of its own runs there.
+      { mission_id: "m-3", provider: "opencode" as const, sandbox_profile_id: null },
+      { mission_id: "m-3", provider: "openrouter" as const, sandbox_profile_id: "sbx-1" },
+      { mission_id: "m-4", provider: "gemini" as const, sandbox_profile_id: null },
+    ];
+    assert.deepEqual(sandboxProfileAgentProviders("sbx-1", projects, missions, workers), [
+      "claude",
+      "gemini",
+      "opencode-go",
+      "openrouter",
+    ]);
+    assert.deepEqual(sandboxProfileAgentProviders("sbx-2", projects, missions, workers), [
+      "claude",
+      "gemini",
+      "grok",
+      "opencode-go",
+    ]);
+    // Sandboxes that are off follow no project; a Captain that inherits does.
+    assert.deepEqual(sandboxProfileAgentProviders("sbx-3", projects, missions, workers), ["openrouter"]);
   });
 
   it("tells one agent why its account cannot sign in inside its VM", () => {
@@ -1853,6 +1927,472 @@ describe("showing a mistake where it was made", () => {
     );
     assert.equal(sandboxStrayFormError({ name: "Give the profile a name." }, "boat", false), null);
     assert.equal(sandboxStrayFormError({}, "boat", false), null);
+  });
+});
+
+describe("copying this machine's CLI logins into the VMs of a profile", () => {
+  const ON: SandboxCliLoginSync = { enabled: true, providers: [] };
+  /** An account that is signed in through its CLI on this machine and brings no token. */
+  const seat = (provider: ProviderPlan, id: string, over: Record<string, unknown> = {}) => ({
+    id,
+    provider,
+    enabled: true,
+    env_var_name: "",
+    has_secret: false,
+    ...over,
+  });
+  const entry = (id: string, state: SandboxCliLoginState, reason = "", fix = "") => ({
+    account_id: id,
+    state,
+    reason,
+    fix,
+  });
+  /** What the daemon reports for a provider whose listed accounts each have a login it can copy. */
+  const copyable = (...ids: string[]): SandboxCliLoginStatus => ({
+    available: true,
+    syncable: true,
+    state: "syncable",
+    reason: "",
+    fix: "",
+    accounts: ids.map((id) => entry(id, "syncable")),
+  });
+  const lines = (readiness: ReturnType<typeof sandboxAccountReadiness>) =>
+    readiness.providers.map(
+      (found) => `${found.label} ${found.state === "ready" ? "✓" : "✗"} ${found.status}`,
+    );
+
+  const AGY_REASON =
+    "Antigravity (agy) uses a local daemon and cannot be synced as a standalone auth file.";
+  const AGY_FIX = "Run this agent on this machine, or use a VM image where `agy` is already signed in.";
+  const AGY: SandboxCliLogins = {
+    gemini: {
+      available: false,
+      syncable: false,
+      state: "local_daemon_only",
+      reason: AGY_REASON,
+      fix: AGY_FIX,
+      accounts: [entry("acc-agy", "local_daemon_only", AGY_REASON, AGY_FIX)],
+    },
+  };
+  const WRAPPER_REASON =
+    "`claude-acc2` picks the Claude login folder when it runs, so which login to copy cannot be told from here.";
+  const WRAPPER_FIX =
+    "Set the Config dir of this Claude account in Settings -> Plans & Usage to the folder `claude-acc2` uses, or turn CLI login sync off for Claude on the sandbox profile.";
+
+  it("is off until the setting is the JSON value true, and never reads a broken list as a wider one", () => {
+    for (const text of [
+      "",
+      "{}",
+      "not json",
+      "[true]",
+      '{"sync_cli_logins":false}',
+      '{"sync_cli_logins":"true"}',
+      '{"sync_cli_logins":1}',
+      '{"sync_cli_logins":null}',
+      '{"sync_cli_logins":false,"sync_cli_providers":["codex"]}',
+      '{"sync_cli_logins":true,"sync_cli_providers":"codex"}',
+      '{"sync_cli_logins":true,"sync_cli_providers":null}',
+      '{"sync_cli_logins":true,"sync_cli_providers":["codex",7]}',
+      '{"sync_cli_logins":true,"sync_cli_providers":["opencode"]}',
+      '{"sync_cli_logins":true,"sync_cli_providers":["codex","everything"]}',
+      '{"sync_cli_logins":true,"sync_cli_providers":["Codex"]}',
+    ]) {
+      const sync = readSandboxCliLoginSync(text);
+      assert.deepEqual(sync, SANDBOX_CLI_LOGIN_SYNC_OFF, text);
+      for (const provider of PROVIDER_PLANS.map((plan) => plan.id)) {
+        assert.equal(sandboxCliLoginSyncAllows(sync, provider), false, `${text} ${provider}`);
+      }
+    }
+    const every = readSandboxCliLoginSync('{"sync_cli_logins":true}');
+    assert.deepEqual(every, ON);
+    assert.deepEqual(readSandboxCliLoginSync('{"sync_cli_logins":true,"sync_cli_providers":[]}'), ON);
+    assert.deepEqual(SANDBOX_CLI_LOGIN_PROVIDERS, ["codex", "claude", "grok", "gemini"]);
+    assert.deepEqual(
+      PROVIDER_PLANS.map((plan) => plan.id).filter((provider) => sandboxCliLoginSyncAllows(every, provider)),
+      ["claude", "codex", "gemini", "grok"],
+    );
+    const some = readSandboxCliLoginSync(
+      '{"sync_cli_logins":true,"sync_cli_providers":["grok","codex","grok"]}',
+    );
+    assert.deepEqual(some, { enabled: true, providers: ["codex", "grok"] });
+    assert.equal(sandboxCliLoginSyncAllows(some, "codex"), true);
+    assert.equal(sandboxCliLoginSyncAllows(some, "claude"), false);
+  });
+
+  it("writes the switch into the driver settings and leaves every other key as it was", () => {
+    const before = '{"workspace_dir":"/srv/work","upload_cli":true,"future_key":{"a":1}}';
+    const kept = { workspace_dir: "/srv/work", upload_cli: true, future_key: { a: 1 } };
+    const on = writeSandboxCliLoginSync(before, ON);
+    assert.deepEqual(JSON.parse(on), { ...kept, sync_cli_logins: true });
+    const some = writeSandboxCliLoginSync(on, { enabled: true, providers: ["grok", "codex"] });
+    assert.deepEqual(JSON.parse(some), {
+      ...kept,
+      sync_cli_logins: true,
+      sync_cli_providers: ["codex", "grok"],
+    });
+    // Back to every provider drops the list, and off drops both keys: the text is what it was before.
+    assert.equal(writeSandboxCliLoginSync(some, ON), on);
+    assert.equal(writeSandboxCliLoginSync(some, SANDBOX_CLI_LOGIN_SYNC_OFF), before);
+    assert.equal(writeSandboxCliLoginSync("", ON), '{"sync_cli_logins":true}');
+    assert.equal(writeSandboxCliLoginSync('{"sync_cli_logins":true}', SANDBOX_CLI_LOGIN_SYNC_OFF), "");
+    // Off never leaves a list behind that a later "true" typed by hand would bring back to life.
+    assert.equal(
+      writeSandboxCliLoginSync('{"sync_cli_providers":["codex"]}', SANDBOX_CLI_LOGIN_SYNC_OFF),
+      "",
+    );
+    // A change that changes nothing hands the text back as it was typed.
+    const spaced = '{ "sync_cli_logins": true,\n  "sync_cli_providers": ["codex"] }';
+    assert.equal(writeSandboxCliLoginSync(spaced, { enabled: true, providers: ["codex"] }), spaced);
+    assert.equal(writeSandboxCliLoginSync("{broken", ON), "{broken");
+    // What is written reads back as the same setting.
+    for (const sync of [ON, SANDBOX_CLI_LOGIN_SYNC_OFF, { enabled: true, providers: ["claude" as const] }]) {
+      assert.deepEqual(readSandboxCliLoginSync(writeSandboxCliLoginSync(before, sync)), sync);
+    }
+  });
+
+  it("sends the switch with a saved profile, and nothing when it did not change", () => {
+    const stored = profile({
+      kind: "boat",
+      has_secret: true,
+      extra_config_json: '{"type":"small","note":"mine"}',
+    });
+    const form = sandboxProfileToForm(stored);
+    const on = { ...form, extraConfigJson: writeSandboxCliLoginSync(form.extraConfigJson, ON) };
+    assert.deepEqual(buildUpdateSandboxProfileRequest(on, stored, KINDS), {
+      extra_config_json: '{"type":"small","note":"mine","sync_cli_logins":true}',
+    });
+    const offAgain = {
+      ...on,
+      extraConfigJson: writeSandboxCliLoginSync(on.extraConfigJson, SANDBOX_CLI_LOGIN_SYNC_OFF),
+    };
+    assert.deepEqual(buildUpdateSandboxProfileRequest(offAgain, stored, KINDS), {});
+    assert.deepEqual(validateSandboxProfileForm(on, KINDS), {});
+  });
+
+  it("never widens the list when a provider is taken out of it", () => {
+    assert.deepEqual(toggleSandboxCliLoginProvider(ON, "codex"), { enabled: true, providers: ["codex"] });
+    const two = toggleSandboxCliLoginProvider({ enabled: true, providers: ["grok"] }, "codex");
+    assert.deepEqual(two, { enabled: true, providers: ["codex", "grok"] });
+    const one = toggleSandboxCliLoginProvider(two, "codex");
+    assert.deepEqual(one, { enabled: true, providers: ["grok"] });
+    // why: an empty list means every provider, so taking out the last one turns the sync off instead
+    assert.deepEqual(toggleSandboxCliLoginProvider(one, "grok"), SANDBOX_CLI_LOGIN_SYNC_OFF);
+    assert.deepEqual(
+      toggleSandboxCliLoginProvider(SANDBOX_CLI_LOGIN_SYNC_OFF, "codex"),
+      SANDBOX_CLI_LOGIN_SYNC_OFF,
+    );
+    assert.deepEqual(toggleSandboxCliLoginProvider(ON, "opencode"), ON);
+  });
+
+  it("refuses a switch or a provider list the daemon would refuse", () => {
+    assert.equal(
+      validateSandboxExtraConfig(
+        '{"sync_cli_logins":true,"sync_cli_providers":["codex","claude","grok","gemini"],"guest_home_dir":"/home/user"}',
+      ),
+      null,
+    );
+    assert.equal(validateSandboxExtraConfig('{"sync_cli_logins":false,"sync_cli_providers":[]}'), null);
+    for (const value of ['"true"', "1", "null", "[true]"]) {
+      assert.equal(
+        validateSandboxExtraConfig(`{"sync_cli_logins":${value}}`),
+        "sync_cli_logins must be true or false.",
+        value,
+      );
+    }
+    for (const value of ['"codex"', "null", '["opencode"]', '["codex",7]', '["Codex"]']) {
+      assert.equal(
+        validateSandboxExtraConfig(`{"sync_cli_providers":${value}}`),
+        'sync_cli_providers must be a list of "codex", "claude", "grok", "gemini".',
+        value,
+      );
+    }
+    assert.equal(validateSandboxExtraConfig('{"guest_home_dir":7}'), "guest_home_dir must be a string.");
+    for (const value of ["home/user", "/home/us er", "/home/$USER", "/home/../root", "/home/`id`"]) {
+      assert.equal(
+        validateSandboxExtraConfig(JSON.stringify({ guest_home_dir: value })),
+        "guest_home_dir must be an absolute path of letters, digits, '/', '.', '_' and '-', such as /home/user.",
+        value,
+      );
+    }
+  });
+
+  it("names the switch and says what it copies, where to, and that nothing comes back", () => {
+    assert.equal(SANDBOX_CLI_LOGIN_SYNC_LABEL, "Sync local CLI logins into VMs");
+    assert.equal(
+      SANDBOX_CLI_LOGIN_SYNC_HELP,
+      "Copies your local CLI login file (`auth.json` / `.credentials.json`, mode `0600`) one-way into VMs on this profile so Codex, Claude, and Grok subscriptions work automatically for every Captain and crewmate — never synced back to your machine.",
+    );
+    assert.deepEqual(SANDBOX_CLI_LOGIN_PROVIDERS.map(sandboxCliLoginProviderLabel), [
+      "Codex",
+      "Claude",
+      "Grok",
+      "Gemini CLI",
+    ]);
+    assert.equal(sandboxCliLoginSyncTitle(SANDBOX_CLI_LOGIN_SYNC_OFF), "");
+    assert.equal(
+      sandboxCliLoginSyncTitle(ON),
+      "Copies the local CLI login of Codex, Claude, Grok and Gemini CLI from this machine into this profile's VMs before a turn, one way.",
+    );
+    assert.equal(
+      sandboxCliLoginSyncTitle({ enabled: true, providers: ["codex"] }),
+      "Copies the local CLI login of Codex from this machine into this profile's VMs before a turn, one way.",
+    );
+  });
+
+  it("turns a sign-in kept on this machine into one that is ready, once the profile copies it", () => {
+    const accounts = [seat("codex", "acc-codex"), seat("grok", "acc-grok")];
+    const logins: SandboxCliLogins = { codex: copyable("acc-codex"), grok: copyable("acc-grok") };
+
+    const off = sandboxAccountReadiness(accounts, { logins });
+    assert.deepEqual(lines(off), [
+      "Codex ✗ signed in on this machine only",
+      "Grok ✗ signed in on this machine only",
+    ]);
+    assert.equal(off.state, "needs_attention");
+    assert.equal(
+      off.blocked[0]?.fix,
+      "Codex signs in through its CLI on this machine. Turn on CLI login sync for the profile, or run its agents on this machine.",
+    );
+    const offer = sandboxCliLoginSyncOffer(off);
+    assert.deepEqual(offer?.providers, ["codex", "grok"]);
+    assert.match(offer?.hint ?? "", /^Copies the CLI login file of Codex and Grok from this machine /);
+    assert.match(offer?.hint ?? "", /never copied back/);
+
+    const on = sandboxAccountReadiness(accounts, { sync: ON, logins });
+    assert.deepEqual(lines(on), ["Codex ✓ ready via CLI login sync", "Grok ✓ ready via CLI login sync"]);
+    assert.equal(on.state, "ready");
+    assert.deepEqual(on.blocked, []);
+    assert.deepEqual(
+      on.providers.map((found) => [found.via, found.fix]),
+      [
+        ["cli_login_sync", ""],
+        ["cli_login_sync", ""],
+      ],
+    );
+    assert.equal(sandboxCliLoginSyncOffer(on), null);
+  });
+
+  it("copies only for the providers the profile lists", () => {
+    const accounts = [seat("codex", "acc-codex"), seat("grok", "acc-grok")];
+    const logins: SandboxCliLogins = { codex: copyable("acc-codex"), grok: copyable("acc-grok") };
+    const codexOnly = sandboxAccountReadiness(accounts, {
+      sync: { enabled: true, providers: ["codex"] },
+      logins,
+    });
+    assert.deepEqual(lines(codexOnly), [
+      "Codex ✓ ready via CLI login sync",
+      "Grok ✗ signed in on this machine only",
+    ]);
+    assert.equal(
+      codexOnly.blocked[0]?.fix,
+      "Grok signs in through its CLI on this machine. Add it to the providers whose CLI login the profile copies, or run its agents on this machine.",
+    );
+    // why: the person left Grok out on purpose, so one press must not put it back
+    assert.equal(sandboxCliLoginSyncOffer(codexOnly), null);
+  });
+
+  it("promises nothing about a login the daemon has not looked at", () => {
+    const accounts = [seat("codex", "acc-codex")];
+    const blind = sandboxAccountReadiness(accounts, { sync: ON });
+    assert.deepEqual(lines(blind), [
+      "Codex ✗ CLI login sync is on, and its login on this machine has not been checked yet",
+    ]);
+    assert.equal(blind.providers[0]?.state, "login_not_copied");
+    assert.equal(blind.state, "needs_attention");
+    // why: a room speaks of what is known to stand in the way, and here nothing is; a turn that finds no login to copy says so itself
+    assert.equal(sandboxAgentAccountNote({ provider: "codex" }, accounts, "boat.dev", { sync: ON }), null);
+    // An account connected after the daemon looked is not taken for one it found a login for.
+    const stale = sandboxAccountReadiness(accounts, { sync: ON, logins: { codex: copyable("acc-older") } });
+    assert.deepEqual(lines(stale), lines(blind));
+    assert.equal(sandboxCliLoginSyncOffer(sandboxAccountReadiness(accounts, { logins: {} })), null);
+    // With the switch off and nothing known, every answer is what it was before the switch existed.
+    assert.deepEqual(
+      sandboxAccountReadiness(accounts, { sync: SANDBOX_CLI_LOGIN_SYNC_OFF, logins: null }),
+      sandboxAccountReadiness(accounts),
+    );
+  });
+
+  it("keeps Antigravity marked as a daemon on this machine, with the switch on or off", () => {
+    const gemini = [seat("gemini", "acc-agy")];
+    for (const sync of [undefined, ON]) {
+      const readiness = sandboxAccountReadiness(gemini, { sync, logins: AGY });
+      assert.deepEqual(lines(readiness), ["Gemini ✗ Antigravity (`agy`): local daemon on this machine only"]);
+      assert.equal(readiness.providers[0]?.state, "local_daemon");
+      assert.equal(
+        readiness.providers[0]?.fix,
+        `${AGY_REASON} Run its agents on this machine, or use a VM image where \`agy\` is already signed in.`,
+      );
+      assert.equal(readiness.state, "needs_attention");
+      // why: the switch copies a file, and this sign-in has none, so offering it would promise what it cannot do
+      assert.equal(sandboxCliLoginSyncOffer(readiness), null);
+      assert.equal(readiness.providers[0]?.syncWouldHelp, undefined);
+    }
+    // A Gemini CLI login file is a file like any other, and is copied like any other.
+    const cli = sandboxAccountReadiness(gemini, { sync: ON, logins: { gemini: copyable("acc-agy") } });
+    assert.deepEqual(lines(cli), ["Gemini ✓ ready via CLI login sync"]);
+  });
+
+  it("says how many accounts are covered, and what holds the others back", () => {
+    const logins: SandboxCliLogins = {
+      claude: {
+        ...copyable("acc-1"),
+        accounts: [
+          entry("acc-1", "syncable"),
+          entry("acc-2", "unresolved", WRAPPER_REASON, WRAPPER_FIX),
+          entry("acc-token", "token_forwarded"),
+        ],
+      },
+    };
+    const token = { env_var_name: "CLAUDE_CODE_OAUTH_TOKEN", has_secret: true };
+    const three = [seat("claude", "acc-1"), seat("claude", "acc-2"), seat("claude", "acc-token", token)];
+    const some = sandboxAccountReadiness(three, { sync: ON, logins });
+    assert.deepEqual(lines(some), ["Claude ✓ ready via CLI login sync (2 of 3 accounts)"]);
+    assert.equal(some.state, "ready");
+    assert.equal(some.providers[0]?.fix, `${WRAPPER_REASON} ${WRAPPER_FIX}`);
+
+    // With the switch off the token account still counts, and the switch is offered for the login it could copy.
+    const off = sandboxAccountReadiness(three, { logins });
+    assert.deepEqual(lines(off), ["Claude ✓ ready for MicroVMs (1 of 3 accounts)"]);
+    assert.equal(off.providers[0]?.fix, "");
+    assert.deepEqual(sandboxCliLoginSyncOffer(off)?.providers, ["claude"]);
+
+    // An account whose login cannot be found for sure is told with the daemon's own reason and advice.
+    const none = sandboxAccountReadiness([seat("claude", "acc-2")], { sync: ON, logins });
+    assert.deepEqual(lines(none), ["Claude ✗ its CLI login folder cannot be told from here"]);
+    assert.equal(none.providers[0]?.state, "login_not_copied");
+    assert.equal(none.blocked[0]?.fix, `${WRAPPER_REASON} ${WRAPPER_FIX}`);
+    assert.equal(sandboxCliLoginSyncOffer(none), null);
+
+    // A token account is ready by its token, and is never said to be copied.
+    const byToken = sandboxAccountReadiness([seat("claude", "acc-token", token)], { sync: ON, logins });
+    assert.deepEqual(lines(byToken), ["Claude ✓ ready for MicroVMs"]);
+    assert.equal(byToken.providers[0]?.via, undefined);
+  });
+
+  it("names each reason a login is not copied", () => {
+    const told = (state: SandboxCliLoginState) =>
+      lines(
+        sandboxAccountReadiness([seat("codex", "acc-codex")], {
+          sync: ON,
+          logins: {
+            codex: {
+              available: state === "blocked",
+              syncable: false,
+              state,
+              reason: "Why.",
+              fix: "Do this.",
+              accounts: [entry("acc-codex", state, "Why.", "Do this.")],
+            },
+          },
+        }),
+      );
+    assert.deepEqual(told("not_found"), ["Codex ✗ no CLI login found on this machine"]);
+    assert.deepEqual(told("blocked"), ["Codex ✗ its CLI login was refused by a safety check"]);
+    assert.deepEqual(told("unresolved"), ["Codex ✗ its CLI login folder cannot be told from here"]);
+  });
+
+  it("counts the login this machine's CLI holds for a provider with no account at all", () => {
+    const usual: SandboxCliLogins = { codex: copyable() };
+    const off = sandboxAccountReadiness([], { needed: ["codex"], logins: usual });
+    assert.equal(off.state, "no_accounts");
+    assert.deepEqual(lines(off), ["Codex ✗ no account connected"]);
+    assert.deepEqual(sandboxCliLoginSyncOffer(off)?.providers, ["codex"]);
+
+    const on = sandboxAccountReadiness([], { needed: ["codex"], sync: ON, logins: usual });
+    assert.equal(on.state, "ready");
+    assert.deepEqual(lines(on), ["Codex ✓ ready via CLI login sync (the login on this machine)"]);
+    // A provider nobody needs and nobody connected is still not listed.
+    assert.deepEqual(sandboxAccountReadiness([], { sync: ON, logins: usual }).providers, []);
+  });
+
+  it("tells one agent what the switch would change for it", () => {
+    const accounts = [
+      seat("codex", "acc-codex"),
+      seat("gemini", "acc-agy"),
+      seat("claude", "acc-2"),
+    ];
+    const logins: SandboxCliLogins = {
+      ...AGY,
+      codex: copyable("acc-codex"),
+      claude: {
+        available: false,
+        syncable: false,
+        state: "unresolved",
+        reason: WRAPPER_REASON,
+        fix: WRAPPER_FIX,
+        accounts: [entry("acc-2", "unresolved", WRAPPER_REASON, WRAPPER_FIX)],
+      },
+    };
+    const codex = { provider: "codex" as const };
+    assert.equal(
+      sandboxAgentAccountNote(codex, accounts, "boat.dev", { logins })?.fix,
+      'Turn on "Sync local CLI logins into VMs" on its sandbox profile, or run this agent on this machine.',
+    );
+    assert.equal(sandboxAgentAccountNote(codex, accounts, "boat.dev", { sync: ON, logins }), null);
+    assert.equal(
+      sandboxAgentAccountNote(codex, accounts, "boat.dev", {
+        sync: { enabled: true, providers: ["grok"] },
+        logins,
+      })?.fix,
+      "Add Codex to the providers whose CLI login its sandbox profile copies, or run this agent on this machine.",
+    );
+    assert.deepEqual(
+      sandboxAgentAccountNote({ provider: "gemini" }, accounts, "boat.dev", { sync: ON, logins }),
+      {
+        provider: "gemini",
+        label: "Gemini",
+        state: "local_daemon",
+        pill: "Gemini sign-in not in VM",
+        text: "This Gemini account signs in through a daemon on this machine, which leaves no login file to copy, so it cannot be used inside boat.dev.",
+        fix: AGY_FIX,
+      },
+    );
+    assert.deepEqual(
+      sandboxAgentAccountNote({ provider: "claude", accountId: "acc-2" }, accounts, "boat.dev", {
+        sync: ON,
+        logins,
+      }),
+      {
+        provider: "claude",
+        label: "Claude",
+        state: "login_not_copied",
+        pill: "Claude login not copied",
+        text: `The CLI login of this Claude account cannot be copied into boat.dev. ${WRAPPER_REASON}`,
+        fix: WRAPPER_FIX,
+      },
+    );
+  });
+
+  it("says under the provider chips why one cannot be chosen, and which accounts are left out", () => {
+    assert.deepEqual(sandboxCliLoginNotes(null), []);
+    assert.deepEqual(sandboxCliLoginNotes({ codex: copyable("acc-codex") }), []);
+    assert.deepEqual(
+      sandboxCliLoginNotes({
+        ...AGY,
+        codex: copyable("acc-codex"),
+        claude: {
+          ...copyable("acc-1"),
+          accounts: [
+            entry("acc-1", "syncable"),
+            entry("acc-2", "unresolved", WRAPPER_REASON, WRAPPER_FIX),
+            entry("acc-token", "token_forwarded"),
+          ],
+        },
+      }),
+      [
+        {
+          provider: "claude",
+          label: "Claude",
+          text: `1 of its 2 accounts is left out. ${WRAPPER_REASON} ${WRAPPER_FIX}`,
+        },
+        {
+          provider: "gemini",
+          label: "Gemini CLI",
+          // The daemon speaks of one agent's turn. Under the chips of a profile it is every agent of the provider.
+          text: `${AGY_REASON} Run its agents on this machine, or use a VM image where \`agy\` is already signed in.`,
+        },
+      ],
+    );
   });
 });
 

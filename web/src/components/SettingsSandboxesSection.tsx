@@ -22,6 +22,7 @@ import {
   isRestingSandboxState,
   isSoloSandboxProfile,
   liveSandboxInstances,
+  readSandboxCliLoginSync,
   sandboxCapabilityChips,
   sandboxMoveTargets,
   sandboxProbeStatus,
@@ -32,12 +33,14 @@ import {
   sandboxProfileUsers,
   sandboxSecretStatus,
   splitSandboxProviderMessage,
+  writeSandboxCliLoginSync,
   type SandboxErrorText,
   type SandboxProfileUser,
   type SandboxSettingsRequest,
 } from "../utils/sandboxes";
 import {
   sandboxAccountReadiness,
+  sandboxCliLoginSyncTitle,
   sandboxProfileAgentProviders,
   sandboxProfileFacts,
   sandboxProfileWhere,
@@ -73,12 +76,12 @@ interface ProfileCardProps {
   /** Called once the profile is gone, so the keyboard is not left on a card that no longer exists. */
   readonly onDeleted: () => void;
   readonly onAssignProject: (projectId: string, profileId: string | null) => Promise<void>;
-  readonly onAssignCaptain: (missionId: string, profileId: string | null) => Promise<void>;
+  readonly onAssignCaptain: (missionId: string, profileId: string | null, from?: string) => Promise<void>;
   readonly onAssignWorker?: ((workerId: string, profileId: string | null) => Promise<void>) | undefined;
   readonly onOpenAccounts?: ((provider?: ProviderPlan) => void) | undefined;
 }
 
-type CardBusy = "probe" | "toggle" | "delete" | "move";
+type CardBusy = "probe" | "toggle" | "delete" | "move" | "login-sync";
 
 function SandboxProfileCard({
   profile,
@@ -109,8 +112,11 @@ function SandboxProfileCard({
   const mountedRef = useRef(true);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const deleteRef = useRef<HTMLButtonElement | null>(null);
+  const editRef = useRef<HTMLButtonElement | null>(null);
   const toggleRef = useRef<HTMLInputElement | null>(null);
   const shownConfirmRef = useRef<"disable" | "delete" | null>(null);
+  /** True from the moment this card turned CLI login sync on until the keyboard has been looked after. */
+  const loginSyncedRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -159,9 +165,14 @@ function SandboxProfileCard({
   const agentProviders = isLocal
     ? []
     : sandboxProfileAgentProviders(profile.id, projects, missions, workers);
+  const loginSync = readSandboxCliLoginSync(profile.extra_config_json);
   const accountReadiness =
     accounts && agentProviders.length > 0
-      ? sandboxAccountReadiness(accounts, { needed: agentProviders })
+      ? sandboxAccountReadiness(accounts, {
+          needed: agentProviders,
+          sync: loginSync,
+          logins: detect?.cli_logins,
+        })
       : null;
 
   const movable = users.filter(
@@ -214,6 +225,35 @@ function SandboxProfileCard({
     );
   }
 
+  function enableLoginSync() {
+    void run(
+      "login-sync",
+      async () => {
+        const next = writeSandboxCliLoginSync(profile.extra_config_json, {
+          enabled: true,
+          providers: loginSync.providers,
+        });
+        if (next !== profile.extra_config_json) {
+          onSaved(await client.updateSandboxProfile(profile.id, { extra_config_json: next }));
+          loginSyncedRef.current = true;
+        }
+      },
+      "Could not turn CLI login sync on.",
+    );
+  }
+
+  // why: the button that turned the copy on goes away with the note it stood in, and the keyboard would be left on nothing; Edit is where the copy is turned off again
+  useEffect(() => {
+    if (!loginSyncedRef.current || busy !== null || !loginSync.enabled) {
+      return;
+    }
+    loginSyncedRef.current = false;
+    const active = document.activeElement;
+    if (active === null || active === document.body || !active.isConnected) {
+      editRef.current?.focus({ preventScroll: true });
+    }
+  });
+
   function handleToggle(next: boolean) {
     setError(null);
     // why: turning a MicroVM profile off stops its agents, so that direction asks first; turning it on never does
@@ -255,7 +295,7 @@ function SandboxProfileCard({
           if (user.type === "project") {
             await onAssignProject(user.id, target);
           } else if (user.type === "captain") {
-            await onAssignCaptain(user.id, target);
+            await onAssignCaptain(user.id, target, profile.id);
           } else if (onAssignWorker) {
             await onAssignWorker(user.id, target);
           }
@@ -340,6 +380,7 @@ function SandboxProfileCard({
             </button>
           )}
           <button
+            ref={editRef}
             type="button"
             className="btn-pill btn-pill-subtle"
             data-action="edit-sandbox-profile"
@@ -388,6 +429,15 @@ function SandboxProfileCard({
           {profile.network_isolated && (
             <span className="sbx-chip" title="VMs are requested with no outbound network.">
               No outbound network
+            </span>
+          )}
+          {loginSync.enabled && (
+            <span
+              className="sbx-chip sbx-chip-accent"
+              title={sandboxCliLoginSyncTitle(loginSync)}
+              data-sandbox-cli-logins="synced"
+            >
+              CLI logins synced
             </span>
           )}
           {where.label &&
@@ -484,6 +534,14 @@ function SandboxProfileCard({
           readiness={accountReadiness}
           title="Agents that use this profile cannot all sign in inside a MicroVM"
           onOpenAccounts={onOpenAccounts}
+          loginSync={{
+            profileName: profile.name,
+            enabled: loginSync.enabled,
+            busy: busy === "login-sync",
+            // why: the card shows what went wrong with any of its buttons in one place, under the note
+            error: "",
+            onEnable: enableLoginSync,
+          }}
         />
       )}
 
@@ -940,8 +998,10 @@ export function SettingsSandboxesSection({
     ],
     [profiles, projects, missions, allWorkers],
   );
-  // why: a card speaks for the agents its own profile runs, so the section only speaks while no agent is in a MicroVM yet, or when there is no account at all
-  const readiness = accounts ? sandboxAccountReadiness(accounts) : null;
+  // why: a card speaks for the agents its own profile runs, so the section only speaks while no agent is in a MicroVM yet, or when there is no account at all; it belongs to no single profile, so it counts no copied login and only says where one could be
+  const readiness = accounts
+    ? sandboxAccountReadiness(accounts, { logins: detect?.cli_logins })
+    : null;
   const showAccountNote =
     hasMicroVmProfile &&
     readiness !== null &&

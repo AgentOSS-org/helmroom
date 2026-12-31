@@ -21,6 +21,8 @@ const SANDBOX: Readonly<Record<string, string>> = Object.fromEntries(
   SANDBOX_FILES.map((name) => [name, read(name)]),
 );
 const SANDBOXES = SANDBOX["sandboxes.css"]!;
+const SANDBOX_CONNECT = SANDBOX["sandbox-connect.css"]!;
+const SANDBOX_SETTINGS = SANDBOX["sandbox-settings.css"]!;
 
 interface Rule {
   readonly selector: string;
@@ -202,6 +204,10 @@ const EDGE = 3;
 /** The surfaces a dialog, a Settings card and a card set inside either one put behind their words. */
 const SURFACES = ["--surface-elevated", "--surface", "--bg"] as const;
 
+/** A pill that names a choice which cannot be made here. It keeps the keyboard, so it only says that it is off. */
+const HELD_PILL =
+  '.sbx-pill[aria-disabled="true"], .sbx-pill[aria-disabled="true"]:hover, .sbx-pill[aria-disabled="true"]:focus-visible';
+
 /** A primary button that cannot be pressed: switched off, or only saying so to keep the keyboard while it is busy. */
 const PRIMARY_OFF = '.btn-pill-accent:disabled, .btn-pill.btn-pill-accent[aria-disabled="true"]';
 
@@ -308,6 +314,20 @@ describe("what can be read in the dark and the light theme", () => {
       assertReads(theme, tokens, "var(--ok-text)", ["var(--ok-subtle)", ready], TEXT);
     });
 
+    it(`${theme}: the words of CLI login sync: its pill, its notes and a chip that cannot be pressed`, () => {
+      const pill = rule(SANDBOXES, ".sbx-chip-accent");
+      const chip = rule(SANDBOXES, HELD_PILL);
+      for (const surface of SURFACES) {
+        const under = `var(${surface})`;
+        assertReads(theme, tokens, pill.get("color") ?? "", [pill.get("background") ?? "", under], TEXT);
+        // The name that leads a note under the chips, and the line that says the sync is on.
+        assertReads(theme, tokens, declared(SANDBOX_CONNECT, ".sbx-login-note-name", "color"), [under], TEXT);
+        assertReads(theme, tokens, declared(SANDBOX_SETTINGS, ".sbx-login-on", "color"), [under], TEXT);
+      }
+      // why: a chip that cannot be pressed still names a provider, so it is dimmed and never faded past reading
+      assertReads(theme, tokens, chip.get("color") ?? "", [declared(SANDBOXES, ".sbx-pill", "background")], TEXT);
+    });
+
     it(`${theme}: the resting edge of a field, against the field and against what is around it`, () => {
       for (const surface of SURFACES) {
         assertReads(theme, tokens, "var(--field-line)", [`var(${surface})`], EDGE);
@@ -404,6 +424,33 @@ describe("where those colours are used", () => {
         );
       }
     }
+  });
+
+  it("writes what CLI login sync says in the inks that are measured above", () => {
+    const pill = rule(SANDBOXES, ".sbx-chip-accent");
+    assert.equal(pill.get("color"), "var(--accent-text)");
+    assert.equal(pill.get("background"), "var(--accent-subtle)");
+    // What the one-press button does, and why a chip cannot be pressed, are helper text.
+    assert.equal(declared(SANDBOX_SETTINGS, ".sbx-login-offer-hint", "color"), "var(--ink-quiet)");
+    // The button that turns the sync on says "Enabling…" while it waits, on a fill the quiet ink is measured on.
+    const waiting = rule(
+      SANDBOX_SETTINGS,
+      '.sbx-login-offer .btn-pill[aria-disabled="true"], .sbx-login-offer .btn-pill[aria-disabled="true"]:hover',
+    );
+    assert.equal(waiting.get("color"), "var(--ink-quiet)");
+    assert.equal(waiting.get("background"), "var(--surface)");
+    assert.equal(waiting.get("opacity"), undefined);
+    assert.equal(declared(SANDBOX_CONNECT, ".sbx-login-notes", "color"), "var(--ink-quiet)");
+    const held = rule(SANDBOXES, HELD_PILL);
+    assert.equal(held.get("color"), "var(--ink-quiet)");
+    assert.equal(held.get("cursor"), "not-allowed");
+    // why: fading the whole chip would fade the name of the provider with it
+    assert.equal(held.get("opacity"), undefined);
+    assert.equal(
+      rules(SANDBOXES).find((found) => found.selector.includes(".sbx-pill:disabled")),
+      undefined,
+      "a chip that is switched off would drop the keyboard",
+    );
   });
 
   it("draws the edge of a field in the colour made for it", () => {
@@ -660,4 +707,16 @@ describe("Settings in a narrow window", () => {
       itemFont * lineHeight;
     assert.ok(tall >= 44 && tall <= 52, `the row is ${tall.toFixed(1)}px tall`);
   });
+});
+
+describe("Switchboard text contrast", () => {
+  for (const [theme, tokens] of THEMES) {
+    it(`${theme} keeps provider states, selection and saved text legible`, () => {
+      for (const ink of ["--ink", "--ink-secondary", "--ok-text", "--warn-text", "--accent-text"]) {
+        assertReads(theme, tokens, `var(${ink})`, ["var(--surface)"], TEXT);
+      }
+      assertReads(theme, tokens, "var(--accent-text)", ["var(--accent-subtle)", "var(--surface)"], TEXT);
+      assertReads(theme, tokens, "var(--ink-secondary)", ["var(--surface-active)"], TEXT);
+    });
+  }
 });

@@ -9,8 +9,10 @@ use std::time::Duration;
 use helmroom_core::sandbox::{validate_guest_path, validate_synced_rel_path};
 use helmroom_core::{CaptainError, ErrorCode};
 use helmroom_store::SandboxArtifactDir;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::JoinSet;
 
+use super::auth_sync::is_login_path;
 use super::{CancelToken, DriverContext, ExecSpec, SandboxDriver, exec_collect, sh_quote};
 
 /// Folder names that are never copied in either direction.
@@ -41,7 +43,10 @@ fn is_skipped_name(name: &str) -> bool {
 /// True when every part of a workspace-relative path may be copied.
 #[must_use]
 pub fn is_synced_path(rel: &str) -> bool {
-    validate_synced_rel_path(rel).is_ok() && !rel.split('/').any(is_skipped_name)
+    validate_synced_rel_path(rel).is_ok()
+        && !rel.split('/').any(is_skipped_name)
+        // why: a CLI login is copied into a guest's home on purpose and must never come back with the workspace, wherever a profile puts its workspace folder; it is not sent with it either, so both sides agree on what is synced
+        && !is_login_path(rel)
 }
 
 /// How much one sync may move.
@@ -62,6 +67,29 @@ impl Default for SyncLimits {
             concurrency: 8,
         }
     }
+}
+
+// All VM syncs share one budget. Charge by KiB before reading, with a
+// little headroom for host or guest changes between listing and transfer.
+const PAYLOAD_KIB: usize = 64 * 1024;
+static PAYLOADS: Semaphore = Semaphore::const_new(PAYLOAD_KIB);
+
+async fn transfer_budget(
+    size: u64,
+    limit: u64,
+    cancel: &CancelToken,
+) -> Result<(SemaphorePermit<'static>, u64), CaptainError> {
+    let max = limit
+        .min(size.saturating_add(64 * 1024))
+        .min(PAYLOAD_KIB as u64 * 1024);
+    let units =
+        u32::try_from(max.div_ceil(1024)).map_err(|_| sync_error("Invalid transfer size."))?;
+    let permit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(cancelled()),
+        slot = PAYLOADS.acquire_many(units) => slot.map_err(|_|cancelled())?,
+    };
+    Ok((permit, max))
 }
 
 /// Size, modification time in seconds and executable bit of a file on one side.
@@ -201,6 +229,9 @@ fn scan_host(root: &Path, limits: SyncLimits) -> (BTreeMap<String, FileSig>, Vec
                 format!("{prefix}/{name}")
             };
             if validate_synced_rel_path(&rel).is_err() {
+                continue;
+            }
+            if meta.is_file() && is_login_path(&rel) {
                 continue;
             }
             if meta.is_dir() {
@@ -502,10 +533,13 @@ pub async fn push_tree(
             let target = target.clone();
             let dir = Arc::clone(&dir);
             let dest = guest_path(guest_root, &rel)?;
-            let max = limits.max_file_bytes;
+            let cancel = cancel.clone();
             tasks.spawn(async move {
+                let (permit, max) = transfer_budget(sig.0, limits.max_file_bytes, &cancel).await?;
                 let read_rel = rel.clone();
-                let bytes = match blocking(move || dir.read(&read_rel, max)).await? {
+                let (_permit, result) =
+                    blocking(move || (permit, dir.read(&read_rel, max))).await?;
+                let bytes = match result {
                     Ok(bytes) => bytes,
                     // why: a file removed or turned into a link since the scan is simply not sent
                     Err(err)
@@ -632,8 +666,9 @@ pub async fn pull_tree(
             let target = target.clone();
             let dir = Arc::clone(&dir);
             let source = guest_path(guest_root, &rel)?;
-            let max = limits.max_file_bytes;
+            let cancel = cancel.clone();
             tasks.spawn(async move {
+                let (permit, max) = transfer_budget(sig.0, limits.max_file_bytes, &cancel).await?;
                 let bytes = target
                     .driver
                     .download(&target.ctx, &target.vm_id, &source, max)
@@ -641,6 +676,7 @@ pub async fn pull_tree(
                 let size = bytes.len() as u64;
                 let write_rel = rel.clone();
                 let host_sig = blocking(move || {
+                    let _permit = permit;
                     dir.write(&write_rel, &bytes, sig.2)?;
                     Ok::<_, CaptainError>(dir.stat(&write_rel))
                 })
@@ -735,6 +771,21 @@ pub async fn pull_tree(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn large_sync_files_share_a_cancellable_budget() -> Result<(), CaptainError> {
+        let cancel = CancelToken::new();
+        let max = SyncLimits::default().max_file_bytes;
+        let (large, admitted) = transfer_budget(max, max, &cancel).await?;
+        assert_eq!(admitted, max);
+        assert!(PAYLOADS.try_acquire().is_err());
+        cancel.cancel();
+        assert!(transfer_budget(1, max, &cancel).await.is_err());
+        drop(large);
+        let (_slot, small) = transfer_budget(100, max, &CancelToken::new()).await?;
+        assert!(small >= 100 && small < max);
+        Ok(())
+    }
+
     #[test]
     fn only_plain_paths_outside_skipped_folders_are_synced() {
         for ok in [
@@ -764,6 +815,62 @@ mod tests {
         ] {
             assert!(!is_synced_path(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_cli_login_never_travels_with_a_workspace() {
+        // Where a login lies when a profile puts its workspace at the guest user's home or above it.
+        for login in [
+            ".codex/auth.json",
+            ".claude/.credentials.json",
+            "home/user/.grok/auth.json",
+            "home/user/.gemini/oauth_creds.json",
+            ".gemini/google_accounts.json",
+            ".codex/.helmroom-login-sync",
+            ".codex/.helmroom-login-incoming/auth.json",
+            "home/user/.claude/.helmroom-login-incoming/.credentials.json",
+        ] {
+            assert!(!is_synced_path(login), "{login}");
+        }
+        // The same names anywhere else are ordinary files.
+        for ordinary in [
+            "auth.json",
+            "src/auth.json",
+            "codex/auth.json",
+            ".codex/config.toml",
+            "notes/.credentials.json",
+        ] {
+            assert!(is_synced_path(ordinary), "{ordinary}");
+        }
+
+        // A guest that lists a login is not believed: it is never read back.
+        let listed = "12 1700000000 600 ./.codex/auth.json\n12 1700000000 600 ./home/user/.claude/.credentials.json\n9 1700000000 600 ./.codex/.helmroom-login-sync\n7 1700000000 644 ./.codex/config.toml\n::helmroom-list-end\n";
+        assert_eq!(
+            parse_stat_lines(listed)
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec![".codex/config.toml"]
+        );
+
+        // And a login that lies in the shared folder on this machine is not sent into a guest with it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for (folder, file) in [
+            (".codex", "auth.json"),
+            (".codex", "config.toml"),
+            ("home/user/.claude", ".credentials.json"),
+            ("home/user/.claude", "settings.json"),
+        ] {
+            std::fs::create_dir_all(root.join(folder)).expect("folder");
+            std::fs::write(root.join(folder).join(file), "made up").expect("file");
+        }
+        let (files, skipped) = scan_host(root, SyncLimits::default());
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(
+            files.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec![".codex/config.toml", "home/user/.claude/settings.json"]
+        );
     }
 
     #[test]

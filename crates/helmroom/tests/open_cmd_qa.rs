@@ -50,7 +50,10 @@ struct MockHealthzServer {
 
 impl MockHealthzServer {
     fn start(version: &str) -> Result<Self, TestErr> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+        Self::on(TcpListener::bind("127.0.0.1:0")?, version)
+    }
+
+    fn on(listener: TcpListener, version: &str) -> Result<Self, TestErr> {
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -266,56 +269,125 @@ PY
     Ok(())
 }
 
+/// A home folder with the desktop app and a browser, which only write down that they were started.
+#[cfg(unix)]
+struct Screen {
+    home: TempTestDir,
+}
+
+#[cfg(unix)]
+impl Screen {
+    fn new() -> Result<Self, TestErr> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = TempTestDir::new("helmroom-open-screen")?;
+        let bin = home.path().join(".local").join("bin");
+        fs::create_dir_all(&bin)?;
+        // why: Linux opens a browser with `xdg-open`, and macOS with `open`
+        for name in ["helmroom-desktop", "xdg-open", "open"] {
+            let (file, note) = (bin.join(name), home.path().join(name));
+            let script = format!(
+                "#!/bin/sh\nprintf 'opened %s' \"$*\" > '{}'\n",
+                note.display()
+            );
+            fs::write(&file, script)?;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(Self { home })
+    }
+
+    fn helmroom(&self) -> Command {
+        let bin = self.home.path().join(".local").join("bin");
+        let mut cmd = cli_command(self.home.path());
+        cmd.env("DISPLAY", ":99")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        cmd
+    }
+
+    /// What `name` was started with, once it was.
+    fn started(&self, name: &str) -> Option<String> {
+        for _ in 0..80 {
+            if let Ok(text) = fs::read_to_string(self.home.path().join(name))
+                && !text.is_empty()
+            {
+                return Some(text);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        None
+    }
+}
+
 #[cfg(unix)]
 #[test]
-fn open_launches_desktop_binary_when_available_and_skips_when_headless() -> Result<(), TestErr> {
-    use std::os::unix::fs::PermissionsExt;
+fn open_shows_the_app_at_the_usual_address_and_a_browser_when_asked() -> Result<(), TestErr> {
+    // why: the app only opens the usual address, so this test needs it, and leaves it alone while a Helmroom that is in use has it
+    let Ok(listener) = TcpListener::bind("127.0.0.1:7710") else {
+        return Ok(());
+    };
+    let screen = Screen::new()?;
+    let _server = MockHealthzServer::on(listener, "1.0.5")?;
+    let launched = |args: &[&str]| -> Result<Value, TestErr> {
+        let out = screen.helmroom().args(args).output()?;
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(parsed["url"], "http://127.0.0.1:7710");
+        assert_eq!(parsed["version"], "1.0.5");
+        assert_eq!(parsed["started_daemon"], false);
+        Ok(parsed["launched"].clone())
+    };
+    assert_eq!(launched(&["open", "--json"])?, "desktop");
+    assert!(screen.started("helmroom-desktop").is_some());
+    assert_eq!(launched(&["open", "--json", "--browser"])?, "browser");
 
-    let home = TempTestDir::new("helmroom-open-desktop-bin")?;
-    let local_bin = home.path().join(".local").join("bin");
-    fs::create_dir_all(&local_bin)?;
-    let marker = home.path().join("desktop-invoked.txt");
+    // why: what somebody chose in the setup counts from then on
+    let config = screen.home.path().join("cfg").join("helmroom");
+    fs::create_dir_all(&config)?;
+    let saved = "url = \"http://127.0.0.1:7710\"\nopen_with = \"terminal\"\n";
+    fs::write(config.join("config.toml"), saved)?;
+    assert_eq!(launched(&["open", "--json"])?, "none");
+    Ok(())
+}
 
-    let fake_desktop = local_bin.join("helmroom-desktop");
-    fs::write(
-        &fake_desktop,
-        format!("#!/bin/sh\nprintf 'opened' > '{}'\n", marker.display()),
-    )?;
-    fs::set_permissions(&fake_desktop, fs::Permissions::from_mode(0o755))?;
-
+#[cfg(unix)]
+#[test]
+fn open_shows_any_other_address_in_the_browser_and_skips_it_when_headless() -> Result<(), TestErr> {
+    let screen = Screen::new()?;
     let server = MockHealthzServer::start("1.0.5")?;
     let listen_arg = server.addr.to_string();
     let expected_url = format!("http://{listen_arg}");
 
-    let out = cli_command(home.path())
-        .env("DISPLAY", ":99")
-        .env("PATH", "/usr/bin:/bin")
+    let out = screen
+        .helmroom()
         .args(["open", "--json", "--listen", &listen_arg])
         .output()?;
     assert!(
         out.status.success(),
-        "helmroom open with desktop failed: stderr={}",
+        "helmroom open failed: stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
     let parsed: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(parsed["url"], expected_url);
-    assert_eq!(parsed["version"], "1.0.5");
-    assert_eq!(parsed["started_daemon"], false);
-    assert_eq!(parsed["launched"], "desktop");
-
-    let mut observed = false;
-    for _ in 0..40 {
-        if marker.is_file() {
-            observed = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(observed, "expected mock helmroom-desktop to execute");
+    assert_eq!(parsed["launched"], "browser");
+    let browser = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let with = screen.started(browser).unwrap_or_default();
+    assert!(with.contains(&expected_url), "the browser got `{with}`");
+    assert!(
+        !screen.home.path().join("helmroom-desktop").exists(),
+        "the app has the usual address built in, so it would show another Helmroom"
+    );
 
     let running_line = format!("Helmroom v1.0.5 is running at {expected_url}");
-    let quiet = cli_command(home.path())
-        .env("PATH", "/usr/bin:/bin")
+    let quiet = screen
+        .helmroom()
         .args(["open", "--no-browser", "--listen", &listen_arg])
         .output()?;
     let quiet_out = String::from_utf8_lossy(&quiet.stdout);
@@ -327,10 +399,10 @@ fn open_launches_desktop_binary_when_available_and_skips_when_headless() -> Resu
     // Only Linux detects a missing display; macOS always opens the browser.
     #[cfg(target_os = "linux")]
     {
-        let headless = cli_command(home.path())
+        let headless = screen
+            .helmroom()
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
-            .env("PATH", "/usr/bin:/bin")
             .args(["open", "--browser", "--listen", &listen_arg])
             .output()?;
         assert!(

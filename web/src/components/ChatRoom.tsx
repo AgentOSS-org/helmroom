@@ -39,8 +39,14 @@ import {
   updateRoomAttachments,
   useRoomComposerState,
 } from "../lib/chatComposerStore";
-import { CHAT_WINDOW_STEP, tailCountAtBottom } from "../lib/chatWindow";
-import { draftAfterSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
+import {
+  CHAT_WINDOW_STEP,
+  chatWindowOf,
+  newerWindowStart,
+  olderWindowStart,
+  tailCountAtBottom,
+} from "../lib/chatWindow";
+import { draftAfterFailedSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
 import {
   collectCrewDescendants,
   countOpenCrew,
@@ -52,21 +58,48 @@ import {
   SILENT_RECEIPT_LABEL,
   SILENT_RECEIPT_SHORT_LABEL,
 } from "../lib/silentReply";
-import { useViewportResizeAnchor } from "../lib/scrollAnchor";
+import { THINKING_LANE } from "../lib/paintLanes";
+import { revokePendingPreview } from "../lib/pendingAttachment";
+import { messageRowKey } from "../lib/pendingChat";
+import { EVERY_ROOM, dropRoomUi, getRoomUi, setRoomUi, useRoomUi } from "../lib/roomUiState";
+import { createListHeights, useSkippingRows } from "../lib/rowHeights";
+import { getRoomRunState, useRoomRunState, useRoomRunValue } from "../lib/runStateStore";
+import {
+  AT_NEWEST_PX,
+  firstOnScreen,
+  holdPlace,
+  keepAtNewest,
+  restorePlace,
+  useViewportResizeAnchor,
+  type HeldPlace,
+} from "../lib/scrollAnchor";
+import { useNowMs } from "../lib/sharedClock";
 import { useStableCallback } from "../lib/stableCallback";
+import { noteOwnScroll } from "../lib/typingPause";
 import { formatClockTime, formatFullDateTime } from "../lib/timeFormat";
 import { CrewDefaultsPopover } from "./CrewDefaultsPopover";
+import { ChatCardBlock } from "./ChatCardBlock";
 import { MarkdownBody } from "./MarkdownBody";
+import {
+  HillclimbIcon,
+  MissionProgressBanner,
+  MissionProgressSheet,
+} from "./MissionProgressBanner";
 import { Modal } from "./Modal";
 import { PinIcon } from "./PinsPanel";
 import { isTerminalKeyTarget } from "../terminal/terminalShortcut";
 import { TerminalTrigger } from "../terminal/TerminalTrigger";
 import { SandboxIcon, SandboxStateDot } from "./SandboxPicker";
 import { SandboxInlineText } from "./SandboxProviderIcons";
-import type { SandboxRoomNote, SandboxTone } from "../utils/sandboxes";
+import {
+  applySandboxRunNote,
+  type RoomSandboxStatus,
+  type SandboxRoomNote,
+} from "../utils/sandboxes";
 import {
   classifyWorkerActivity,
   formatIdleDuration,
+  isRunStateBusy,
   useActivityClockSecs,
   useInactiveThresholdMins,
 } from "../utils/workerActivity";
@@ -85,12 +118,15 @@ import {
   resolvePlanHeadline,
   resolveRunHealth,
   type AgentRunStatus,
+  type TokenUsage,
   type CancelTurnMode,
   type ChatAttachment,
+  type ChatCard,
   type ChatMessage,
   type ChatRelation,
   type LiveModelInfo,
   type Mission,
+  type MissionProgress,
   type ModelSpec,
   type PeerConvoTarget,
   type PeerParticipant,
@@ -98,6 +134,8 @@ import {
   type Project,
   type ProviderPlan,
   type ReasoningEffort,
+  type RespondChatCardRequest,
+  type RoleRoutingConfig,
   type Worker,
   type WorkerDefaults,
 } from "../api/types";
@@ -116,12 +154,10 @@ interface Props {
   readonly hasMoreMessages?: boolean;
   readonly loadingOlderMessages?: boolean;
   readonly onLoadOlderMessages?: () => Promise<void>;
-  readonly runStatus: AgentRunStatus | null;
   readonly liveModels: readonly LiveModelInfo[];
   readonly planUsage: readonly PlanUsageSummary[];
   readonly providerMode: string;
   readonly syncingModels: boolean;
-  readonly openChatterSignal?: number;
   readonly onRefreshModels: () => Promise<void>;
   readonly onRefreshRoom?: () => Promise<void>;
   readonly onNavigateCaptain: () => void;
@@ -145,7 +181,7 @@ interface Props {
     readonly mission_id: string;
     readonly target_worker_id?: string | null;
     readonly body: string;
-    readonly attachments?: readonly string[];
+    readonly attachments?: readonly ChatAttachment[];
   }) => Promise<void>;
   readonly onUploadAttachment?:
     | ((missionId: string, file: File) => Promise<ChatAttachment>)
@@ -169,6 +205,9 @@ interface Props {
   readonly sharedDir?: string | undefined;
   readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
   readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
+  readonly onRespondCard?:
+    | ((card: ChatCard, payload: RespondChatCardRequest) => Promise<void>)
+    | undefined;
   readonly pinnedMessageIds?: ReadonlySet<string> | undefined;
   readonly onPinMessage?: ((msg: ChatMessage) => void) | undefined;
   readonly pinsOpen?: boolean | undefined;
@@ -180,18 +219,60 @@ interface Props {
   readonly onOpenRoomPins?: (() => void) | undefined;
   readonly onOpenRoomTimers?: (() => void) | undefined;
   readonly onOpenRoomSkills?: (() => void) | undefined;
-  /** The room's sandbox status, such as `Rackbay · Running`. Empty hides the pill. */
-  readonly sandboxPillLabel?: string | undefined;
-  readonly sandboxPillTone?: SandboxTone | undefined;
-  readonly sandboxPillTitle?: string | undefined;
+  /** The room's sandbox status as the lists last had it; a turn in progress has the last word on its pill. */
+  readonly roomSandbox?: RoomSandboxStatus | undefined;
   /** What to know about the room's sandbox before the first message: Solo mode, an account that cannot sign in inside the VM. */
   readonly sandboxNotes?: readonly SandboxRoomNote[] | undefined;
   readonly onOpenSandboxControls?: (() => void) | undefined;
+  readonly missionProgress?: MissionProgress | null | undefined;
+  readonly missionRoleRouting?: RoleRoutingConfig | null | undefined;
+  readonly routingCrew?: readonly Worker[] | undefined;
+  readonly onSaveRoleRouting?: ((config: RoleRoutingConfig) => Promise<void>) | undefined;
+  readonly onEnableHillclimb?: (() => Promise<void>) | undefined;
 }
 
 const NO_SANDBOX_NOTES: readonly SandboxRoomNote[] = [];
 const GAP_DIVIDER_SECS = 45 * 60;
 const CHATTER_WINDOW_STEP = 20;
+/** How far a drag or a scroll may still go below the last drawn message before newer ones are drawn. */
+const NEWER_MESSAGES_PX = 600;
+
+const roomRowHeights = createListHeights();
+const chatterRowHeights = createListHeights(1024);
+
+/** What a room forgets when its reader leaves it: questions half asked, and errors already seen. */
+const LEFT_BEHIND: readonly string[] = [
+  "err",
+  "errNeedsPlan",
+  "contextErr",
+  "lifecycleErr",
+  "killModalMode",
+  "spindownModalOpen",
+  "spindownReason",
+  "awaitingReply",
+  "hillclimbConfirmOpen",
+  "hillclimbErr",
+  "draggingFiles",
+];
+/** Where the reader is in a room, kept only while that is not simply the latest message. */
+const READING_PLACE: readonly string[] = [
+  "scrollTop",
+  "windowStartId",
+  "visibleCount",
+  "scrolledUp",
+  "hasUnreadBelow",
+  "lastSeenThreadId",
+];
+
+/** The message never left, so no answer to it will come. */
+function stopAwaitingReply(roomKey: string): void {
+  setRoomUi(roomKey, "awaitingReply", null);
+}
+
+/** Names what a row shows. A card that was answered or updated is a new row to anything that keeps row heights. */
+function rowIdOf(m: ChatMessage): string {
+  return m.card ? `${m.id}:${m.card.status}:${m.card.updated_at}` : messageRowKey(m);
+}
 
 /** Captains and the open Captain's crew, each by id. */
 interface RoomDirectory {
@@ -376,6 +457,9 @@ interface MessageBubbleRowProps {
   readonly sharedDir?: string | undefined;
   readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
   readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
+  readonly onRespondCard?:
+    | ((card: ChatCard, payload: RespondChatCardRequest) => Promise<void>)
+    | undefined;
   readonly captainAvatar: string;
   readonly activeWorkerName: string | null;
   readonly activeWorkerAvatar: string | null;
@@ -389,6 +473,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   sharedDir,
   resolveWorkspaceRawUrl,
   onOpenWorkspaceFile,
+  onRespondCard,
   captainAvatar,
   activeWorkerName,
   activeWorkerAvatar,
@@ -397,9 +482,56 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 }: MessageBubbleRowProps) {
   const isHuman = m.sender_role === "human";
   const timeLabel = formatClockTime(m.created_at);
+  if (m.card) {
+    const isCompactNotice = m.card.kind === "notice" && Boolean(m.card.compact);
+    return (
+      <div className="msg-row msg-row-agent msg-row-card" data-row-id={rowIdOf(m)}>
+        {!isCompactNotice && (
+          <AvatarPortrait
+            avatarId={
+              m.sender_role === "captain"
+                ? captainAvatar
+                : activeWorkerName && m.sender_name === activeWorkerName && activeWorkerAvatar
+                  ? activeWorkerAvatar
+                  : m.sender_name.toLowerCase()
+            }
+            name={m.sender_name}
+            size={26}
+            isCaptain={m.sender_role === "captain"}
+          />
+        )}
+        <div className="msg-card-col">
+          {!isCompactNotice && (
+            <div className="msg-meta">
+              <span className="msg-sender">{m.sender_name}</span>
+              {timeLabel && (
+                <time
+                  className="msg-time"
+                  dateTime={new Date(m.created_at * 1000).toISOString()}
+                  title={formatFullDateTime(m.created_at)}
+                >
+                  {timeLabel}
+                </time>
+              )}
+            </div>
+          )}
+          <ChatCardBlock
+            card={m.card}
+            resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
+            onOpenWorkspaceFile={onOpenWorkspaceFile}
+            onRespondCard={onRespondCard}
+          />
+        </div>
+      </div>
+    );
+  }
   if (!isHuman && (!m.attachments || m.attachments.length === 0) && isSilentReplyBody(m.body)) {
     return (
-      <div className="msg-row msg-row-silent" data-silent-receipt="true">
+      <div
+        className="msg-row msg-row-silent"
+        data-silent-receipt="true"
+        data-row-id={rowIdOf(m)}
+      >
         <span
           className="msg-silent-receipt"
           title={`${m.sender_name} ${SILENT_RECEIPT_LABEL}`}
@@ -423,7 +555,11 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     );
   }
   return (
-    <div className={`msg-row ${isHuman ? "msg-row-human" : "msg-row-agent"}`}>
+    <div
+      className={`msg-row ${isHuman ? "msg-row-human" : "msg-row-agent"}`}
+      data-row-id={rowIdOf(m)}
+      data-sending={m.sending ? "true" : undefined}
+    >
       {!isHuman && (
         <AvatarPortrait
           avatarId={
@@ -644,18 +780,41 @@ function buildPeerTargetForMessage(
   return { sender, receiver };
 }
 
-interface LiveModelStatePillProps {
+/** Which agent's live status a part of the room shows. */
+interface LiveRoomProps {
+  readonly missionId: string;
+  readonly workerId: string | null;
+  /** When a message just sent began to wait for its answer, in Unix seconds, or null when none waits. */
+  readonly awaitingSince: number | null;
+}
+
+function busyKind(runStatus: AgentRunStatus | null): "queued" | "running" | null {
+  if (!isRunStateBusy(runStatus)) {
+    return null;
+  }
+  return runStatus?.phase === "queued" ? "queued" : "running";
+}
+
+function hasLiveSession(runStatus: AgentRunStatus | null): boolean {
+  return Boolean(runStatus?.session_active);
+}
+
+function busyStartedAt(
+  runStatus: AgentRunStatus | null,
+  awaitingSince: number | null,
+): number | null {
+  if (typeof runStatus?.started_at === "number") {
+    return runStatus.started_at;
+  }
+  return awaitingSince ?? (runStatus && isRunStateBusy(runStatus) ? runStatus.updated_at : null);
+}
+
+interface LiveModelStatePillProps extends LiveRoomProps {
   readonly lifecycleBusy: "spindown" | "kill" | "destroy" | null;
   readonly isTerminalWorker: boolean;
   readonly activeWorker: Worker | null;
   readonly activeWorkerState: Worker["state"] | null;
   readonly contextAction: "compact" | "clear" | null;
-  readonly isLiveQueued: boolean;
-  readonly isLiveRunning: boolean;
-  readonly isThinking: boolean;
-  readonly runStatus: AgentRunStatus | null;
-  readonly runPhase: string;
-  readonly activeBusyStartedAt: number | null;
   readonly activeName: string;
   readonly activeProvider: ProviderPlan;
   readonly activeModelLabel: string;
@@ -667,17 +826,14 @@ interface LiveModelStatePillProps {
 }
 
 const LiveModelStatePill = memo(function LiveModelStatePill({
+  missionId,
+  workerId,
+  awaitingSince,
   lifecycleBusy,
   isTerminalWorker,
   activeWorker,
   activeWorkerState,
   contextAction,
-  isLiveQueued,
-  isLiveRunning,
-  isThinking,
-  runStatus,
-  runPhase,
-  activeBusyStartedAt,
   activeName,
   activeProvider,
   activeModelLabel,
@@ -687,25 +843,24 @@ const LiveModelStatePill = memo(function LiveModelStatePill({
   hasMessagesAfterCheckpoint,
   hasPriorHistory,
 }: LiveModelStatePillProps) {
-  const isLiveBusy = isLiveQueued || isLiveRunning;
+  const runStatus = useRoomRunState(missionId, workerId);
+  const runPhase = runStatus?.phase ?? "idle";
+  const liveKind = busyKind(runStatus);
+  const isLiveQueued = liveKind === "queued";
+  const isLiveRunning = liveKind === "running";
+  const isLiveBusy = liveKind !== null;
+  const isThinking = awaitingSince !== null;
   const effectiveBusy = isLiveBusy || isThinking;
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const nowMs = useNowMs(effectiveBusy ? 1 : 0);
   const inactiveThresholdMins = useInactiveThresholdMins();
   const activityNowSecs = useActivityClockSecs();
   const activeWorkerActivity = activeWorker
     ? classifyWorkerActivity(activeWorker, runStatus, activityNowSecs, inactiveThresholdMins)
     : null;
 
-  useEffect(() => {
-    if (!effectiveBusy) {
-      return;
-    }
-    setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [effectiveBusy]);
-
-  const busyElapsed = effectiveBusy ? formatElapsedSecs(activeBusyStartedAt, nowMs) : "";
+  const busyElapsed = effectiveBusy
+    ? formatElapsedSecs(busyStartedAt(runStatus, awaitingSince), nowMs)
+    : "";
   const runHealth = isLiveBusy ? resolveRunHealth(runStatus, nowMs) : null;
   const queuedTurns = isLiveBusy ? runStatus?.queued_turns ?? 0 : 0;
 
@@ -745,27 +900,30 @@ const LiveModelStatePill = memo(function LiveModelStatePill({
       };
     }
     if (isLiveQueued && runStatus) {
-      const cleanDetail = runStatus.detail.replace(/\.+$/, "");
+      const detail = runStatus.detail || "Queued";
+      const cleanDetail = detail.replace(/\.+$/, "");
       return {
         tone: "queued" as const,
-        label: busyElapsed ? `${cleanDetail} · ${busyElapsed}` : runStatus.detail,
-        tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runStatus.detail}`,
+        label: busyElapsed ? `${cleanDetail} · ${busyElapsed}` : detail,
+        tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${detail}`,
       };
     }
     if (isLiveRunning && runStatus) {
-      const cleanDetail = runStatus.detail.replace(/\.+$/, "");
+      // why: the daemon leaves the words out of a report about a Captain that was not open, so a room can open before they come
+      const detail = runStatus.detail || "Working...";
+      const cleanDetail = detail.replace(/\.+$/, "");
       const qSuffix = queuedTurns > 0 ? ` (+${queuedTurns})` : "";
       if (runHealth?.isStalled) {
         return {
           tone: "stalled" as const,
           label: `${runHealth.shortLabel}${qSuffix}`,
-          tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runHealth.label} · ${runStatus.detail}`,
+          tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runHealth.label} · ${detail}`,
         };
       }
       return {
         tone: "busy" as const,
-        label: busyElapsed ? `${cleanDetail} · ${busyElapsed}${qSuffix}` : `${runStatus.detail}${qSuffix}`,
-        tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runHealth?.label ?? runStatus.detail}`,
+        label: busyElapsed ? `${cleanDetail} · ${busyElapsed}${qSuffix}` : `${detail}${qSuffix}`,
+        tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runHealth?.label ?? detail}`,
       };
     }
     if (isThinking) {
@@ -882,27 +1040,18 @@ const LiveCacheBadge = memo(function LiveCacheBadge({
   inputTokens,
   isLastTurn,
 }: LiveCacheBadgeProps) {
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  const nowSecs = Math.floor(nowMs / 1000);
+  const nowSecs = Math.floor(Date.now() / 1000);
   const remainingSecs =
     ttlSecs === null ? null : Math.max(0, ttlSecs - Math.max(0, nowSecs - touchedAtSecs));
-  const tickMs =
+  useNowMs(
     effectiveBusy || remainingSecs === 0
       ? 0
       : remainingSecs === null
-        ? 30_000
+        ? 30
         : remainingSecs > 600
-          ? 15_000
-          : 1000;
-
-  useEffect(() => {
-    setNowMs(Date.now());
-    if (tickMs === 0) {
-      return;
-    }
-    const id = window.setInterval(() => setNowMs(Date.now()), tickMs);
-    return () => window.clearInterval(id);
-  }, [tickMs, touchedAtSecs, ttlSecs]);
+          ? 15
+          : 1,
+  );
 
   const totalTokens = readTokens + writeTokens + inputTokens;
   // why: round down so a turn that missed part of the cache never reads as 100%
@@ -985,6 +1134,196 @@ const LiveCacheBadge = memo(function LiveCacheBadge({
   );
 });
 
+interface RoomCacheBadgeProps extends LiveRoomProps {
+  readonly provider: ProviderPlan;
+  readonly model: string;
+  /** The open Captain or crewmate as last read, with what it said of its last turn's cache. */
+  readonly row: Mission | Worker;
+  readonly usage: TokenUsage;
+  readonly sessionId: string | null;
+  readonly lastReplyCreatedAt: number;
+}
+
+/** Works out what the open agent's cache badge shows, or nothing while the agent has no cache to speak of. */
+const RoomCacheBadge = memo(function RoomCacheBadge({
+  missionId,
+  workerId,
+  awaitingSince,
+  provider,
+  model,
+  row,
+  usage,
+  sessionId,
+  lastReplyCreatedAt,
+}: RoomCacheBadgeProps) {
+  const runStatus = useRoomRunState(missionId, workerId);
+  // why: run status arrives over SSE as soon as a turn ends, while the row waits for the next refetch; older daemons send neither
+  const telemetry =
+    runStatus?.cache_touched_at !== undefined &&
+    runStatus.provider === provider &&
+    runStatus.model === model
+      ? runStatus
+      : row;
+  const lastTurnRead = telemetry.last_turn_cache_read_tokens ?? 0;
+  const lastTurnWrite = telemetry.last_turn_cache_write_tokens ?? 0;
+  const lastTurnInput = telemetry.last_turn_input_tokens ?? 0;
+  const isLastTurn = lastTurnRead + lastTurnWrite + lastTurnInput > 0;
+  const readTokens = isLastTurn ? lastTurnRead : usage.cache_read_tokens;
+  const writeTokens = isLastTurn ? lastTurnWrite : usage.cache_write_tokens;
+  const inputTokens = isLastTurn ? lastTurnInput : usage.input_tokens;
+  const touchedAtSecs =
+    telemetry.cache_touched_at ??
+    (lastReplyCreatedAt > 0
+      ? lastReplyCreatedAt
+      : runStatus?.phase === "idle" && runStatus.updated_at > 0
+        ? runStatus.updated_at
+        : 0);
+  const reportedTtlSecs = telemetry.cache_touched_at ? telemetry.cache_ttl_secs : null;
+  const hasHistory =
+    Boolean(sessionId || runStatus?.session_active) &&
+    touchedAtSecs > 0 &&
+    readTokens + writeTokens + inputTokens > 0;
+  if (!hasHistory) {
+    return null;
+  }
+  return (
+    <LiveCacheBadge
+      effectiveBusy={awaitingSince !== null || isRunStateBusy(runStatus)}
+      provider={provider}
+      touchedAtSecs={touchedAtSecs}
+      ttlSecs={reportedTtlSecs && reportedTtlSecs > 0 ? reportedTtlSecs : null}
+      readTokens={readTokens}
+      writeTokens={writeTokens}
+      inputTokens={inputTokens}
+      isLastTurn={isLastTurn}
+    />
+  );
+});
+
+interface RoomSandboxPillProps {
+  readonly missionId: string;
+  readonly workerId: string | null;
+  readonly status: RoomSandboxStatus;
+  readonly activeName: string;
+  readonly onOpen: () => void;
+}
+
+const RoomSandboxPill = memo(function RoomSandboxPill({
+  missionId,
+  workerId,
+  status,
+  activeName,
+  onOpen,
+}: RoomSandboxPillProps) {
+  const runStatus = useRoomRunState(missionId, workerId);
+  const sandbox = applySandboxRunNote(status, runStatus?.sandbox);
+  const label = sandbox.visible ? sandbox.label : "Sandbox";
+  return (
+    <button
+      type="button"
+      className={`chat-meta-pill sbx-meta-pill sbx-meta-pill-${sandbox.tone}`}
+      data-meta-pill="sandbox"
+      aria-label={`Sandbox controls for ${activeName} · ${label}`}
+      data-sandbox-tone={sandbox.tone}
+      onClick={onOpen}
+      title={sandbox.title || `Sandbox of ${activeName}`}
+    >
+      <SandboxIcon size={11} className="chat-meta-pill-icon" />
+      <SandboxStateDot tone={sandbox.tone} />
+      <span>{label}</span>
+    </button>
+  );
+});
+
+const RoomBusyBar = memo(function RoomBusyBar({
+  missionId,
+  workerId,
+  awaitingSince,
+}: LiveRoomProps) {
+  const liveKind = useRoomRunValue(missionId, workerId, busyKind);
+  if (liveKind === null && awaitingSince === null) {
+    return null;
+  }
+  return (
+    <div
+      className={`header-progress-bar ${
+        liveKind === "queued" ? "header-progress-queued" : "header-progress-busy"
+      }`}
+      aria-hidden="true"
+    />
+  );
+});
+
+interface ContextActionsProps extends LiveRoomProps {
+  readonly sessionId: string | null;
+  /** What to say of the session when the agent has none. */
+  readonly noSessionNote: string;
+  readonly contextAction: "compact" | "clear" | null;
+  readonly contextErr: string | null;
+  /** True when there is something to compact or clear; either still waits for a running turn to end. */
+  readonly canCompact: boolean;
+  readonly canClear: boolean;
+  readonly onCompact: () => void;
+  readonly onClear: () => void;
+}
+
+/** The foot of the context panel: what the session is doing, and the two ways to start it over. */
+const ContextActions = memo(function ContextActions({
+  missionId,
+  workerId,
+  awaitingSince,
+  sessionId,
+  noSessionNote,
+  contextAction,
+  contextErr,
+  canCompact,
+  canClear,
+  onCompact,
+  onClear,
+}: ContextActionsProps) {
+  const liveSession = useRoomRunValue(missionId, workerId, hasLiveSession);
+  const busy =
+    useRoomRunValue(missionId, workerId, isRunStateBusy) ||
+    awaitingSince !== null ||
+    contextAction !== null;
+  return (
+    <>
+      <div className="tp-foot">
+        {sessionId || liveSession
+          ? "Native CLI session active. Context reflects your latest turn; totals reset on provider switch, compact, or clear."
+          : noSessionNote}
+      </div>
+      {contextErr && (
+        <div className="tp-err" role="alert">
+          {contextErr}
+        </div>
+      )}
+      <div className="tp-actions">
+        <button
+          type="button"
+          className="tp-action-btn"
+          data-action="compact-context"
+          disabled={busy || !canCompact}
+          onClick={onCompact}
+          title="Summarize the current conversation into a fresh session checkpoint"
+        >
+          {contextAction === "compact" ? "Compacting..." : "Compact"}
+        </button>
+        <button
+          type="button"
+          className="tp-action-btn tp-action-btn-danger"
+          data-action="clear-context"
+          disabled={busy || !canClear}
+          onClick={onClear}
+          title="Start a completely fresh session without carrying prior messages forward"
+        >
+          {contextAction === "clear" ? "Clearing..." : "Clear context"}
+        </button>
+      </div>
+    </>
+  );
+});
+
 interface LiveNextTimerChipProps {
   readonly activeName: string;
   readonly roomActiveTimerCount: number;
@@ -998,18 +1337,13 @@ const LiveNextTimerChip = memo(function LiveNextTimerChip({
   roomNextTimerRunAt,
   onOpenRoomTimers,
 }: LiveNextTimerChipProps) {
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (roomActiveTimerCount <= 0 || !roomNextTimerRunAt || roomNextTimerRunAt <= 0) {
-      return;
-    }
-    setNowMs(Date.now());
-    const diffSecs = roomNextTimerRunAt - Math.floor(Date.now() / 1000);
-    const intervalMs = diffSecs <= 90 ? 1000 : 15_000;
-    const id = window.setInterval(() => setNowMs(Date.now()), intervalMs);
-    return () => window.clearInterval(id);
-  }, [roomActiveTimerCount, roomNextTimerRunAt]);
+  const nowMs = useNowMs(
+    roomActiveTimerCount <= 0 || !roomNextTimerRunAt || roomNextTimerRunAt <= 0
+      ? 0
+      : roomNextTimerRunAt - Math.floor(Date.now() / 1000) <= 90
+        ? 1
+        : 15,
+  );
 
   const nextTimerHint =
     roomActiveTimerCount > 0 ? formatCompactNextRun(roomNextTimerRunAt, nowMs) : null;
@@ -1037,48 +1371,40 @@ const LiveNextTimerChip = memo(function LiveNextTimerChip({
   );
 });
 
-interface LiveThinkingCardProps {
-  readonly roomKey: string;
+interface LiveThinkingCardProps extends LiveRoomProps {
   readonly activeName: string;
   readonly activeAvatar: string;
   readonly activeProvider: ProviderPlan;
   readonly isCaptain: boolean;
-  readonly isLiveQueued: boolean;
-  readonly isLiveBusy: boolean;
-  readonly runPhase: string;
-  readonly runStatus: AgentRunStatus | null;
-  readonly activeBusyStartedAt: number | null;
   readonly cancellingTurn: boolean;
   readonly onCancelTurn?: ((mode?: CancelTurnMode) => Promise<void>) | undefined;
 }
 
+/** The card under the last message while the open agent works; nothing while it does not. */
+const RoomThinkingCard = memo(function RoomThinkingCard(props: LiveThinkingCardProps) {
+  const liveKind = useRoomRunValue(props.missionId, props.workerId, busyKind, THINKING_LANE);
+  return liveKind === null && props.awaitingSince === null ? null : <LiveThinkingCard {...props} />;
+});
+
 const LiveThinkingCard = memo(function LiveThinkingCard({
-  roomKey,
+  missionId,
+  workerId,
+  awaitingSince,
   activeName,
   activeAvatar,
   activeProvider,
   isCaptain,
-  isLiveQueued,
-  isLiveBusy,
-  runPhase,
-  runStatus,
-  activeBusyStartedAt,
   cancellingTurn,
   onCancelTurn,
 }: LiveThinkingCardProps) {
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const runStatus = useRoomRunState(missionId, workerId, THINKING_LANE);
+  const runPhase = runStatus?.phase ?? "idle";
+  const liveKind = busyKind(runStatus);
+  const isLiveQueued = liveKind === "queued";
+  const isLiveBusy = liveKind !== null;
+  const nowMs = useNowMs(1, THINKING_LANE);
   const [queuePopoverOpen, setQueuePopoverOpen] = useState(false);
   const queueAnchorRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    setQueuePopoverOpen(false);
-  }, [roomKey]);
-
-  useEffect(() => {
-    setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
 
   useEffect(() => {
     if (!queuePopoverOpen) {
@@ -1103,7 +1429,7 @@ const LiveThinkingCard = memo(function LiveThinkingCard({
     };
   }, [queuePopoverOpen]);
 
-  const busyElapsed = formatElapsedSecs(activeBusyStartedAt, nowMs);
+  const busyElapsed = formatElapsedSecs(busyStartedAt(runStatus, awaitingSince), nowMs);
   const runHealth = isLiveBusy ? resolveRunHealth(runStatus, nowMs) : null;
   const queuedTurns = isLiveBusy ? runStatus?.queued_turns ?? 0 : 0;
   const queuedHumanTurns = isLiveBusy ? runStatus?.queued_human_turns ?? 0 : 0;
@@ -1348,6 +1674,9 @@ interface ChatMessageFeedProps {
   readonly sharedDir?: string | undefined;
   readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
   readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
+  readonly onRespondCard?:
+    | ((card: ChatCard, payload: RespondChatCardRequest) => Promise<void>)
+    | undefined;
   readonly pinnedMessageIds?: ReadonlySet<string> | undefined;
   readonly onPinMessage?: ((msg: ChatMessage) => void) | undefined;
   readonly onOpenPeerConvo: (target: PeerConvoTarget) => void;
@@ -1367,6 +1696,7 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
   sharedDir,
   resolveWorkspaceRawUrl,
   onOpenWorkspaceFile,
+  onRespondCard,
   pinnedMessageIds,
   onPinMessage,
   onOpenPeerConvo,
@@ -1389,13 +1719,17 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
           const targetName = resolveMessageRecipientLabel(m, roomCaptain, directory);
           const peerTarget = buildPeerTargetForMessage(m, roomCaptain, directory);
           return (
-            <Fragment key={m.id}>
+            <Fragment key={messageRowKey(m)}>
               {divider && (
                 <div className="chat-divider" role="separator" aria-label={divider}>
                   <span className="chat-divider-label">{divider}</span>
                 </div>
               )}
-              <div className="msg-route-card" data-route-card={`${m.sender_name}->${targetName}`}>
+              <div
+                className="msg-route-card"
+                data-route-card={`${m.sender_name}->${targetName}`}
+                data-row-id={rowIdOf(m)}
+              >
                 <div className="msg-route-top">
                   <div className="msg-route-who">
                     <AvatarPortrait
@@ -1449,13 +1783,17 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
           const isExpanded = Boolean(expandedCheckpoints[m.id]);
           const hasSummary = isCompacted && m.body.trim().length > 0;
           return (
-            <Fragment key={m.id}>
+            <Fragment key={messageRowKey(m)}>
               {divider && (
                 <div className="chat-divider" role="separator" aria-label={divider}>
                   <span className="chat-divider-label">{divider}</span>
                 </div>
               )}
-              <div className="chat-checkpoint-wrap" role="status">
+              <div
+                className="chat-checkpoint-wrap"
+                role="status"
+                data-row-id={rowIdOf(m)}
+              >
                 <div
                   className={`chat-divider chat-checkpoint-divider ${
                     isCompacted ? "chat-checkpoint-compacted" : "chat-checkpoint-cleared"
@@ -1494,7 +1832,7 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
           );
         }
         return (
-          <Fragment key={m.id}>
+          <Fragment key={messageRowKey(m)}>
             {divider && (
               <div className="chat-divider" role="separator" aria-label={divider}>
                 <span className="chat-divider-label">{divider}</span>
@@ -1506,11 +1844,12 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
               sharedDir={sharedDir}
               resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
               onOpenWorkspaceFile={onOpenWorkspaceFile}
+              onRespondCard={onRespondCard}
               captainAvatar={captainAvatar}
               activeWorkerName={activeWorkerName}
               activeWorkerAvatar={activeWorkerAvatar}
               isPinned={Boolean(pinnedMessageIds?.has(m.id))}
-              onPinMessage={onPinMessage}
+              onPinMessage={m.sending ? undefined : onPinMessage}
             />
           </Fragment>
         );
@@ -1527,7 +1866,8 @@ interface ChatComposerProps {
   readonly isTerminalWorker: boolean;
   readonly hasAnyConnectedPlan: boolean;
   readonly isCurrentProviderConnected: boolean;
-  readonly effectiveBusy: boolean;
+  /** True from sending a message until its answer comes or the agent reports a turn of its own. */
+  readonly awaitingReply: boolean;
   readonly cancellingTurn: boolean;
   readonly hasUploadAttachment: boolean;
   readonly hasCancelTurn: boolean;
@@ -1536,11 +1876,14 @@ interface ChatComposerProps {
     readonly mission_id: string;
     readonly target_worker_id?: string | null;
     readonly body: string;
-    readonly attachments?: readonly string[];
+    readonly attachments?: readonly ChatAttachment[];
   }) => Promise<void>;
   /** Only called when `hasCancelTurn` is set. */
   readonly onCancelTurn: (mode?: CancelTurnMode) => Promise<void>;
+  /** Told as soon as a message is on its way and in the room, before the daemon has answered. */
   readonly onAfterSend: (roomKey: string) => void;
+  /** Told when a message could not be sent and has been taken out of the room again. */
+  readonly onSendFailed: (roomKey: string) => void;
   readonly onComposerError: (msg: string | null, needsPlan: boolean) => void;
   readonly onClipboardPaste: (e: ClipboardEvent<HTMLTextAreaElement>) => void;
   readonly onClipboardKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
@@ -1555,7 +1898,7 @@ export const ChatComposer = memo(function ChatComposer({
   isTerminalWorker,
   hasAnyConnectedPlan,
   isCurrentProviderConnected,
-  effectiveBusy,
+  awaitingReply,
   cancellingTurn,
   hasUploadAttachment,
   hasCancelTurn,
@@ -1563,11 +1906,14 @@ export const ChatComposer = memo(function ChatComposer({
   onSendChat,
   onCancelTurn,
   onAfterSend,
+  onSendFailed,
   onComposerError,
   onClipboardPaste,
   onClipboardKeyDown,
 }: ChatComposerProps) {
   const { draft: text, sending, attachments: pendingAttachments } = useRoomComposerState(roomKey);
+  const agentBusy = useRoomRunValue(missionId, activeWorkerId, isRunStateBusy, THINKING_LANE);
+  const effectiveBusy = agentBusy || awaitingReply;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const readyAttachments = useMemo(
@@ -1596,8 +1942,8 @@ export const ChatComposer = memo(function ChatComposer({
     const sentAttachments = roomPending.filter(
       (item) => item.status === "ready" && item.uploaded !== null,
     );
-    const readyPaths = sentAttachments.map((item) => item.uploaded!.rel_path);
-    if ((!trimmed && readyPaths.length === 0) || isRoomSending(targetRoomKey) || uploadingNow) {
+    const uploaded = sentAttachments.map((item) => item.uploaded!);
+    if ((!trimmed && uploaded.length === 0) || isRoomSending(targetRoomKey) || uploadingNow) {
       return;
     }
     const tooLarge = messageTooLargeError(trimmed);
@@ -1608,20 +1954,30 @@ export const ChatComposer = memo(function ChatComposer({
     onComposerError(null, false);
     setRoomSending(targetRoomKey, true);
     try {
-      await onSendChat({
+      const sent = onSendChat({
         mission_id: missionId,
         target_worker_id: activeWorkerId,
         body: trimmed,
-        ...(readyPaths.length > 0 ? { attachments: readyPaths } : {}),
+        ...(uploaded.length > 0 ? { attachments: uploaded } : {}),
       });
-      setRoomDraft(targetRoomKey, draftAfterSend(getRoomDraft(targetRoomKey), sentDraft));
-      for (const item of sentAttachments) {
-        removeRoomAttachment(targetRoomKey, item.localId);
+      // why: the message is in the room now, so it leaves the box in the same frame and is never seen twice
+      setRoomDraft(targetRoomKey, "");
+      updateRoomAttachments(targetRoomKey, (items) =>
+        items.filter((item) => !sentAttachments.includes(item)),
+      );
+      onAfterSend(targetRoomKey);
+      try {
+        await sent;
+      } catch (eObj) {
+        setRoomDraft(targetRoomKey, draftAfterFailedSend(getRoomDraft(targetRoomKey), sentDraft));
+        updateRoomAttachments(targetRoomKey, (items) => [...sentAttachments, ...items]);
+        onSendFailed(targetRoomKey);
+        throw eObj;
       }
+      sentAttachments.forEach(revokePendingPreview);
       if (interruptActive && hasCancelTurn) {
         await onCancelTurn("deliver_queued");
       }
-      onAfterSend(targetRoomKey);
     } catch (eObj) {
       const msg = eObj instanceof Error ? eObj.message : "Failed to send message.";
       onComposerError(
@@ -1753,12 +2109,10 @@ export const ChatRoom = memo(function ChatRoom({
   hasMoreMessages = false,
   loadingOlderMessages = false,
   onLoadOlderMessages,
-  runStatus,
   liveModels,
   planUsage,
   providerMode,
   syncingModels,
-  openChatterSignal = 0,
   onRefreshModels,
   onRefreshRoom,
   onNavigateCaptain,
@@ -1797,28 +2151,111 @@ export const ChatRoom = memo(function ChatRoom({
   onOpenRoomPins,
   onOpenRoomTimers,
   onOpenRoomSkills,
-  sandboxPillLabel = "",
-  sandboxPillTone = "muted",
-  sandboxPillTitle,
+  roomSandbox,
   sandboxNotes = NO_SANDBOX_NOTES,
   onOpenSandboxControls,
+  missionProgress = null,
+  missionRoleRouting = null,
+  routingCrew,
+  onRespondCard,
+  onSaveRoleRouting,
+  onEnableHillclimb,
 }: Props) {
-  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const roomOpen = mission !== null;
+  const missionId = mission?.id ?? null;
+  const activeWorkerId = activeWorker?.id ?? null;
+  const currentRoomKey = `${missionId ?? ""}:${activeWorkerId ?? "captain"}`;
+  const [progressSheetOpen, setProgressSheetOpen] = useRoomUi(
+    currentRoomKey,
+    "progressSheetOpen",
+    false,
+  );
+  const [roleRoutingOpenSignal, setRoleRoutingOpenSignal] = useState(0);
+  const [hillclimbConfirmOpen, setHillclimbConfirmOpen] = useRoomUi(
+    currentRoomKey,
+    "hillclimbConfirmOpen",
+    false,
+  );
+  const [enablingHillclimb, setEnablingHillclimb] = useRoomUi(
+    currentRoomKey,
+    "enablingHillclimb",
+    false,
+  );
+  const [hillclimbErr, setHillclimbErr] = useRoomUi<string | null>(
+    currentRoomKey,
+    "hillclimbErr",
+    null,
+  );
+  const hillclimbAnchorRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!hillclimbConfirmOpen) {
+      return;
+    }
+    function onDocClick(e: MouseEvent) {
+      if (hillclimbAnchorRef.current && !hillclimbAnchorRef.current.contains(e.target as Node)) {
+        setHillclimbConfirmOpen(false);
+      }
+    }
+    function onKey(e: globalThis.KeyboardEvent) {
+      if (e.key === "Escape") {
+        setHillclimbConfirmOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [hillclimbConfirmOpen, setHillclimbConfirmOpen]);
+  const [isDraggingFiles, setIsDraggingFiles] = useRoomUi(currentRoomKey, "draggingFiles", false);
   const dragDepthRef = useRef(0);
   const attachSeqRef = useRef(0);
-  const [cancellingTurn, setCancellingTurn] = useState(false);
-  const [updatingProfile, setUpdatingProfile] = useState(false);
-  const [contextAction, setContextAction] = useState<"compact" | "clear" | null>(null);
-  const [contextErr, setContextErr] = useState<string | null>(null);
-  const [lifecycleBusy, setLifecycleBusy] = useState<"spindown" | "kill" | "destroy" | null>(null);
-  const [killModalMode, setKillModalMode] = useState<"active" | "past" | null>(null);
-  const [spindownModalOpen, setSpindownModalOpen] = useState(false);
-  const [spindownReason, setSpindownReason] = useState("");
-  const [lifecycleErr, setLifecycleErr] = useState<string | null>(null);
-  const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
-  const [telemetryOpen, setTelemetryOpen] = useState(false);
-  const [peekChatterOpen, setPeekChatterOpen] = useState(false);
-  const [chatterWidth, setChatterWidth] = useState<number>(() => {
+  const [cancellingTurn, setCancellingTurn] = useRoomUi(currentRoomKey, "cancellingTurn", false);
+  const [updatingProfile, setUpdatingProfile] = useRoomUi(
+    currentRoomKey,
+    "updatingProfile",
+    false,
+  );
+  const [contextAction, setContextAction] = useRoomUi<"compact" | "clear" | null>(
+    currentRoomKey,
+    "contextAction",
+    null,
+  );
+  const [contextErr, setContextErr] = useRoomUi<string | null>(currentRoomKey, "contextErr", null);
+  const [lifecycleBusy, setLifecycleBusy] = useRoomUi<"spindown" | "kill" | "destroy" | null>(
+    currentRoomKey,
+    "lifecycleBusy",
+    null,
+  );
+  const [killModalMode, setKillModalMode] = useRoomUi<"active" | "past" | null>(
+    currentRoomKey,
+    "killModalMode",
+    null,
+  );
+  const [spindownModalOpen, setSpindownModalOpen] = useRoomUi(
+    currentRoomKey,
+    "spindownModalOpen",
+    false,
+  );
+  const [spindownReason, setSpindownReason] = useRoomUi(currentRoomKey, "spindownReason", "");
+  const [lifecycleErr, setLifecycleErr] = useRoomUi<string | null>(
+    currentRoomKey,
+    "lifecycleErr",
+    null,
+  );
+  const [modelPopoverOpen, setModelPopoverOpen] = useRoomUi(
+    currentRoomKey,
+    "modelPopoverOpen",
+    false,
+  );
+  const [telemetryOpen, setTelemetryOpen] = useRoomUi(currentRoomKey, "telemetryOpen", false);
+  const [peekChatterOpen, setPeekChatterOpen] = useRoomUi(
+    currentRoomKey,
+    "peekChatterOpen",
+    false,
+  );
+  const [savedChatterWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("captain.chatterWidth"));
       if (Number.isFinite(saved) && saved >= 280 && saved <= 920) {
@@ -1829,24 +2266,41 @@ export const ChatRoom = memo(function ChatRoom({
     }
     return 340;
   });
+  // why: rooms that stay drawn out of sight must have the width the reader chose in another one
+  const [chosenChatterWidth, setChatterWidth] = useRoomUi<number | null>(
+    EVERY_ROOM,
+    "chatterWidth",
+    null,
+  );
+  const chatterWidth = chosenChatterWidth ?? savedChatterWidth;
   const [resizingChatter, setResizingChatter] = useState(false);
   const chatterResizeOriginRef = useRef<{ startX: number; startW: number } | null>(null);
   const chatStageRef = useRef<HTMLDivElement | null>(null);
   const [modelQuery, setModelQuery] = useState("");
   const [hoveredSpec, setHoveredSpec] = useState<ModelSpec | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [errNeedsPlan, setErrNeedsPlan] = useState(false);
-  const [awaitingReply, setAwaitingReply] = useState<{
-    readonly roomKey: string;
+  const [err, setErr] = useRoomUi<string | null>(currentRoomKey, "err", null);
+  const [errNeedsPlan, setErrNeedsPlan] = useRoomUi(currentRoomKey, "errNeedsPlan", false);
+  const [awaitingReply, setAwaitingReply] = useRoomUi<{
     readonly replyCount: number;
     readonly startedAtUnix: number;
-  } | null>(null);
-  const [visibleCount, setVisibleCount] = useState(CHAT_WINDOW_STEP);
-  const [windowStartId, setWindowStartId] = useState<string | null>(null);
-  const [chatterVisibleCount, setChatterVisibleCount] = useState(CHATTER_WINDOW_STEP);
-  const [scrolledUp, setScrolledUp] = useState(false);
-  const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
-  const lastSeenThreadIdRef = useRef("");
+  } | null>(currentRoomKey, "awaitingReply", null);
+  const [visibleCount, setVisibleCount] = useRoomUi(
+    currentRoomKey,
+    "visibleCount",
+    CHAT_WINDOW_STEP,
+  );
+  const [windowStartId, setWindowStartId] = useRoomUi<string | null>(
+    currentRoomKey,
+    "windowStartId",
+    null,
+  );
+  const [chatterVisibleCount, setChatterVisibleCount] = useRoomUi(
+    currentRoomKey,
+    "chatterVisibleCount",
+    CHATTER_WINDOW_STEP,
+  );
+  const [scrolledUp, setScrolledUp] = useRoomUi(currentRoomKey, "scrolledUp", false);
+  const [hasUnreadBelow, setHasUnreadBelow] = useRoomUi(currentRoomKey, "hasUnreadBelow", false);
 
   const endRef = useRef<HTMLDivElement | null>(null);
   const threadRef = useRef<HTMLDivElement | null>(null);
@@ -1857,17 +2311,14 @@ export const ChatRoom = memo(function ChatRoom({
   const forceScrollBottomRef = useRef(true);
   const isAtBottomRef = useRef(true);
   const programmaticScrollRef = useRef(false);
-  const pendingScrollAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
+  const pendingScrollAnchorRef = useRef<HeldPlace | null>(null);
+  const revealOlderRef = useRef(false);
+  const scrollTopRef = useRef(0);
   const chatterPendingAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
   const modelAnchorRef = useRef<HTMLDivElement | null>(null);
   const telemetryAnchorRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const lastChatterSignalRef = useRef(0);
-  const prevRoomRef = useRef("");
 
-  const missionId = mission?.id ?? null;
-  const activeWorkerId = activeWorker?.id ?? null;
-  const currentRoomKey = `${missionId ?? ""}:${activeWorkerId ?? "captain"}`;
   // why: never render previous room messages while the newly selected room is loading
   const roomMessagesReady =
     messagesRoomKey === undefined || messagesRoomKey === currentRoomKey;
@@ -1929,11 +2380,6 @@ export const ChatRoom = memo(function ChatRoom({
     (activeWorker.state === "aborted" ||
       activeWorker.state === "failed" ||
       activeWorker.state === "merged");
-
-  useEffect(() => {
-    dragDepthRef.current = 0;
-    setIsDraggingFiles(false);
-  }, [currentRoomKey]);
 
   const handleAttachFiles = useCallback(
     (incoming: readonly File[]) => {
@@ -2021,7 +2467,7 @@ export const ChatRoom = memo(function ChatRoom({
           });
       }
     },
-    [missionId, onUploadAttachment, isTerminalWorker, currentRoomKey],
+    [missionId, onUploadAttachment, isTerminalWorker, currentRoomKey, setErr],
   );
 
   function handlePaneDragEnter(e: DragEvent<HTMLElement>) {
@@ -2075,10 +2521,8 @@ export const ChatRoom = memo(function ChatRoom({
   );
   const agentReplyCountRef = useRef(agentReplyCount);
   agentReplyCountRef.current = agentReplyCount;
-  const isThinking =
-    awaitingReply !== null &&
-    awaitingReply.roomKey === currentRoomKey &&
-    agentReplyCount <= awaitingReply.replyCount;
+  const isThinking = awaitingReply !== null && agentReplyCount <= awaitingReply.replyCount;
+  const awaitingSince = isThinking ? awaitingReply.startedAtUnix : null;
 
   const activeWorkerDescendants = useMemo(
     () => (activeWorkerId ? collectCrewDescendants(missionCrew, activeWorkerId) : []),
@@ -2094,59 +2538,31 @@ export const ChatRoom = memo(function ChatRoom({
   );
 
   useEffect(() => {
-    const roomKey = `${mission?.id ?? ""}:${activeWorker?.id ?? "captain"}`;
-    const roomChanged = roomKey !== prevRoomRef.current;
-    const chatterTriggered =
-      openChatterSignal > 0 && openChatterSignal !== lastChatterSignalRef.current;
-    if (chatterTriggered) {
-      lastChatterSignalRef.current = openChatterSignal;
-    }
-    if (roomChanged) {
-      prevRoomRef.current = roomKey;
-      setErr(null);
-      setErrNeedsPlan(false);
-      setContextErr(null);
-      setContextAction(null);
-      setLifecycleBusy(null);
-      setCancellingTurn(false);
-      setKillModalMode(null);
-      setSpindownModalOpen(false);
-      setSpindownReason("");
-      setLifecycleErr(null);
-      setModelPopoverOpen(false);
-      setTelemetryOpen(false);
-      setPeekChatterOpen(chatterTriggered);
-      setAwaitingReply(null);
-      setScrolledUp(false);
-      setHasUnreadBelow(false);
-      lastSeenThreadIdRef.current = "";
-    } else if (chatterTriggered) {
-      setPeekChatterOpen(true);
-    }
-  }, [mission?.id, activeWorker?.id, openChatterSignal]);
-
-  useEffect(() => {
-    if (
-      awaitingReply &&
-      awaitingReply.roomKey === currentRoomKey &&
-      agentReplyCount > awaitingReply.replyCount
-    ) {
+    if (awaitingReply && agentReplyCount > awaitingReply.replyCount) {
       setAwaitingReply(null);
     }
-  }, [awaitingReply, currentRoomKey, agentReplyCount]);
+  }, [awaitingReply, agentReplyCount, setAwaitingReply]);
 
-  const visibleThreadItems = useMemo(() => {
-    if (windowStartId) {
-      const idx = threadItems.findIndex((item) => item.id === windowStartId);
-      if (idx !== -1) {
-        return threadItems.slice(idx);
-      }
-    }
-    return threadItems.length > visibleCount
-      ? threadItems.slice(threadItems.length - visibleCount)
-      : threadItems;
-  }, [threadItems, visibleCount, windowStartId]);
-  const hiddenLocalThreadCount = Math.max(0, threadItems.length - visibleThreadItems.length);
+  const pinnedStartIdx = useMemo(
+    () => (windowStartId ? threadItems.findIndex((item) => item.id === windowStartId) : -1),
+    [threadItems, windowStartId],
+  );
+  const { start: threadStart, end: threadEnd } = chatWindowOf(
+    threadItems.length,
+    pinnedStartIdx,
+    visibleCount,
+  );
+  const visibleThreadItems = useMemo(
+    () => threadItems.slice(threadStart, threadEnd),
+    [threadItems, threadStart, threadEnd],
+  );
+  const hiddenLocalThreadCount = threadStart;
+  const drawnRowCount = visibleThreadItems.length + (peekChatterOpen ? chatterVisibleCount : 0);
+  // what decides whether the room may stay drawn once it is left; see RoomPanes
+  useLayoutEffect(() => {
+    setRoomUi(currentRoomKey, "drawnRows", drawnRowCount);
+  }, [currentRoomKey, drawnRowCount]);
+  const hiddenNewerCount = threadItems.length - threadEnd;
   const canLoadOlderThread = roomMessagesReady && (hiddenLocalThreadCount > 0 || hasMoreMessages);
 
   const visibleChatter = useMemo(
@@ -2158,30 +2574,57 @@ export const ChatRoom = memo(function ChatRoom({
   );
   const hiddenChatterCount = Math.max(0, agentChatter.length - visibleChatter.length);
 
-  function snapThreadToBottom(el: HTMLDivElement) {
+  // why: the scroll event for a move made here comes with the next frame, and must not be read as the reader's own
+  const ignoreOwnScroll = useCallback(() => {
     programmaticScrollRef.current = true;
-    el.scrollTop = el.scrollHeight;
     window.requestAnimationFrame(() => {
       programmaticScrollRef.current = false;
     });
+  }, []);
+
+  const snapThreadToBottom = useCallback(
+    (el: HTMLDivElement) => {
+      if (keepAtNewest(el)) {
+        ignoreOwnScroll();
+      }
+    },
+    [ignoreOwnScroll],
+  );
+
+  function drawnRows(): Element[] {
+    return Array.from(threadRef.current?.children ?? []).filter((row) =>
+      row.hasAttribute("data-row-id"),
+    );
+  }
+
+  function holdRow(row: Element | undefined) {
+    const el = scrollContainerRef.current;
+    if (el && row) {
+      pendingScrollAnchorRef.current = holdPlace(el, row);
+    }
+  }
+
+  /** Draws from the message at `startIdx` on, with the messages on screen kept where they are. */
+  function moveWindow(startIdx: number, heldRow: Element | undefined) {
+    const startId = threadItems[startIdx]?.id;
+    if (startId === undefined || startIdx === threadStart) {
+      return;
+    }
+    holdRow(heldRow);
+    setWindowStartId(startId);
   }
 
   function handleLoadOlderThread() {
     if (loadingOlderMessages || !canLoadOlderThread) {
       return;
     }
-    const el = scrollContainerRef.current;
-    if (el) {
-      pendingScrollAnchorRef.current = { prevHeight: el.scrollHeight, prevTop: el.scrollTop };
-    }
     if (hiddenLocalThreadCount > 0) {
-      const currentStartIdx = Math.max(0, threadItems.length - visibleThreadItems.length);
-      const nextStartIdx = Math.max(0, currentStartIdx - CHAT_WINDOW_STEP);
-      setWindowStartId(threadItems[nextStartIdx]?.id ?? null);
-      setVisibleCount(threadItems.length - nextStartIdx);
+      const nextStart = olderWindowStart({ start: threadStart, end: threadEnd });
+      setVisibleCount(threadItems.length - nextStart);
+      moveWindow(nextStart, drawnRows()[0]);
     } else if (hasMoreMessages && onLoadOlderMessages) {
-      setWindowStartId(null);
-      setVisibleCount((c) => Math.max(c, threadItems.length) + 50);
+      revealOlderRef.current = true;
+      setWindowStartId(threadItems[0]?.id ?? null);
       void onLoadOlderMessages();
     }
   }
@@ -2198,43 +2641,83 @@ export const ChatRoom = memo(function ChatRoom({
   }
 
   const lastChatterId = agentChatter[agentChatter.length - 1]?.id ?? "";
+  // why: a message keeps its row while the daemon confirms it, and that is no new message to anyone
+  const lastThreadItem = threadItems[threadItems.length - 1];
+  const lastThreadId = lastThreadItem ? messageRowKey(lastThreadItem) : "";
 
-  useEffect(() => {
-    setVisibleCount(CHAT_WINDOW_STEP);
-    setWindowStartId(null);
-    setChatterVisibleCount(CHATTER_WINDOW_STEP);
-    pendingScrollAnchorRef.current = null;
-    chatterPendingAnchorRef.current = null;
-    forceScrollBottomRef.current = true;
-    isAtBottomRef.current = true;
-    setScrolledUp(false);
-    setHasUnreadBelow(false);
-    lastSeenThreadIdRef.current = "";
-    const raf = window.requestAnimationFrame(() => {
-      const el = scrollContainerRef.current;
-      if (el) {
-        snapThreadToBottom(el);
-      }
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [activeWorker?.id, mission?.id]);
-
-  useLayoutEffect(() => {
-    const anchor = pendingScrollAnchorRef.current;
+  const keepReaderPlace = useCallback((change: () => void) => {
     const el = scrollContainerRef.current;
-    if (!anchor || !el) {
+    const row =
+      el && threadRef.current && !isAtBottomRef.current
+        ? firstOnScreen(el, threadRef.current.children)
+        : null;
+    if (!el || !row) {
+      change();
       return;
     }
-    programmaticScrollRef.current = true;
-    el.scrollTop = anchor.prevTop + (el.scrollHeight - anchor.prevHeight);
-    window.requestAnimationFrame(() => {
-      programmaticScrollRef.current = false;
-    });
+    const held = holdPlace(el, row);
+    change();
+    restorePlace(el, held);
+  }, []);
+  // why: this comes before every effect that reads the list's height, so rows whose height is known are left out of that very layout
+  useSkippingRows(threadRef, visibleThreadItems, roomRowHeights, keepReaderPlace);
+  useSkippingRows(
+    chatterListRef,
+    peekChatterOpen ? visibleChatter : null,
+    chatterRowHeights,
+  );
+
+  useLayoutEffect(() => {
+    dragDepthRef.current = 0;
+    revealOlderRef.current = false;
     pendingScrollAnchorRef.current = null;
-    if (!isAtBottomRef.current && windowStartId === null && visibleThreadItems.length > 0) {
-      setWindowStartId(visibleThreadItems[0]!.id);
+    chatterPendingAnchorRef.current = null;
+    const el = scrollContainerRef.current;
+    const top = getRoomUi<number | null>(currentRoomKey, "scrollTop", null);
+    const reading = top !== null && pinnedStartIdx !== -1;
+    forceScrollBottomRef.current = !reading;
+    isAtBottomRef.current = !reading;
+    if (reading && el) {
+      noteOwnScroll();
+      ignoreOwnScroll();
+      el.scrollTop = top;
+      scrollTopRef.current = top;
+    } else if (top !== null) {
+      // the message the reader was at has been let go since; the room opens at its latest message
+      setWindowStartId(null);
+      setVisibleCount(CHAT_WINDOW_STEP);
+      setScrolledUp(false);
+      setHasUnreadBelow(false);
     }
-  }, [visibleThreadItems.length]);
+    return () => {
+      dropRoomUi(currentRoomKey, LEFT_BEHIND);
+      if (isAtBottomRef.current) {
+        dropRoomUi(currentRoomKey, READING_PLACE);
+      } else {
+        setRoomUi(currentRoomKey, "scrollTop", scrollTopRef.current);
+      }
+    };
+  }, [currentRoomKey]);
+
+  useLayoutEffect(() => {
+    const el = scrollContainerRef.current;
+    const held = pendingScrollAnchorRef.current;
+    if (el && held) {
+      ignoreOwnScroll();
+      restorePlace(el, held);
+      pendingScrollAnchorRef.current = null;
+      scrollTopRef.current = el.scrollTop;
+    }
+    // why: messages that were just read from the daemon are drawn in a second step, with the first drawn row held where it is
+    if (windowStartId === null) {
+      revealOlderRef.current = false;
+    } else if (revealOlderRef.current && threadStart > 0) {
+      revealOlderRef.current = false;
+      const nextStart = olderWindowStart({ start: threadStart, end: threadEnd }, 50);
+      setVisibleCount(threadItems.length - nextStart);
+      moveWindow(nextStart, drawnRows()[0]);
+    }
+  }, [visibleThreadItems, threadStart, windowStartId]);
 
   useLayoutEffect(() => {
     const anchor = chatterPendingAnchorRef.current;
@@ -2280,8 +2763,6 @@ export const ChatRoom = memo(function ChatRoom({
     return () => window.cancelAnimationFrame(raf);
   }, [peekChatterOpen, visibleChatter.length, lastChatterId]);
 
-  const lastVisibleThreadId = visibleThreadItems[visibleThreadItems.length - 1]?.id ?? "";
-
   useLayoutEffect(() => {
     const el = scrollContainerRef.current;
     if (!el || !roomMessagesReady || pendingScrollAnchorRef.current) {
@@ -2292,30 +2773,28 @@ export const ChatRoom = memo(function ChatRoom({
     if (draggingSelectRef.current || hasSelection) {
       return;
     }
+    const lastSeenThreadId = getRoomUi(currentRoomKey, "lastSeenThreadId", "");
     if (forceScrollBottomRef.current || isAtBottomRef.current) {
+      if (hiddenNewerCount > 0) {
+        setWindowStartId(null);
+      }
       snapThreadToBottom(el);
       forceScrollBottomRef.current = false;
       isAtBottomRef.current = true;
       setScrolledUp(false);
       setHasUnreadBelow(false);
-      lastSeenThreadIdRef.current = lastVisibleThreadId;
-    } else if (
-      lastVisibleThreadId &&
-      lastSeenThreadIdRef.current &&
-      lastVisibleThreadId !== lastSeenThreadIdRef.current
-    ) {
+    } else if (lastThreadId && lastSeenThreadId && lastThreadId !== lastSeenThreadId) {
       setScrolledUp(true);
       setHasUnreadBelow(true);
-      lastSeenThreadIdRef.current = lastVisibleThreadId;
-    } else if (lastVisibleThreadId && !lastSeenThreadIdRef.current) {
-      lastSeenThreadIdRef.current = lastVisibleThreadId;
+    }
+    if (lastThreadId) {
+      setRoomUi(currentRoomKey, "lastSeenThreadId", lastThreadId);
     }
   }, [
     roomMessagesReady,
     visibleThreadItems.length,
-    lastVisibleThreadId,
+    lastThreadId,
     isThinking,
-    runStatus?.last_output_preview,
     currentRoomKey,
   ]);
 
@@ -2339,7 +2818,7 @@ export const ChatRoom = memo(function ChatRoom({
     });
     observer.observe(threadEl);
     return () => observer.disconnect();
-  }, [currentRoomKey]);
+  }, [roomOpen, snapThreadToBottom]);
 
   // why: the terminal drawer changes how tall the list is without changing what is in it, and the reader must stay where they were
   useViewportResizeAnchor(scrollContainerRef, currentRoomKey, {
@@ -2436,7 +2915,7 @@ export const ChatRoom = memo(function ChatRoom({
       setHoveredSpec(null);
       window.setTimeout(() => searchInputRef.current?.focus(), 10);
     }
-  }, [modelPopoverOpen]);
+  }, [modelPopoverOpen, currentRoomKey]);
 
   useEffect(() => {
     function onGlobalKey(e: globalThis.KeyboardEvent) {
@@ -2455,7 +2934,7 @@ export const ChatRoom = memo(function ChatRoom({
     }
     window.addEventListener("keydown", onGlobalKey);
     return () => window.removeEventListener("keydown", onGlobalKey);
-  }, [activeWorker, onBack]);
+  }, [activeWorker, onBack, setModelPopoverOpen, setTelemetryOpen]);
 
   useEffect(() => {
     if (!modelPopoverOpen && !telemetryOpen) {
@@ -2476,7 +2955,7 @@ export const ChatRoom = memo(function ChatRoom({
     }
     document.addEventListener("mousedown", onDocClick);
     return () => document.removeEventListener("mousedown", onDocClick);
-  }, [modelPopoverOpen, telemetryOpen]);
+  }, [modelPopoverOpen, telemetryOpen, setModelPopoverOpen, setTelemetryOpen]);
 
   const handleCancelTurn = useCallback(
     async (mode: CancelTurnMode = "stop_all") => {
@@ -2496,29 +2975,35 @@ export const ChatRoom = memo(function ChatRoom({
         setCancellingTurn(false);
       }
     },
-    [onCancelTurn, cancellingTurn],
+    [onCancelTurn, cancellingTurn, setErr, setCancellingTurn, setAwaitingReply],
   );
 
   const handleAfterSend = useCallback(
     (targetRoomKey: string) => {
+      if (targetRoomKey !== currentRoomKey) {
+        return;
+      }
       forceScrollBottomRef.current = true;
       isAtBottomRef.current = true;
       setWindowStartId(null);
       if (providerMode === "live") {
         setAwaitingReply({
-          roomKey: targetRoomKey,
           replyCount: agentReplyCountRef.current,
           startedAtUnix: Math.floor(Date.now() / 1000),
         });
       }
     },
-    [providerMode],
+    [providerMode, currentRoomKey, setWindowStartId, setAwaitingReply],
   );
 
-  const handleComposerError = useCallback((msg: string | null, needsPlan: boolean) => {
-    setErr(msg);
-    setErrNeedsPlan(needsPlan);
-  }, []);
+  // why: both setters belong to the open room, so a send that fails after the reader moved on is reported where it was sent
+  const handleComposerError = useCallback(
+    (msg: string | null, needsPlan: boolean) => {
+      setErr(msg);
+      setErrNeedsPlan(needsPlan);
+    },
+    [setErr, setErrNeedsPlan],
+  );
 
   // why: the composer must not redraw mid-keystroke because a parent handed down a new function for the same job
   const stableAttachFiles = useStableCallback(handleAttachFiles);
@@ -2528,34 +3013,6 @@ export const ChatRoom = memo(function ChatRoom({
   );
   const stableAfterSend = useStableCallback(handleAfterSend);
 
-  const runPhase = runStatus?.phase ?? "idle";
-  const isLiveQueued = runPhase === "queued";
-  const isLiveRunning =
-    runPhase === "starting" ||
-    runPhase === "thinking" ||
-    runPhase === "tool" ||
-    runPhase === "waiting_bg" ||
-    runPhase === "streaming" ||
-    runPhase === "retrying";
-  const isLiveBusy = isLiveQueued || isLiveRunning;
-  const effectiveBusy = isLiveBusy || isThinking;
-  const activeBusyStartedAt: number | null =
-    typeof runStatus?.started_at === "number"
-      ? runStatus.started_at
-      : isThinking && awaitingReply !== null
-        ? awaitingReply.startedAtUnix
-        : isLiveBusy && runStatus !== null
-          ? runStatus.updated_at
-          : null;
-
-  const activeCacheProvider: ProviderPlan = activeWorker
-    ? activeWorker.provider
-    : mission?.captain_provider ?? "claude";
-  const activeCacheUsage = activeWorker ? activeWorker.usage : mission?.usage ?? null;
-  const activeCacheSession = Boolean(
-    (activeWorker ? activeWorker.session_id : mission?.captain_session_id) ||
-      runStatus?.session_active,
-  );
   const lastReplyCreatedAt = useMemo(() => {
     for (let i = directMessages.length - 1; i >= 0; i -= 1) {
       const m = directMessages[i];
@@ -2565,37 +3022,8 @@ export const ChatRoom = memo(function ChatRoom({
     }
     return 0;
   }, [directMessages]);
-  // why: run status arrives over SSE as soon as a turn ends, while the row waits for the next refetch; older daemons send neither
-  const activeCacheRow = activeWorker ?? mission;
-  const activeCacheModel = activeWorker ? activeWorker.model : mission?.captain_model;
-  const cacheTelemetry =
-    runStatus?.cache_touched_at !== undefined &&
-    runStatus.provider === activeCacheProvider &&
-    runStatus.model === activeCacheModel
-      ? runStatus
-      : activeCacheRow;
-  const lastTurnRead = cacheTelemetry?.last_turn_cache_read_tokens ?? 0;
-  const lastTurnWrite = cacheTelemetry?.last_turn_cache_write_tokens ?? 0;
-  const lastTurnInput = cacheTelemetry?.last_turn_input_tokens ?? 0;
-  const hasLastTurnCache = lastTurnRead + lastTurnWrite + lastTurnInput > 0;
-  const badgeReadTokens = hasLastTurnCache ? lastTurnRead : activeCacheUsage?.cache_read_tokens ?? 0;
-  const badgeWriteTokens = hasLastTurnCache
-    ? lastTurnWrite
-    : activeCacheUsage?.cache_write_tokens ?? 0;
-  const badgeInputTokens = hasLastTurnCache ? lastTurnInput : activeCacheUsage?.input_tokens ?? 0;
-  const cacheTouchedAtSecs =
-    cacheTelemetry?.cache_touched_at ??
-    (lastReplyCreatedAt > 0
-      ? lastReplyCreatedAt
-      : runStatus?.phase === "idle" && runStatus.updated_at > 0
-        ? runStatus.updated_at
-        : 0);
-  const reportedTtlSecs = cacheTelemetry?.cache_touched_at ? cacheTelemetry.cache_ttl_secs : null;
-  const cacheTtlSecs = reportedTtlSecs && reportedTtlSecs > 0 ? reportedTtlSecs : null;
-  const hasCacheHistory =
-    activeCacheSession &&
-    cacheTouchedAtSecs > 0 &&
-    badgeReadTokens + badgeWriteTokens + badgeInputTokens > 0;
+  const stableCompact = useStableCallback(() => void handleCompactContext());
+  const stableClear = useStableCallback(() => void handleClearContext());
 
   if (!mission) {
     return (
@@ -2699,14 +3127,18 @@ export const ChatRoom = memo(function ChatRoom({
       : 0;
   const showTelemetry = isCurrentProviderConnected || totalTokens > 0 || activeContextTokens > 0;
   const canCompact =
-    contextAction === null &&
-    !effectiveBusy &&
     (hasMessagesAfterCheckpoint || Boolean(activeSessionId)) &&
     (providerMode !== "live" || isCurrentProviderConnected);
   const canClear =
-    contextAction === null &&
-    !effectiveBusy &&
-    (hasPriorHistory || Boolean(activeSessionId) || totalTokens > 0 || activeContextTokens > 0);
+    hasPriorHistory || Boolean(activeSessionId) || totalTokens > 0 || activeContextTokens > 0;
+  const noSessionNote =
+    isCompactedState && !hasMessagesAfterCheckpoint
+      ? "Compacted summary queued. Next message opens a fresh session seeded with the checkpoint notes."
+      : isClearedState
+        ? "Context cleared. Next message starts a clean session with the Captain briefing."
+        : hasPriorHistory
+          ? "New session queued with automatic conversation history handoff."
+          : "Fresh session starts on your first message with the Captain briefing.";
 
   const activePlanSummary = planUsage.find((p) => p.plan === activeProvider) ?? null;
   const inspectedPlanSummary = inspectedSpec
@@ -2801,8 +3233,17 @@ export const ChatRoom = memo(function ChatRoom({
     void applyProfileChange(target.provider, target.id, nextReasoning, accountId);
   }
 
+  /** True while the context may not be touched: a turn is running, or a message waits for one. */
+  function contextInUse(): boolean {
+    return (
+      contextAction !== null ||
+      isThinking ||
+      isRunStateBusy(getRoomRunState(missionId, activeWorkerId))
+    );
+  }
+
   async function handleCompactContext() {
-    if (!canCompact) {
+    if (!canCompact || contextInUse()) {
       return;
     }
     setContextErr(null);
@@ -2818,7 +3259,7 @@ export const ChatRoom = memo(function ChatRoom({
   }
 
   async function handleClearContext() {
-    if (!canClear) {
+    if (!canClear || contextInUse()) {
       return;
     }
     setContextErr(null);
@@ -2944,14 +3385,36 @@ export const ChatRoom = memo(function ChatRoom({
     }
   }
 
-  const showSandboxPill = Boolean(onOpenSandboxControls) && sandboxPillLabel.length > 0;
+  const activeMissionProgress = !activeWorker ? (missionProgress ?? null) : null;
+  const isHillclimbRoom = Boolean(activeMission.hillclimb_enabled || activeMissionProgress);
+
+  const showSandboxPill = Boolean(onOpenSandboxControls) && roomSandbox !== undefined;
   const hasRoomMetaStrip = Boolean(
     onOpenRoomPins || onOpenRoomTimers || onOpenRoomSkills || showSandboxPill,
   );
 
+  async function handleConfirmEnableHillclimb() {
+    if (!onEnableHillclimb || enablingHillclimb) {
+      return;
+    }
+    setHillclimbErr(null);
+    setEnablingHillclimb(true);
+    try {
+      await onEnableHillclimb();
+      setHillclimbConfirmOpen(false);
+    } catch (eObj) {
+      setHillclimbErr(
+        eObj instanceof Error ? eObj.message : "Failed enabling Hillclimb mode.",
+      );
+    } finally {
+      setEnablingHillclimb(false);
+    }
+  }
+
   return (
     <main
-      className="chat-pane chat-pane-drop-host"
+      className={`chat-pane chat-pane-drop-host ${isHillclimbRoom ? "chat-pane-hillclimb" : ""}`}
+      data-hillclimb-room={isHillclimbRoom ? "1" : "0"}
       aria-label="Chatroom"
       onDragEnter={handlePaneDragEnter}
       onDragOver={handlePaneDragOver}
@@ -3017,17 +3480,14 @@ export const ChatRoom = memo(function ChatRoom({
                 </span>
               )}
               <LiveModelStatePill
+                missionId={activeMission.id}
+                workerId={activeWorkerId}
+                awaitingSince={awaitingSince}
                 lifecycleBusy={lifecycleBusy}
                 isTerminalWorker={isTerminalWorker}
                 activeWorker={activeWorker}
                 activeWorkerState={activeWorker?.state ?? null}
                 contextAction={contextAction}
-                isLiveQueued={isLiveQueued}
-                isLiveRunning={isLiveRunning}
-                isThinking={isThinking}
-                runStatus={runStatus}
-                runPhase={runPhase}
-                activeBusyStartedAt={activeBusyStartedAt}
                 activeName={activeName}
                 activeProvider={activeProvider}
                 activeModelLabel={activeModelLabel}
@@ -3037,35 +3497,42 @@ export const ChatRoom = memo(function ChatRoom({
                 hasMessagesAfterCheckpoint={hasMessagesAfterCheckpoint}
                 hasPriorHistory={hasPriorHistory}
               />
-              {hasCacheHistory && (
-                <LiveCacheBadge
-                  effectiveBusy={effectiveBusy}
-                  provider={activeCacheProvider}
-                  touchedAtSecs={cacheTouchedAtSecs}
-                  ttlSecs={cacheTtlSecs}
-                  readTokens={badgeReadTokens}
-                  writeTokens={badgeWriteTokens}
-                  inputTokens={badgeInputTokens}
-                  isLastTurn={hasLastTurnCache}
-                />
-              )}
+              <RoomCacheBadge
+                missionId={activeMission.id}
+                workerId={activeWorkerId}
+                awaitingSince={awaitingSince}
+                provider={activeProvider}
+                model={activeModelId}
+                row={activeWorker ?? activeMission}
+                usage={activeUsage}
+                sessionId={activeSessionId ?? null}
+                lastReplyCreatedAt={lastReplyCreatedAt}
+              />
             </div>
             {(activeWorker || hasRoomMetaStrip || Boolean(activeMission.goal)) && (
               <div className="chat-header-meta-row">
                 {activeWorker && (
                   <nav className="breadcrumbs" aria-label="Hierarchy">
-                    <button type="button" className="crumb-link" onClick={onNavigateCaptain}>
+                    <button
+                      type="button"
+                      className="crumb-link"
+                      title={activeMission.captain_name}
+                      onClick={onNavigateCaptain}
+                    >
                       {activeMission.captain_name}
                     </button>
                     {breadcrumbs.map((node, idx) => (
                       <span key={node.id} className="crumb-seg">
                         <span className="crumb-sep">/</span>
                         {idx === breadcrumbs.length - 1 ? (
-                          <span className="crumb-cur">{node.name}</span>
+                          <span className="crumb-cur" title={node.name}>
+                            {node.name}
+                          </span>
                         ) : (
                           <button
                             type="button"
                             className="crumb-link"
+                            title={node.name}
                             onClick={() => onNavigateWorker(node.id)}
                           >
                             {node.name}
@@ -3130,19 +3597,14 @@ export const ChatRoom = memo(function ChatRoom({
                         </span>
                       </button>
                     )}
-                    {showSandboxPill && (
-                      <button
-                        type="button"
-                        className={`chat-meta-pill sbx-meta-pill sbx-meta-pill-${sandboxPillTone}`}
-                        data-meta-pill="sandbox"
-                        data-sandbox-tone={sandboxPillTone}
-                        onClick={onOpenSandboxControls}
-                        title={sandboxPillTitle || `Sandbox of ${activeName}`}
-                      >
-                        <SandboxIcon size={11} className="chat-meta-pill-icon" />
-                        <SandboxStateDot tone={sandboxPillTone} />
-                        <span>{sandboxPillLabel}</span>
-                      </button>
+                    {roomSandbox && onOpenSandboxControls && (
+                      <RoomSandboxPill
+                        missionId={activeMission.id}
+                        workerId={activeWorkerId}
+                        status={roomSandbox}
+                        activeName={activeName}
+                        onOpen={onOpenSandboxControls}
+                      />
                     )}
                     {showSandboxPill &&
                       sandboxNotes.map((note) => (
@@ -3176,6 +3638,78 @@ export const ChatRoom = memo(function ChatRoom({
         </div>
 
         <div className="chat-header-right">
+          {!activeWorker && (isHillclimbRoom || onEnableHillclimb) && (
+            <div className="hc-confirm-anchor" ref={hillclimbAnchorRef}>
+              {isHillclimbRoom ? (
+                <span
+                  className="hc-active-pill"
+                  data-hillclimb-active="1"
+                  title="Hillclimb mode is permanently enabled for this room (one-way)"
+                >
+                  <HillclimbIcon size={12} />
+                  <span>Hillclimb</span>
+                </span>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className={`hc-toggle-btn ${hillclimbConfirmOpen ? "hc-toggle-btn-open" : ""}`}
+                    data-action="open-hillclimb-toggle"
+                    aria-expanded={hillclimbConfirmOpen}
+                    onClick={() => {
+                      setHillclimbErr(null);
+                      setHillclimbConfirmOpen((v) => !v);
+                    }}
+                    title="Enable Hillclimb mode for this room (one-way — cannot be disabled)"
+                  >
+                    <HillclimbIcon size={12} />
+                    <span>Hillclimb</span>
+                  </button>
+                  {hillclimbConfirmOpen && (
+                    <div
+                      className="hc-confirm-popover"
+                      role="dialog"
+                      aria-label="Enable Hillclimb mode"
+                      data-hillclimb-confirm-popover
+                    >
+                      <div className="hc-confirm-title">
+                        <HillclimbIcon size={13} />
+                        <span>Enable Hillclimb mode?</span>
+                      </div>
+                      <p className="hc-confirm-copy">
+                        Turns on the progress bar, benchmark &amp; idea sheets, and per-role
+                        specialist model routing for <strong>{activeMission.captain_name}</strong>.
+                      </p>
+                      <p className="hc-confirm-warn">
+                        One-way toggle: once enabled, this room stays in Hillclimb mode and
+                        cannot be switched back.
+                      </p>
+                      {hillclimbErr && <div className="m-banner m-banner-err">{hillclimbErr}</div>}
+                      <div className="hc-confirm-actions">
+                        <button
+                          type="button"
+                          className="btn-pill btn-pill-subtle"
+                          disabled={enablingHillclimb}
+                          onClick={() => setHillclimbConfirmOpen(false)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-pill btn-pill-accent"
+                          data-action="confirm-enable-hillclimb"
+                          disabled={enablingHillclimb}
+                          onClick={() => void handleConfirmEnableHillclimb()}
+                        >
+                          {enablingHillclimb ? "Enabling..." : "Enable Hillclimb"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
           {!activeWorker &&
             globalWorkerDefaults &&
             effectiveWorkerDefaults &&
@@ -3188,6 +3722,13 @@ export const ChatRoom = memo(function ChatRoom({
                 planUsage={planUsage}
                 onSaveDefaults={onSaveCrewDefaults}
                 onResetProjectDefaults={onResetProjectCrewDefaults}
+                missionId={activeMission.id}
+                hillclimbEnabled={isHillclimbRoom}
+                captainProvider={activeMission.captain_provider}
+                crew={routingCrew ?? missionCrew}
+                roleRouting={missionRoleRouting}
+                onSaveRoleRouting={onSaveRoleRouting}
+                openSignal={roleRoutingOpenSignal}
               />
             )}
           {activeWorker && !isTerminalWorker && (
@@ -3306,15 +3847,41 @@ export const ChatRoom = memo(function ChatRoom({
             </button>
           )}
         </div>
-        {effectiveBusy && (
-          <div
-            className={`header-progress-bar ${isLiveQueued ? "header-progress-queued" : "header-progress-busy"}`}
-            aria-hidden="true"
-          />
-        )}
+        <RoomBusyBar
+          missionId={activeMission.id}
+          workerId={activeWorkerId}
+          awaitingSince={awaitingSince}
+        />
       </header>
 
+      <MissionProgressBanner
+        progress={activeMissionProgress}
+        hillclimbEnabled={!activeWorker && isHillclimbRoom}
+        captainName={activeMission.captain_name}
+        sheetOpen={progressSheetOpen}
+        onToggleSheet={() => setProgressSheetOpen((v) => !v)}
+        onOpenRoleRouting={
+          isHillclimbRoom && onSaveRoleRouting
+            ? () => setRoleRoutingOpenSignal((n) => n + 1)
+            : undefined
+        }
+      />
+
       <div className="chat-body-stage" ref={chatStageRef}>
+        <MissionProgressSheet
+          progress={activeMissionProgress}
+          open={progressSheetOpen}
+          onClose={() => setProgressSheetOpen(false)}
+          crew={missionCrew}
+          roleRouting={missionRoleRouting}
+          onSelectWorker={onNavigateWorker}
+          onOpenWorkspaceFile={onOpenWorkspaceFile}
+          onOpenRoleRouting={
+            onSaveRoleRouting
+              ? () => setRoleRoutingOpenSignal((n) => n + 1)
+              : undefined
+          }
+        />
         <div className="chat-scroll-pane">
           <div
             className="chat-scroll"
@@ -3324,8 +3891,20 @@ export const ChatRoom = memo(function ChatRoom({
                 return;
               }
               const el = e.currentTarget;
+              scrollTopRef.current = el.scrollTop;
               const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-              const atBottom = distFromBottom <= 48;
+              if (
+                hiddenNewerCount > 0 &&
+                distFromBottom <= NEWER_MESSAGES_PX &&
+                !pendingScrollAnchorRef.current
+              ) {
+                moveWindow(
+                  newerWindowStart({ start: threadStart, end: threadEnd }, threadItems.length),
+                  drawnRows().at(-1),
+                );
+              }
+              const atBottom = distFromBottom <= AT_NEWEST_PX && hiddenNewerCount === 0;
+              const cameBack = atBottom && !isAtBottomRef.current;
               isAtBottomRef.current = atBottom;
               if (atBottom) {
                 setScrolledUp(false);
@@ -3333,8 +3912,8 @@ export const ChatRoom = memo(function ChatRoom({
                 const sel = window.getSelection();
                 const selecting =
                   draggingSelectRef.current || (sel !== null && !sel.isCollapsed);
-                // why: a room left open while its first drawn message was held in place kept every later message drawn, so typing slowed as the day went on; back at the latest message only the recent ones are needed
-                if (!selecting && !pendingScrollAnchorRef.current) {
+                // why: a room left open while its first drawn message was held in place kept every later message drawn, so typing slowed as the day went on; back at the latest message only the recent ones are needed. A reader who was there all along has just asked for older ones, and those must stay
+                if (cameBack && !selecting && !pendingScrollAnchorRef.current) {
                   const tailCount = tailCountAtBottom(
                     visibleThreadItems.length,
                     visibleCount,
@@ -3448,23 +4027,22 @@ export const ChatRoom = memo(function ChatRoom({
                 sharedDir={sharedDir}
                 resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
                 onOpenWorkspaceFile={onOpenWorkspaceFile}
+                onRespondCard={onRespondCard}
                 pinnedMessageIds={pinnedMessageIds}
                 onPinMessage={onPinMessage}
                 onOpenPeerConvo={onOpenPeerConvo}
               />
             )}
-            {effectiveBusy && (
-              <LiveThinkingCard
-                roomKey={currentRoomKey}
+            {hiddenNewerCount === 0 && (
+              <RoomThinkingCard
+                key={currentRoomKey}
+                missionId={activeMission.id}
+                workerId={activeWorkerId}
+                awaitingSince={awaitingSince}
                 activeName={activeName}
                 activeAvatar={activeAvatar}
                 activeProvider={activeProvider}
                 isCaptain={!activeWorker}
-                isLiveQueued={isLiveQueued}
-                isLiveBusy={isLiveBusy}
-                runPhase={runPhase}
-                runStatus={runStatus}
-                activeBusyStartedAt={activeBusyStartedAt}
                 cancellingTurn={cancellingTurn}
                 onCancelTurn={onCancelTurn ? handleCancelTurn : undefined}
               />
@@ -3565,7 +4143,11 @@ export const ChatRoom = memo(function ChatRoom({
                 const relTag = relationLabel(m.relation);
                 const peerTarget = buildPeerTargetForMessage(m, activeMission, directory);
                 return (
-                  <div key={m.id} className="chatter-item">
+                  <div
+                    key={m.id}
+                    className="chatter-item"
+                    data-row-id={rowIdOf(m)}
+                  >
                     <div className="chatter-item-head">
                       <AvatarPortrait
                         avatarId={m.sender_name.toLowerCase()}
@@ -3664,7 +4246,7 @@ export const ChatRoom = memo(function ChatRoom({
             isTerminalWorker={isTerminalWorker}
             hasAnyConnectedPlan={hasAnyConnectedPlan}
             isCurrentProviderConnected={isCurrentProviderConnected}
-            effectiveBusy={effectiveBusy}
+            awaitingReply={isThinking}
             cancellingTurn={cancellingTurn}
             hasUploadAttachment={Boolean(onUploadAttachment)}
             hasCancelTurn={Boolean(onCancelTurn)}
@@ -3672,6 +4254,7 @@ export const ChatRoom = memo(function ChatRoom({
             onSendChat={stableSendChat}
             onCancelTurn={stableCancelTurn}
             onAfterSend={stableAfterSend}
+            onSendFailed={stopAwaitingReply}
             onComposerError={handleComposerError}
             onClipboardPaste={clipboardPaste.onPaste}
             onClipboardKeyDown={clipboardPaste.onKeyDown}
@@ -3679,6 +4262,16 @@ export const ChatRoom = memo(function ChatRoom({
 
           <div className="composer-bar">
             <div className="composer-bar-left">
+              {isHillclimbRoom && !activeWorker && (
+                <span
+                  className="composer-hc-badge"
+                  data-hillclimb-composer-badge="1"
+                  title="Hillclimb mode active — permanent for this room"
+                >
+                  <HillclimbIcon size={11} />
+                  <span>Hillclimb</span>
+                </span>
+              )}
               <div className="popover-anchor" ref={modelAnchorRef}>
                 <button
                   type="button"
@@ -4082,44 +4675,19 @@ export const ChatRoom = memo(function ChatRoom({
                           <span className="tp-v mono">{cacheHitPct}%</span>
                         </div>
                       </div>
-                      <div className="tp-foot">
-                        {activeSessionId || runStatus?.session_active
-                          ? "Native CLI session active. Context reflects your latest turn; totals reset on provider switch, compact, or clear."
-                          : isCompactedState && !hasMessagesAfterCheckpoint
-                            ? "Compacted summary queued. Next message opens a fresh session seeded with the checkpoint notes."
-                            : isClearedState
-                              ? "Context cleared. Next message starts a clean session with the Captain briefing."
-                              : hasPriorHistory
-                                ? "New session queued with automatic conversation history handoff."
-                                : "Fresh session starts on your first message with the Captain briefing."}
-                      </div>
-                      {contextErr && (
-                        <div className="tp-err" role="alert">
-                          {contextErr}
-                        </div>
-                      )}
-                      <div className="tp-actions">
-                        <button
-                          type="button"
-                          className="tp-action-btn"
-                          data-action="compact-context"
-                          disabled={!canCompact}
-                          onClick={() => void handleCompactContext()}
-                          title="Summarize the current conversation into a fresh session checkpoint"
-                        >
-                          {contextAction === "compact" ? "Compacting..." : "Compact"}
-                        </button>
-                        <button
-                          type="button"
-                          className="tp-action-btn tp-action-btn-danger"
-                          data-action="clear-context"
-                          disabled={!canClear}
-                          onClick={() => void handleClearContext()}
-                          title="Start a completely fresh session without carrying prior messages forward"
-                        >
-                          {contextAction === "clear" ? "Clearing..." : "Clear context"}
-                        </button>
-                      </div>
+                      <ContextActions
+                        missionId={activeMission.id}
+                        workerId={activeWorkerId}
+                        awaitingSince={awaitingSince}
+                        sessionId={activeSessionId ?? null}
+                        noSessionNote={noSessionNote}
+                        contextAction={contextAction}
+                        contextErr={contextErr}
+                        canCompact={canCompact}
+                        canClear={canClear}
+                        onCompact={stableCompact}
+                        onClear={stableClear}
+                      />
                     </div>
                   )}
                 </div>

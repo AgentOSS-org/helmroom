@@ -1,7 +1,9 @@
 import type {
   CreateSandboxProfileRequest,
   Mission,
+  MissionSandboxPolicy,
   Project,
+  ProviderPlan,
   SandboxCapabilities,
   SandboxDetectResponse,
   SandboxExposedPortResponse,
@@ -427,10 +429,24 @@ function assignedProfileId(
  */
 export function resolveEffectiveSandboxProfile(
   worker: Pick<Worker, "sandbox_profile_id"> | null | undefined,
-  mission: Pick<Mission, "sandbox_profile_id"> | null | undefined,
+  mission: Pick<Mission, "sandbox_profile_id" | "sandbox_policy"> | null | undefined,
   project: Pick<Project, "sandbox_profile_id"> | null | undefined,
   profiles: readonly SandboxProfile[],
 ): EffectiveSandboxProfile {
+  const policy = mission?.sandbox_policy;
+  if (policy && !assignedProfileId(worker)) {
+    if (policy.mode === "off" || (policy.mode === "on" &&
+        (worker ? policy.scope === "captain_only" : policy.scope === "crew_only"))) {
+      return { profile: null, source: "host" };
+    }
+    if (policy.mode === "on") {
+      const id = policy.profile_ids.find((id) => profiles.some((p) => p.id === id && p.enabled)) ?? policy.profile_ids[0];
+      const profile = profiles.find((p) => p.id === id);
+      return profile
+        ? { profile, source: "mission" }
+        : { profile: null, source: "mission", missingProfileId: id ?? "unknown" };
+    }
+  }
   const levels: readonly (readonly [SandboxProfileSource, string | null])[] = [
     ["worker", assignedProfileId(worker)],
     ["mission", assignedProfileId(mission)],
@@ -765,7 +781,7 @@ export interface SandboxSettingsRequest {
 
 /** The one-line sandbox status of a Captain's or crewmate's room, before a live turn has its say. */
 export function describeRoomSandbox(args: {
-  readonly mission: Pick<Mission, "id" | "sandbox_profile_id"> | null;
+  readonly mission: Pick<Mission, "id" | "sandbox_profile_id" | "sandbox_policy"> | null;
   readonly worker: Pick<Worker, "id" | "sandbox_profile_id"> | null;
   readonly project: Pick<Project, "sandbox_profile_id"> | null;
   readonly profiles: readonly SandboxProfile[];
@@ -779,6 +795,26 @@ export function describeRoomSandbox(args: {
   }
   const effective = resolveEffectiveSandboxProfile(worker, mission, project, profiles);
   const info = describeSandboxPlacement(effective);
+  const policy = mission.sandbox_policy;
+  if (!worker && policy?.mode === "on" && (policy.scope !== "captain_and_crew" || policy.profile_ids.length > 1)) {
+    const labels = policy.profile_ids.map((id) => profiles.find((p) => p.id === id)?.name ?? id);
+    const prefix = policy.scope === "crew_only" ? "Crew: " : policy.scope === "captain_only" ? "Captain: " : "";
+    const usable = profiles.some((p) => policy.profile_ids.includes(p.id) && p.enabled);
+    return {
+      visible: true,
+      label: prefix + (labels.length > 2 ? `${labels[0]} +${labels.length - 1}` : labels.join(" + ")),
+      title: prefix + labels.join(", ") + (usable ? "" : " · No enabled profiles"),
+      tone: usable ? "muted" : "danger",
+      placement: info.placement,
+      ...(effective.profile
+        ? {
+            provider: sandboxProviderTitle(effective.profile.kind),
+            profileId: effective.profile.id,
+            solo: isSoloSandboxProfile(effective.profile),
+          }
+        : {}),
+    };
+  }
   const crewVms = liveSandboxInstances(instances, mission.id);
   const vmCount = `${crewVms.length} ${crewVms.length === 1 ? "VM" : "VMs"}`;
 
@@ -882,6 +918,7 @@ export function describeSandboxRun(
   }
   switch (note.stage) {
     case "starting_vm":
+      if (note.detail) return { label: "Waiting for a VM slot", tone: "busy", note: note.detail, failed: false };
       return {
         label: "Starting",
         tone: "busy",
@@ -934,11 +971,12 @@ export function applySandboxRunNote(
   if (status.placement !== "microvm" || !status.provider) {
     return status;
   }
-  const run = describeSandboxRun(note, status.provider);
+  const provider = note?.provider ? sandboxProviderTitle(note.provider) : status.provider;
+  const run = describeSandboxRun(note, provider);
   if (!run) {
     return status;
   }
-  const label = `${status.provider} · ${run.label}`;
+  const label = `${provider} · ${run.label}`;
   return label === status.label && !run.failed
     ? status
     : { ...status, label, tone: run.tone, title: run.note };
@@ -1066,11 +1104,11 @@ export function captainInheritLabel(
 
 /** What "no profile here" means for a crewmate, spelled out with what it then inherits. */
 export function crewmateInheritLabel(
-  mission: Pick<Mission, "sandbox_profile_id"> | null | undefined,
+  mission: Pick<Mission, "sandbox_profile_id" | "sandbox_policy"> | null | undefined,
   project: Pick<Project, "sandbox_profile_id"> | null | undefined,
   profiles: readonly SandboxProfile[],
 ): string {
-  const inherited = resolveEffectiveSandboxProfile(null, mission, project, profiles);
+  const inherited = resolveEffectiveSandboxProfile({}, mission, project, profiles);
   return `${effectiveSandboxSummary(inherited)} (from its Captain)`;
 }
 
@@ -1082,7 +1120,7 @@ export function crewmateInheritLabel(
  */
 export function spawnInheritLabel(
   parentWorker: Pick<Worker, "name" | "sandbox_profile_id"> | null | undefined,
-  mission: Pick<Mission, "sandbox_profile_id"> | null | undefined,
+  mission: Pick<Mission, "sandbox_profile_id" | "sandbox_policy"> | null | undefined,
   project: Pick<Project, "sandbox_profile_id"> | null | undefined,
   profiles: readonly SandboxProfile[],
 ): string {
@@ -1362,6 +1400,20 @@ function validateGuestPath(raw: string): string | null {
   return null;
 }
 
+/** `extra_config_json` key: copy the local CLI login of an agent's account into the VMs of the profile. */
+export const SANDBOX_SYNC_CLI_LOGINS_KEY = "sync_cli_logins";
+/** `extra_config_json` key: the providers to copy for; left out, every provider whose login can be copied. */
+export const SANDBOX_SYNC_CLI_PROVIDERS_KEY = "sync_cli_providers";
+/** `extra_config_json` key: the home folder of the VM's user, for a VM that gives commands no `HOME`. */
+export const SANDBOX_GUEST_HOME_DIR_KEY = "guest_home_dir";
+
+/** The providers whose local CLI login is a file the daemon can copy, in the order the console lists them. */
+export const SANDBOX_CLI_LOGIN_PROVIDERS: readonly ProviderPlan[] = ["codex", "claude", "grok", "gemini"];
+
+function isCliLoginProvider(value: unknown): value is ProviderPlan {
+  return SANDBOX_CLI_LOGIN_PROVIDERS.some((id) => id === value);
+}
+
 /** Why the driver settings are refused; null when they are empty or one acceptable JSON object. */
 export function validateSandboxExtraConfig(raw: string): string | null {
   const trimmed = raw.trim();
@@ -1390,6 +1442,29 @@ export function validateSandboxExtraConfig(raw: string): string | null {
       return `${key} ${problem}.`;
     }
   }
+  if (Object.hasOwn(parsed, SANDBOX_GUEST_HOME_DIR_KEY)) {
+    const value = parsed[SANDBOX_GUEST_HOME_DIR_KEY];
+    if (typeof value !== "string") {
+      return `${SANDBOX_GUEST_HOME_DIR_KEY} must be a string.`;
+    }
+    // why: the folder ends up in a command inside the VM, so only the characters a plain path is made of are let through
+    if (validateGuestPath(value) !== null || !/^[A-Za-z0-9/._-]+$/.test(value)) {
+      return `${SANDBOX_GUEST_HOME_DIR_KEY} must be an absolute path of letters, digits, '/', '.', '_' and '-', such as /home/user.`;
+    }
+  }
+  // why: the daemon refuses these too, and a switch that reads as off because of a typo is better said here than found out on a turn
+  if (
+    Object.hasOwn(parsed, SANDBOX_SYNC_CLI_LOGINS_KEY) &&
+    typeof parsed[SANDBOX_SYNC_CLI_LOGINS_KEY] !== "boolean"
+  ) {
+    return `${SANDBOX_SYNC_CLI_LOGINS_KEY} must be true or false.`;
+  }
+  if (Object.hasOwn(parsed, SANDBOX_SYNC_CLI_PROVIDERS_KEY)) {
+    const listed = parsed[SANDBOX_SYNC_CLI_PROVIDERS_KEY];
+    if (!Array.isArray(listed) || !listed.every(isCliLoginProvider)) {
+      return `${SANDBOX_SYNC_CLI_PROVIDERS_KEY} must be a list of ${SANDBOX_CLI_LOGIN_PROVIDERS.map((id) => `"${id}"`).join(", ")}.`;
+    }
+  }
   for (const [key, value] of Object.entries(parsed)) {
     if (key.endsWith("_url") && typeof value === "string" && value.trim().length > 0) {
       const problem = validateSandboxEndpointUrl(value);
@@ -1415,8 +1490,19 @@ export function parseSandboxExtraConfig(raw: string): Record<string, unknown> | 
   }
 }
 
-/** A driver setting to store, or null to remove it. A blank string removes it too. */
-export type SandboxExtraSettingValue = string | number | boolean | null;
+/** A driver setting to store, or null to remove it. A blank string and an empty list remove it too. */
+export type SandboxExtraSettingValue = string | number | boolean | readonly string[] | null;
+
+function sameExtraSetting(held: unknown, wanted: string | number | boolean | readonly string[]): boolean {
+  if (typeof wanted !== "object") {
+    return held === wanted;
+  }
+  return (
+    Array.isArray(held) &&
+    held.length === wanted.length &&
+    wanted.every((entry, index) => held[index] === entry)
+  );
+}
 
 /**
  * Sets or removes driver settings in `extra_config_json` and leaves every other key as it was.
@@ -1436,13 +1522,13 @@ export function writeSandboxExtraSettings(
   let changed = false;
   for (const [key, value] of Object.entries(changes)) {
     const cleaned = typeof value === "string" ? value.trim() : value;
-    if (cleaned === null || cleaned === "") {
+    if (cleaned === null || cleaned === "" || (typeof cleaned === "object" && cleaned.length === 0)) {
       if (Object.hasOwn(next, key)) {
         delete next[key];
         changed = true;
       }
-    } else if (!Object.hasOwn(next, key) || next[key] !== cleaned) {
-      next[key] = cleaned;
+    } else if (!Object.hasOwn(next, key) || !sameExtraSetting(next[key], cleaned)) {
+      next[key] = typeof cleaned === "object" ? [...cleaned] : cleaned;
       changed = true;
     }
   }
@@ -1450,6 +1536,87 @@ export function writeSandboxExtraSettings(
     return raw;
   }
   return Object.keys(next).length === 0 ? "" : JSON.stringify(next);
+}
+
+/** A profile's CLI login sync, as its `extra_config_json` holds it. */
+export interface SandboxCliLoginSync {
+  /** `sync_cli_logins`. Off unless the setting is the JSON value `true`. */
+  readonly enabled: boolean;
+  /** `sync_cli_providers`. Empty means every provider in `SANDBOX_CLI_LOGIN_PROVIDERS`. */
+  readonly providers: readonly ProviderPlan[];
+}
+
+export const SANDBOX_CLI_LOGIN_SYNC_OFF: SandboxCliLoginSync = { enabled: false, providers: [] };
+
+/**
+ * Reads a profile's CLI login sync out of its `extra_config_json`, the way the daemon does.
+ *
+ * Only the JSON value `true` turns it on, and a provider list that cannot be read in full turns it off: a setting
+ * with a mistake in it is never taken for a wider one.
+ */
+export function readSandboxCliLoginSync(extraConfigJson: string): SandboxCliLoginSync {
+  const config = parseSandboxExtraConfig(extraConfigJson);
+  if (config === null || config[SANDBOX_SYNC_CLI_LOGINS_KEY] !== true) {
+    return SANDBOX_CLI_LOGIN_SYNC_OFF;
+  }
+  if (!Object.hasOwn(config, SANDBOX_SYNC_CLI_PROVIDERS_KEY)) {
+    return { enabled: true, providers: [] };
+  }
+  const listed = config[SANDBOX_SYNC_CLI_PROVIDERS_KEY];
+  if (!Array.isArray(listed) || !listed.every(isCliLoginProvider)) {
+    return SANDBOX_CLI_LOGIN_SYNC_OFF;
+  }
+  return {
+    enabled: true,
+    providers: SANDBOX_CLI_LOGIN_PROVIDERS.filter((id) => listed.includes(id)),
+  };
+}
+
+/** True when a profile with these settings copies the local CLI login of `provider` into its VMs. */
+export function sandboxCliLoginSyncAllows(sync: SandboxCliLoginSync, provider: ProviderPlan): boolean {
+  return (
+    sync.enabled &&
+    SANDBOX_CLI_LOGIN_PROVIDERS.includes(provider) &&
+    (sync.providers.length === 0 || sync.providers.includes(provider))
+  );
+}
+
+/**
+ * Writes a profile's CLI login sync into `extra_config_json` and leaves every other key as it was.
+ *
+ * Off removes both keys, so a profile that never used the sync keeps the text it had. The text comes back
+ * untouched when it is not one JSON object.
+ */
+export function writeSandboxCliLoginSync(extraConfigJson: string, sync: SandboxCliLoginSync): string {
+  const providers = sync.enabled
+    ? SANDBOX_CLI_LOGIN_PROVIDERS.filter((id) => sync.providers.includes(id))
+    : [];
+  return writeSandboxExtraSettings(extraConfigJson, {
+    [SANDBOX_SYNC_CLI_LOGINS_KEY]: sync.enabled ? true : null,
+    [SANDBOX_SYNC_CLI_PROVIDERS_KEY]: providers.length > 0 ? providers : null,
+  });
+}
+
+/**
+ * The settings after one provider's chip was pressed.
+ *
+ * From "every provider" it narrows to that one. In a list it adds or removes the provider. Removing the last one
+ * turns the sync off: a press that takes a provider out never widens the list to every provider.
+ */
+export function toggleSandboxCliLoginProvider(
+  sync: SandboxCliLoginSync,
+  provider: ProviderPlan,
+): SandboxCliLoginSync {
+  if (!sync.enabled || !SANDBOX_CLI_LOGIN_PROVIDERS.includes(provider)) {
+    return sync;
+  }
+  if (sync.providers.length === 0) {
+    return { enabled: true, providers: [provider] };
+  }
+  const next = sync.providers.includes(provider)
+    ? sync.providers.filter((id) => id !== provider)
+    : SANDBOX_CLI_LOGIN_PROVIDERS.filter((id) => id === provider || sync.providers.includes(id));
+  return next.length === 0 ? SANDBOX_CLI_LOGIN_SYNC_OFF : { enabled: true, providers: next };
 }
 
 export type SandboxSpritesApiVersion = "auto" | "1" | "2" | "other";
@@ -2192,7 +2359,14 @@ export function describeSandboxError(err: unknown, fallback: string): SandboxErr
   };
 }
 
-const COMMON_EXTRA_CONFIG_KEYS: readonly string[] = ["workspace_dir", "state_dir", "upload_cli"];
+const COMMON_EXTRA_CONFIG_KEYS: readonly string[] = [
+  "workspace_dir",
+  "state_dir",
+  "upload_cli",
+  SANDBOX_GUEST_HOME_DIR_KEY,
+  SANDBOX_SYNC_CLI_LOGINS_KEY,
+  SANDBOX_SYNC_CLI_PROVIDERS_KEY,
+];
 
 const KIND_EXTRA_CONFIG_KEYS: Record<SandboxKind, readonly string[]> = {
   local: [],
@@ -2225,12 +2399,12 @@ export interface SandboxProfileUsage {
 export function countSandboxProfileUsage(
   profileId: string,
   projects: readonly Pick<Project, "sandbox_profile_id">[],
-  missions: readonly Pick<Mission, "sandbox_profile_id">[],
+  missions: readonly Pick<Mission, "sandbox_profile_id" | "sandbox_policy">[],
   workers: Iterable<Pick<Worker, "sandbox_profile_id">>,
   instances: readonly Pick<SandboxInstance, "profile_id" | "state">[],
 ): SandboxProfileUsage {
   const projectCount = projects.filter((p) => p.sandbox_profile_id === profileId).length;
-  const captainCount = missions.filter((m) => m.sandbox_profile_id === profileId).length;
+  const captainCount = missions.filter((m) => m.sandbox_profile_id === profileId || m.sandbox_policy?.profile_ids.includes(profileId)).length;
   let crewmateCount = 0;
   for (const w of workers) {
     if (w.sandbox_profile_id === profileId) {
@@ -2286,7 +2460,7 @@ export interface SandboxProfileUser {
 export function sandboxProfileUsers(
   profileId: string,
   projects: readonly Pick<Project, "id" | "name" | "sandbox_profile_id">[],
-  missions: readonly Pick<Mission, "id" | "captain_name" | "sandbox_profile_id">[],
+  missions: readonly Pick<Mission, "id" | "captain_name" | "sandbox_profile_id" | "sandbox_policy">[],
   workers: Iterable<Pick<Worker, "id" | "name" | "sandbox_profile_id">>,
   instances: readonly Pick<
     SandboxInstance,
@@ -2300,7 +2474,7 @@ export function sandboxProfileUsers(
     }
   }
   for (const m of missions) {
-    if (m.sandbox_profile_id === profileId) {
+    if (m.sandbox_profile_id === profileId || m.sandbox_policy?.profile_ids.includes(profileId)) {
       all.push({ type: "captain", id: m.id, label: `Captain ${m.captain_name}` });
     }
   }
@@ -2325,7 +2499,7 @@ export function sandboxProfileUsers(
 export function listSandboxProfileUsers(
   profileId: string,
   projects: readonly Pick<Project, "name" | "sandbox_profile_id">[],
-  missions: readonly Pick<Mission, "captain_name" | "sandbox_profile_id">[],
+  missions: readonly Pick<Mission, "captain_name" | "sandbox_profile_id" | "sandbox_policy">[],
   workers: Iterable<Pick<Worker, "name" | "sandbox_profile_id">>,
   instances: readonly Pick<
     SandboxInstance,
@@ -2462,4 +2636,35 @@ export function formatSandboxDuration(secs: number | null | undefined): string {
     parts.push(`${rest} s`);
   }
   return parts.slice(0, 2).join(" ");
+}
+
+
+export function captainPolicy(
+  mission: Mission | null,
+  profiles: readonly SandboxProfile[],
+): MissionSandboxPolicy {
+  if (mission?.sandbox_policy) return mission.sandbox_policy;
+  const id = mission?.sandbox_profile_id;
+  const remote = id && !profiles.some((p) => p.id === id && p.kind === "local");
+  return {
+    mode: !id ? "inherit" : remote ? "on" : "off",
+    profile_ids: remote ? [id] : [],
+    scope: "captain_and_crew",
+    routing: "failover_order",
+    max_parallel: null,
+    fallback: "fail_closed",
+  };
+}
+
+export function movePoolProfile(
+  policy: MissionSandboxPolicy,
+  from: string,
+  to: SandboxProfile | null,
+): MissionSandboxPolicy {
+  const ids = new Set(
+    policy.profile_ids.flatMap((id) => (id !== from ? [id] : to && to.kind !== "local" ? [to.id] : [])),
+  );
+  return ids.size
+    ? { ...policy, profile_ids: [...ids] }
+    : { ...captainPolicy(null, []), mode: to ? "off" : "inherit" };
 }

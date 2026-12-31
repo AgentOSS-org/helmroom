@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(any(target_os = "linux", test))]
+mod compositor;
+
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Read, Write};
@@ -178,6 +181,13 @@ fn desktop_shell_info(identity: tauri::State<'_, DesktopBinaryIdentity>) -> Desk
     }
 }
 
+fn child_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let command = Command::new(program);
+    #[cfg(target_os = "linux")]
+    let command = compositor::scrub_child(command);
+    command
+}
+
 fn spawn_detached_desktop_app(target_exe: &Path) -> Result<(), String> {
     if !target_exe.is_file() {
         return Err(format!(
@@ -185,7 +195,12 @@ fn spawn_detached_desktop_app(target_exe: &Path) -> Result<(), String> {
             target_exe.display()
         ));
     }
+    // A desktop restart should retain the user's own WebKit environment.
     let mut cmd = Command::new(target_exe);
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(compositor::LAUNCHED).is_some() {
+        cmd = compositor::scrub_child(cmd);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -369,16 +384,19 @@ fn local_daemon_healthz_ok() -> bool {
     daemon_healthz_ok_at(local_daemon_addr())
 }
 
-fn default_data_dir(app: &tauri::AppHandle) -> PathBuf {
-    if let Some(override_dir) = std::env::var_os("HELMROOM_DATA_DIR")
+fn data_dir_override() -> Option<PathBuf> {
+    std::env::var_os("HELMROOM_DATA_DIR")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("CAPTAIN_DATA_DIR").filter(|v| !v.is_empty()))
-    {
-        return PathBuf::from(override_dir);
-    }
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("./helmroom-data"))
+        .map(PathBuf::from)
+}
+
+fn default_data_dir(app: &tauri::AppHandle) -> PathBuf {
+    data_dir_override().unwrap_or_else(|| {
+        app.path()
+            .app_data_dir()
+            .unwrap_or_else(|_| PathBuf::from("./helmroom-data"))
+    })
 }
 
 fn resolve_helmroomd_binary_from(
@@ -448,7 +466,7 @@ fn resolve_helmroomd_binary() -> PathBuf {
 
 fn spawn_detached_daemon(data_dir: &Path) -> std::io::Result<()> {
     let daemon_bin = resolve_helmroomd_binary();
-    let mut cmd = Command::new(&daemon_bin);
+    let mut cmd = child_command(&daemon_bin);
     cmd.args([
         "serve",
         "--listen",
@@ -487,8 +505,10 @@ fn spawn_detached_daemon(data_dir: &Path) -> std::io::Result<()> {
 }
 
 #[tauri::command]
-fn daemon_health_probe() -> bool {
-    local_daemon_healthz_ok()
+async fn daemon_health_probe() -> bool {
+    tauri::async_runtime::spawn_blocking(local_daemon_healthz_ok)
+        .await
+        .unwrap_or(false)
 }
 
 fn validate_external_url(url: &str) -> Result<String, String> {
@@ -932,16 +952,20 @@ async fn abort_download_to_downloads(
 }
 
 #[tauri::command]
-fn save_download_to_downloads(
+async fn save_download_to_downloads(
     app: tauri::AppHandle,
     filename: String,
     bytes_base64: String,
 ) -> Result<String, String> {
-    let clean_name = sanitize_download_filename(&filename)?;
-    let bytes = decode_base64(&bytes_base64, MAX_LEGACY_SINGLE_SHOT_DOWNLOAD_BYTES)?;
-    let downloads_dir = resolve_downloads_dir(&app)?;
-    let saved_path = save_bytes_to_dir(&downloads_dir, &clean_name, &bytes)?;
-    Ok(saved_path.to_string_lossy().to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let clean_name = sanitize_download_filename(&filename)?;
+        let bytes = decode_base64(&bytes_base64, MAX_LEGACY_SINGLE_SHOT_DOWNLOAD_BYTES)?;
+        let downloads_dir = resolve_downloads_dir(&app)?;
+        let saved_path = save_bytes_to_dir(&downloads_dir, &clean_name, &bytes)?;
+        Ok(saved_path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|err| format!("Failed saving download: {err}"))?
 }
 
 fn reap_in_background(mut child: Child) {
@@ -952,20 +976,26 @@ fn reap_in_background(mut child: Child) {
 }
 
 #[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
-    let validated = validate_external_url(&url)?;
+async fn open_external_url(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_external_url_blocking(&url))
+        .await
+        .map_err(|err| format!("Failed spawning URL opener: {err}"))?
+}
+
+fn open_external_url_blocking(url: &str) -> Result<(), String> {
+    let validated = validate_external_url(url)?;
     let trimmed = validated.as_str();
 
     #[cfg(target_os = "linux")]
     {
-        let opened = Command::new("xdg-open")
+        let opened = child_command("xdg-open")
             .arg(trimmed)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .or_else(|_| {
-                Command::new("gio")
+                child_command("gio")
                     .args(["open", trimmed])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -979,7 +1009,7 @@ fn open_external_url(url: String) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
+        child_command("open")
             .arg(trimmed)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -991,7 +1021,7 @@ fn open_external_url(url: String) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        Command::new("rundll32")
+        child_command("rundll32")
             .args(["url.dll,FileProtocolHandler", trimmed])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1094,7 +1124,7 @@ fn read_clipboard_image_via(
     list_args: &[&str],
     read_args: &[&str],
 ) -> Result<Option<(&'static str, Vec<u8>)>, String> {
-    let mut list = Command::new(program);
+    let mut list = child_command(program);
     list.args(list_args);
     let Some(listing) =
         capture_child_stdout(list, MAX_CLIPBOARD_LISTING_BYTES, CLIPBOARD_CHILD_TIMEOUT)?
@@ -1104,7 +1134,7 @@ fn read_clipboard_image_via(
     let Some(mime) = preferred_clipboard_image_mime(&String::from_utf8_lossy(&listing)) else {
         return Ok(None);
     };
-    let mut read = Command::new(program);
+    let mut read = child_command(program);
     read.args(read_args.iter().map(|arg| arg.replace("{mime}", mime)));
     let bytes = capture_child_stdout(read, MAX_CLIPBOARD_IMAGE_BYTES, CLIPBOARD_CHILD_TIMEOUT)?;
     Ok(bytes.map(|data| (mime, data)))
@@ -1141,7 +1171,7 @@ fn read_platform_clipboard_image() -> Result<Option<(&'static str, Vec<u8>)>, St
         "/opt/homebrew/bin/pngpaste",
         "/usr/local/bin/pngpaste",
     ] {
-        let mut cmd = Command::new(program);
+        let mut cmd = child_command(program);
         cmd.arg("-");
         if let Some(bytes) =
             capture_child_stdout(cmd, MAX_CLIPBOARD_IMAGE_BYTES, CLIPBOARD_CHILD_TIMEOUT)?
@@ -1159,7 +1189,7 @@ fn read_platform_clipboard_image() -> Result<Option<(&'static str, Vec<u8>)>, St
         data = $.NSBitmapImageRep.imageRepWithData(tiff).representationUsingTypeProperties(4, $()); } } \
         if (!data.isNil()) { $.NSFileHandle.fileHandleWithStandardOutput.writeData(data); } \
         ''";
-    let mut cmd = Command::new("/usr/bin/osascript");
+    let mut cmd = child_command("/usr/bin/osascript");
     cmd.args(["-l", "JavaScript", "-e", SCRIPT]);
     let bytes = capture_child_stdout(cmd, MAX_CLIPBOARD_IMAGE_BYTES, CLIPBOARD_CHILD_TIMEOUT)?;
     Ok(bytes.and_then(|data| png_prefix(&data).map(|png| ("image/png", png.to_vec()))))
@@ -1189,7 +1219,7 @@ fn read_platform_clipboard_image() -> Result<Option<(&'static str, Vec<u8>)>, St
         $out = [Console]::OpenStandardOutput(); \
         $out.Write($bytes, 0, $bytes.Length); \
         $out.Flush() }";
-    let mut cmd = Command::new("powershell.exe");
+    let mut cmd = child_command("powershell.exe");
     cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", SCRIPT])
         .creation_flags(CREATE_NO_WINDOW);
     let bytes = capture_child_stdout(cmd, MAX_CLIPBOARD_IMAGE_BYTES, CLIPBOARD_CHILD_TIMEOUT)?;
@@ -1216,6 +1246,14 @@ async fn read_clipboard_image() -> Result<Option<ClipboardImagePayload>, String>
 }
 
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    let monitor = match compositor::launch() {
+        Ok(monitor) => monitor,
+        Err(err) => {
+            eprintln!("Cannot start helmroom-desktop with the selected renderer: {err}");
+            return;
+        }
+    };
     cleanup_stale_windows_old_desktop_binary();
 
     let builder = tauri::Builder::default()
@@ -1235,7 +1273,7 @@ pub fn run() {
             abort_download_to_downloads,
             read_clipboard_image
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let mut healthy = local_daemon_healthz_ok();
             if !healthy {
                 let data_dir = default_data_dir(app.handle());
@@ -1292,6 +1330,10 @@ pub fn run() {
             if let Some(window) = main_window
                 && let Ok(url) = tauri::Url::parse(local_daemon_url())
             {
+                #[cfg(target_os = "linux")]
+                if let Some(monitor) = monitor {
+                    monitor.attach(&window)?;
+                }
                 if healthy {
                     // why: serve the live UI from local helmroomd so one-click Update & Restart reloads directly into the new console without reinstalling helmroom-desktop
                     let _ = window.navigate(url);
@@ -1345,12 +1387,12 @@ mod tests {
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    struct TempTestDir {
+    pub(super) struct TempTestDir {
         path: PathBuf,
     }
 
     impl TempTestDir {
-        fn new(prefix: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        pub(super) fn new(prefix: &str) -> Result<Self, Box<dyn std::error::Error>> {
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
@@ -1361,7 +1403,7 @@ mod tests {
             Ok(Self { path })
         }
 
-        fn path(&self) -> &Path {
+        pub(super) fn path(&self) -> &Path {
             &self.path
         }
     }
@@ -1514,6 +1556,15 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(fs::read(second)?, b"two");
         Ok(())
+    }
+
+    #[test]
+    fn async_opener_preserves_scheme_rejection() {
+        let result = tauri::async_runtime::block_on(super::open_external_url("file:///tmp".into()));
+        assert_eq!(
+            result,
+            Err("Only http:// and https:// URLs may be opened externally.".into())
+        );
     }
 
     #[test]

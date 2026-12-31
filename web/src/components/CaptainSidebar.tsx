@@ -32,6 +32,8 @@ import {
   useCaptainRunState,
   useRunHealthTick,
 } from "../lib/runStateStore";
+import { roomKeyOf } from "../lib/chatReader";
+import { LEFT_RAIL_LANE } from "../lib/paintLanes";
 import { useStableCallback } from "../lib/stableCallback";
 
 interface Props {
@@ -307,7 +309,7 @@ export const CaptainRow = memo(function CaptainRow({
 }: CaptainRowProps) {
   const runState = useCaptainRunState(m.id);
   // why: crew statuses are held only for the Captain whose room is open, so only that Captain's row listens for them
-  const crewRunStates = useBusyCrewRunStates(active);
+  const crewRunStates = useBusyCrewRunStates(active, LEFT_RAIL_LANE);
   // why: a Captain that has stalled sends no reports, so its row looks at the clock itself while it is busy
   useRunHealthTick(isRunStateBusy(runState));
   const liveCount = crew.filter(
@@ -332,6 +334,7 @@ export const CaptainRow = memo(function CaptainRow({
   return (
     <div
       data-mission-id={m.id}
+      data-warm-room={roomKeyOf({ missionId: m.id, workerId: null })}
       data-project-id={groupProjectId ?? ""}
       data-drop-position={dropPosition ?? undefined}
       className={[
@@ -360,7 +363,40 @@ export const CaptainRow = memo(function CaptainRow({
       >
         <AvatarPortrait avatarId={m.captain_avatar} name={m.captain_name} size={28} isCaptain />
         <span className="captain-row-meta">
-          <span className="captain-name">{m.captain_name}</span>
+          <span className="captain-name-row">
+            <span className="captain-name">{m.captain_name}</span>
+            {m.hillclimb_enabled && (
+              <span
+                className="captain-hc-badge"
+                data-hillclimb-sidebar-badge="1"
+                title="Hillclimb mode enabled"
+                aria-label="Hillclimb mode"
+              >
+                <svg
+                  width="10"
+                  height="10"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M2.2 12.2L6.2 8.2L9.1 10.6L13.8 4.6"
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                  <path
+                    d="M10.4 4.6H13.8V8"
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </span>
+            )}
+          </span>
           <span className={`captain-status captain-status-${status.tone}`}>
             <span className="captain-status-dot" aria-hidden="true" />
             <span className="captain-status-text">{status.label}</span>
@@ -481,7 +517,7 @@ export const CaptainSidebar = memo(function CaptainSidebar({
     [planUsage],
   );
   // why: crew statuses are only needed for the crew counts in the dialog, so nothing is listened for until it opens
-  const dialogCrewRunStates = useBusyCrewRunStates(pendingDeleteCaptain !== null);
+  const dialogCrewRunStates = useBusyCrewRunStates(pendingDeleteCaptain !== null, LEFT_RAIL_LANE);
   const projectMap = new Map(projects.map((p) => [p.id, p]));
   const projectIds = new Set(projectMap.keys());
   const childrenByParent = new Map<string | null, Project[]>();

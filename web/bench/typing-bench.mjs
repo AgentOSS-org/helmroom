@@ -159,7 +159,7 @@ async function keystrokeLayout(page) {
 
 const setDraft = (page, text) =>
   page.evaluate(`(async () => {
-    const el = document.querySelector("textarea.composer-input");
+    const el = __bench.find("textarea.composer-input");
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
     setter.call(el, ${JSON.stringify(text)});
     el.dispatchEvent(new Event("input", { bubbles: true }));
@@ -375,7 +375,7 @@ async function main() {
       `__bench.switchCaptain(${JSON.stringify(fleet.heavy.id)}, ${JSON.stringify(fleet.heavy.name)}, true)`,
     );
     await settle();
-    await page.evaluate(`document.querySelector("textarea.composer-input").focus()`);
+    await page.evaluate(`__bench.find("textarea.composer-input").focus()`);
 
     stage("sizing the message box");
     result.composerGeometry = await composerGeometry(page);
@@ -396,7 +396,7 @@ async function main() {
         eventsPerSec: opts.eventsPerSec,
       });
       await page.evaluate(`(() => {
-        document.querySelector("textarea.composer-input").focus();
+        __bench.find("textarea.composer-input").focus();
         __bench.keyLatencies = [];
         __bench.keySamples = [];
         __bench.textareaScrollHeightReads = 0;
@@ -448,7 +448,7 @@ async function main() {
       await page.evaluate("__bench.typing = false; __bench.waitQuiet(500, 10000)");
       await sleep(2600);
       const after = await page.evaluate(`(() => ({
-        draft: document.querySelector("textarea.composer-input").value,
+        draft: __bench.find("textarea.composer-input").value,
         samples: __bench.keySamples,
         dispatched: __bench.stormDispatched,
         renderCounts: { ...__bench.renderCounts },

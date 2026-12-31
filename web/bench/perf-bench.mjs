@@ -253,7 +253,7 @@ async function main() {
     };
     const typed = "the quick brown fox jumps over the lazy dog while thirty agents stream output";
     await page.evaluate(`(() => {
-      const el = document.querySelector(".composer-input");
+      const el = __bench.find(".composer-input");
       el.focus();
       __bench.keyLatencies = [];
       __bench.frameTimes = [];
@@ -287,12 +287,12 @@ async function main() {
     await page.evaluate("__bench.typing = false; __bench.recordFrames = false; __bench.waitQuiet(600, 10000)");
     await sleep(600);
     const afterStorm = await page.evaluate(`(() => ({
-      composer: document.querySelector(".composer-input").value,
+      composer: __bench.find(".composer-input").value,
       keyLatencies: __bench.keyLatencies,
       frameTimes: __bench.frameTimes,
       dispatched: __bench.stormDispatched,
-      feedText: document.querySelector(".chat-thread").textContent,
-      preview: document.querySelector(".chat-thread")?.parentElement?.textContent ?? "",
+      feedText: __bench.find(".chat-thread").textContent,
+      preview: __bench.find(".chat-thread")?.parentElement?.textContent ?? "",
     }))()`);
     result.typingUnderStorm = {
       eventsDispatched: afterStorm.dispatched,
@@ -307,7 +307,7 @@ async function main() {
     };
     await screenshot(page, opts.screenshots, `${opts.label}-3-after-storm`);
     await page.evaluate(`(() => {
-      const el = document.querySelector(".composer-input");
+      const el = __bench.find(".composer-input");
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
       setter.call(el, "");
       el.dispatchEvent(new Event("input", { bubbles: true }));

@@ -8,9 +8,13 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { AvatarPortrait, PanelRightIcon } from "./Avatars";
+import { WindowedRows } from "./WindowedRows";
 import { fileExtTag } from "./WorkspaceFilePane";
 import "../styles/crew-tree.css";
 import {
+  SPECIALIST_ROLES,
+  WORKER_ROLE_LABELS,
+  WORKER_ROLE_SHORT_LABELS,
   findModelSpec,
   providerLabel,
   resolveRunHealth,
@@ -20,6 +24,7 @@ import {
   type PlanUsageSummary,
   type SharedFileMeta,
   type Worker,
+  type WorkerRole,
 } from "../api/types";
 import {
   classifyWorkerActivity,
@@ -34,6 +39,8 @@ import {
   useRunHealthTick,
   useWorkerRunState,
 } from "../lib/runStateStore";
+import { RIGHT_RAIL_LANE } from "../lib/paintLanes";
+import { roomKeyOf } from "../lib/chatReader";
 import { useStableCallback } from "../lib/stableCallback";
 import {
   isListedWorkspaceFolder,
@@ -453,6 +460,7 @@ function terminalStateLabel(state: Worker["state"]): string {
 }
 
 const EMPTY_SHARED_FOLDERS: readonly string[] = [];
+const EMPTY_RECORD: Readonly<Record<string, never>> = Object.freeze({});
 
 /** The Captain's badge at the root of the crew tree. It alone draws when the Captain's status changes. */
 export const CrewCaptainBadge = memo(function CrewCaptainBadge({
@@ -460,7 +468,7 @@ export const CrewCaptainBadge = memo(function CrewCaptainBadge({
 }: {
   readonly missionId: string;
 }) {
-  const captainRunState = useCaptainRunState(missionId);
+  const captainRunState = useCaptainRunState(missionId, RIGHT_RAIL_LANE);
   const working =
     captainRunState !== null &&
     (captainRunState.phase === "starting" ||
@@ -470,16 +478,17 @@ export const CrewCaptainBadge = memo(function CrewCaptainBadge({
       captainRunState.phase === "streaming" ||
       captainRunState.phase === "retrying");
   // why: a stalled Captain sends no reports, so the badge looks at the clock itself while the Captain works
-  useRunHealthTick(working);
+  useRunHealthTick(working, RIGHT_RAIL_LANE);
   if (!working) {
     return <span className="tiny-tag tiny-tag-accent">Captain</span>;
   }
   const capHealth = resolveRunHealth(captainRunState, Date.now());
+  const detail = captainRunState.detail || "Working";
   if (capHealth?.isStalled) {
     return (
       <span
         className="crew-live-pill crew-live-stalled"
-        title={`${capHealth.label} · ${captainRunState.detail}`}
+        title={`${capHealth.label} · ${detail}`}
       >
         <span>{capHealth.shortLabel}</span>
       </span>
@@ -488,7 +497,7 @@ export const CrewCaptainBadge = memo(function CrewCaptainBadge({
   return (
     <span
       className="crew-live-pill crew-live-thinking"
-      title={capHealth ? `${capHealth.label} · ${captainRunState.detail}` : captainRunState.detail}
+      title={capHealth ? `${capHealth.label} · ${detail}` : detail}
     >
       <span className="live-wave-bars" aria-hidden="true">
         <span />
@@ -555,6 +564,13 @@ function TreeGuides({
   );
 }
 
+/** The height of a working crewmate's row, which has three lines. */
+const LIVE_ROW_PX = 72;
+/** The height of an inactive or finished crewmate's row, which has two. */
+const QUIET_ROW_PX = 56;
+
+const crewRowId = (entry: TreeEntry) => entry.worker.id;
+
 function spineMaskFor(highlights: TreeHighlights, rowIdx: number): number {
   const lanes = highlights.activeSpineLanes.get(rowIdx);
   if (!lanes) {
@@ -620,7 +636,7 @@ export const CrewLiveRow = memo(function CrewLiveRow({
   const { worker: w, indent, hasChildren, descendantCount, lineageLabel } = entry;
   const wRun = useWorkerRunState(w.id);
   // why: a stalled crewmate sends no reports, so its row looks at the clock itself while the crewmate is busy
-  useRunHealthTick(isRunStateBusy(wRun));
+  useRunHealthTick(isRunStateBusy(wRun), RIGHT_RAIL_LANE);
   const showDownStub = hasChildren && !collapsed;
   const depthBand =
     indent >= 3
@@ -632,7 +648,12 @@ export const CrewLiveRow = memo(function CrewLiveRow({
           : "";
   const liveBadge = resolveCrewLiveBadge(w.state, wRun);
   return (
-    <div className="crew-tree-row" data-crew-depth={w.depth}>
+    <div
+      className="crew-tree-row"
+      data-crew-depth={w.depth}
+      data-row-id={w.id}
+      data-warm-room={roomKeyOf({ missionId: w.mission_id, workerId: w.id })}
+    >
       <TreeGuides entry={entry} armActive={armActive} spineMask={spineMask} />
       <div
         className={`crew-tree-item ${depthBand} ${selected ? "crew-tree-item-active" : ""} ${neighbor ? "crew-tree-item-neighbor" : ""} ${liveBadge.kind === "thinking" ? "crew-tree-item-thinking" : liveBadge.kind === "queued" ? "crew-tree-item-queued" : ""} ${showDownStub ? "crew-tree-item-has-children" : ""} ${stubActive ? "crew-tree-item-active-stub" : ""}`}
@@ -643,6 +664,11 @@ export const CrewLiveRow = memo(function CrewLiveRow({
           <div className="crew-node-info">
             <div className="crew-node-top">
               <span className="crew-node-name">{w.name}</span>
+              {w.role && w.role !== "general" && (
+                <span className={`role-tag role-${w.role}`}>
+                  {WORKER_ROLE_LABELS[w.role]}
+                </span>
+              )}
               {w.depth >= 2 && (
                 <span
                   className="crew-depth-chip mono"
@@ -748,24 +774,25 @@ export const CrewRail = memo(function CrewRail({
   onResetRightRailWidth,
 }: Props) {
   const [tab, setTab] = useState<"workers" | "workspace">("workers");
+  const [roleFilter, setRoleFilter] = useState<"all" | Exclude<WorkerRole, "general">>("all");
   const [inactiveOpen, setInactiveOpen] = useState(false);
   const [pastOpen, setPastOpen] = useState(false);
   const inactiveThresholdMins = useInactiveThresholdMins();
   const activityNowSecs = useActivityClockSecs();
   // why: which section a crewmate belongs in asks only whether it is busy, so the rail listens for that and not for every status report
   const busyCrewRunStates = useBusyCrewRunStates();
-  const [collapsedCrewNodes, setCollapsedCrewNodes] = useState<Readonly<Record<string, boolean>>>(
-    {},
-  );
-  const [collapsedFolders, setCollapsedFolders] = useState<Readonly<Record<string, boolean>>>({});
-  const [folderLimits, setFolderLimits] = useState<Readonly<Record<string, number>>>({});
+  const [collapsedCrewNodes, setCollapsedCrewNodes] =
+    useState<Readonly<Record<string, boolean>>>(EMPTY_RECORD);
+  const [collapsedFolders, setCollapsedFolders] =
+    useState<Readonly<Record<string, boolean>>>(EMPTY_RECORD);
+  const [folderLimits, setFolderLimits] = useState<Readonly<Record<string, number>>>(EMPTY_RECORD);
   const [workspaceFilter, setWorkspaceFilter] = useState("");
   const [lazyEntriesByDir, setLazyEntriesByDir] = useState<
     Readonly<
       Record<string, { readonly files: readonly SharedFileMeta[]; readonly folders: readonly string[] }>
     >
-  >({});
-  const [loadingDirs, setLoadingDirs] = useState<Readonly<Record<string, boolean>>>({});
+  >(EMPTY_RECORD);
+  const [loadingDirs, setLoadingDirs] = useState<Readonly<Record<string, boolean>>>(EMPTY_RECORD);
   const [remoteSearch, setRemoteSearch] = useState<{
     readonly query: string;
     readonly files: readonly SharedFileMeta[];
@@ -788,17 +815,21 @@ export const CrewRail = memo(function CrewRail({
   const missionIdRef = useRef(mission?.id);
   missionIdRef.current = mission?.id;
 
-  useEffect(() => {
-    setCollapsedCrewNodes({});
-    setCollapsedFolders({});
-    setFolderLimits({});
+  const [drawnFor, setDrawnFor] = useState(mission?.id);
+  // why: set while drawing and not in an effect, so another Captain's rail is on the page once, and never with this one's folders and filters
+  if (drawnFor !== mission?.id) {
+    setDrawnFor(mission?.id);
+    setRoleFilter("all");
+    setCollapsedCrewNodes(EMPTY_RECORD);
+    setCollapsedFolders(EMPTY_RECORD);
+    setFolderLimits(EMPTY_RECORD);
     setWorkspaceFilter("");
-    setLazyEntriesByDir({});
-    setLoadingDirs({});
+    setLazyEntriesByDir(EMPTY_RECORD);
+    setLoadingDirs(EMPTY_RECORD);
     setRemoteSearch(null);
     setSearchingRemote(false);
     setShownFolder(null);
-  }, [mission?.id]);
+  }
 
   /** Reads one folder's own entries, once. */
   const loadWorkspaceDir = useStableCallback((dir: string) => {
@@ -860,8 +891,12 @@ export const CrewRail = memo(function CrewRail({
 
   useEffect(() => {
     if (!workspaceLazy || !onSearchWorkspace || normalizedFilter.length === 0) {
-      setRemoteSearch(null);
-      setSearchingRemote(false);
+      if (remoteSearch !== null) {
+        setRemoteSearch(null);
+      }
+      if (searchingRemote) {
+        setSearchingRemote(false);
+      }
       return;
     }
     let cancelled = false;
@@ -986,11 +1021,23 @@ export const CrewRail = memo(function CrewRail({
     }
     return m;
   }, [allWorkers]);
+  const hasSpecialistRoles = useMemo(
+    () => allWorkers.some((w) => w.role && w.role !== "general"),
+    [allWorkers],
+  );
+  const effectiveRoleFilter = hasSpecialistRoles ? roleFilter : "all";
+  const visibleWorkers = useMemo(
+    () =>
+      effectiveRoleFilter === "all"
+        ? allWorkers
+        : allWorkers.filter((w) => w.role === effectiveRoleFilter),
+    [allWorkers, effectiveRoleFilter],
+  );
   const { liveWorkers, inactiveWorkers, pastWorkers } = useMemo(() => {
     const live: Worker[] = [];
     const inactive: Worker[] = [];
     const past: Worker[] = [];
-    for (const w of allWorkers) {
+    for (const w of visibleWorkers) {
       const activity = classifyWorkerActivity(
         w,
         busyCrewRunStates[w.id] ?? null,
@@ -1006,7 +1053,7 @@ export const CrewRail = memo(function CrewRail({
       }
     }
     return { liveWorkers: live, inactiveWorkers: inactive, pastWorkers: past };
-  }, [allWorkers, busyCrewRunStates, activityNowSecs, inactiveThresholdMins]);
+  }, [visibleWorkers, busyCrewRunStates, activityNowSecs, inactiveThresholdMins]);
   const captainLabel = mission?.captain_name ?? "Captain";
   const activeTreeEntries = useMemo(
     () => flattenWorkerTree(liveWorkers, collapsedCrewNodes, captainLabel, allWorkersById),
@@ -1176,9 +1223,34 @@ export const CrewRail = memo(function CrewRail({
             </button>
           </div>
 
+          {hasSpecialistRoles && (
+            <div className="crew-role-filter" role="group" aria-label="Filter crew by specialist role">
+              <button
+                type="button"
+                className={`crew-role-chip ${effectiveRoleFilter === "all" ? "active" : ""}`}
+                onClick={() => setRoleFilter("all")}
+              >
+                All
+              </button>
+              {SPECIALIST_ROLES.map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  className={`crew-role-chip ${effectiveRoleFilter === r ? "active" : ""}`}
+                  onClick={() => setRoleFilter(r)}
+                >
+                  {WORKER_ROLE_SHORT_LABELS[r]}
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="rail-scroll">
             <div className="crew-tree-list">
-              <div className="crew-tree-row crew-tree-row-root">
+              <div
+                className="crew-tree-row crew-tree-row-root"
+                data-warm-room={roomKeyOf({ missionId: mission.id, workerId: null })}
+              >
                 <div
                   className={`crew-tree-item ${!activeWorker ? "crew-tree-item-active" : ""} ${neighbors.captainReachable ? "crew-tree-item-neighbor" : ""} ${activeTreeEntries.length > 0 ? "crew-tree-item-has-children" : ""} ${activeHighlights.rootStubActive ? "crew-tree-item-active-stub" : ""}`}
                 >
@@ -1222,31 +1294,41 @@ export const CrewRail = memo(function CrewRail({
                   No active crewmates. Click <strong>+ New</strong> to add a crewmate.
                 </div>
               ) : (
-                activeTreeEntries.map((entry, rowIdx) => {
-                  const w = entry.worker;
-                  return (
-                    <CrewLiveRow
-                      key={w.id}
-                      entry={entry}
-                      armActive={activeHighlights.activeArmRows.has(rowIdx)}
-                      stubActive={activeHighlights.activeStubRows.has(rowIdx)}
-                      spineMask={spineMaskFor(activeHighlights, rowIdx)}
-                      selected={activeWorker?.id === w.id}
-                      neighbor={neighbors.workerIds.has(w.id)}
-                      collapsed={Boolean(collapsedCrewNodes[w.id])}
-                      planConnected={connectedPlanSet.has(w.provider)}
-                      liveModels={liveModels}
-                      onSelectWorker={selectWorker}
-                      onOpenSpawnWorker={openSpawnWorker}
-                      onToggleBranch={toggleCrewBranch}
-                    />
-                  );
-                })
+                <WindowedRows
+                  rows={activeTreeEntries}
+                  idOf={crewRowId}
+                  rowHeight={LIVE_ROW_PX}
+                  scrollerClass="rail-scroll"
+                  drawRow={(entry, rowIdx) => {
+                    const w = entry.worker;
+                    return (
+                      <CrewLiveRow
+                        key={w.id}
+                        entry={entry}
+                        armActive={activeHighlights.activeArmRows.has(rowIdx)}
+                        stubActive={activeHighlights.activeStubRows.has(rowIdx)}
+                        spineMask={spineMaskFor(activeHighlights, rowIdx)}
+                        selected={activeWorker?.id === w.id}
+                        neighbor={neighbors.workerIds.has(w.id)}
+                        collapsed={Boolean(collapsedCrewNodes[w.id])}
+                        planConnected={connectedPlanSet.has(w.provider)}
+                        liveModels={liveModels}
+                        onSelectWorker={selectWorker}
+                        onOpenSpawnWorker={openSpawnWorker}
+                        onToggleBranch={toggleCrewBranch}
+                      />
+                    );
+                  }}
+                />
               )}
             </div>
 
             {inactiveTreeEntries.length > 0 && (
-              <div className="crew-inactive-section" data-crew-inactive-section="true">
+              <div
+                key={`inactive:${mission?.id ?? ""}`}
+                className="crew-inactive-section"
+                data-crew-inactive-section="true"
+              >
                 <button
                   type="button"
                   className="crew-past-toggle crew-inactive-toggle"
@@ -1262,52 +1344,74 @@ export const CrewRail = memo(function CrewRail({
                 </button>
                 {inactiveOpen && (
                   <div className="crew-past-list" data-crew-inactive-list="true">
-                    {inactiveTreeEntries.map((entry, rowIdx) => {
-                      const { worker: w, hasChildren, lineageLabel } = entry;
-                      const isSelected = activeWorker?.id === w.id;
-                      const stubActive = inactiveHighlights.activeStubRows.has(rowIdx);
-                      const idleDur = formatIdleDuration(w.updated_at, activityNowSecs);
-                      return (
-                        <div key={w.id} className="crew-tree-row" data-crew-activity="inactive">
-                          {renderTreeGuides(entry, rowIdx, inactiveHighlights)}
+                    <WindowedRows
+                      rows={inactiveTreeEntries}
+                      idOf={crewRowId}
+                      rowHeight={QUIET_ROW_PX}
+                      scrollerClass="rail-scroll"
+                      above={activeTreeEntries.length}
+                      drawRow={(entry, rowIdx) => {
+                        const { worker: w, hasChildren, lineageLabel } = entry;
+                        const isSelected = activeWorker?.id === w.id;
+                        const stubActive = inactiveHighlights.activeStubRows.has(rowIdx);
+                        const idleDur = formatIdleDuration(w.updated_at, activityNowSecs);
+                        return (
                           <div
-                            className={`crew-tree-item crew-tree-item-inactive ${isSelected ? "crew-tree-item-active" : ""} ${hasChildren ? "crew-tree-item-has-children" : ""} ${stubActive ? "crew-tree-item-active-stub" : ""}`}
-                            title={`${lineageLabel} · Inactive for ${idleDur} · message to wake`}
+                            key={w.id}
+                            className="crew-tree-row"
+                            data-crew-activity="inactive"
+                            data-row-id={w.id}
+                            data-warm-room={roomKeyOf({ missionId: w.mission_id, workerId: w.id })}
                           >
-                            <button
-                              type="button"
-                              className="crew-node-btn"
-                              onClick={() => onSelectWorker(w.id)}
+                            {renderTreeGuides(entry, rowIdx, inactiveHighlights)}
+                            <div
+                              className={`crew-tree-item crew-tree-item-inactive ${isSelected ? "crew-tree-item-active" : ""} ${hasChildren ? "crew-tree-item-has-children" : ""} ${stubActive ? "crew-tree-item-active-stub" : ""}`}
+                              title={`${lineageLabel} · Inactive for ${idleDur} · message to wake`}
                             >
-                              <AvatarPortrait avatarId={w.avatar} name={w.name} size={22} />
-                              <div className="crew-node-info">
-                                <div className="crew-node-top">
-                                  <span className="crew-node-name">{w.name}</span>
-                                  {w.depth >= 2 && (
-                                    <span className="crew-depth-chip mono">L{w.depth}</span>
-                                  )}
-                                  <span
-                                    className="crew-inactive-badge"
-                                    title={`No activity for ${idleDur} · message to wake`}
-                                  >
-                                    <span className="w-dot w-dot-off" aria-hidden="true" />
-                                    <span>Inactive · {idleDur}</span>
-                                  </span>
+                              <button
+                                type="button"
+                                className="crew-node-btn"
+                                onClick={() => onSelectWorker(w.id)}
+                              >
+                                <AvatarPortrait avatarId={w.avatar} name={w.name} size={22} />
+                                <div className="crew-node-info">
+                                  <div className="crew-node-top">
+                                    <span className="crew-node-name">{w.name}</span>
+                                    {w.role && w.role !== "general" && (
+                                      <span className={`role-tag role-${w.role}`}>
+                                        {WORKER_ROLE_LABELS[w.role]}
+                                      </span>
+                                    )}
+                                    {w.depth >= 2 && (
+                                      <span className="crew-depth-chip mono">L{w.depth}</span>
+                                    )}
+                                    <span
+                                      className="crew-inactive-badge"
+                                      title={`No activity for ${idleDur} · message to wake`}
+                                    >
+                                      <span className="w-dot w-dot-off" aria-hidden="true" />
+                                      <span>Inactive · {idleDur}</span>
+                                    </span>
+                                  </div>
+                                  <div className="crew-node-sub">{w.title}</div>
                                 </div>
-                                <div className="crew-node-sub">{w.title}</div>
-                              </div>
-                            </button>
+                              </button>
+                            </div>
                           </div>
-                        </div>
-                      );
-                    })}
+                        );
+                      }}
+                    />
                   </div>
                 )}
               </div>
             )}
 
             {pastTreeEntries.length > 0 && (
-              <div className="crew-past-section" data-past-crew-loaded={pastCrewLoaded}>
+              <div
+                key={`past:${mission?.id ?? ""}`}
+                className="crew-past-section"
+                data-past-crew-loaded={pastCrewLoaded}
+              >
                 <button
                   type="button"
                   className="crew-past-toggle"
@@ -1335,40 +1439,57 @@ export const CrewRail = memo(function CrewRail({
                 )}
                 {pastOpen && pastCrewLoaded && (
                   <div className="crew-past-list">
-                    {pastTreeEntries.map((entry, rowIdx) => {
-                      const { worker: w, hasChildren, lineageLabel } = entry;
-                      const isSelected = activeWorker?.id === w.id;
-                      const stubActive = pastHighlights.activeStubRows.has(rowIdx);
-                      return (
-                        <div key={w.id} className="crew-tree-row">
-                          {renderTreeGuides(entry, rowIdx, pastHighlights)}
+                    <WindowedRows
+                      rows={pastTreeEntries}
+                      idOf={crewRowId}
+                      rowHeight={QUIET_ROW_PX}
+                      scrollerClass="rail-scroll"
+                      above={`${activeTreeEntries.length}:${inactiveOpen ? inactiveTreeEntries.length : 0}`}
+                      drawRow={(entry, rowIdx) => {
+                        const { worker: w, hasChildren, lineageLabel } = entry;
+                        const isSelected = activeWorker?.id === w.id;
+                        const stubActive = pastHighlights.activeStubRows.has(rowIdx);
+                        return (
                           <div
-                            className={`crew-tree-item crew-tree-item-past ${isSelected ? "crew-tree-item-active" : ""} ${hasChildren ? "crew-tree-item-has-children" : ""} ${stubActive ? "crew-tree-item-active-stub" : ""}`}
-                            title={lineageLabel}
+                            key={w.id}
+                            className="crew-tree-row"
+                            data-row-id={w.id}
+                            data-warm-room={roomKeyOf({ missionId: w.mission_id, workerId: w.id })}
                           >
-                            <button
-                              type="button"
-                              className="crew-node-btn"
-                              onClick={() => onSelectWorker(w.id)}
+                            {renderTreeGuides(entry, rowIdx, pastHighlights)}
+                            <div
+                              className={`crew-tree-item crew-tree-item-past ${isSelected ? "crew-tree-item-active" : ""} ${hasChildren ? "crew-tree-item-has-children" : ""} ${stubActive ? "crew-tree-item-active-stub" : ""}`}
+                              title={lineageLabel}
                             >
-                              <AvatarPortrait avatarId={w.avatar} name={w.name} size={22} />
-                              <div className="crew-node-info">
-                                <div className="crew-node-top">
-                                  <span className="crew-node-name">{w.name}</span>
-                                  {w.depth >= 2 && (
-                                    <span className="crew-depth-chip mono">L{w.depth}</span>
-                                  )}
-                                  <span className="crew-past-badge">
-                                    {terminalStateLabel(w.state)}
-                                  </span>
+                              <button
+                                type="button"
+                                className="crew-node-btn"
+                                onClick={() => onSelectWorker(w.id)}
+                              >
+                                <AvatarPortrait avatarId={w.avatar} name={w.name} size={22} />
+                                <div className="crew-node-info">
+                                  <div className="crew-node-top">
+                                    <span className="crew-node-name">{w.name}</span>
+                                    {w.role && w.role !== "general" && (
+                                      <span className={`role-tag role-${w.role}`}>
+                                        {WORKER_ROLE_LABELS[w.role]}
+                                      </span>
+                                    )}
+                                    {w.depth >= 2 && (
+                                      <span className="crew-depth-chip mono">L{w.depth}</span>
+                                    )}
+                                    <span className="crew-past-badge">
+                                      {terminalStateLabel(w.state)}
+                                    </span>
+                                  </div>
+                                  <div className="crew-node-sub">{w.title}</div>
                                 </div>
-                                <div className="crew-node-sub">{w.title}</div>
-                              </div>
-                            </button>
+                              </button>
+                            </div>
                           </div>
-                        </div>
-                      );
-                    })}
+                        );
+                      }}
+                    />
                   </div>
                 )}
               </div>

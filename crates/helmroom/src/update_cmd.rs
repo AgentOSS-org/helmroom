@@ -115,6 +115,51 @@ fn resolve_cli_install_dir() -> Result<PathBuf, CaptainError> {
     })
 }
 
+/// Who else keeps the Helmroom at `exe` up to date, and the command that does it there.
+// why: a swap under a package manager is undone by its next upgrade, or leaves it with a file it does not know
+fn package_manager(exe: &Path) -> Option<(&'static str, String)> {
+    let real = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    let folders: Vec<String> = real
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if folders.iter().any(|name| name == "Cellar") {
+        return Some(("Homebrew", "brew upgrade helmroom".to_string()));
+    }
+    if let Some(at) = folders.iter().position(|name| name == "node_modules") {
+        let package = match folders.get(at + 1..) {
+            Some([scope, name, ..]) if scope.starts_with('@') => format!("{scope}/{name}"),
+            Some([name, ..]) => name.clone(),
+            _ => "helmroom".to_string(),
+        };
+        return Some(("npm", format!("npm install -g {package}@latest")));
+    }
+    if real.starts_with("/nix/store") {
+        return Some(("Nix", "nix profile upgrade helmroom".to_string()));
+    }
+    // why: `cargo install` keeps this list beside its `bin` folder, and only a program it put there is in it
+    let list = real.parent()?.with_file_name(".crates.toml");
+    if fs::read_to_string(list).is_ok_and(|list| list.contains("\"helmroom")) {
+        let from = "https://github.com/AgentOSS-org/helmroom";
+        let command = format!("cargo install --locked --git {from} helmroom helmroom-server");
+        return Some(("Cargo", command));
+    }
+    [
+        "/usr/bin",
+        "/usr/sbin",
+        "/bin",
+        "/sbin",
+        "/usr/lib",
+        "/snap",
+    ]
+    .iter()
+    .any(|folder| real.starts_with(folder))
+    .then(|| {
+        let command = "upgrade the package helmroom with apt, dnf, pacman or what you use";
+        ("your system's package manager", command.to_string())
+    })
+}
+
 fn check_dir_writable(dir: &Path) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!(
@@ -975,6 +1020,17 @@ fn atomic_swap_binaries(
     }
 }
 
+/// Where the release notes of the version with this tag are.
+fn release_notes_url(tag: &str) -> String {
+    format!("{RELEASE_NOTES_URL}{tag}")
+}
+
+/// The line that says where to read what changed in the version with this tag.
+// why: it is printed for an update that waits and for one that was installed, in the same words, so a person finds the notes before and after
+fn whats_new(tag: &str) -> String {
+    format!("What's new: {}", release_notes_url(tag))
+}
+
 pub async fn handle_update_cmd(
     active_url: &str,
     token: Option<String>,
@@ -1002,11 +1058,37 @@ pub async fn handle_update_cmd(
     let archive_name = archive_name_for_target(target_triple)?;
     let expected_bins = expected_binaries_for_target(target_triple)?;
     let install_dir = resolve_cli_install_dir()?;
-    remove_stale_old_binaries(&install_dir);
-    let (can_self_update, cannot_self_update_reason) = match check_dir_writable(&install_dir) {
-        Ok(()) => (true, None),
-        Err(reason) => (false, Some(reason)),
-    };
+    let manager = std::env::current_exe()
+        .ok()
+        .and_then(|exe| package_manager(&clean_current_exe_path(&exe)));
+    if let Some((name, command)) = manager.as_ref().filter(|_| !check) {
+        if json_mode {
+            return crate::emit_json(&json!({
+                "status": "managed",
+                "updated": false,
+                "restarted": false,
+                "managed_by": name,
+                "update_command": command,
+                "install_dir": install_dir.display().to_string(),
+            }));
+        }
+        crate::print_out(&format!(
+            "Helmroom was installed with {name}, so nothing was changed here. To update it:\n  {command}\nThen run `helmroom restart` if Helmroom is running."
+        ));
+        return Ok(());
+    }
+    let (can_self_update, cannot_self_update_reason) =
+        match (&manager, check_dir_writable(&install_dir)) {
+            (Some((name, command)), _) => (
+                false,
+                Some(format!("Installed with {name}. To update it: {command}")),
+            ),
+            (None, Ok(())) => (true, None),
+            (None, Err(reason)) => (false, Some(reason)),
+        };
+    if manager.is_none() {
+        remove_stale_old_binaries(&install_dir);
+    }
 
     let meta_client = build_http_client(&base_url, Duration::from_secs(METADATA_TIMEOUT_SECS))?;
     let manifest = fetch_verified_manifest(&meta_client, &base_str, &allowed_signers).await?;
@@ -1047,6 +1129,7 @@ pub async fn handle_update_cmd(
                 "base_url": base_str,
                 "signed_by": UPDATE_SIGNER_IDENTITY,
                 "published_ts": published_ts,
+                "release_notes_url": release_notes_url(&latest_sv.canonical_tag()),
             });
             crate::emit_json(&payload)?;
         } else if update_available {
@@ -1057,10 +1140,7 @@ pub async fn handle_update_cmd(
                 UPDATE_SIGNER_IDENTITY,
                 base_str
             ));
-            crate::print_out(&format!(
-                "  What's new     : {RELEASE_NOTES_URL}{}",
-                latest_sv.canonical_tag()
-            ));
+            crate::print_out(&whats_new(&latest_sv.canonical_tag()));
             if let Some(dv) = daemon_version {
                 crate::print_out(&format!("  Running daemon : {dv}"));
             }
@@ -1141,6 +1221,13 @@ pub async fn handle_update_cmd(
     }
 
     let target_tag = target_sv.canonical_tag();
+    if !json_mode {
+        crate::print_out(&format!(
+            "Updating Helmroom {} -> {target_tag}\n{}",
+            current_sv.canonical_tag(),
+            whats_new(&target_tag)
+        ));
+    }
     let sums_bytes = fetch_bounded_bytes(
         &meta_client,
         &format!("{base_str}/{target_tag}/SHA256SUMS"),
@@ -1316,16 +1403,21 @@ pub async fn handle_update_cmd(
     let mut daemon_version: Option<String> = None;
     let mut restart_note: Option<String> = None;
 
-    if !no_restart {
-        let is_local_daemon = Url::parse(active_url)
-            .ok()
-            .and_then(|u| u.host_str().map(is_explicit_loopback_host))
-            .unwrap_or(false);
-        if is_local_daemon
-            && probe_daemon_health(active_url, token.clone())
-                .await
-                .is_some()
-        {
+    let is_local_daemon = Url::parse(active_url)
+        .ok()
+        .and_then(|u| u.host_str().map(is_explicit_loopback_host))
+        .unwrap_or(false);
+    let is_running = is_local_daemon
+        && probe_daemon_health(active_url, token.clone())
+            .await
+            .is_some();
+    if is_running {
+        if no_restart {
+            restart_note = Some(
+                "helmroomd still runs the old version. Restart it with: helmroom restart"
+                    .to_string(),
+            );
+        } else {
             let api = ApiClient::new(active_url, token)?;
             match api
                 .request_json::<(), RestartDaemonResponse>(Method::POST, "/v1/system/restart", None)
@@ -1338,7 +1430,7 @@ pub async fn handle_update_cmd(
                 }
                 Err(err) => {
                     restart_note = Some(format!(
-                        "Binaries updated, but daemon restart was skipped: {} ({})",
+                        "helmroomd still runs the old version, because it could not be restarted: {} ({}) Restart it with: helmroom restart",
                         err.message, err.hint
                     ));
                 }
@@ -1357,6 +1449,7 @@ pub async fn handle_update_cmd(
             "restart_note": restart_note,
             "install_dir": install_dir.display().to_string(),
             "signed_by": UPDATE_SIGNER_IDENTITY,
+            "release_notes_url": release_notes_url(&target_tag),
         }))?;
     } else {
         crate::print_out(&format!(
@@ -1365,7 +1458,7 @@ pub async fn handle_update_cmd(
             target_tag,
             install_dir.display()
         ));
-        crate::print_out(&format!("What's new: {RELEASE_NOTES_URL}{target_tag}"));
+        crate::print_out(&whats_new(&target_tag));
         if restarted {
             crate::print_out(&format!(
                 "Daemon restarted and healthy ({}).",
@@ -1373,8 +1466,6 @@ pub async fn handle_update_cmd(
             ));
         } else if let Some(note) = restart_note {
             crate::print_out(&note);
-        } else if no_restart {
-            crate::print_out("Daemon restart skipped (--no-restart).");
         }
     }
 
@@ -1418,12 +1509,30 @@ fn hex_encode_bytes(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::path::Path;
     use std::process::{Command, Stdio};
 
+    #[cfg(unix)]
+    use super::package_manager;
     use super::{
-        TempUpdateDir, atomic_swap_binaries, inspect_and_extract_archive,
-        optional_desktop_binary_for_target, remove_stale_old_binaries, tar_program,
+        CaptainError, TempUpdateDir, UPDATE_SIGNER_IDENTITY, atomic_swap_binaries,
+        inspect_and_extract_archive, optional_desktop_binary_for_target, pinned_allowed_signers,
+        release_notes_url, remove_stale_old_binaries, tar_program, whats_new,
     };
+
+    #[test]
+    fn an_update_names_the_release_notes_of_its_version_on_a_line_of_its_own() {
+        // why: `helmroom update --check` and `helmroom update` both print this line, and people and scripts look for it by its first words
+        assert_eq!(
+            whats_new("v1.4.0"),
+            "What's new: https://github.com/AgentOSS-org/helmroom/releases/tag/v1.4.0"
+        );
+        assert_eq!(
+            release_notes_url("v1.4.0"),
+            "https://github.com/AgentOSS-org/helmroom/releases/tag/v1.4.0"
+        );
+    }
 
     #[test]
     fn optional_desktop_binary_name_matches_target_os() {
@@ -1535,6 +1644,91 @@ mod tests {
         assert_eq!(fs::read(install_dir.join(cli))?, b"cli-1.2");
         assert_eq!(fs::read(install_dir.join(daemon))?, b"daemon-1.2");
         assert_eq!(fs::read(install_dir.join(desktop))?, b"desktop-1.1");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_from_a_package_manager_is_left_to_it() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("helmroom-manager-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let manager = |path: &str| package_manager(Path::new(path));
+        for (path, name, command) in [
+            (
+                "/opt/homebrew/Cellar/helmroom/1.4.0/bin/helmroom",
+                "Homebrew",
+                "brew upgrade helmroom",
+            ),
+            (
+                "/usr/local/lib/node_modules/@agentoss/helmroom/bin/helmroom",
+                "npm",
+                "npm install -g @agentoss/helmroom@latest",
+            ),
+            (
+                "/nix/store/abc-helmroom-1.4.0/bin/helmroom",
+                "Nix",
+                "nix profile upgrade helmroom",
+            ),
+        ] {
+            assert_eq!(manager(path), Some((name, command.to_string())), "{path}");
+        }
+        for path in [
+            "/usr/bin/helmroom",
+            "/bin/helmroom",
+            "/snap/helmroom/1/helmroom",
+        ] {
+            let found = manager(path).map(|(name, _)| name);
+            assert_eq!(found, Some("your system's package manager"), "{path}");
+        }
+        for path in [
+            "/usr/local/bin/helmroom",
+            "/home/ada/.local/bin/helmroom",
+            "/opt/helmroom",
+        ] {
+            assert_eq!(manager(path), None, "{path}");
+        }
+
+        // A link in PATH leads to the folder of the package manager.
+        let cellar = root.join("Cellar/helmroom/1.4.0/bin");
+        fs::create_dir_all(&cellar)?;
+        fs::write(cellar.join("helmroom"), "")?;
+        std::os::unix::fs::symlink(cellar.join("helmroom"), root.join("helmroom"))?;
+        let linked = package_manager(&root.join("helmroom")).map(|(name, _)| name);
+        assert_eq!(linked, Some("Homebrew"));
+
+        // In the folder of Cargo, only what Cargo put there is its own.
+        let cargo = root.join("cargo/bin");
+        fs::create_dir_all(&cargo)?;
+        fs::write(cargo.join("helmroom"), "")?;
+        assert_eq!(package_manager(&cargo.join("helmroom")), None);
+        fs::write(
+            root.join("cargo/.crates.toml"),
+            "[v1]\n\"helmroom 1.4.0 (git)\" = []\n",
+        )?;
+        let known = package_manager(&cargo.join("helmroom")).map(|(name, _)| name);
+        assert_eq!(known, Some("Cargo"));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_updater_trusts_exactly_the_keys_of_both_installers() -> Result<(), CaptainError> {
+        let keys = |script: &str, begin: &str, end: &str| {
+            let (_, rest) = script.split_once(begin)?;
+            let (keys, _) = rest.split_once(end)?;
+            Some(keys.replace("\r\n", "\n").trim().to_string())
+        };
+        let mine = pinned_allowed_signers()?.trim().to_string();
+        assert!(
+            mine.lines().count() > 0 && mine.contains(UPDATE_SIGNER_IDENTITY),
+            "{mine}"
+        );
+        let shell = include_str!("../../../install/install.sh");
+        let shell = keys(shell, "ALLOWED_SIGNERS_CONTENT='", "'");
+        assert_eq!(shell.as_deref(), Some(mine.as_str()));
+        let powershell = include_str!("../../../install/install.ps1");
+        let powershell = keys(powershell, "$AllowedSigners = @'", "\n'@");
+        assert_eq!(powershell.as_deref(), Some(mine.as_str()));
         Ok(())
     }
 }

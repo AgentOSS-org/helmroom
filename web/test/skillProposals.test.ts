@@ -387,7 +387,7 @@ describe("the proposal review panel", () => {
     await settle();
   }
 
-  async function mountPanel(daemon: Daemon) {
+  async function mountPanel(daemon: Daemon, over: Partial<PanelProps> = {}) {
     const noop = () => {};
     const props: PanelProps = {
       client: clientFor(daemon),
@@ -403,6 +403,7 @@ describe("the proposal review panel", () => {
       onRefreshSkills: async () => {},
       onClose: noop,
       mode: "page",
+      ...over,
     };
     const host = win.document.body.appendChild(win.document.createElement("div"));
     const root = createRoot(host as unknown as Element);
@@ -447,6 +448,23 @@ describe("the proposal review panel", () => {
       review_note: "Superseded by newer proposal sp-old from the same agent",
       created_at: 1_800_000_000,
     });
+
+  it("asks for proposals every 15 seconds only while no live events arrive to announce them", async () => {
+    const real = win.setInterval;
+    const every: (number | undefined)[] = [];
+    win.setInterval = (run, ms) => {
+      every.push(ms);
+      return real(run, ms);
+    };
+    try {
+      await mountPanel(makeDaemon([fresh()]), { live: true });
+      assert.deepEqual(every, []);
+      await mountPanel(makeDaemon([fresh()]), { live: false });
+      assert.deepEqual(every, [15_000]);
+    } finally {
+      win.setInterval = real;
+    }
+  });
 
   it("lists only open proposals as pending and flags the outdated and competing ones", async () => {
     const panel = await mountPanel(makeDaemon([fresh(), stale(), newer(), replaced()]));

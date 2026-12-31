@@ -27,3 +27,8 @@ export function isImeComposing(e: {
 export function draftAfterSend(current: string, sent: string): string {
   return current.startsWith(sent) ? current.slice(sent.length).trimStart() : current;
 }
+
+/** Returns what the composer holds after `sent` could not be sent: that text again, with whatever was typed meanwhile below it. */
+export function draftAfterFailedSend(current: string, sent: string): string {
+  return current.trim() === "" ? sent : `${sent}\n${current}`;
+}

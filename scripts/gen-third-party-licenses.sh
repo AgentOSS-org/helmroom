@@ -31,6 +31,7 @@ lines = [
     "Bundled Fonts (OFL-1.1):",
     "- Instrument Sans (web/public/fonts/OFL-InstrumentSans.txt)",
     "- Martian Mono (web/public/fonts/OFL-MartianMono.txt)",
+    "- Martian Mono, the letters of the `helmroom hello` card picture (crates/helmroom/assets/OFL-MartianMono.txt)",
     "",
     f"Compiled Rust Dependencies ({len(pkgs)} crates):",
 ]

@@ -1744,6 +1744,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Noted initial turn","
             name: Some("Lookout".to_string()),
             avatar: Some("scout".to_string()),
             title: "Check context reset".to_string(),
+            role: None,
             prompt: "Review workspace".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
@@ -1957,19 +1958,22 @@ printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"result\":\"Spawned $w1_
         .expect("send to george");
     assert_eq!(send.status(), 200);
 
-    let george_chat = wait_for_captain_reply(&client, &url, &mid, 1)
+    let greeting_count = 1;
+    let george_chat = wait_for_captain_reply(&client, &url, &mid, greeting_count)
         .await
         .expect("george reply");
-    let last_body = &george_chat
+    // A fast Scout can trigger a follow-up digest within the same poll.
+    // Check George's original reply to the human before that digest.
+    let first_body = &george_chat
         .messages
         .iter()
-        .rev()
+        .skip(greeting_count)
         .find(|m| m.sender_role == "captain" && m.relation == ChatRelation::AgentReply)
         .expect("george agent_reply")
         .body;
     assert!(
-        last_body.contains("Spawned") && last_body.contains("messaged Scout"),
-        "expected George to run captain CLI from augmented PATH, got: {last_body}"
+        first_body.contains("Spawned") && first_body.contains("messaged Scout"),
+        "expected George to run captain CLI from augmented PATH, got: {first_body}"
     );
 
     let detail: MissionDetailResponse = client
@@ -2118,6 +2122,7 @@ printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"result\":\"Spawned $w1_
             name: Some("Quill".to_string()),
             avatar: Some("quill".to_string()),
             title: "Sibling sender".to_string(),
+            role: None,
             prompt: "Stand by".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
@@ -2414,6 +2419,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Crewmate standing by.
                     name: Some(name.clone()),
                     avatar: Some("scout".to_string()),
                     title: format!("Task for {name}"),
+                    role: None,
                     prompt: format!("Hold position {name}"),
                     provider: Some(ProviderPlan::Claude),
                     model: Some("claude-sonnet-4-6".to_string()),
@@ -2951,6 +2957,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             name: Some("BadHelium".to_string()),
             avatar: Some("scout".to_string()),
             title: "Should be blocked".to_string(),
+            role: None,
             prompt: "Test".to_string(),
             provider: Some(ProviderPlan::Gemini),
             model: Some("gemini-4-helium".to_string()),
@@ -2981,6 +2988,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             name: Some("BadCarbon".to_string()),
             avatar: Some("scout".to_string()),
             title: "Should be blocked".to_string(),
+            role: None,
             prompt: "Test".to_string(),
             provider: Some(ProviderPlan::Gemini),
             model: Some("gemini-4-carbon".to_string()),
@@ -3006,6 +3014,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             name: Some("BadOrch".to_string()),
             avatar: Some("scout".to_string()),
             title: "Should be blocked".to_string(),
+            role: None,
             prompt: "Test".to_string(),
             provider: Some(ProviderPlan::Gemini),
             model: Some("gemini-pro-orchestrator".to_string()),
@@ -3031,6 +3040,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             name: Some("BadHeliumMax".to_string()),
             avatar: Some("scout".to_string()),
             title: "Max not exposed by agy helium".to_string(),
+            role: None,
             prompt: "Test".to_string(),
             provider: Some(ProviderPlan::Gemini),
             model: Some("gemini-helium".to_string()),
@@ -3070,6 +3080,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             name: Some("HeliumOk".to_string()),
             avatar: Some("scout".to_string()),
             title: "Valid Helium XHigh".to_string(),
+            role: None,
             prompt: "Verify".to_string(),
             provider: Some(ProviderPlan::Gemini),
             model: Some("gemini-helium".to_string()),
@@ -3091,6 +3102,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             name: Some("Doomed".to_string()),
             avatar: Some("cipher".to_string()),
             title: "Async fail test".to_string(),
+            role: None,
             prompt: "FAIL_NOW".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
@@ -3163,6 +3175,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             name: Some("Finch".to_string()),
             avatar: Some("scout".to_string()),
             title: "Sibling A".to_string(),
+            role: None,
             prompt: "Stand by".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("sonnet".to_string()),
@@ -3186,6 +3199,7 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"Standing by cleanly."
             name: Some("Grove".to_string()),
             avatar: Some("quill".to_string()),
             title: "Sibling B".to_string(),
+            role: None,
             prompt: "Stand by".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("sonnet".to_string()),
@@ -3403,6 +3417,7 @@ printf '%s\n' "{{\"type\":\"result\",\"is_error\":false,\"result\":\"Done ${{tag
                 name: Some(format!("Crew{idx}")),
                 avatar: Some("scout".to_string()),
                 title: format!("Task {idx}"),
+                role: None,
                 prompt: format!("Run work {idx}"),
                 provider: Some(ProviderPlan::Claude),
                 model: Some("claude-sonnet-4-6".to_string()),
@@ -4142,6 +4157,7 @@ async fn live_project_worker_defaults_inherit_global_override_and_reset() {
             name: Some("AlphaCrew".to_string()),
             avatar: None,
             title: "Alpha crew".to_string(),
+            role: None,
             prompt: "Run under project alpha override".to_string(),
             provider: Some(ProviderPlan::Codex),
             model: Some("gpt-5.4".to_string()),
@@ -4169,6 +4185,7 @@ async fn live_project_worker_defaults_inherit_global_override_and_reset() {
             name: Some("BetaCrew".to_string()),
             avatar: None,
             title: "Beta crew".to_string(),
+            role: None,
             prompt: "Run under inherited global defaults".to_string(),
             provider: Some(ProviderPlan::Codex),
             model: Some("gpt-5.4".to_string()),
@@ -4210,6 +4227,7 @@ async fn live_project_worker_defaults_inherit_global_override_and_reset() {
             name: Some("AlphaAfterReset".to_string()),
             avatar: None,
             title: "Alpha reset crew".to_string(),
+            role: None,
             prompt: "Should now inherit global defaults".to_string(),
             provider: None,
             model: None,
@@ -4469,6 +4487,7 @@ esac
                     name: Some(name.clone()),
                     avatar: Some("scout".to_string()),
                     title: name,
+                    role: None,
                     prompt,
                     provider: Some(ProviderPlan::Claude),
                     model: Some("claude-sonnet-4-6".to_string()),
@@ -4794,6 +4813,7 @@ exit 0
             name: Some("CrashMate".to_string()),
             avatar: Some("scout".to_string()),
             title: "CrashMate".to_string(),
+            role: None,
             prompt: "Long running task interrupted by reboot".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
@@ -5158,6 +5178,7 @@ exit 0
             name: Some("SeatOne".to_string()),
             avatar: Some("scout".to_string()),
             title: "SeatOne".to_string(),
+            role: None,
             prompt: "Run on claude-acc1".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
@@ -5181,6 +5202,7 @@ exit 0
             name: Some("SeatTwo".to_string()),
             avatar: Some("scout".to_string()),
             title: "SeatTwo".to_string(),
+            role: None,
             prompt: "Run on claude-acc2".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
@@ -6242,6 +6264,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             name: Some("Lead".to_string()),
             avatar: None,
             title: "Branch lead".to_string(),
+            role: None,
             prompt: "Coordinate branch A".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
@@ -6267,6 +6290,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             name: Some("Sibling".to_string()),
             avatar: None,
             title: "Branch B lead".to_string(),
+            role: None,
             prompt: "Coordinate branch B".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
@@ -6301,6 +6325,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             name: Some("Helper".to_string()),
             avatar: None,
             title: "Assigned specialist".to_string(),
+            role: None,
             prompt: "Support Lead directly".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
@@ -6389,6 +6414,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             name: Some("Sub".to_string()),
             avatar: None,
             title: "Sub lead".to_string(),
+            role: None,
             prompt: "Own sub-task".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
@@ -6422,6 +6448,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             name: Some("Leaf".to_string()),
             avatar: None,
             title: "Waterfall depth-3 leaf".to_string(),
+            role: None,
             prompt: "Support Sub directly".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
@@ -6461,6 +6488,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             name: Some("Sneaky".to_string()),
             avatar: None,
             title: "Cross-branch attempt".to_string(),
+            role: None,
             prompt: "Should fail".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
@@ -6483,6 +6511,7 @@ echo '{{"type":"result","subtype":"success","session_id":"sess-wf-'"$WHO"'","res
             name: Some("RootSneak".to_string()),
             avatar: None,
             title: "Root spoof attempt".to_string(),
+            role: None,
             prompt: "Should fail".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-sonnet-4-6".to_string()),
@@ -7535,6 +7564,7 @@ fi
             name: Some("LockCrew".to_string()),
             avatar: Some("scout".to_string()),
             title: "Slow Codex turn".to_string(),
+            role: None,
             prompt: "Run slow turn 1".to_string(),
             provider: Some(ProviderPlan::Codex),
             model: Some("gpt-5.4".to_string()),

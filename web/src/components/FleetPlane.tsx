@@ -1,4 +1,6 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -56,6 +58,10 @@ import {
   useRoomComposerState,
 } from "../lib/chatComposerStore";
 import { draftAfterSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
+import { useMapBusyWorkers, useMapRunState, useMapRunValue } from "../lib/mapRunStates";
+import { THINKING_LANE } from "../lib/paintLanes";
+import type { RunStateMap } from "../lib/runStatus";
+import { useNowMs } from "../lib/sharedClock";
 import { formatClockTime } from "../lib/timeFormat";
 import { isSilentReplyBody, SILENT_RECEIPT_SHORT_LABEL } from "../lib/silentReply";
 import { MarkdownBody } from "./MarkdownBody";
@@ -64,6 +70,7 @@ import {
   classifyWorkerActivity,
   formatIdleDuration,
   isCaptainInactive,
+  isRunStateBusy,
   useActivityClockSecs,
   useInactiveThresholdMins,
 } from "../utils/workerActivity";
@@ -229,34 +236,40 @@ function isTerminalState(state: Worker["state"]): boolean {
   return state === "aborted" || state === "failed" || state === "merged";
 }
 
-function isRunningRun(st: AgentRunStatus | null | undefined): boolean {
-  if (!st) {
-    return false;
-  }
-  return (
-    st.phase === "starting" ||
-    st.phase === "thinking" ||
-    st.phase === "tool" ||
-    st.phase === "waiting_bg" ||
-    st.phase === "streaming" ||
-    st.phase === "retrying"
-  );
-}
-
 function isQueuedRun(st: AgentRunStatus | null | undefined): boolean {
   return st?.phase === "queued";
 }
 
+function isRunningRun(st: AgentRunStatus | null | undefined): boolean {
+  return isRunStateBusy(st) && !isQueuedRun(st);
+}
+
+type LiveTone = "busy" | "queued" | null;
+
+/** Whether an agent is at work or waiting its turn, as its status on the map says it. */
+function liveToneOf(worker: Worker | null, run: AgentRunStatus | null): LiveTone {
+  if (isRunStateBusy(run)) {
+    return isQueuedRun(run) ? "queued" : "busy";
+  }
+  return worker?.state === "queued" && run?.phase !== "error" ? "queued" : null;
+}
+
+/** What a node's status is worked out from besides the agent's own live report. */
+interface MapFacts {
+  readonly topology: TopologyResponse;
+  readonly busyWorkers: RunStateMap;
+  readonly connectedPlans: ReadonlySet<ProviderPlan>;
+  readonly nowSecs: number;
+  readonly thresholdMins: number;
+}
+
 function resolveNodeStatus(
   node: PositionedNode,
-  topology: TopologyResponse,
-  connectedPlans: ReadonlySet<ProviderPlan>,
-  nowSecs: number,
-  thresholdMins: number,
+  run: AgentRunStatus | null,
+  { topology, busyWorkers, connectedPlans, nowSecs, thresholdMins }: MapFacts,
 ): NodeStatusView {
   if (node.worker) {
     const w = node.worker;
-    const run = topology.worker_run_states[w.id] ?? null;
     if (isRunningRun(run)) {
       return {
         tone: "busy",
@@ -299,7 +312,6 @@ function resolveNodeStatus(
   }
 
   const m = node.mission;
-  const run = topology.captain_run_states[m.id] ?? null;
   if (isRunningRun(run)) {
     return {
       tone: "busy",
@@ -338,7 +350,7 @@ function resolveNodeStatus(
       openInbox,
       nowSecs,
       thresholdMins,
-      topology.worker_run_states,
+      busyWorkers,
     )
   ) {
     const idleDur = formatIdleDuration(m.updated_at, nowSecs);
@@ -469,6 +481,366 @@ function shortPreview(raw: string, maxLen = 68): string {
   return `${oneLine.slice(0, maxLen - 1)}…`;
 }
 
+function nodeName(node: PositionedNode): string {
+  return node.worker ? node.worker.name : node.mission.captain_name;
+}
+
+interface PlaneNodeProps {
+  readonly node: PositionedNode;
+  readonly facts: MapFacts;
+  readonly liveModels: readonly LiveModelInfo[];
+  readonly selected: boolean;
+  readonly hovered: boolean;
+  /** What the agent may do with the file being looked at, or null while there is none. */
+  readonly fileAccess: "author" | "sees" | "none" | null;
+  readonly onHover: (next: string | null | ((prev: string | null) => string | null)) => void;
+  readonly onOpen: (node: PositionedNode) => void;
+  readonly onToggleBranch: (workerId: string) => void;
+}
+
+// why: each node reads its own agent's status, so a report from one agent draws one node and lays out nothing
+const PlaneNode = memo(function PlaneNode({
+  node,
+  facts,
+  liveModels,
+  selected,
+  hovered,
+  fileAccess,
+  onHover,
+  onOpen,
+  onToggleBranch,
+}: PlaneNodeProps) {
+  const run = useMapRunState(node.mission.id, node.worker?.id ?? null);
+  const status = resolveNodeStatus(node, run, facts);
+  const { connectedPlans } = facts;
+  const name = nodeName(node);
+  const avatar = node.worker ? node.worker.avatar : node.mission.captain_avatar;
+  const provider = node.worker ? node.worker.provider : node.mission.captain_provider;
+  const modelId = node.worker ? node.worker.model : node.mission.captain_model;
+  const modelLabel = findModelSpec(provider, modelId, liveModels).label;
+  const workerActivity = node.worker
+    ? classifyWorkerActivity(node.worker, run, facts.nowSecs, facts.thresholdMins)
+    : null;
+  const isPast = workerActivity === "past";
+  const isInactive = workerActivity === "inactive";
+  const fileCanSee = fileAccess === "sees" || fileAccess === "author";
+  const fileNoAccess = fileAccess === "none";
+  const isFileAuthor = fileAccess === "author";
+  const isOrb = node.compact;
+  const isNodeThinking = status.tone === "busy";
+  const isNodeQueued = status.tone === "queued";
+  // why: a small round node has no room for a running time, so it needs no clock either
+  const showsElapsed = !isOrb && (isNodeThinking || isNodeQueued);
+  const nowMs = useNowMs(showsElapsed ? 1 : 0);
+  const nodeElapsed = showsElapsed ? formatElapsedSecs(status.startedAt, nowMs) : "";
+  const orbBadgeText = isNodeThinking
+    ? status.phase === "tool"
+      ? "Tool"
+      : status.phase === "streaming"
+        ? "Writing"
+        : "Thinking"
+    : status.label.toLowerCase().includes("low ram")
+      ? "RAM wait"
+      : "Queued";
+
+  return (
+    <div
+      className={`plane-node-wrap ${isOrb ? "plane-node-wrap-orb" : ""}`}
+      style={{
+        left: `${node.x}px`,
+        top: `${node.y}px`,
+        width: `${node.w}px`,
+        height: `${node.h}px`,
+      }}
+    >
+      <button
+        type="button"
+        data-plane-node={name}
+        data-plane-kind={node.kind}
+        data-plane-depth={String(node.depth)}
+        data-plane-orb={isOrb ? "true" : "false"}
+        data-plane-status={status.tone}
+        data-plane-inactive={isInactive ? "true" : undefined}
+        className={`plane-node plane-node-${node.kind} ${node.depth >= 2 ? "plane-node-subcrew" : ""} ${isOrb ? "plane-node-orb" : ""} ${isNodeThinking ? "plane-node-thinking" : ""} ${isNodeQueued ? "plane-node-queued" : ""} ${selected ? "plane-node-selected" : ""} ${isPast ? "plane-node-past" : ""} ${isInactive ? "plane-node-inactive" : ""} ${fileCanSee ? "plane-node-can-see" : ""} ${fileNoAccess ? "plane-node-no-access" : ""}`}
+        onMouseEnter={() => onHover(node.key)}
+        onMouseLeave={() => onHover((prev) => (prev === node.key ? null : prev))}
+        onClick={() => onOpen(node)}
+      >
+        {isOrb ? (
+          <div className="plane-orb-inner">
+            <span className={`plane-orb-ring plane-orb-ring-${status.tone}`}>
+              <AvatarPortrait
+                avatarId={avatar}
+                name={name}
+                size={node.kind === "captain" ? 44 : 36}
+                isCaptain={node.kind === "captain"}
+                scaled
+              />
+              {node.depth >= 2 && (
+                <span className="plane-orb-depth mono" title={`Nested sub-crewmate at depth ${node.depth}`}>
+                  D{node.depth}
+                </span>
+              )}
+            </span>
+            <span className="plane-orb-name">{name}</span>
+            {node.kind === "captain" && !isNodeThinking && !isNodeQueued && (
+              <span className="plane-orb-role">Captain</span>
+            )}
+            {(isNodeThinking || isNodeQueued) && (
+              <span
+                className={`plane-orb-live-badge ${isNodeThinking ? "plane-orb-live-busy" : "plane-orb-live-queued"}`}
+                data-orb-live-badge={status.tone}
+              >
+                {isNodeThinking ? (
+                  <span className="live-wave-bars" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                ) : (
+                  <span className="thinking-queued-dot" aria-hidden="true" />
+                )}
+                <span>{orbBadgeText}</span>
+              </span>
+            )}
+          </div>
+        ) : (
+          <>
+            {(isNodeThinking || isNodeQueued) && (
+              <span
+                className={`plane-node-shimmer ${isNodeThinking ? "plane-node-shimmer-busy" : "plane-node-shimmer-queued"}`}
+                aria-hidden="true"
+              />
+            )}
+            <div className="plane-node-top">
+              <AvatarPortrait
+                avatarId={avatar}
+                name={name}
+                size={28}
+                isCaptain={node.kind === "captain"}
+                scaled
+              />
+              <div className="plane-node-ident">
+                <div className="plane-node-title-row">
+                  <span className="plane-node-name">{name}</span>
+                  {node.kind === "captain" ? (
+                    <span className="tiny-tag tiny-tag-accent">Captain</span>
+                  ) : (
+                    <span className="tiny-tag tiny-tag-muted">D{node.depth}</span>
+                  )}
+                </div>
+                <div className="plane-node-sub">
+                  {node.worker ? node.worker.title : node.mission.goal || "Captain lead"}
+                </div>
+              </div>
+            </div>
+            <div className="plane-node-foot">
+              <span className={`plane-status plane-status-${status.tone}`}>
+                {isNodeThinking ? (
+                  <span className="live-wave-bars" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                ) : (
+                  <span className="plane-status-dot" aria-hidden="true" />
+                )}
+                <span className="plane-status-lbl">
+                  {nodeElapsed
+                    ? `${status.label.replace(/\.+$/, "")} · ${nodeElapsed}`
+                    : status.label}
+                </span>
+              </span>
+              <span className="plane-node-model">
+                {connectedPlans.has(provider) ? modelLabel : providerLabel(provider)}
+              </span>
+            </div>
+          </>
+        )}
+        {fileCanSee && (
+          <span className={`plane-access-pill ${isFileAuthor ? "plane-access-author" : ""}`}>
+            {isFileAuthor ? "Edited" : "Can see"}
+          </span>
+        )}
+        {fileNoAccess && (
+          <span className="plane-access-pill plane-access-isolated">Isolated</span>
+        )}
+      </button>
+
+      {node.worker && node.descendantCount > 0 && (
+        <button
+          type="button"
+          className={`plane-branch-pill ${node.collapsed ? "plane-branch-pill-collapsed" : ""}`}
+          data-action="toggle-branch"
+          data-branch-node={name}
+          title={
+            node.collapsed
+              ? `Expand ${node.descendantCount} nested sub-crewmate${node.descendantCount === 1 ? "" : "s"}`
+              : `Collapse ${node.descendantCount} nested sub-crewmate${node.descendantCount === 1 ? "" : "s"}`
+          }
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleBranch(node.worker!.id);
+          }}
+        >
+          {node.collapsed ? `▸ +${node.descendantCount}` : `▾ ${node.descendantCount}`}
+        </button>
+      )}
+
+      {isOrb && hovered && (
+        <div className="plane-orb-tooltip" role="tooltip">
+          <div className="plane-orb-tip-head">
+            <strong>{name}</strong>
+            <span className={`plane-status plane-status-${status.tone}`}>
+              <span className="plane-status-dot" aria-hidden="true" />
+              <span>{status.label}</span>
+            </span>
+          </div>
+          <div className="plane-orb-tip-sub">
+            {node.worker ? node.worker.title : node.mission.goal || "Captain lead"}
+          </div>
+          <div className="plane-orb-tip-meta">
+            {providerLabel(provider)} · {connectedPlans.has(provider) ? modelLabel : providerLabel(provider)}
+            {node.worker ? ` · D${node.depth}` : ""}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});
+
+/** How many of the agents on the map are at work and how many wait their turn. */
+const PlaneLiveCounts = memo(function PlaneLiveCounts({
+  nodes,
+}: {
+  readonly nodes: readonly PositionedNode[];
+}) {
+  const count = (tone: LiveTone) =>
+    (statusOf: Parameters<Parameters<typeof useMapRunValue<number>>[0]>[0]): number => {
+      let total = 0;
+      for (const { mission, worker } of nodes) {
+        const run = statusOf({ missionId: mission.id, workerId: worker?.id ?? null });
+        total += liveToneOf(worker, run) === tone ? 1 : 0;
+      }
+      return total;
+    };
+  const thinking = useMapRunValue(count("busy"));
+  const queued = useMapRunValue(count("queued"));
+  return (
+    <>
+      {thinking > 0 && (
+        <span className="plane-live-pill plane-live-thinking" data-plane-live-thinking>
+          <span className="live-wave-bars" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+          </span>
+          <span>{thinking} thinking</span>
+        </span>
+      )}
+      {queued > 0 && (
+        <span className="plane-live-pill plane-live-queued" data-plane-live-queued>
+          <span className="thinking-queued-dot" aria-hidden="true" />
+          <span>{queued} queued</span>
+        </span>
+      )}
+    </>
+  );
+});
+
+interface PopLiveProps {
+  readonly node: PositionedNode;
+  readonly facts: MapFacts;
+  readonly tone: LiveTone;
+  /** When a message just sent here began to wait for its answer, in Unix seconds. */
+  readonly awaitingSince: number | null;
+}
+
+function usePopLive({ node, facts, awaitingSince }: PopLiveProps) {
+  const run = useMapRunState(node.mission.id, node.worker?.id ?? null, THINKING_LANE);
+  const status = resolveNodeStatus(node, run, facts);
+  const nowMs = useNowMs(1, THINKING_LANE);
+  return { status, elapsed: formatElapsedSecs(status.startedAt ?? awaitingSince, nowMs) };
+}
+
+/** The live pill beside the name in the map's chat panel. */
+const PlanePopPill = memo(function PlanePopPill(props: PopLiveProps) {
+  const { status, elapsed } = usePopLive(props);
+  const queued = props.tone === "queued";
+  return (
+    <span
+      className={`plane-live-pill ${queued ? "plane-live-queued" : "plane-live-thinking"}`}
+      data-plane-pop-status
+    >
+      {queued ? (
+        <span className="thinking-queued-dot" aria-hidden="true" />
+      ) : (
+        <span className="live-wave-bars" aria-hidden="true">
+          <span />
+          <span />
+          <span />
+        </span>
+      )}
+      <span>
+        {queued
+          ? "Waiting"
+          : status.phase === "tool"
+            ? "Tool"
+            : status.phase === "streaming"
+              ? "Writing"
+              : "Thinking"}
+        {elapsed ? ` · ${elapsed}` : ""}
+      </span>
+    </span>
+  );
+});
+
+/** The card under the last message in the map's chat panel while its agent works. */
+const PlanePopThinking = memo(function PlanePopThinking(props: PopLiveProps) {
+  const { status, elapsed } = usePopLive(props);
+  const queued = props.tone === "queued";
+  return (
+    <div
+      className={`plane-thinking-row ${queued ? "plane-thinking-queued" : ""}`}
+      role="status"
+      aria-live="polite"
+      data-plane-thinking-indicator
+    >
+      <div className="thinking-card-head">
+        <span className={`thinking-phase-tag ${queued ? "thinking-phase-queued" : ""}`}>
+          {queued ? (
+            <>
+              <span className="thinking-queued-dot" aria-hidden="true" />
+              <span>WAITING</span>
+            </>
+          ) : (
+            <>
+              <span className="live-wave-bars" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <span>
+                {status.phase === "tool"
+                  ? "RUNNING TOOL"
+                  : status.phase === "streaming"
+                    ? "WRITING"
+                    : "THINKING"}
+              </span>
+            </>
+          )}
+        </span>
+        {elapsed && <span className="thinking-elapsed mono">{elapsed}</span>}
+      </div>
+      <div className="thinking-label">
+        {status.label && props.tone !== null
+          ? status.label
+          : `${nodeName(props.node)} is thinking...`}
+      </div>
+    </div>
+  );
+});
+
 export function FleetPlane({
   topology,
   client,
@@ -501,6 +873,7 @@ export function FleetPlane({
   const [showPastCrew, setShowPastCrew] = useState(false);
   const inactiveThresholdMins = useInactiveThresholdMins();
   const activityNowSecs = useActivityClockSecs();
+  const busyWorkers = useMapBusyWorkers();
   const [zoom, setZoom] = useState(0.92);
   const [pan, setPan] = useState({ x: 24, y: 20 });
   const [dragging, setDragging] = useState(false);
@@ -706,7 +1079,6 @@ export function FleetPlane({
     readonly replyCount: number;
     readonly startedAtUnix: number;
   } | null>(null);
-  const [liveClockMs, setLiveClockMs] = useState(() => Date.now());
   const [activePulses, setActivePulses] = useState<readonly ActivePulse[]>([]);
   const [replayEpoch, setReplayEpoch] = useState(0);
 
@@ -726,6 +1098,18 @@ export function FleetPlane({
   const connectedPlans = useMemo(
     () => new Set(planUsage.filter((p) => p.account_count > 0).map((p) => p.plan)),
     [planUsage],
+  );
+
+  const mapFacts = useMemo<MapFacts | null>(
+    () =>
+      topology && {
+        topology,
+        busyWorkers,
+        connectedPlans,
+        nowSecs: activityNowSecs,
+        thresholdMins: inactiveThresholdMins,
+      },
+    [topology, busyWorkers, connectedPlans, activityNowSecs, inactiveThresholdMins],
   );
 
   const layout = useMemo(() => {
@@ -766,7 +1150,7 @@ export function FleetPlane({
         }
         const activity = classifyWorkerActivity(
           w,
-          topology.worker_run_states[w.id] ?? null,
+          busyWorkers[w.id] ?? null,
           activityNowSecs,
           inactiveThresholdMins,
         );
@@ -1350,6 +1734,7 @@ export function FleetPlane({
     return { nodes, nodeMap, zones, edges, canvasW, canvasH };
   }, [
     topology,
+    busyWorkers,
     showPastCrew,
     layoutMode,
     collapsedBranches,
@@ -1464,45 +1849,20 @@ export function FleetPlane({
       ? topology.recent_signals[topology.recent_signals.length - 1]?.id ?? ""
       : "";
 
-  const liveCounts = useMemo(() => {
-    if (!topology) {
-      return { thinking: 0, queued: 0 };
-    }
-    let thinking = 0;
-    let queued = 0;
-    for (const node of layout.nodes) {
-      const st = resolveNodeStatus(
-        node,
-        topology,
-        connectedPlans,
-        activityNowSecs,
-        inactiveThresholdMins,
-      );
-      if (st.tone === "busy") {
-        thinking += 1;
-      } else if (st.tone === "queued") {
-        queued += 1;
-      }
-    }
-    return { thinking, queued };
-  }, [layout.nodes, topology, connectedPlans, activityNowSecs, inactiveThresholdMins]);
-
   const poppedPositioned = poppedNode ? layout.nodeMap.get(poppedNode.key) ?? null : null;
   const poppedMission = poppedPositioned?.mission ?? null;
   const poppedWorker = poppedPositioned?.worker ?? null;
   const poppedIsTerminal = poppedWorker !== null && isTerminalState(poppedWorker.state);
-  const poppedStatus = useMemo(
-    () =>
-      poppedPositioned && topology
-        ? resolveNodeStatus(
-            poppedPositioned,
-            topology,
-            connectedPlans,
-            activityNowSecs,
-            inactiveThresholdMins,
-          )
-        : null,
-    [poppedPositioned, topology, connectedPlans, activityNowSecs, inactiveThresholdMins],
+  const popTone = useMapRunValue((statusOf) =>
+    poppedPositioned === null
+      ? ""
+      : (liveToneOf(
+          poppedWorker,
+          statusOf({
+            missionId: poppedPositioned.mission.id,
+            workerId: poppedWorker?.id ?? null,
+          }),
+        ) ?? ""),
   );
   const popMessagesReady = poppedNode !== null && popMessagesKey === poppedNode.key;
   const popAgentReplyCount = useMemo(
@@ -1520,24 +1880,16 @@ export function FleetPlane({
     poppedNode !== null &&
     popAwaitingReply.key === poppedNode.key &&
     popAgentReplyCount <= popAwaitingReply.replyCount;
-  const popIsLiveBusy = poppedStatus?.tone === "busy";
-  const popIsLiveQueued = poppedStatus?.tone === "queued";
-  const popShowThinking = popIsLiveBusy || popIsLiveQueued || popIsAwaiting;
-  const popBusyElapsed = popShowThinking
-    ? formatElapsedSecs(
-        poppedStatus?.startedAt ?? popAwaitingReply?.startedAtUnix ?? null,
-        liveClockMs,
-      )
-    : "";
-
-  useEffect(() => {
-    if (liveCounts.thinking === 0 && liveCounts.queued === 0 && !popShowThinking) {
-      return;
-    }
-    setLiveClockMs(Date.now());
-    const timer = window.setInterval(() => setLiveClockMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [liveCounts.thinking, liveCounts.queued, popShowThinking]);
+  const popShowThinking = popTone !== "" || popIsAwaiting;
+  const popLive: PopLiveProps | null =
+    popShowThinking && poppedPositioned && mapFacts
+      ? {
+          node: poppedPositioned,
+          facts: mapFacts,
+          tone: popTone === "" ? null : popTone,
+          awaitingSince: popIsAwaiting ? popAwaitingReply.startedAtUnix : null,
+        }
+      : null;
 
   useEffect(() => {
     if (
@@ -1931,7 +2283,18 @@ export function FleetPlane({
     }
   }
 
-  function toggleBranch(workerId: string) {
+  const openNode = useCallback((node: PositionedNode) => {
+    setOpenedMapFile(null);
+    setOpenedMapFileLoading(false);
+    setPinnedFileId(null);
+    setPoppedNode({
+      key: node.key,
+      missionId: node.mission.id,
+      workerId: node.worker ? node.worker.id : null,
+    });
+  }, []);
+
+  const toggleBranch = useCallback((workerId: string) => {
     setCollapsedBranches((prev) => {
       const next = new Set(prev);
       if (next.has(workerId)) {
@@ -1941,7 +2304,7 @@ export function FleetPlane({
       }
       return next;
     });
-  }
+  }, []);
 
   function handleFitView() {
     const stage = stageRef.current;
@@ -2185,7 +2548,7 @@ export function FleetPlane({
                   (w) =>
                     classifyWorkerActivity(
                       w,
-                      topology.worker_run_states[w.id] ?? null,
+                      busyWorkers[w.id] ?? null,
                       activityNowSecs,
                       inactiveThresholdMins,
                     ) === "live",
@@ -2194,22 +2557,7 @@ export function FleetPlane({
               active crew
             </span>
           )}
-          {liveCounts.thinking > 0 && (
-            <span className="plane-live-pill plane-live-thinking" data-plane-live-thinking>
-              <span className="live-wave-bars" aria-hidden="true">
-                <span />
-                <span />
-                <span />
-              </span>
-              <span>{liveCounts.thinking} thinking</span>
-            </span>
-          )}
-          {liveCounts.queued > 0 && (
-            <span className="plane-live-pill plane-live-queued" data-plane-live-queued>
-              <span className="thinking-queued-dot" aria-hidden="true" />
-              <span>{liveCounts.queued} queued</span>
-            </span>
-          )}
+          <PlaneLiveCounts nodes={layout.nodes} />
           {inspectedFile && (
             <span className="plane-vis-banner" data-file-visibility-banner>
               <span className="plane-vis-dot" aria-hidden="true" />
@@ -2589,229 +2937,30 @@ export function FleetPlane({
               }),
             )}
 
-            {layout.nodes.map((node) => {
-              const status = resolveNodeStatus(
-                node,
-                topology,
-                connectedPlans,
-                activityNowSecs,
-                inactiveThresholdMins,
-              );
-              const name = node.worker ? node.worker.name : node.mission.captain_name;
-              const avatar = node.worker ? node.worker.avatar : node.mission.captain_avatar;
-              const provider = node.worker ? node.worker.provider : node.mission.captain_provider;
-              const modelId = node.worker ? node.worker.model : node.mission.captain_model;
-              const modelLabel = findModelSpec(provider, modelId, liveModels).label;
-              const isSelected = poppedNode?.key === node.key;
-              const workerActivity = node.worker
-                ? classifyWorkerActivity(
-                    node.worker,
-                    topology.worker_run_states[node.worker.id] ?? null,
-                    activityNowSecs,
-                    inactiveThresholdMins,
-                  )
-                : null;
-              const isPast = workerActivity === "past";
-              const isInactive = workerActivity === "inactive";
-              const fileCanSee =
-                inspectedFile !== null && inspectedFile.zone.mission.id === node.mission.id;
-              const fileNoAccess =
-                inspectedFile !== null && inspectedFile.zone.mission.id !== node.mission.id;
-              const isFileAuthor =
-                fileCanSee &&
-                inspectedFile.chip.file.updated_by.toLowerCase() === name.toLowerCase();
-
-              const isHovered = hoveredNodeKey === node.key;
-              const isOrb = node.compact;
-              const isNodeThinking = status.tone === "busy";
-              const isNodeQueued = status.tone === "queued";
-              const nodeElapsed =
-                isNodeThinking || isNodeQueued
-                  ? formatElapsedSecs(status.startedAt, liveClockMs)
-                  : "";
-              const orbBadgeText = isNodeThinking
-                ? status.phase === "tool"
-                  ? "Tool"
-                  : status.phase === "streaming"
-                    ? "Writing"
-                    : "Thinking"
-                : status.label.toLowerCase().includes("low ram")
-                  ? "RAM wait"
-                  : "Queued";
-
-              return (
-                <div
+            {mapFacts &&
+              layout.nodes.map((node) => (
+                <PlaneNode
                   key={node.key}
-                  className={`plane-node-wrap ${isOrb ? "plane-node-wrap-orb" : ""}`}
-                  style={{
-                    left: `${node.x}px`,
-                    top: `${node.y}px`,
-                    width: `${node.w}px`,
-                    height: `${node.h}px`,
-                  }}
-                >
-                  <button
-                    type="button"
-                    data-plane-node={name}
-                    data-plane-kind={node.kind}
-                    data-plane-depth={String(node.depth)}
-                    data-plane-orb={isOrb ? "true" : "false"}
-                    data-plane-status={status.tone}
-                    data-plane-inactive={isInactive ? "true" : undefined}
-                    className={`plane-node plane-node-${node.kind} ${node.depth >= 2 ? "plane-node-subcrew" : ""} ${isOrb ? "plane-node-orb" : ""} ${isNodeThinking ? "plane-node-thinking" : ""} ${isNodeQueued ? "plane-node-queued" : ""} ${isSelected ? "plane-node-selected" : ""} ${isPast ? "plane-node-past" : ""} ${isInactive ? "plane-node-inactive" : ""} ${fileCanSee ? "plane-node-can-see" : ""} ${fileNoAccess ? "plane-node-no-access" : ""}`}
-                    onMouseEnter={() => setHoveredNodeKey(node.key)}
-                    onMouseLeave={() => setHoveredNodeKey((prev) => (prev === node.key ? null : prev))}
-                    onClick={() => {
-                      setOpenedMapFile(null);
-                      setOpenedMapFileLoading(false);
-                      setPinnedFileId(null);
-                      setPoppedNode({
-                        key: node.key,
-                        missionId: node.mission.id,
-                        workerId: node.worker ? node.worker.id : null,
-                      });
-                    }}
-                  >
-                    {isOrb ? (
-                      <div className="plane-orb-inner">
-                        <span className={`plane-orb-ring plane-orb-ring-${status.tone}`}>
-                          <AvatarPortrait
-                            avatarId={avatar}
-                            name={name}
-                            size={node.kind === "captain" ? 44 : 36}
-                            isCaptain={node.kind === "captain"}
-                          />
-                          {node.depth >= 2 && (
-                            <span className="plane-orb-depth mono" title={`Nested sub-crewmate at depth ${node.depth}`}>
-                              D{node.depth}
-                            </span>
-                          )}
-                        </span>
-                        <span className="plane-orb-name">{name}</span>
-                        {node.kind === "captain" && !isNodeThinking && !isNodeQueued && (
-                          <span className="plane-orb-role">Captain</span>
-                        )}
-                        {(isNodeThinking || isNodeQueued) && (
-                          <span
-                            className={`plane-orb-live-badge ${isNodeThinking ? "plane-orb-live-busy" : "plane-orb-live-queued"}`}
-                            data-orb-live-badge={status.tone}
-                          >
-                            {isNodeThinking ? (
-                              <span className="live-wave-bars" aria-hidden="true">
-                                <span />
-                                <span />
-                                <span />
-                              </span>
-                            ) : (
-                              <span className="thinking-queued-dot" aria-hidden="true" />
-                            )}
-                            <span>{orbBadgeText}</span>
-                          </span>
-                        )}
-                      </div>
-                    ) : (
-                      <>
-                        {(isNodeThinking || isNodeQueued) && (
-                          <span
-                            className={`plane-node-shimmer ${isNodeThinking ? "plane-node-shimmer-busy" : "plane-node-shimmer-queued"}`}
-                            aria-hidden="true"
-                          />
-                        )}
-                        <div className="plane-node-top">
-                          <AvatarPortrait
-                            avatarId={avatar}
-                            name={name}
-                            size={28}
-                            isCaptain={node.kind === "captain"}
-                          />
-                          <div className="plane-node-ident">
-                            <div className="plane-node-title-row">
-                              <span className="plane-node-name">{name}</span>
-                              {node.kind === "captain" ? (
-                                <span className="tiny-tag tiny-tag-accent">Captain</span>
-                              ) : (
-                                <span className="tiny-tag tiny-tag-muted">D{node.depth}</span>
-                              )}
-                            </div>
-                            <div className="plane-node-sub">
-                              {node.worker ? node.worker.title : node.mission.goal || "Captain lead"}
-                            </div>
-                          </div>
-                        </div>
-                        <div className="plane-node-foot">
-                          <span className={`plane-status plane-status-${status.tone}`}>
-                            {isNodeThinking ? (
-                              <span className="live-wave-bars" aria-hidden="true">
-                                <span />
-                                <span />
-                                <span />
-                              </span>
-                            ) : (
-                              <span className="plane-status-dot" aria-hidden="true" />
-                            )}
-                            <span className="plane-status-lbl">
-                              {nodeElapsed
-                                ? `${status.label.replace(/\.+$/, "")} · ${nodeElapsed}`
-                                : status.label}
-                            </span>
-                          </span>
-                          <span className="plane-node-model">
-                            {connectedPlans.has(provider) ? modelLabel : providerLabel(provider)}
-                          </span>
-                        </div>
-                      </>
-                    )}
-                    {fileCanSee && (
-                      <span className={`plane-access-pill ${isFileAuthor ? "plane-access-author" : ""}`}>
-                        {isFileAuthor ? "Edited" : "Can see"}
-                      </span>
-                    )}
-                    {fileNoAccess && (
-                      <span className="plane-access-pill plane-access-isolated">Isolated</span>
-                    )}
-                  </button>
-
-                  {node.worker && node.descendantCount > 0 && (
-                    <button
-                      type="button"
-                      className={`plane-branch-pill ${node.collapsed ? "plane-branch-pill-collapsed" : ""}`}
-                      data-action="toggle-branch"
-                      data-branch-node={name}
-                      title={
-                        node.collapsed
-                          ? `Expand ${node.descendantCount} nested sub-crewmate${node.descendantCount === 1 ? "" : "s"}`
-                          : `Collapse ${node.descendantCount} nested sub-crewmate${node.descendantCount === 1 ? "" : "s"}`
-                      }
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleBranch(node.worker!.id);
-                      }}
-                    >
-                      {node.collapsed ? `▸ +${node.descendantCount}` : `▾ ${node.descendantCount}`}
-                    </button>
-                  )}
-
-                  {isOrb && isHovered && (
-                    <div className="plane-orb-tooltip" role="tooltip">
-                      <div className="plane-orb-tip-head">
-                        <strong>{name}</strong>
-                        <span className={`plane-status plane-status-${status.tone}`}>
-                          <span className="plane-status-dot" aria-hidden="true" />
-                          <span>{status.label}</span>
-                        </span>
-                      </div>
-                      <div className="plane-orb-tip-sub">
-                        {node.worker ? node.worker.title : node.mission.goal || "Captain lead"}
-                      </div>
-                      <div className="plane-orb-tip-meta">
-                        {providerLabel(provider)} · {connectedPlans.has(provider) ? modelLabel : providerLabel(provider)}
-                        {node.worker ? ` · D${node.depth}` : ""}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                  node={node}
+                  facts={mapFacts}
+                  liveModels={liveModels}
+                  selected={poppedNode?.key === node.key}
+                  hovered={hoveredNodeKey === node.key}
+                  fileAccess={
+                    inspectedFile === null
+                      ? null
+                      : inspectedFile.zone.mission.id !== node.mission.id
+                        ? "none"
+                        : inspectedFile.chip.file.updated_by.toLowerCase() ===
+                            nodeName(node).toLowerCase()
+                          ? "author"
+                          : "sees"
+                  }
+                  onHover={setHoveredNodeKey}
+                  onOpen={openNode}
+                  onToggleBranch={toggleBranch}
+                />
+              ))}
 
             {activePulses.map((pulse) => (
               <button
@@ -2916,31 +3065,8 @@ export function FleetPlane({
                     <span className="plane-chat-name">
                       {poppedWorker ? poppedWorker.name : poppedMission.captain_name}
                     </span>
-                    {popShowThinking ? (
-                      <span
-                        className={`plane-live-pill ${popIsLiveQueued ? "plane-live-queued" : "plane-live-thinking"}`}
-                        data-plane-pop-status
-                      >
-                        {popIsLiveQueued ? (
-                          <span className="thinking-queued-dot" aria-hidden="true" />
-                        ) : (
-                          <span className="live-wave-bars" aria-hidden="true">
-                            <span />
-                            <span />
-                            <span />
-                          </span>
-                        )}
-                        <span>
-                          {popIsLiveQueued
-                            ? "Waiting"
-                            : poppedStatus?.phase === "tool"
-                              ? "Tool"
-                              : poppedStatus?.phase === "streaming"
-                                ? "Writing"
-                                : "Thinking"}
-                          {popBusyElapsed ? ` · ${popBusyElapsed}` : ""}
-                        </span>
-                      </span>
+                    {popLive ? (
+                      <PlanePopPill {...popLive} />
                     ) : (
                       <span className="tiny-tag tiny-tag-muted">
                         {poppedWorker ? `Depth ${poppedWorker.depth}` : "Captain"}
@@ -2985,7 +3111,7 @@ export function FleetPlane({
               </div>
               {popShowThinking && (
                 <div
-                  className={`header-progress-bar ${popIsLiveQueued ? "header-progress-queued" : "header-progress-busy"}`}
+                  className={`header-progress-bar ${popTone === "queued" ? "header-progress-queued" : "header-progress-busy"}`}
                   aria-hidden="true"
                 />
               )}
@@ -3182,50 +3308,7 @@ export function FleetPlane({
                   );
                 })
               )}
-              {popShowThinking && (
-                <div
-                  className={`plane-thinking-row ${popIsLiveQueued ? "plane-thinking-queued" : ""}`}
-                  role="status"
-                  aria-live="polite"
-                  data-plane-thinking-indicator
-                >
-                  <div className="thinking-card-head">
-                    <span
-                      className={`thinking-phase-tag ${popIsLiveQueued ? "thinking-phase-queued" : ""}`}
-                    >
-                      {popIsLiveQueued ? (
-                        <>
-                          <span className="thinking-queued-dot" aria-hidden="true" />
-                          <span>WAITING</span>
-                        </>
-                      ) : (
-                        <>
-                          <span className="live-wave-bars" aria-hidden="true">
-                            <span />
-                            <span />
-                            <span />
-                          </span>
-                          <span>
-                            {poppedStatus?.phase === "tool"
-                              ? "RUNNING TOOL"
-                              : poppedStatus?.phase === "streaming"
-                                ? "WRITING"
-                                : "THINKING"}
-                          </span>
-                        </>
-                      )}
-                    </span>
-                    {popBusyElapsed && (
-                      <span className="thinking-elapsed mono">{popBusyElapsed}</span>
-                    )}
-                  </div>
-                  <div className="thinking-label">
-                    {poppedStatus?.label && (popIsLiveBusy || popIsLiveQueued)
-                      ? poppedStatus.label
-                      : `${poppedWorker ? poppedWorker.name : poppedMission.captain_name} is thinking...`}
-                  </div>
-                </div>
-              )}
+              {popLive && <PlanePopThinking {...popLive} />}
               </div>
               {popScrolledUp && (
                 <button

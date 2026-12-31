@@ -1,17 +1,23 @@
 //! Owns sandbox profiles and the VMs started from them: who may change what, when a VM is created, woken, forked or destroyed.
 
+mod policy;
+pub use policy::TurnPlacement;
+use policy::{MissionSlots, Reservation, StartError};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use helmroom_core::platform::{expand_home_from, home_dir_from};
+use helmroom_core::provider::ProviderPlan;
 use helmroom_core::sandbox::{
     CreateSandboxProfileRequest, DestroySandboxResponse, ProbeSandboxPreviewRequest,
-    SANDBOX_SECRET_MAX_BYTES, SandboxCapabilities, SandboxDetectResponse,
-    SandboxExposedPortResponse, SandboxInstance, SandboxInstanceId, SandboxKind,
-    SandboxProbePreviewResponse, SandboxProbeResponse, SandboxProfile, SandboxProfileId,
-    SandboxSnapshotResponse, SandboxState, SandboxTopology, UpdateSandboxProfileRequest,
+    SANDBOX_CLI_LOGIN_PROVIDERS, SANDBOX_SECRET_MAX_BYTES, SandboxCapabilities,
+    SandboxDetectResponse, SandboxExposedPortResponse, SandboxInstance, SandboxInstanceId,
+    SandboxKind, SandboxProbePreviewResponse, SandboxProbeResponse, SandboxProfile,
+    SandboxProfileId, SandboxSnapshotResponse, SandboxState, SandboxTopology,
+    UpdateSandboxProfileRequest, validate_guest_home_dir, validate_guest_path,
     validate_sandbox_auth_env_var, validate_sandbox_cli_command, validate_sandbox_extra_config,
     validate_sandbox_profile_fields, validate_sandbox_vm_ref,
 };
@@ -25,6 +31,7 @@ use helmroom_store::{
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
 
+use super::auth_sync::{self, DetectSeat, GUEST_CREDENTIAL_ENV, LoginIssue, LoginSeat};
 use super::detect::{HostEnvLookup, detect_providers, process_env, usable_env_value};
 use super::http_util::{ProviderFailure, provider_failure};
 use super::secrets::SecretSealer;
@@ -40,12 +47,201 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 /// What a probe of a `local` profile says.
 const LOCAL_PROBE_DETAIL: &str = "Runs on the Helmroom host, so there is nothing to reach.";
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long one of the small commands around a login copy may take in a guest.
+const LOGIN_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// Prints the `HOME` that commands are given in a guest.
+// why: no shell is asked, because a shell may fill in a home of its own when it is given none; only what the VM really hands to a command counts, since that is what the provider CLI will see
+const GUEST_HOME_COMMAND: [&str; 2] = ["printenv", "HOME"];
+/// How a login command says that the login folder really lies in the folder that is copied back to this machine.
+const LOGIN_IN_WORKSPACE_EXIT: i32 = 64;
+/// Makes the login folder and the folder its files arrive in, both open to their owner only, and removes what must not stay: files left over in the arrival folder, and optional login files the new login does not have. Ends with [`LOGIN_IN_WORKSPACE_EXIT`], before anything is changed, when either folder really lies in the workspace folder.
+// why: both folders are closed before a file is written, so a login is never readable by another guest user, not even on its way; a provider that opens the folder it writes into opens only the arrival folder, which lies inside the closed one. Where the folders really are is asked in the guest, because an image may make its login folder a link into the workspace, which no comparison of names would show
+const PREPARE_LOGIN_SCRIPT: &str = r#"dir=$1; stage=$2; ws=$3; shift 3; mkdir -p "$stage" || exit 1; there=$(cd "$ws" 2>/dev/null && pwd -P) || there=; if [ -n "$there" ]; then for place in "$dir" "$stage"; do here=$(cd "$place" && pwd -P) || exit 1; case "$here/" in "$there"/*) rmdir "$stage" 2>/dev/null; exit 64;; esac; done; fi; chmod 700 "$dir" "$stage" || exit 1; for stale in "$@"; do rm -f "$stale" || exit 1; done"#;
+/// Moves the arrived login files into place, each in one step, closed to everyone but their owner, and writes down whose login the folder holds.
+// why: a file is renamed into place, so a CLI that reads its login at that moment gets the old one or the new one and never half of either. The marker says "being replaced" before the first file moves and names the account only after the last, so it never names an account whose login is not what the folder holds
+const SEAL_LOGIN_SCRIPT: &str = r#"dir=$1; stage=$2; marker=$3; account=$4; shift 4; printf '%s\n' '(copying)' > "$marker" && chmod 600 "$marker" || exit 1; for name in "$@"; do chmod 600 "$stage/$name" && mv -f "$stage/$name" "$dir/$name" || exit 1; done; chmod 700 "$dir" && printf '%s\n' "$account" > "$marker" || exit 1; rmdir "$stage" 2>/dev/null; exit 0"#;
+/// Removes a login that was copied into a guest for another account than the one named. A login with no marker beside it came with the VM and is left alone.
+const DROP_OTHER_LOGIN_SCRIPT: &str = r#"marker=$1; account=$2; shift 2; [ -f "$marker" ] || exit 0; held=$(cat "$marker") || exit 1; [ "$held" = "$account" ] && exit 0; rm -f "$@" && rm -f "$marker""#;
+
+/// The login of one account that a VM holds, as it was last copied there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncedLogin {
+    account_id: String,
+    digest: [u8; 32],
+    /// Unique to this copy, so a login that was replaced and put back is told from one that never changed.
+    generation: u64,
+}
+
+/// What is known about the login of one provider in one VM.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum HeldLogin {
+    /// Nothing, as after a restart of the daemon. The guest is asked or written before anything is relied on.
+    #[default]
+    NotKnown,
+    /// The guest holds no login that was copied for another account than this one.
+    NoneOfAnother { account_id: String },
+    /// The guest holds this login, copied by this daemon.
+    Copied(SyncedLogin),
+}
+
+impl HeldLogin {
+    /// True when a turn of `account_id` that has nothing to copy can start without looking into the guest.
+    fn is_settled_for(&self, account_id: &str) -> bool {
+        match self {
+            Self::NotKnown => false,
+            Self::NoneOfAnother { account_id: known } => known == account_id,
+            Self::Copied(synced) => synced.account_id == account_id,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct LoginRecord {
+    held: HeldLogin,
+    /// Goes up whenever the record is thrown away, so a copy that was under way then does not write its result into it.
+    forgotten: u64,
+}
+
+/// The login of one provider in one VM: what is known about it, and the right to change it.
+#[derive(Debug, Default)]
+struct LoginSlot {
+    /// Held while a login is written or removed in the guest, so two turns never change the same files at once.
+    busy: AsyncMutex<()>,
+    record: Mutex<LoginRecord>,
+}
+
+impl LoginSlot {
+    fn holding(synced: SyncedLogin) -> Self {
+        Self {
+            busy: AsyncMutex::new(()),
+            record: Mutex::new(LoginRecord {
+                held: HeldLogin::Copied(synced),
+                forgotten: 0,
+            }),
+        }
+    }
+
+    fn forget(&self) {
+        let mut record = self.record.lock();
+        record.held = HeldLogin::NotKnown;
+        record.forgotten += 1;
+    }
+
+    /// Writes down what a copy or a check found, unless the record was thrown away while it ran.
+    fn note(&self, forgotten: u64, held: HeldLogin) {
+        let mut record = self.record.lock();
+        if record.forgotten == forgotten {
+            record.held = held;
+        }
+    }
+}
+
+/// How the program a turn of a provider starts is found on this machine when its account names none.
+pub type CliProgramLookup = Arc<dyn Fn(ProviderPlan) -> Option<PathBuf> + Send + Sync>;
+
+/// Which login a turn wants in its VM: the account's id, and where that account's CLI keeps its login on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginSource {
+    /// Empty when the turn runs without a connected account.
+    pub account_id: String,
+    pub seat: LoginSeat,
+}
+
+/// What became of a turn's CLI login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginSyncOutcome {
+    /// The login files were written in the VM.
+    Copied { files: usize },
+    /// The VM already holds this account's login, unchanged since it was copied.
+    AlreadyThere,
+    /// Nothing was copied, for a reason that does not stop the turn.
+    Skipped(LoginIssue),
+}
+
+/// Where a provider's login lives in a guest: every path Helmroom writes, moves or removes there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GuestLoginPlaces {
+    dir: String,
+    stage: String,
+    marker: String,
+    /// Every login file of the provider, whether this login has it or not.
+    files: Vec<String>,
+}
+
+impl GuestLoginPlaces {
+    fn new(home: &str, provider: ProviderPlan, dir_name: &str) -> Result<Self, CaptainError> {
+        let home = plain_guest_path(home);
+        let dir = format!("{home}/{dir_name}");
+        let places = Self {
+            stage: format!("{dir}/{}", auth_sync::LOGIN_STAGE_NAME),
+            marker: format!("{dir}/{}", auth_sync::LOGIN_MARKER_NAME),
+            files: auth_sync::login_files(provider)
+                .iter()
+                .map(|spec| format!("{home}/{}", spec.guest_rel))
+                .collect(),
+            dir,
+        };
+        for path in places.all() {
+            validate_guest_path(path)?;
+        }
+        Ok(places)
+    }
+
+    fn all(&self) -> impl Iterator<Item = &String> {
+        [&self.dir, &self.stage, &self.marker]
+            .into_iter()
+            .chain(&self.files)
+    }
+
+    /// Where a login file arrives before it is moved into place.
+    fn staged(&self, name: &str) -> String {
+        format!("{}/{name}", self.stage)
+    }
+
+    /// True when any of it lies in `workspace`, the folder that is copied back to this machine after every turn.
+    fn touches(&self, workspace: &str) -> bool {
+        self.all().any(|path| guest_path_is_within(path, workspace))
+    }
+}
+
+/// What a turn is told when its login would land in the folder that is copied back to this machine.
+fn login_in_workspace() -> CaptainError {
+    CaptainError::new(
+        ErrorCode::Conflict,
+        "The folder for the CLI login in the VM lies inside the synced workspace folder, so the login was not copied there.",
+        "Set `workspace_dir` in the profile's extra settings to a folder that does not hold the home folder of the VM's user, such as /home/user/workspace, or turn CLI login sync off.",
+    )
+}
+
+/// A guest path as the guest reads it: a run of `/` is one, and none stands at the end.
+fn plain_guest_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        out.push('/');
+        out.push_str(part);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// True when the guest path `path` is `dir` or lies below it.
+fn guest_path_is_within(path: &str, dir: &str) -> bool {
+    let (path, dir) = (plain_guest_path(path), plain_guest_path(dir));
+    dir == "/"
+        || path == dir
+        || path
+            .strip_prefix(dir.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+}
 
 /// What getting a VM ready for a turn is doing, reported as it moves on so the room can say so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnStage {
+    Waiting(usize, u32),
     /// The VM is being found, woken or created.
-    StartingVm,
+    StartingVm(SandboxKind),
     /// The VM runs; the workspace and the attached skills are being copied into it.
     CopyingWorkspace,
 }
@@ -90,11 +286,20 @@ pub struct SandboxManager {
     drivers: RwLock<HashMap<SandboxKind, Arc<dyn SandboxDriver>>>,
     /// False until the first profile exists, so a daemon without sandboxes pays one atomic load per turn.
     any_profile: AtomicBool,
+    slots: Mutex<HashMap<MissionId, Arc<MissionSlots>>>,
     owner_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     sync_states: Mutex<HashMap<String, Arc<AsyncMutex<SyncState>>>>,
+    /// The CLI login each VM holds per provider. In memory only: after a restart every login is copied once more.
+    // why: one slot per VM and provider, so a second account of the same provider replaces the first one's file and is known to have done so
+    login_syncs: Mutex<HashMap<(SandboxInstanceId, ProviderPlan), Arc<LoginSlot>>>,
+    /// The home folder of each VM's user, asked once per VM.
+    guest_homes: Mutex<HashMap<SandboxInstanceId, String>>,
+    login_generation: AtomicU64,
     limits: SyncLimits,
     /// How the daemon's own environment is read: for a credential variable, and for `PATH` when the host is scanned.
     host_env: RwLock<HostEnvLookup>,
+    /// How the program a turn of a provider starts is found when its account names none.
+    cli_programs: RwLock<CliProgramLookup>,
 }
 
 impl std::fmt::Debug for SandboxManager {
@@ -228,10 +433,15 @@ impl SandboxManager {
             sealer,
             drivers: RwLock::new(HashMap::new()),
             any_profile: AtomicBool::new(any_profile),
+            slots: Mutex::default(),
             owner_locks: Mutex::new(HashMap::new()),
             sync_states: Mutex::new(HashMap::new()),
+            login_syncs: Mutex::new(HashMap::new()),
+            guest_homes: Mutex::new(HashMap::new()),
+            login_generation: AtomicU64::new(1),
             limits: SyncLimits::default(),
             host_env: RwLock::new(process_env()),
+            cli_programs: RwLock::new(Arc::new(crate::supervisor::resolve_cli_binary_for_plan)),
         };
         manager.register_driver(Arc::new(super::rackbay::RackbayDriver::new()));
         manager.register_driver(Arc::new(super::boxd::BoxdDriver::new()));
@@ -270,6 +480,18 @@ impl SandboxManager {
 
     fn host_env(&self) -> HostEnvLookup {
         Arc::clone(&self.host_env.read())
+    }
+
+    /// Replaces how a provider's own program is found on this machine when the host is scanned for CLI logins.
+    // why: which launcher a login is judged by depends on what is installed, and a test must not depend on the machine it runs on
+    pub fn set_cli_program_lookup(&self, lookup: CliProgramLookup) {
+        *self.cli_programs.write() = lookup;
+    }
+
+    /// The home folder of the user the daemon runs as, read the way the rest of its environment is.
+    fn host_home(&self) -> Option<PathBuf> {
+        let env = self.host_env();
+        home_dir_from(env("HOME"), env("USERPROFILE"))
     }
 
     /// The credential the daemon was started with under `name`, when it holds one.
@@ -440,16 +662,92 @@ impl SandboxManager {
     ) -> Result<SandboxDetectResponse, CaptainError> {
         require_sandbox_admin(principal)?;
         let env = self.host_env();
-        // why: reading every PATH folder is disk work, which must not hold an async worker
-        tokio::task::spawn_blocking(move || detect_providers(&env))
-            .await
-            .map_err(|err| {
-                CaptainError::new(
-                    ErrorCode::Internal,
-                    format!("The host scan did not finish: {err}"),
-                    "Try again.",
-                )
+        let home = self.host_home();
+        let accounts = self
+            .store
+            .list_provider_accounts(&principal.workspace_id, None)?;
+        let store = Arc::clone(&self.store);
+        let own_program = Arc::clone(&self.cli_programs.read());
+        // why: reading every PATH folder and looking for login files is disk work, which must not hold an async worker
+        tokio::task::spawn_blocking(move || {
+            let mut found = detect_providers(&env);
+            let seats = Self::login_seats(&store, &accounts, home.as_deref(), &*own_program);
+            found.cli_logins = auth_sync::detect_cli_logins(
+                &seats,
+                &|provider| Self::login_seat(provider, None, None, &*own_program),
+                home.as_deref(),
+            );
+            found
+        })
+        .await
+        .map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("The host scan did not finish: {err}"),
+                "Try again.",
+            )
+        })
+    }
+
+    /// What a turn of `provider` runs as on this machine: the folder it is handed, the program it starts, and where that program looks for others.
+    // why: `custom_cli` is the program an account names; without one, and when that one is not installed, a turn starts the provider's own
+    fn login_seat(
+        provider: ProviderPlan,
+        explicit_dir: Option<PathBuf>,
+        custom_cli: Option<&str>,
+        own_program: &(dyn Fn(ProviderPlan) -> Option<PathBuf> + Send + Sync),
+    ) -> LoginSeat {
+        let program = custom_cli
+            .and_then(crate::supervisor::resolve_cli_command)
+            .or_else(|| own_program(provider))
+            .unwrap_or_else(|| PathBuf::from(provider.binary_name()));
+        LoginSeat {
+            provider,
+            explicit_dir,
+            search_path: crate::supervisor::provider_search_dirs(&program),
+            program: Some(program),
+        }
+    }
+
+    /// Where each connected account's CLI keeps its login on this machine, for the providers whose login is a file.
+    // why: this is what `resolve_account_execution` hands a turn of the account on this machine, so what is reported as copyable is the login the account really uses, and what a turn then copies
+    fn login_seats(
+        store: &CaptainStore,
+        accounts: &[helmroom_core::types::ProviderAccount],
+        home: Option<&Path>,
+        own_program: &(dyn Fn(ProviderPlan) -> Option<PathBuf> + Send + Sync),
+    ) -> Vec<DetectSeat> {
+        accounts
+            .iter()
+            .filter(|account| {
+                account.enabled && SANDBOX_CLI_LOGIN_PROVIDERS.contains(&account.provider)
             })
+            .map(|account| {
+                let dir = account.config_dir.trim();
+                let cli = account.cli_command.trim();
+                let explicit_dir = match account.provider {
+                    // why: a turn of a Gemini account is handed no folder, whatever the account names
+                    ProviderPlan::Gemini => None,
+                    _ if !dir.is_empty() => Some(expand_home_from(dir, home)),
+                    // why: a Claude account with neither a folder nor a wrapper runs in a folder Helmroom keeps for it
+                    ProviderPlan::Claude if cli.is_empty() => {
+                        Some(store.managed_profile_dir(ProviderPlan::Claude, account.id.as_str()))
+                    }
+                    _ => None,
+                };
+                DetectSeat {
+                    account_id: account.id.as_str().to_string(),
+                    seat: Self::login_seat(
+                        account.provider,
+                        explicit_dir,
+                        (!cli.is_empty()).then_some(cli),
+                        own_program,
+                    ),
+                    token_forwarded: account.has_secret
+                        && GUEST_CREDENTIAL_ENV.contains(&account.env_var_name.trim()),
+                }
+            })
+            .collect()
     }
 
     /// Reaches a provider with settings that are not saved, and reports what it answered. Nothing is stored.
@@ -639,26 +937,26 @@ impl SandboxManager {
         if !self.has_profiles() {
             return Ok(None);
         }
-        let Some(profile) =
-            self.store
-                .resolve_effective_sandbox_profile(workspace_id, mission_id, worker_id)?
-        else {
-            return Ok(None);
-        };
-        if profile.kind.is_local() {
-            return Ok(None);
-        }
-        if !profile.enabled {
-            return Err(CaptainError::new(
-                ErrorCode::Conflict,
-                format!(
-                    "Sandbox profile \"{}\" is disabled, so this agent cannot run.",
-                    profile.name
-                ),
-                "Enable the profile or assign another one. Helmroom never moves a sandboxed agent onto the host on its own.",
-            ));
-        }
-        Ok(Some(profile))
+        let (_, pool) = self.enabled_pool(workspace_id, mission_id, worker_id)?;
+        Ok(pool.into_iter().next())
+    }
+
+    pub(crate) fn record_host_fallback(
+        &self,
+        profile: &SandboxProfile,
+        mission: &MissionId,
+        worker: Option<&WorkerId>,
+        notice: &str,
+    ) -> Result<(), CaptainError> {
+        self.store.append_chat_reply(
+            &profile.workspace_id,
+            mission,
+            worker,
+            "Sandbox",
+            "system",
+            notice,
+        )?;
+        Ok(())
     }
 
     fn owner_lock(&self, key: String) -> Arc<AsyncMutex<()>> {
@@ -674,11 +972,110 @@ impl SandboxManager {
         )
     }
 
+    /// Forgets everything that was copied into a VM that is gone.
     fn forget_sync_state(&self, instance: &SandboxInstanceId) {
+        self.forget_workspace_sync(instance);
+        self.forget_logins(instance);
+        self.login_syncs
+            .lock()
+            .retain(|(owner, _), _| owner != instance);
+    }
+
+    fn forget_workspace_sync(&self, instance: &SandboxInstanceId) {
         let prefix = format!("{}/", instance.as_str());
         self.sync_states
             .lock()
             .retain(|key, _| !key.starts_with(&prefix));
+    }
+
+    /// Forgets what a VM holds of any login, and where its user's home is.
+    // why: the records stay in place, so a copy that is under way still keeps other turns from writing beside it, and cannot note itself down once it is done
+    fn forget_logins(&self, instance: &SandboxInstanceId) {
+        let slots: Vec<Arc<LoginSlot>> = self
+            .login_syncs
+            .lock()
+            .iter()
+            .filter(|((owner, _), _)| owner == instance)
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect();
+        for slot in slots {
+            slot.forget();
+        }
+        self.guest_homes.lock().remove(instance);
+    }
+
+    fn login_slot(&self, instance: &SandboxInstanceId, provider: ProviderPlan) -> Arc<LoginSlot> {
+        Arc::clone(
+            self.login_syncs
+                .lock()
+                .entry((instance.clone(), provider))
+                .or_default(),
+        )
+    }
+
+    /// The logins a VM holds right now. One that is being written at this moment is left out.
+    fn held_logins(&self, instance: &SandboxInstanceId) -> Vec<(ProviderPlan, SyncedLogin)> {
+        let slots: Vec<(ProviderPlan, Arc<LoginSlot>)> = self
+            .login_syncs
+            .lock()
+            .iter()
+            .filter(|((owner, _), _)| owner == instance)
+            .map(|((_, provider), slot)| (*provider, Arc::clone(slot)))
+            .collect();
+        slots
+            .into_iter()
+            .filter_map(|(provider, slot)| match &slot.record.lock().held {
+                HeldLogin::Copied(synced) => Some((provider, synced.clone())),
+                HeldLogin::NotKnown | HeldLogin::NoneOfAnother { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Records that a fresh copy of a VM holds the logins its parent held when it was copied.
+    // why: the copy's disk already has the files, so its first turn need not send them again. Only a login that was whole before the copy was taken and untouched after it counts, so a copy taken during a write inherits nothing
+    fn inherit_logins(
+        &self,
+        parent: &SandboxInstanceId,
+        held_before: &[(ProviderPlan, SyncedLogin)],
+        child: &SandboxInstanceId,
+    ) {
+        if held_before.is_empty() {
+            return;
+        }
+        let held_after = self.held_logins(parent);
+        let parent_home = self.guest_homes.lock().get(parent).cloned();
+        let mut inherited = false;
+        {
+            let mut slots = self.login_syncs.lock();
+            for (provider, synced) in held_before {
+                let unchanged = held_after
+                    .iter()
+                    .any(|(p, s)| p == provider && s.generation == synced.generation);
+                if unchanged {
+                    slots.insert(
+                        (child.clone(), *provider),
+                        Arc::new(LoginSlot::holding(synced.clone())),
+                    );
+                    inherited = true;
+                }
+            }
+        }
+        // why: a copy has its parent's disk and its parent's user, so the home the parent's login was written under is the one the copy's CLI reads; knowing it, the copy's first turn has nothing to ask the VM
+        if inherited && let Some(home) = parent_home {
+            self.guest_homes.lock().insert(child.clone(), home);
+        }
+    }
+
+    /// Forgets that a VM holds a provider's login, so the next turn copies it again.
+    pub fn forget_cli_login(&self, instance: &SandboxInstanceId, provider: ProviderPlan) {
+        let slot = self
+            .login_syncs
+            .lock()
+            .get(&(instance.clone(), provider))
+            .cloned();
+        if let Some(slot) = slot {
+            slot.forget();
+        }
     }
 
     fn create_spec(
@@ -800,7 +1197,8 @@ impl SandboxManager {
         mission_id: &MissionId,
         worker_id: Option<&WorkerId>,
         parent_worker_id: Option<&WorkerId>,
-    ) -> Result<(SandboxInstance, Arc<dyn SandboxDriver>, Arc<DriverContext>), CaptainError> {
+        slot: Reservation,
+    ) -> Result<(SandboxInstance, Arc<dyn SandboxDriver>, Arc<DriverContext>), StartError> {
         let driver = self.driver(profile.kind)?;
         let ctx = Arc::new(self.context(profile)?);
         let ws = &profile.workspace_id;
@@ -820,12 +1218,29 @@ impl SandboxManager {
             self.store
                 .find_sandbox_instance(ws, &profile.id, mission_id, owner)?
         {
+            // Serialize inspection and wake with manual power operations. Re-read
+            // after acquiring the lock since a pause may have freed this slot.
+            let power = self.owner_lock(existing.id.as_str().to_owned());
+            let _power = power.lock().await;
+            let existing = self.store.get_sandbox_instance(ws, &existing.id)?;
+            if !slot.reserved() && existing.state.needs_wake() {
+                return Err(StartError::Retry);
+            }
             match driver.inspect(&ctx, &existing.provider_vm_id).await {
                 Ok(info) if info.state.is_gone() => {
                     self.store.delete_sandbox_instance(ws, &existing.id)?;
                     self.forget_sync_state(&existing.id);
                 }
                 Ok(info) => {
+                    if info.state.needs_wake() && !slot.reserved() {
+                        self.store.update_sandbox_instance(
+                            ws,
+                            &existing.id,
+                            &Self::info_update(&existing, &info, false),
+                        )?;
+                        self.notify_slots(mission_id);
+                        return Err(StartError::Retry);
+                    }
                     let woken = if info.state.needs_wake() {
                         driver.resume(&ctx, &existing.provider_vm_id).await
                     } else {
@@ -837,16 +1252,18 @@ impl SandboxManager {
                     };
                     return match ready {
                         Ok(info) => {
-                            let instance = self.store.update_sandbox_instance(
-                                ws,
-                                &existing.id,
-                                &Self::info_update(&existing, &info, true),
-                            )?;
+                            let instance = slot.commit(|| {
+                                self.store.update_sandbox_instance(
+                                    ws,
+                                    &existing.id,
+                                    &Self::info_update(&existing, &info, true),
+                                )
+                            })?;
                             Ok((instance, driver, ctx))
                         }
                         Err(err) => {
                             self.record_failure(&existing, &err);
-                            Err(err)
+                            Err(err.into())
                         }
                     };
                 }
@@ -857,11 +1274,15 @@ impl SandboxManager {
                 }
                 Err(err) => {
                     self.record_failure(&existing, &err);
-                    return Err(err);
+                    return Err(err.into());
                 }
             }
         }
 
+        if !slot.reserved() {
+            self.notify_slots(mission_id);
+            return Err(StartError::Retry);
+        }
         let spec = Self::create_spec(profile, mission_id, owner, None)?;
         let source = if owner.is_some() && profile.capabilities.fork {
             let from_parent = match parent_worker_id {
@@ -880,58 +1301,79 @@ impl SandboxManager {
         } else {
             None
         };
+        let mut parent_logins = Vec::new();
         let (started, forked_from) = match &source {
-            Some(parent) => match driver.fork(&ctx, &parent.provider_vm_id, &spec).await {
-                Ok(info) => (info, Some(parent.id.clone())),
-                // why: a parent VM that cannot be copied right now must not stop the crewmate; it starts clean and gets the workspace through sync
-                Err(err) => {
-                    tracing::warn!(
-                        profile = profile.id.as_str(),
-                        error = %err.message,
-                        "forking the parent sandbox failed; starting a fresh VM"
-                    );
-                    (driver.create(&ctx, &spec).await?, None)
+            Some(parent) => {
+                parent_logins = self.held_logins(&parent.id);
+                match driver.fork(&ctx, &parent.provider_vm_id, &spec).await {
+                    Ok(info) => (info, Some(parent.id.clone())),
+                    // why: a parent VM that cannot be copied right now must not stop the crewmate; it starts clean and gets the workspace through sync
+                    Err(err) => {
+                        tracing::warn!(
+                            profile = profile.id.as_str(),
+                            error = %err.message,
+                            "forking the parent sandbox failed; starting a fresh VM"
+                        );
+                        (driver.create(&ctx, &spec).await?, None)
+                    }
                 }
-            },
+            }
             None => (driver.create(&ctx, &spec).await?, None),
         };
         let vm_id = validate_sandbox_vm_ref(&started.vm_id)?.to_string();
-        let ready = match Self::wait_running(driver.as_ref(), &ctx, started).await {
-            Ok(info) => info,
-            Err(err) => {
-                // why: a VM that never came up would otherwise keep running, and billing, with no row pointing at it
-                let _ = driver.destroy(&ctx, &vm_id).await;
-                return Err(err);
-            }
-        };
-        let prepared = Self::prepare_guest(driver.as_ref(), &ctx, &vm_id).await;
-        if let Err(err) = prepared {
-            let _ = driver.destroy(&ctx, &vm_id).await;
-            return Err(err);
-        }
-        let inserted = self.store.insert_sandbox_instance(&NewSandboxInstance {
+        // Publish a starting row as soon as we have a provider id. From here
+        // through boot and guest setup, even an interrupted teardown is visible
+        // and counted until the provider confirms destruction.
+        let row = NewSandboxInstance {
             workspace_id: ws.clone(),
             profile_id: profile.id.clone(),
             mission_id: mission_id.clone(),
             worker_id: owner.cloned(),
             provider_kind: profile.kind,
             provider_vm_id: vm_id.clone(),
-            provider_vm_name: ready.name.clone(),
-            state: ready.state,
-            preview_url: ready.preview_url.clone(),
-            vcpu: ready.vcpu.or(spec.vcpu),
-            memory_mib: ready.memory_mib.or(spec.memory_mib),
-            disk_gib: ready.disk_gib.or(spec.disk_gib),
+            provider_vm_name: started.name.clone(),
+            state: SandboxState::Starting,
+            preview_url: started.preview_url.clone(),
+            vcpu: started.vcpu.or(spec.vcpu),
+            memory_mib: started.memory_mib.or(spec.memory_mib),
+            disk_gib: started.disk_gib.or(spec.disk_gib),
             forked_from,
             detached: false,
-        });
-        match inserted {
-            Ok(instance) => Ok((instance, driver, ctx)),
+        };
+        let instance = match slot.commit(|| self.store.insert_sandbox_instance(&row)) {
+            Ok(instance) => instance,
             Err(err) => {
                 let _ = driver.destroy(&ctx, &vm_id).await;
-                Err(err)
+                return Err(StartError::Permanent(err));
             }
+        };
+        let power = self.owner_lock(instance.id.as_str().to_owned());
+        let _power = power.lock().await;
+        let ready = match Self::wait_running(driver.as_ref(), &ctx, started).await {
+            Ok(info) => info,
+            Err(err) => {
+                self.destroy_row(&instance, driver.as_ref(), &ctx)
+                    .await
+                    .map_err(StartError::Permanent)?;
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = Self::prepare_guest(driver.as_ref(), &ctx, &vm_id).await {
+            self.destroy_row(&instance, driver.as_ref(), &ctx)
+                .await
+                .map_err(StartError::Permanent)?;
+            return Err(StartError::Permanent(err));
         }
+        let updated = self.store.update_sandbox_instance(
+            ws,
+            &instance.id,
+            &Self::info_update(&instance, &ready, true),
+        )?;
+        // why: said only once the copy runs, so a copy that never came up, and was destroyed above, is not recorded as holding anything
+        if let Some(parent) = &updated.forked_from {
+            self.inherit_logins(parent, &parent_logins, &updated.id);
+        }
+        Ok((updated, driver, ctx))
     }
 
     /// Creates the workspace and state folders inside a new VM.
@@ -962,25 +1404,17 @@ impl SandboxManager {
         Ok(())
     }
 
-    /// Gets the VM ready for a turn and copies the workspace and the attached skills into it.
-    ///
-    /// `on_stage` hears what is being done, as it begins, so whoever waits for the turn can say so.
     #[allow(clippy::too_many_arguments)]
-    pub async fn begin_turn(
+    async fn copy_workspace(
         &self,
         profile: SandboxProfile,
         mission_id: &MissionId,
-        worker_id: Option<&WorkerId>,
-        parent_worker_id: Option<&WorkerId>,
+        instance: SandboxInstance,
+        driver: Arc<dyn SandboxDriver>,
+        ctx: Arc<DriverContext>,
         skills: &[AttachedSkillRef],
         cancel: &CancelToken,
-        on_stage: &(dyn Fn(TurnStage) + Send + Sync),
     ) -> Result<SandboxTurn, CaptainError> {
-        on_stage(TurnStage::StartingVm);
-        let (instance, driver, ctx) = self
-            .ensure_instance(&profile, mission_id, worker_id, parent_worker_id)
-            .await?;
-        on_stage(TurnStage::CopyingWorkspace);
         let guest_state_dir = profile.guest_state_dir();
         let mut turn = SandboxTurn {
             host_workspace_dir: self.store.shared_workspace_dir(mission_id),
@@ -1086,6 +1520,295 @@ impl SandboxManager {
                 "copying the helmroom CLI into the sandbox failed"
             ),
         }
+    }
+
+    /// Runs one of the small fixed scripts around a login copy in the guest. Every path is an argument of its own, never part of the script.
+    async fn login_command(
+        turn: &SandboxTurn,
+        script: &str,
+        args: Vec<String>,
+        what: &str,
+        cancel: &CancelToken,
+    ) -> Result<(), CaptainError> {
+        let mut argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            script.to_string(),
+            "helmroom-login".to_string(),
+        ];
+        argv.extend(args);
+        let spec = ExecSpec::new(argv).with_timeout(LOGIN_COMMAND_TIMEOUT);
+        let got = exec_collect(
+            turn.driver.as_ref(),
+            &turn.ctx,
+            &turn.instance.provider_vm_id,
+            &spec,
+            cancel,
+            4096,
+        )
+        .await?;
+        let ended = !got.outcome.timed_out && !got.outcome.canceled;
+        if ended && got.outcome.exit_code == 0 {
+            return Ok(());
+        }
+        if ended && got.outcome.exit_code == LOGIN_IN_WORKSPACE_EXIT {
+            return Err(login_in_workspace());
+        }
+        Err(CaptainError::new(
+            ErrorCode::ProviderUnavailable,
+            turn.ctx.redact(&format!(
+                "{what} failed in the VM (exit code {}): {}",
+                got.outcome.exit_code,
+                got.stderr_text()
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            )),
+            "Check that the VM's user may write in its own home folder, or name another one with `guest_home_dir` in the profile's extra settings.",
+        ))
+    }
+
+    /// The home folder of the user that commands run as in this turn's VM: the one the profile names, else the one the VM reports. `None` when the VM names none that can be used.
+    // why: there is no fallback to a guessed folder, because a login written where the CLI does not look helps nobody and may sit where it should not
+    async fn guest_home(
+        &self,
+        turn: &SandboxTurn,
+        cancel: &CancelToken,
+    ) -> Result<Option<String>, CaptainError> {
+        if let Some(named) = turn.profile.guest_home_dir() {
+            return Ok(Some(named));
+        }
+        let known = self.guest_homes.lock().get(&turn.instance.id).cloned();
+        if let Some(known) = known {
+            return Ok(Some(known));
+        }
+        let spec = ExecSpec::new(GUEST_HOME_COMMAND).with_timeout(LOGIN_COMMAND_TIMEOUT);
+        let got = exec_collect(
+            turn.driver.as_ref(),
+            &turn.ctx,
+            &turn.instance.provider_vm_id,
+            &spec,
+            cancel,
+            8192,
+        )
+        .await?;
+        let reported = got.stdout_text();
+        // why: only the line end is dropped; a home with any other blank in it is refused below instead of being quietly shortened to a different folder
+        let home = reported.trim_end_matches(['\r', '\n']);
+        if got.outcome.exit_code != 0 || got.truncated || validate_guest_home_dir(home).is_err() {
+            return Ok(None);
+        }
+        self.guest_homes
+            .lock()
+            .insert(turn.instance.id.clone(), home.to_string());
+        Ok(Some(home.to_string()))
+    }
+
+    /// Makes sure a turn that has no login to copy does not run on one that was copied for another account.
+    // why: in a VM that several accounts of one provider share, the login file of the account that ran last is still there; a turn of an account without a login would sign in as that one
+    async fn drop_other_login(
+        &self,
+        turn: &SandboxTurn,
+        source: &LoginSource,
+        dir_name: &str,
+        cancel: &CancelToken,
+    ) -> Result<(), CaptainError> {
+        let provider = source.seat.provider;
+        let slot = self.login_slot(&turn.instance.id, provider);
+        let _busy = slot.busy.lock().await;
+        let forgotten = {
+            let record = slot.record.lock();
+            if record.held.is_settled_for(&source.account_id) {
+                return Ok(());
+            }
+            record.forgotten
+        };
+        // why: a VM that names no home was never given a login under this profile, so there is nothing of Helmroom's to look for
+        let Some(home) = self.guest_home(turn, cancel).await? else {
+            return Ok(());
+        };
+        let places = GuestLoginPlaces::new(&home, provider, dir_name)?;
+        // why: nothing is ever copied into the synced workspace, so nothing in it is Helmroom's to remove
+        if places.touches(&turn.guest_workspace_dir) {
+            return Ok(());
+        }
+        let mut args = vec![places.marker.clone(), source.account_id.clone()];
+        args.extend(places.files.iter().cloned());
+        Self::login_command(
+            turn,
+            DROP_OTHER_LOGIN_SCRIPT,
+            args,
+            "Removing another account's CLI login",
+            cancel,
+        )
+        .await?;
+        slot.note(
+            forgotten,
+            HeldLogin::NoneOfAnother {
+                account_id: source.account_id.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Copies the local CLI login of a turn's account into its VM, unless the VM already holds it unchanged.
+    ///
+    /// One way only, from this machine into the guest, and only the files [`auth_sync::login_files`] names for the turn's provider. The caller decides whether the profile asks for it.
+    pub async fn sync_cli_login(
+        &self,
+        turn: &SandboxTurn,
+        source: &LoginSource,
+        cancel: &CancelToken,
+    ) -> Result<LoginSyncOutcome, CaptainError> {
+        let provider = source.seat.provider;
+        let Some(dir_name) = auth_sync::login_dir_name(provider) else {
+            return Ok(LoginSyncOutcome::Skipped(LoginIssue::NoLoginFile));
+        };
+        let host_home = self.host_home();
+        let seat = source.seat.clone();
+        // why: finding and reading the file is disk work, which must not hold an async worker
+        let read =
+            tokio::task::spawn_blocking(move || auth_sync::read_login(&seat, host_home.as_deref()))
+                .await
+                .map_err(|err| {
+                    CaptainError::new(
+                        ErrorCode::Internal,
+                        format!("Reading the CLI login did not finish: {err}"),
+                        "Send your message again.",
+                    )
+                })?;
+        let bundle = match read {
+            Ok(bundle) => bundle,
+            Err(issue) if issue.stops_turn() => return Err(issue.to_error(provider)),
+            Err(issue) => {
+                self.drop_other_login(turn, source, dir_name, cancel)
+                    .await?;
+                return Ok(LoginSyncOutcome::Skipped(issue));
+            }
+        };
+
+        let Some(home) = self.guest_home(turn, cancel).await? else {
+            return Err(CaptainError::new(
+                ErrorCode::ProviderUnavailable,
+                "The VM did not report a usable home folder for its user, so the CLI login was not copied.",
+                "Set `guest_home_dir` in the profile's extra settings to the home folder of the VM's user, such as /home/user.",
+            ));
+        };
+        let places = GuestLoginPlaces::new(&home, provider, dir_name)?;
+        // why: the workspace folder is copied back to this machine after every turn, and a login must never travel that way. This is asked on every turn, also when the login is there already, because the workspace folder of a profile can be changed after the copy
+        if places.touches(&turn.guest_workspace_dir) {
+            return Err(login_in_workspace());
+        }
+
+        let slot = self.login_slot(&turn.instance.id, provider);
+        // why: held until the files are in place, so two turns in one VM never write the same login at once
+        let _busy = slot.busy.lock().await;
+        let forgotten = {
+            let mut record = slot.record.lock();
+            let unchanged = matches!(
+                &record.held,
+                HeldLogin::Copied(synced)
+                    if synced.account_id == source.account_id && synced.digest == bundle.digest
+            );
+            if unchanged {
+                return Ok(LoginSyncOutcome::AlreadyThere);
+            }
+            // why: nothing counts as copied while files are on their way, so a failed copy is tried again and a fork taken now inherits nothing
+            record.held = HeldLogin::NotKnown;
+            record.forgotten
+        };
+
+        let scrubbed = |err: CaptainError| {
+            CaptainError::new(
+                err.code,
+                bundle.scrub(&err.message),
+                bundle.scrub(&err.hint),
+            )
+        };
+        let name_of = |guest_rel: &str| {
+            guest_rel
+                .rsplit('/')
+                .next()
+                .unwrap_or(guest_rel)
+                .to_string()
+        };
+        let mut prepare = vec![
+            places.dir.clone(),
+            places.stage.clone(),
+            turn.guest_workspace_dir.clone(),
+        ];
+        // Whatever an earlier copy that did not finish left in the arrival folder.
+        prepare.extend(
+            auth_sync::login_files(provider)
+                .iter()
+                .map(|spec| places.staged(&name_of(spec.guest_rel))),
+        );
+        // Optional files this login does not have, which another account may have left in place.
+        prepare.extend(
+            bundle
+                .absent
+                .iter()
+                .map(|rel| format!("{}/{rel}", plain_guest_path(&home))),
+        );
+        for path in &prepare {
+            validate_guest_path(path)?;
+        }
+        Self::login_command(
+            turn,
+            PREPARE_LOGIN_SCRIPT,
+            prepare,
+            "Preparing the CLI login folder",
+            cancel,
+        )
+        .await
+        .map_err(scrubbed)?;
+        let mut seal = vec![
+            places.dir.clone(),
+            places.stage.clone(),
+            places.marker.clone(),
+            source.account_id.clone(),
+        ];
+        for file in &bundle.files {
+            let name = name_of(file.guest_rel);
+            turn.driver
+                .upload(
+                    &turn.ctx,
+                    &turn.instance.provider_vm_id,
+                    &places.staged(&name),
+                    &file.bytes,
+                )
+                .await
+                .map_err(scrubbed)?;
+            seal.push(name);
+        }
+        Self::login_command(
+            turn,
+            SEAL_LOGIN_SCRIPT,
+            seal,
+            "Putting the CLI login in place",
+            cancel,
+        )
+        .await
+        .map_err(scrubbed)?;
+
+        slot.note(
+            forgotten,
+            HeldLogin::Copied(SyncedLogin {
+                account_id: source.account_id.clone(),
+                digest: bundle.digest,
+                generation: self.login_generation.fetch_add(1, Ordering::Relaxed),
+            }),
+        );
+        tracing::info!(
+            sandbox = turn.instance.id.as_str(),
+            provider = provider.id(),
+            files = bundle.files.len(),
+            "copied a CLI login into the sandbox"
+        );
+        Ok(LoginSyncOutcome::Copied {
+            files: bundle.files.len(),
+        })
     }
 
     /// Copies what the agent changed in the VM back into the shared workspace.
@@ -1281,10 +2004,14 @@ impl SandboxManager {
         principal: &Principal,
         id: &SandboxInstanceId,
     ) -> Result<SandboxInstance, CaptainError> {
+        self.get_instance(principal, id)?;
+        let power = self.owner_lock(id.as_str().to_owned());
+        let _power = power.lock().await;
         let (instance, _, driver, ctx) =
             self.prepare_action(principal, id, |caps| caps.pause_resume, "pause")?;
         let result = driver.pause(&ctx, &instance.provider_vm_id).await;
         let updated = self.after_action(&instance, result)?;
+        self.notify_slots(&instance.mission_id);
         self.audit(
             principal,
             "sandbox.instance.pause",
@@ -1299,13 +2026,17 @@ impl SandboxManager {
         principal: &Principal,
         id: &SandboxInstanceId,
     ) -> Result<SandboxInstance, CaptainError> {
+        self.get_instance(principal, id)?;
+        let power = self.owner_lock(id.as_str().to_owned());
+        let _power = power.lock().await;
         let (instance, _, driver, ctx) =
             self.prepare_action(principal, id, |caps| caps.pause_resume, "resume")?;
+        let slot = self.manual_slot(&instance, false)?;
         let result = match driver.resume(&ctx, &instance.provider_vm_id).await {
             Ok(info) => Self::wait_running(driver.as_ref(), &ctx, info).await,
             Err(err) => Err(err),
         };
-        let updated = self.after_action(&instance, result)?;
+        let updated = slot.commit(|| self.after_action(&instance, result))?;
         self.audit(
             principal,
             "sandbox.instance.resume",
@@ -1334,25 +2065,29 @@ impl SandboxManager {
             instance.worker_id.as_ref(),
             requested_name.clone(),
         )?;
+        let parent_logins = self.held_logins(&instance.id);
+        let slot = self.manual_slot(&instance, true)?;
         let started = driver.fork(&ctx, &instance.provider_vm_id, &spec).await?;
         let vm_id = validate_sandbox_vm_ref(&started.vm_id)?.to_string();
         // why: not every provider names a copy as asked, and the name someone typed is how they will look for it
         let vm_name = requested_name.unwrap_or_else(|| started.name.clone());
-        let inserted = self.store.insert_sandbox_instance(&NewSandboxInstance {
-            workspace_id: instance.workspace_id.clone(),
-            profile_id: instance.profile_id.clone(),
-            mission_id: instance.mission_id.clone(),
-            worker_id: instance.worker_id.clone(),
-            provider_kind: instance.provider_kind,
-            provider_vm_id: vm_id.clone(),
-            provider_vm_name: vm_name,
-            state: started.state,
-            preview_url: started.preview_url.clone(),
-            vcpu: started.vcpu.or(instance.vcpu),
-            memory_mib: started.memory_mib.or(instance.memory_mib),
-            disk_gib: started.disk_gib.or(instance.disk_gib),
-            forked_from: Some(instance.id.clone()),
-            detached: true,
+        let inserted = slot.commit(|| {
+            self.store.insert_sandbox_instance(&NewSandboxInstance {
+                workspace_id: instance.workspace_id.clone(),
+                profile_id: instance.profile_id.clone(),
+                mission_id: instance.mission_id.clone(),
+                worker_id: instance.worker_id.clone(),
+                provider_kind: instance.provider_kind,
+                provider_vm_id: vm_id.clone(),
+                provider_vm_name: vm_name,
+                state: started.state,
+                preview_url: started.preview_url.clone(),
+                vcpu: started.vcpu.or(instance.vcpu),
+                memory_mib: started.memory_mib.or(instance.memory_mib),
+                disk_gib: started.disk_gib.or(instance.disk_gib),
+                forked_from: Some(instance.id.clone()),
+                detached: true,
+            })
         });
         let fork = match inserted {
             Ok(fork) => fork,
@@ -1361,6 +2096,7 @@ impl SandboxManager {
                 return Err(err);
             }
         };
+        self.inherit_logins(&instance.id, &parent_logins, &fork.id);
         self.audit(
             principal,
             "sandbox.instance.fork",
@@ -1413,6 +2149,9 @@ impl SandboxManager {
         id: &SandboxInstanceId,
         snapshot_id: &str,
     ) -> Result<SandboxInstance, CaptainError> {
+        self.get_instance(principal, id)?;
+        let power = self.owner_lock(id.as_str().to_owned());
+        let _power = power.lock().await;
         let (instance, _, driver, ctx) = self.prepare_action(
             principal,
             id,
@@ -1420,6 +2159,7 @@ impl SandboxManager {
             "restoring a snapshot",
         )?;
         let snapshot_id = validate_sandbox_vm_ref(snapshot_id.trim())?;
+        let slot = self.manual_slot(&instance, false)?;
         let result = match driver
             .restore(&ctx, &instance.provider_vm_id, snapshot_id)
             .await
@@ -1427,9 +2167,11 @@ impl SandboxManager {
             Ok(info) => Self::wait_running(driver.as_ref(), &ctx, info).await,
             Err(err) => Err(err),
         };
-        let updated = self.after_action(&instance, result)?;
+        // why: once the provider was asked, the disk may be the snapshot's whether or not the call is reported as done, so no login is taken to be there any more
+        self.forget_logins(&instance.id);
+        let updated = slot.commit(|| self.after_action(&instance, result))?;
         // why: the workspace on this machine stays the truth; with the record of what the guest holds gone, the next turn copies every file in again instead of copying the older guest files out over newer ones
-        self.forget_sync_state(&instance.id);
+        self.forget_workspace_sync(&instance.id);
         self.audit(
             principal,
             "sandbox.instance.restore",
@@ -1499,6 +2241,9 @@ impl SandboxManager {
         principal: &Principal,
         id: &SandboxInstanceId,
     ) -> Result<DestroySandboxResponse, CaptainError> {
+        self.get_instance(principal, id)?;
+        let power = self.owner_lock(id.as_str().to_owned());
+        let _power = power.lock().await;
         let (instance, _, driver, ctx) = self.prepare_action(principal, id, |_| true, "destroy")?;
         self.destroy_row(&instance, driver.as_ref(), &ctx).await?;
         self.audit(
@@ -1548,6 +2293,7 @@ impl SandboxManager {
                 self.store
                     .delete_sandbox_instance(&instance.workspace_id, &instance.id)?;
                 self.forget_sync_state(&instance.id);
+                self.notify_slots(&instance.mission_id);
                 Ok(())
             }
             Err(err) => {

@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -7,15 +8,17 @@ use std::time::{Duration, Instant};
 
 use helmroom_core::contract::DEFAULT_APP_PORT;
 use helmroom_core::error::{CaptainError, ErrorCode};
-use helmroom_core::security::{is_explicit_loopback_host, validate_cli_url};
+use helmroom_core::security::{is_explicit_loopback_host, redact_secrets, validate_cli_url};
 use reqwest::Client;
 use reqwest::redirect::Policy;
 use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
+use crate::config::{OpenWith, default_url, is_same_url};
+
 pub(crate) const APP_IDENTIFIER: &str = "org.agentoss.helmroom";
-const HEALTHZ_PROBE_TIMEOUT_MS: u64 = 500;
+const HEALTHZ_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const DAEMON_START_POLL_INTERVAL_MS: u64 = 100;
 const DAEMON_START_TIMEOUT_SECS: u64 = 12;
 const MAX_HEALTHZ_BYTES: usize = 64 * 1024;
@@ -25,13 +28,13 @@ pub struct OpenOptions {
     pub url_override: Option<String>,
     pub listen: SocketAddr,
     pub data_dir: Option<PathBuf>,
-    pub browser: bool,
-    pub no_browser: bool,
+    /// What was asked for with a flag or saved by the setup. Without either, the app if there is one.
+    pub open_with: Option<OpenWith>,
     pub json_mode: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LaunchOutcome {
+pub(crate) enum LaunchOutcome {
     Desktop,
     Browser,
     None,
@@ -60,7 +63,7 @@ pub fn default_open_listen() -> SocketAddr {
 }
 
 #[must_use]
-fn clean_current_exe_path(exe: &Path) -> PathBuf {
+pub(crate) fn clean_current_exe_path(exe: &Path) -> PathBuf {
     // why: on Linux, replacing an active binary causes /proc/self/exe to report a trailing " (deleted)" suffix
     let raw = exe.to_string_lossy();
     if let Some(stripped) = raw.strip_suffix(" (deleted)") {
@@ -205,6 +208,61 @@ fn resolve_desktop_binary() -> Option<PathBuf> {
     )
 }
 
+/// The windows this computer can show Helmroom in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Windows {
+    pub has_desktop_app: bool,
+    /// Whether there is a screen to show one on.
+    pub has_screen: bool,
+}
+
+impl Windows {
+    pub fn here() -> Self {
+        Self {
+            has_desktop_app: resolve_desktop_binary().is_some(),
+            has_screen: has_graphical_session(),
+        }
+    }
+
+    /// Why the Helmroom at `url` cannot be shown in this one here.
+    pub fn problem(self, with: OpenWith, url: &str) -> Option<&'static str> {
+        match with {
+            OpenWith::Terminal => None,
+            _ if !self.has_screen => Some("there is no screen here"),
+            OpenWith::Desktop if !self.has_desktop_app => Some("the app is not installed"),
+            // why: the app has this one address built in, so at any other one it would show another Helmroom or start one
+            OpenWith::Desktop if !is_same_url(url, &default_url()) => {
+                Some("the app only opens port 7710 of this computer")
+            }
+            OpenWith::Desktop | OpenWith::Browser => None,
+        }
+    }
+
+    /// What to open the Helmroom at `url` with: what was asked for, or the next best that works here.
+    pub fn best(self, wanted: Option<OpenWith>, url: &str) -> OpenWith {
+        let first = wanted.unwrap_or(OpenWith::Desktop);
+        [first, OpenWith::Browser]
+            .into_iter()
+            .find(|with| self.problem(*with, url).is_none())
+            .unwrap_or(OpenWith::Terminal)
+    }
+}
+
+/// Shows the Helmroom at `url`, and returns what it is shown in.
+pub(crate) fn launch(url: &str, wanted: Option<OpenWith>) -> LaunchOutcome {
+    let with = Windows::here().best(wanted, url);
+    if with == OpenWith::Desktop
+        && let Some(desktop_bin) = resolve_desktop_binary()
+        && spawn_detached_desktop(&desktop_bin).is_ok()
+    {
+        LaunchOutcome::Desktop
+    } else if with != OpenWith::Terminal && open_in_os_browser(url) {
+        LaunchOutcome::Browser
+    } else {
+        LaunchOutcome::None
+    }
+}
+
 #[must_use]
 pub(crate) fn data_dir_override() -> Option<PathBuf> {
     std::env::var_os("HELMROOM_DATA_DIR")
@@ -252,7 +310,11 @@ pub(crate) fn default_daemon_data_dir() -> PathBuf {
 }
 
 #[must_use]
-fn loopback_url_to_socket_addr(url: &Url) -> Option<SocketAddr> {
+pub(crate) fn loopback_url_to_socket_addr(url: &Url) -> Option<SocketAddr> {
+    // why: `helmroomd` speaks plain http, so one that is started for an https address would never answer there
+    if url.scheme() != "http" {
+        return None;
+    }
     let host = url
         .host_str()?
         .trim()
@@ -304,11 +366,14 @@ fn normalize_version(raw: &str) -> String {
     }
 }
 
-fn build_probe_client(is_loopback: bool) -> Result<Client, CaptainError> {
+pub(crate) fn build_probe_client(
+    is_loopback: bool,
+    patience: Duration,
+) -> Result<Client, CaptainError> {
     let mut builder = Client::builder()
         .redirect(Policy::none())
-        .connect_timeout(Duration::from_millis(HEALTHZ_PROBE_TIMEOUT_MS))
-        .timeout(Duration::from_millis(HEALTHZ_PROBE_TIMEOUT_MS));
+        .connect_timeout(patience)
+        .timeout(patience);
     if is_loopback {
         builder = builder.no_proxy();
     }
@@ -321,7 +386,7 @@ fn build_probe_client(is_loopback: bool) -> Result<Client, CaptainError> {
     })
 }
 
-async fn probe_healthz(client: &Client, base_url: &str) -> Option<String> {
+pub(crate) async fn probe_healthz(client: &Client, base_url: &str) -> Option<String> {
     let url = format!("{base_url}/healthz");
     let resp = client.get(&url).send().await.ok()?;
     if !resp.status().is_success() {
@@ -485,94 +550,108 @@ fn open_in_os_browser(url: &str) -> bool {
     }
 }
 
-pub async fn handle_open_cmd(opts: OpenOptions) -> Result<(), CaptainError> {
-    let (target_url, spawn_addr) =
-        resolve_target_url_and_listen(opts.url_override.as_deref(), opts.listen)?;
-    let is_loopback = spawn_addr.is_some();
-    let probe_client = build_probe_client(is_loopback)?;
+/// The Helmroom that answers at an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Answer {
+    pub version: String,
+    /// Whether it runs only since this call.
+    pub is_new: bool,
+}
 
-    let mut started_daemon = false;
-    let version = if let Some(ver) = probe_healthz(&probe_client, &target_url).await {
-        ver
-    } else if let Some(listen_addr) = spawn_addr {
-        let daemon_bin = resolve_helmroomd_binary().ok_or_else(|| {
-            CaptainError::new(
-                ErrorCode::NotFound,
-                "Could not find `helmroomd` next to `helmroom`, in ~/.local/bin, or on PATH.",
-                "Install the Helmroom bundle: curl -fsSL https://helmroom.dev/install.sh | sh",
-            )
-        })?;
-        let log_dir = opts
-            .data_dir
-            .clone()
-            .unwrap_or_else(default_daemon_data_dir);
-        let log_path = log_dir.join("helmroomd.log");
-        let mut child =
-            spawn_detached_daemon(&daemon_bin, listen_addr, opts.data_dir.as_deref(), &log_dir)?;
-        started_daemon = true;
+/// The last thing `helmroomd` said in its log after the first `from` bytes, which are from earlier runs.
+fn last_words(log: &Path, from: u64) -> Option<String> {
+    const LOOK_AT: u64 = 16 * 1024;
+    let mut file = fs::File::open(log).ok()?;
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut raw = Vec::new();
+    file.take(LOOK_AT).read_to_end(&mut raw).ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
+    let line = line.trim().trim_start_matches("error: ");
+    let line: String = line.chars().filter(|c| !c.is_control()).collect();
+    Some(redact_secrets(&line))
+}
 
-        let deadline = Instant::now() + Duration::from_secs(DAEMON_START_TIMEOUT_SECS);
-        let mut ready_version = None;
-        while Instant::now() < deadline {
-            if let Some(ver) = probe_healthz(&probe_client, &target_url).await {
-                ready_version = Some(ver);
-                break;
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                if let Some(ver) = probe_healthz(&probe_client, &target_url).await {
-                    ready_version = Some(ver);
-                    break;
-                }
-                return Err(CaptainError::new(
-                    ErrorCode::Internal,
-                    format!(
-                        "`helmroomd` exited early with status {status} before {target_url}/healthz became ready."
-                    ),
-                    format!("Inspect {} for details.", log_path.display()),
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(DAEMON_START_POLL_INTERVAL_MS)).await;
-        }
-
-        ready_version.ok_or_else(|| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!(
-                    "Timed out waiting {DAEMON_START_TIMEOUT_SECS}s for `helmroomd` at {target_url}/healthz."
-                ),
-                format!(
-                    "Inspect {} or try a different loopback port with `helmroom open --listen 127.0.0.1:7711`.",
-                    log_path.display()
-                ),
-            )
-        })?
-    } else {
+/// Makes sure that a Helmroom answers at `target_url`, and starts one at `listen` if none does.
+pub(crate) async fn ensure_daemon(
+    target_url: &str,
+    listen: Option<SocketAddr>,
+    data_dir: Option<&Path>,
+) -> Result<Answer, CaptainError> {
+    let probe_client = build_probe_client(listen.is_some(), HEALTHZ_PROBE_TIMEOUT)?;
+    if let Some(version) = probe_healthz(&probe_client, target_url).await {
+        return Ok(Answer {
+            version,
+            is_new: false,
+        });
+    }
+    let Some(listen_addr) = listen else {
         return Err(CaptainError::new(
             ErrorCode::ProviderUnavailable,
             format!("Remote Helmroom daemon at {target_url} is not reachable."),
             "Verify `helmroomd` is running on the remote host and check network/TLS reachability.",
         ));
     };
-
-    let launched = if opts.no_browser {
-        LaunchOutcome::None
-    } else if !opts.browser
-        && has_graphical_session()
-        && let Some(desktop_bin) = resolve_desktop_binary()
-        && spawn_detached_desktop(&desktop_bin).is_ok()
-    {
-        LaunchOutcome::Desktop
-    } else if open_in_os_browser(&target_url) {
-        LaunchOutcome::Browser
-    } else {
-        LaunchOutcome::None
+    let daemon_bin = resolve_helmroomd_binary().ok_or_else(|| {
+        CaptainError::new(
+            ErrorCode::NotFound,
+            "Could not find `helmroomd` next to `helmroom`, in ~/.local/bin, or on PATH.",
+            "Install the Helmroom bundle: curl -fsSL https://helmroom.dev/install.sh | sh",
+        )
+    })?;
+    let log_dir = data_dir.map_or_else(default_daemon_data_dir, Path::to_path_buf);
+    let log_path = log_dir.join("helmroomd.log");
+    let said_before = fs::metadata(&log_path).map_or(0, |log| log.len());
+    let mut child = spawn_detached_daemon(&daemon_bin, listen_addr, data_dir, &log_dir)?;
+    let ready = |version| {
+        Ok(Answer {
+            version,
+            is_new: true,
+        })
     };
+
+    let deadline = Instant::now() + Duration::from_secs(DAEMON_START_TIMEOUT_SECS);
+    while Instant::now() < deadline {
+        if let Some(version) = probe_healthz(&probe_client, target_url).await {
+            return ready(version);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            if let Some(version) = probe_healthz(&probe_client, target_url).await {
+                return ready(version);
+            }
+            let why = last_words(&log_path, said_before).unwrap_or_else(|| status.to_string());
+            return Err(CaptainError::new(
+                ErrorCode::Internal,
+                format!("`helmroomd` stopped before {target_url} was ready: {why}"),
+                format!("Inspect {} for details.", log_path.display()),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(DAEMON_START_POLL_INTERVAL_MS)).await;
+    }
+    Err(CaptainError::new(
+        ErrorCode::Internal,
+        format!(
+            "Timed out waiting {DAEMON_START_TIMEOUT_SECS}s for `helmroomd` at {target_url}/healthz."
+        ),
+        format!(
+            "Inspect {} or try a different loopback port with `helmroom open --listen 127.0.0.1:7711`.",
+            log_path.display()
+        ),
+    ))
+}
+
+pub async fn handle_open_cmd(opts: OpenOptions) -> Result<(), CaptainError> {
+    let (target_url, spawn_addr) =
+        resolve_target_url_and_listen(opts.url_override.as_deref(), opts.listen)?;
+    let answer = ensure_daemon(&target_url, spawn_addr, opts.data_dir.as_deref()).await?;
+    let version = answer.version;
+    let launched = launch(&target_url, opts.open_with);
 
     if opts.json_mode {
         crate::emit_json(&json!({
             "url": target_url,
             "version": version,
-            "started_daemon": started_daemon,
+            "started_daemon": answer.is_new,
             "launched": launched.as_str(),
         }))?;
     } else {
@@ -606,8 +685,9 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        clean_current_exe_path, desktop_bin_name, helmroomd_bin_name, normalize_version,
-        resolve_desktop_binary_from, resolve_helmroomd_binary_from, resolve_target_url_and_listen,
+        OpenWith, Windows, clean_current_exe_path, desktop_bin_name, helmroomd_bin_name,
+        last_words, normalize_version, resolve_desktop_binary_from, resolve_helmroomd_binary_from,
+        resolve_target_url_and_listen,
     };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -668,6 +748,13 @@ mod tests {
             resolve_target_url_and_listen(Some("http://localhost:17777/"), listen)?;
         assert_eq!(local_override, "http://localhost:17777");
         assert_eq!(local_spawn, Some("127.0.0.1:17777".parse()?));
+
+        let (_, behind_tls) =
+            resolve_target_url_and_listen(Some("https://localhost:17777"), listen)?;
+        assert_eq!(
+            behind_tls, None,
+            "helmroomd has no TLS of its own to start with"
+        );
 
         assert!(resolve_target_url_and_listen(Some("http://remote.example:7710"), listen).is_err());
         assert!(resolve_target_url_and_listen(None, "0.0.0.0:7710".parse()?).is_err());
@@ -768,6 +855,63 @@ mod tests {
             Some(path_bin)
         );
         assert_eq!(resolve_desktop_binary_from(None, None, None), None);
+        Ok(())
+    }
+
+    #[test]
+    fn helmroom_opens_in_what_works_here() {
+        const USUAL: &str = "http://localhost:7710";
+        const OTHER: &str = "http://127.0.0.1:7800";
+        let windows = |has_desktop_app, has_screen| Windows {
+            has_desktop_app,
+            has_screen,
+        };
+        for (here, wanted, url, best) in [
+            (windows(true, true), None, USUAL, OpenWith::Desktop),
+            (windows(false, true), None, USUAL, OpenWith::Browser),
+            (windows(true, false), None, USUAL, OpenWith::Terminal),
+            // The app would show the Helmroom at port 7710 instead of this one.
+            (windows(true, true), None, OTHER, OpenWith::Browser),
+            (
+                windows(true, true),
+                Some(OpenWith::Browser),
+                USUAL,
+                OpenWith::Browser,
+            ),
+            (
+                windows(true, true),
+                Some(OpenWith::Terminal),
+                USUAL,
+                OpenWith::Terminal,
+            ),
+            (
+                windows(false, true),
+                Some(OpenWith::Desktop),
+                USUAL,
+                OpenWith::Browser,
+            ),
+        ] {
+            assert_eq!(here.best(wanted, url), best, "{here:?} {wanted:?} {url}");
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_stopped_is_quoted_without_control_codes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempTestDir::new("helmroom-open-words")?;
+        let log = root.path().join("helmroomd.log");
+        assert_eq!(last_words(&log, 0), None);
+        fs::write(&log, "older\nerror: the \x1b[31mport is taken\n\n")?;
+        assert_eq!(
+            last_words(&log, 6).as_deref(),
+            Some("the [31mport is taken")
+        );
+        let all = fs::metadata(&log)?.len();
+        assert_eq!(
+            last_words(&log, all),
+            None,
+            "an earlier run says nothing about this one"
+        );
         Ok(())
     }
 

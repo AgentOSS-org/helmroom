@@ -1,5 +1,6 @@
 //! MicroVM agent sandbox contract: profiles, instances, capabilities and validation.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -7,6 +8,7 @@ use url::Url;
 
 use crate::clock::Timestamp;
 use crate::error::{CaptainError, ErrorCode};
+use crate::provider::ProviderPlan;
 use crate::security::is_explicit_loopback_host;
 use crate::types::{MissionId, WorkerId, WorkspaceId};
 
@@ -21,6 +23,19 @@ pub const SANDBOX_CUSTOM_CLI_PREFIX: &str = "helmroom-sandbox-";
 pub const MAX_SANDBOX_PROFILES_PER_WORKSPACE: usize = 64;
 /// The most driver programs `GET /v1/sandboxes/detect` lists for `custom_cli`.
 pub const MAX_DISCOVERED_SANDBOX_CLIS: usize = 32;
+/// The `extra_config_json` key that turns CLI login sync on for a profile. Anything but `true` leaves it off.
+pub const SANDBOX_SYNC_CLI_LOGINS_KEY: &str = "sync_cli_logins";
+/// The `extra_config_json` key that limits CLI login sync to some providers.
+pub const SANDBOX_SYNC_CLI_PROVIDERS_KEY: &str = "sync_cli_providers";
+/// The `extra_config_json` key that names the home folder of the guest user, instead of asking the VM for it.
+pub const SANDBOX_GUEST_HOME_DIR_KEY: &str = "guest_home_dir";
+/// The providers whose local CLI login is a file that can be copied into a VM.
+pub const SANDBOX_CLI_LOGIN_PROVIDERS: [ProviderPlan; 4] = [
+    ProviderPlan::Codex,
+    ProviderPlan::Claude,
+    ProviderPlan::Grok,
+    ProviderPlan::Gemini,
+];
 
 fn invalid(message: impl Into<String>, hint: impl Into<String>) -> CaptainError {
     CaptainError::new(ErrorCode::InvalidInput, message, hint)
@@ -64,6 +79,92 @@ impl<'de> Deserialize<'de> for SandboxProfileId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
         Self::parse(&raw).map_err(|err| serde::de::Error::custom(err.message))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxPolicyMode {
+    Off,
+    #[default]
+    Inherit,
+    On,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxPoolRouting {
+    #[default]
+    FailoverOrder,
+    BalanceLoad,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxPolicyScope {
+    #[default]
+    CaptainAndCrew,
+    CrewOnly,
+    CaptainOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxPolicyFallback {
+    #[default]
+    FailClosed,
+    Queue,
+    Local,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MissionSandboxPolicy {
+    pub mode: SandboxPolicyMode,
+    pub profile_ids: Vec<SandboxProfileId>,
+    pub routing: SandboxPoolRouting,
+    pub scope: SandboxPolicyScope,
+    pub max_parallel: Option<u32>,
+    pub fallback: SandboxPolicyFallback,
+}
+
+impl MissionSandboxPolicy {
+    #[must_use]
+    pub fn covers(&self, worker: bool) -> bool {
+        match self.scope {
+            SandboxPolicyScope::CaptainAndCrew => true,
+            SandboxPolicyScope::CrewOnly => worker,
+            SandboxPolicyScope::CaptainOnly => !worker,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CaptainError> {
+        if self.max_parallel == Some(0) {
+            return Err(invalid(
+                "Parallel VM limit must be positive.",
+                "Use null for no limit.",
+            ));
+        }
+        if (self.mode == SandboxPolicyMode::On) == self.profile_ids.is_empty() {
+            return Err(invalid(
+                "Choose one or more remote profiles only when sandboxes are on.",
+                "Check the mode and profile list.",
+            ));
+        }
+        if self.profile_ids.len() > MAX_SANDBOX_PROFILES_PER_WORKSPACE
+            || self
+                .profile_ids
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != self.profile_ids.len()
+        {
+            return Err(invalid(
+                "The sandbox pool has duplicate or too many profiles.",
+                "Select each profile only once.",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -514,6 +615,144 @@ impl SandboxProfile {
             .filter(|dir| validate_guest_path(dir).is_ok())
             .unwrap_or_else(|| self.kind.default_guest_state_dir().to_string())
     }
+
+    /// The home folder of the guest user, when the profile names one instead of asking the VM.
+    #[must_use]
+    pub fn guest_home_dir(&self) -> Option<String> {
+        self.extra_config_str(SANDBOX_GUEST_HOME_DIR_KEY)
+            .filter(|dir| validate_guest_home_dir(dir).is_ok())
+    }
+
+    /// This profile's CLI login sync settings. Off unless `extra_config_json` turns it on.
+    #[must_use]
+    pub fn cli_login_sync(&self) -> SandboxCliLoginSync {
+        SandboxCliLoginSync::from_extra_config(&self.extra_config_json)
+    }
+
+    /// True when the operator turned CLI login sync on for this profile.
+    #[must_use]
+    pub fn sync_cli_logins_enabled(&self) -> bool {
+        self.cli_login_sync().sync_cli_logins
+    }
+
+    /// True when this profile copies the local CLI login of `provider` into its VMs.
+    #[must_use]
+    pub fn sync_cli_login_allowed(&self, provider: ProviderPlan) -> bool {
+        self.cli_login_sync().allows(provider)
+    }
+}
+
+/// A profile's CLI login sync settings, as `extra_config_json` holds them.
+///
+/// Off by default. A setting that cannot be read in full turns the sync off; it is never read as a wider one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SandboxCliLoginSync {
+    /// `sync_cli_logins`: copy the local CLI login of an agent's account into the VMs of this profile.
+    pub sync_cli_logins: bool,
+    /// `sync_cli_providers`: the providers to copy for. Empty means every one in [`SANDBOX_CLI_LOGIN_PROVIDERS`].
+    pub sync_cli_providers: Vec<ProviderPlan>,
+}
+
+impl SandboxCliLoginSync {
+    /// The provider a `sync_cli_providers` entry names. Only the exact ids count.
+    #[must_use]
+    pub fn provider_for(raw: &str) -> Option<ProviderPlan> {
+        SANDBOX_CLI_LOGIN_PROVIDERS
+            .into_iter()
+            .find(|provider| provider.id() == raw)
+    }
+
+    /// Reads the settings out of a profile's `extra_config_json`.
+    #[must_use]
+    pub fn from_extra_config(raw: &str) -> Self {
+        let off = Self::default();
+        let Ok(serde_json::Value::Object(settings)) =
+            serde_json::from_str::<serde_json::Value>(raw.trim())
+        else {
+            return off;
+        };
+        // why: only the JSON value `true` opts in, so a typo such as "true" or 1 never starts copying credentials
+        if settings.get(SANDBOX_SYNC_CLI_LOGINS_KEY) != Some(&serde_json::Value::Bool(true)) {
+            return off;
+        }
+        let mut providers = Vec::new();
+        match settings.get(SANDBOX_SYNC_CLI_PROVIDERS_KEY) {
+            None => {}
+            Some(serde_json::Value::Array(entries)) => {
+                for entry in entries {
+                    // why: a list with an entry that cannot be read must not be taken for a shorter list, nor for "every provider"
+                    let Some(provider) = entry.as_str().and_then(Self::provider_for) else {
+                        return off;
+                    };
+                    if !providers.contains(&provider) {
+                        providers.push(provider);
+                    }
+                }
+            }
+            Some(_) => return off,
+        }
+        Self {
+            sync_cli_logins: true,
+            sync_cli_providers: providers,
+        }
+    }
+
+    /// True when these settings copy the local CLI login of `provider`.
+    #[must_use]
+    pub fn allows(&self, provider: ProviderPlan) -> bool {
+        self.sync_cli_logins
+            && SANDBOX_CLI_LOGIN_PROVIDERS.contains(&provider)
+            && (self.sync_cli_providers.is_empty() || self.sync_cli_providers.contains(&provider))
+    }
+
+    /// Writes these settings into a profile's `extra_config_json` and leaves every other key as it was.
+    ///
+    /// Off removes both keys, so a profile that never used the sync keeps the text it had.
+    pub fn write_into(&self, raw: &str) -> Result<String, CaptainError> {
+        let trimmed = raw.trim();
+        let mut settings = if trimmed.is_empty() {
+            serde_json::Map::new()
+        } else {
+            match serde_json::from_str::<serde_json::Value>(trimmed) {
+                Ok(serde_json::Value::Object(settings)) => settings,
+                _ => {
+                    return Err(invalid(
+                        "extra_config_json must be a JSON object before a setting can be changed in it.",
+                        "Fix the profile's extra settings first, then change CLI login sync.",
+                    ));
+                }
+            }
+        };
+        settings.remove(SANDBOX_SYNC_CLI_LOGINS_KEY);
+        settings.remove(SANDBOX_SYNC_CLI_PROVIDERS_KEY);
+        if self.sync_cli_logins {
+            settings.insert(
+                SANDBOX_SYNC_CLI_LOGINS_KEY.to_string(),
+                serde_json::Value::Bool(true),
+            );
+            let mut providers: Vec<ProviderPlan> = Vec::new();
+            for provider in &self.sync_cli_providers {
+                if SANDBOX_CLI_LOGIN_PROVIDERS.contains(provider) && !providers.contains(provider) {
+                    providers.push(*provider);
+                }
+            }
+            if !providers.is_empty() {
+                settings.insert(
+                    SANDBOX_SYNC_CLI_PROVIDERS_KEY.to_string(),
+                    serde_json::Value::Array(
+                        providers
+                            .into_iter()
+                            .map(|provider| serde_json::Value::String(provider.id().to_string()))
+                            .collect(),
+                    ),
+                );
+            }
+        }
+        if settings.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(serde_json::Value::Object(settings).to_string())
+    }
 }
 
 /// One VM that Helmroom started for a Captain or a crewmate.
@@ -776,9 +1015,68 @@ pub struct SandboxProviderDetection {
     pub ready_hint: String,
 }
 
+/// Where a provider's local CLI login stands for being copied into a VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxCliLoginState {
+    /// A login file was found and passed every check, so it can be copied.
+    Syncable,
+    /// The connected accounts already carry a token into a VM, so no file is copied for them.
+    TokenForwarded,
+    /// The login lives in a local daemon, not in a file that could be copied.
+    LocalDaemonOnly,
+    /// A login file was found, but a safety check refuses it.
+    Blocked,
+    /// Where the account's CLI keeps its login is only decided when it runs, so the file cannot be told from here.
+    Unresolved,
+    /// No login file was found.
+    #[default]
+    NotFound,
+}
+
+/// Where the local CLI login of one connected account stands.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SandboxCliLoginAccount {
+    pub account_id: String,
+    #[serde(default)]
+    pub state: SandboxCliLoginState,
+    /// Why this account's login is not copied. Empty when it can be, and when its token already works in a VM.
+    #[serde(default)]
+    pub reason: String,
+    /// What someone can do about it. Empty when `reason` is.
+    #[serde(default)]
+    pub fix: String,
+}
+
+/// Whether one provider's local CLI login can be copied into a VM.
+///
+/// Status only: no credential, no file content and no path is ever part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SandboxCliLoginStatus {
+    /// True when a login file for this provider was found on the Helmroom host.
+    pub available: bool,
+    /// True when that file can be copied into a VM as it is. With several accounts, true when the login of at least one can.
+    pub syncable: bool,
+    #[serde(default)]
+    pub state: SandboxCliLoginState,
+    /// Why nothing can be copied, in words a console can show as they are. Empty when `syncable`.
+    #[serde(default)]
+    pub reason: String,
+    /// What someone can do about it, in the same kind of words. Empty when nothing needs doing.
+    #[serde(default)]
+    pub fix: String,
+    /// The same for each connected account of the provider. Empty when none is connected, in which case the provider is judged by where its CLI keeps a login by default.
+    // why: the daemon picks an account when a turn starts, so a console can only say how many of a provider's accounts will sign in inside a VM when it hears about each
+    #[serde(default)]
+    pub accounts: Vec<SandboxCliLoginAccount>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxDetectResponse {
     pub providers: Vec<SandboxProviderDetection>,
+    /// The local CLI login of each provider in [`SANDBOX_CLI_LOGIN_PROVIDERS`], as the caller's connected accounts use it.
+    #[serde(default)]
+    pub cli_logins: BTreeMap<ProviderPlan, SandboxCliLoginStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1034,6 +1332,22 @@ pub fn validate_guest_path(raw: &str) -> Result<&str, CaptainError> {
     Ok(raw)
 }
 
+/// Checks the home folder of a guest user, whether a profile names it or the VM reported it.
+// why: credential files are written under it and it is passed to a guest shell as an argument, so it is held to plain path characters
+pub fn validate_guest_home_dir(raw: &str) -> Result<&str, CaptainError> {
+    validate_guest_path(raw)?;
+    let plain = raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'));
+    if !plain {
+        return Err(invalid(
+            "A guest home folder may hold only ASCII letters, digits, '/', '.', '_' and '-'.",
+            "Pass a path such as /home/user.",
+        ));
+    }
+    Ok(raw)
+}
+
 /// Checks a workspace-relative path reported by a guest before anything is written on the host.
 pub fn validate_synced_rel_path(raw: &str) -> Result<&str, CaptainError> {
     let escape = |message: &str| {
@@ -1187,6 +1501,10 @@ const MAX_EXTRA_CONFIG_JSON_DEPTH: usize = 32;
 
 enum ParsedJsonScalar {
     Str(String),
+    /// `true` or `false`.
+    Bool,
+    /// An array, with its entries when every one of them is a string.
+    List(Option<Vec<String>>),
     Other,
 }
 
@@ -1217,7 +1535,7 @@ impl<'a> ExtraConfigJsonParser<'a> {
         }
     }
 
-    fn parse_root_object(mut self) -> Result<Vec<(String, Option<String>)>, &'static str> {
+    fn parse_root_object(mut self) -> Result<Vec<(String, ParsedJsonScalar)>, &'static str> {
         self.skip_ws();
         if self.peek() != Some(b'{') {
             self.parse_value(0)?;
@@ -1239,7 +1557,7 @@ impl<'a> ExtraConfigJsonParser<'a> {
         &mut self,
         depth: usize,
         collect_top: bool,
-    ) -> Result<Vec<(String, Option<String>)>, &'static str> {
+    ) -> Result<Vec<(String, ParsedJsonScalar)>, &'static str> {
         if depth > MAX_EXTRA_CONFIG_JSON_DEPTH {
             return Err("JSON nesting exceeds maximum depth");
         }
@@ -1263,11 +1581,7 @@ impl<'a> ExtraConfigJsonParser<'a> {
             self.skip_ws();
             let val = self.parse_value(depth + 1)?;
             if collect_top {
-                let text = match val {
-                    ParsedJsonScalar::Str(s) => Some(s),
-                    ParsedJsonScalar::Other => None,
-                };
-                entries.push((key, text));
+                entries.push((key, val));
             }
             self.skip_ws();
             match self.peek() {
@@ -1284,18 +1598,22 @@ impl<'a> ExtraConfigJsonParser<'a> {
         }
     }
 
-    fn parse_array(&mut self, depth: usize) -> Result<(), &'static str> {
+    fn parse_array(&mut self, depth: usize) -> Result<Option<Vec<String>>, &'static str> {
         if depth > MAX_EXTRA_CONFIG_JSON_DEPTH {
             return Err("JSON nesting exceeds maximum depth");
         }
         self.pos += 1;
         self.skip_ws();
+        let mut strings = Some(Vec::new());
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(());
+            return Ok(strings);
         }
         loop {
-            let _ = self.parse_value(depth + 1)?;
+            match (self.parse_value(depth + 1)?, strings.as_mut()) {
+                (ParsedJsonScalar::Str(text), Some(found)) => found.push(text),
+                _ => strings = None,
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -1304,7 +1622,7 @@ impl<'a> ExtraConfigJsonParser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
-                    return Ok(());
+                    return Ok(strings);
                 }
                 _ => return Err("expected ',' or ']' in array"),
             }
@@ -1318,13 +1636,10 @@ impl<'a> ExtraConfigJsonParser<'a> {
                 let _ = self.parse_object(depth, false)?;
                 Ok(ParsedJsonScalar::Other)
             }
-            Some(b'[') => {
-                self.parse_array(depth)?;
-                Ok(ParsedJsonScalar::Other)
-            }
-            Some(b't') => self.expect_literal(b"true"),
-            Some(b'f') => self.expect_literal(b"false"),
-            Some(b'n') => self.expect_literal(b"null"),
+            Some(b'[') => self.parse_array(depth).map(ParsedJsonScalar::List),
+            Some(b't') => self.expect_literal(b"true", ParsedJsonScalar::Bool),
+            Some(b'f') => self.expect_literal(b"false", ParsedJsonScalar::Bool),
+            Some(b'n') => self.expect_literal(b"null", ParsedJsonScalar::Other),
             Some(b'-' | b'0'..=b'9') => {
                 self.parse_number()?;
                 Ok(ParsedJsonScalar::Other)
@@ -1333,10 +1648,14 @@ impl<'a> ExtraConfigJsonParser<'a> {
         }
     }
 
-    fn expect_literal(&mut self, lit: &[u8]) -> Result<ParsedJsonScalar, &'static str> {
+    fn expect_literal(
+        &mut self,
+        lit: &[u8],
+        value: ParsedJsonScalar,
+    ) -> Result<ParsedJsonScalar, &'static str> {
         if self.bytes.get(self.pos..self.pos.saturating_add(lit.len())) == Some(lit) {
             self.pos += lit.len();
-            Ok(ParsedJsonScalar::Other)
+            Ok(value)
         } else {
             Err("invalid JSON literal")
         }
@@ -1493,8 +1812,12 @@ pub fn validate_sandbox_extra_config(raw: &str) -> Result<String, CaptainError> 
             }
         })?;
     for (key, value) in &entries {
+        let text = match value {
+            ParsedJsonScalar::Str(text) => Some(text.as_str()),
+            _ => None,
+        };
         if matches!(key.as_str(), "workspace_dir" | "state_dir") {
-            let dir = value.as_deref().ok_or_else(|| {
+            let dir = text.ok_or_else(|| {
                 invalid(
                     format!("extra_config_json.{key} must be a string."),
                     "Pass an absolute guest path.",
@@ -1502,8 +1825,37 @@ pub fn validate_sandbox_extra_config(raw: &str) -> Result<String, CaptainError> 
             })?;
             validate_guest_path(dir)?;
         }
+        if key == SANDBOX_GUEST_HOME_DIR_KEY {
+            let dir = text.ok_or_else(|| {
+                invalid(
+                    format!("extra_config_json.{key} must be a string."),
+                    "Pass the home folder of the VM's user, such as /home/user.",
+                )
+            })?;
+            validate_guest_home_dir(dir)?;
+        }
+        if key == SANDBOX_SYNC_CLI_LOGINS_KEY && !matches!(value, ParsedJsonScalar::Bool) {
+            return Err(invalid(
+                format!("extra_config_json.{key} must be true or false."),
+                "Pass true to copy local CLI logins into this profile's VMs, or remove the key to leave it off.",
+            ));
+        }
+        if key == SANDBOX_SYNC_CLI_PROVIDERS_KEY {
+            let known = match value {
+                ParsedJsonScalar::List(Some(entries)) => entries
+                    .iter()
+                    .all(|entry| SandboxCliLoginSync::provider_for(entry).is_some()),
+                _ => false,
+            };
+            if !known {
+                return Err(invalid(
+                    format!("extra_config_json.{key} must be a list of provider ids."),
+                    "Use any of \"codex\", \"claude\", \"grok\" and \"gemini\", or remove the key to cover every provider whose login can be copied.",
+                ));
+            }
+        }
         if key.ends_with("_url")
-            && let Some(url) = value.as_deref()
+            && let Some(url) = text
             && !url.trim().is_empty()
         {
             validate_sandbox_endpoint_url(url)?;
@@ -1858,6 +2210,317 @@ mod tests {
             serde_json::json!({ "kind": "e2b", "existing_profile_id": "../etc" }),
         );
         assert!(bad.is_err());
+    }
+
+    fn profile_with_extra(extra_config_json: &str) -> SandboxProfile {
+        serde_json::from_value(serde_json::json!({
+            "id": "sbx-0123456789ab",
+            "workspace_id": "default",
+            "name": "Rack",
+            "kind": "rackbay",
+            "has_secret": true,
+            "extra_config_json": extra_config_json,
+            "enabled": true,
+            "is_default": false,
+            "capabilities": SandboxCapabilities::for_kind(SandboxKind::Rackbay),
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap_or_else(|err| panic!("profile fixture: {err}"))
+    }
+
+    #[test]
+    fn cli_login_sync_is_off_until_a_profile_opts_in() {
+        for extra in [
+            "",
+            "{}",
+            "{\"workspace_dir\":\"/srv/ws\"}",
+            "not json",
+            "[true]",
+        ] {
+            let profile = profile_with_extra(extra);
+            assert!(!profile.sync_cli_logins_enabled(), "{extra}");
+            assert_eq!(profile.cli_login_sync(), SandboxCliLoginSync::default());
+            for provider in ProviderPlan::ALL {
+                assert!(
+                    !profile.sync_cli_login_allowed(provider),
+                    "{extra} {provider:?}"
+                );
+            }
+        }
+
+        let every = profile_with_extra("{\"sync_cli_logins\":true}");
+        assert!(every.sync_cli_logins_enabled());
+        assert!(every.cli_login_sync().sync_cli_providers.is_empty());
+        for provider in SANDBOX_CLI_LOGIN_PROVIDERS {
+            assert!(every.sync_cli_login_allowed(provider), "{provider:?}");
+        }
+        // A provider whose login is not a file that can be copied is never covered, whatever the profile says.
+        for provider in [
+            ProviderPlan::OpenCode,
+            ProviderPlan::OpenCodeGo,
+            ProviderPlan::OpenRouter,
+        ] {
+            assert!(!every.sync_cli_login_allowed(provider), "{provider:?}");
+        }
+
+        let some = profile_with_extra(
+            "{\"sync_cli_logins\":true,\"sync_cli_providers\":[\"codex\",\"claude\",\"codex\"]}",
+        );
+        assert_eq!(
+            some.cli_login_sync().sync_cli_providers,
+            vec![ProviderPlan::Codex, ProviderPlan::Claude]
+        );
+        assert!(some.sync_cli_login_allowed(ProviderPlan::Codex));
+        assert!(some.sync_cli_login_allowed(ProviderPlan::Claude));
+        assert!(!some.sync_cli_login_allowed(ProviderPlan::Grok));
+        assert!(!some.sync_cli_login_allowed(ProviderPlan::Gemini));
+
+        // A list of providers alone copies nothing: the switch is what opts in.
+        let list_only = profile_with_extra("{\"sync_cli_providers\":[\"codex\"]}");
+        assert!(!list_only.sync_cli_login_allowed(ProviderPlan::Codex));
+    }
+
+    #[test]
+    fn cli_login_sync_settings_that_cannot_be_read_turn_it_off() {
+        for extra in [
+            "{\"sync_cli_logins\":\"true\"}",
+            "{\"sync_cli_logins\":1}",
+            "{\"sync_cli_logins\":null}",
+            "{\"sync_cli_logins\":false,\"sync_cli_providers\":[\"codex\"]}",
+            "{\"sync_cli_logins\":true,\"sync_cli_providers\":\"codex\"}",
+            "{\"sync_cli_logins\":true,\"sync_cli_providers\":null}",
+            "{\"sync_cli_logins\":true,\"sync_cli_providers\":[\"codex\",7]}",
+            "{\"sync_cli_logins\":true,\"sync_cli_providers\":[\"opencode\"]}",
+            "{\"sync_cli_logins\":true,\"sync_cli_providers\":[\"codex\",\"everything\"]}",
+            "{\"sync_cli_logins\":true,\"sync_cli_providers\":[\"Codex\"]}",
+        ] {
+            let profile = profile_with_extra(extra);
+            assert!(!profile.sync_cli_logins_enabled(), "{extra}");
+            for provider in ProviderPlan::ALL {
+                assert!(
+                    !profile.sync_cli_login_allowed(provider),
+                    "{extra} {provider:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cli_login_sync_edits_keep_every_other_setting() {
+        let on = SandboxCliLoginSync {
+            sync_cli_logins: true,
+            sync_cli_providers: Vec::new(),
+        };
+        assert_eq!(
+            on.write_into("").unwrap_or_default(),
+            "{\"sync_cli_logins\":true}"
+        );
+
+        let before = "{\"workspace_dir\":\"/srv/ws\",\"upload_cli\":true,\"mine\":{\"a\":[1,2]}}";
+        let subset = SandboxCliLoginSync {
+            sync_cli_logins: true,
+            sync_cli_providers: vec![
+                ProviderPlan::Grok,
+                ProviderPlan::Codex,
+                ProviderPlan::Grok,
+                ProviderPlan::OpenRouter,
+            ],
+        };
+        let written = subset.write_into(before).unwrap_or_default();
+        let parsed: serde_json::Value = serde_json::from_str(&written).unwrap_or_default();
+        assert_eq!(parsed["workspace_dir"], "/srv/ws");
+        assert_eq!(parsed["upload_cli"], true);
+        assert_eq!(parsed["mine"], serde_json::json!({ "a": [1, 2] }));
+        assert_eq!(parsed["sync_cli_logins"], true);
+        assert_eq!(
+            parsed["sync_cli_providers"],
+            serde_json::json!(["grok", "codex"])
+        );
+        assert!(validate_sandbox_extra_config(&written).is_ok(), "{written}");
+        assert_eq!(
+            SandboxCliLoginSync::from_extra_config(&written).sync_cli_providers,
+            vec![ProviderPlan::Grok, ProviderPlan::Codex]
+        );
+
+        // Turning it off removes both keys and nothing else.
+        let off = SandboxCliLoginSync::default()
+            .write_into(&written)
+            .unwrap_or_default();
+        let parsed_off: serde_json::Value = serde_json::from_str(&off).unwrap_or_default();
+        let parsed_before: serde_json::Value = serde_json::from_str(before).unwrap_or_default();
+        assert_eq!(parsed_off, parsed_before);
+        assert_eq!(
+            SandboxCliLoginSync::default()
+                .write_into("{\"sync_cli_logins\":true}")
+                .unwrap_or_else(|err| panic!("off: {}", err.message)),
+            ""
+        );
+
+        // Settings that are not a JSON object are never overwritten.
+        assert!(on.write_into("[1]").is_err());
+        assert!(on.write_into("{broken").is_err());
+    }
+
+    #[test]
+    fn cli_login_sync_settings_are_checked_before_a_profile_is_saved() {
+        for good in [
+            "{\"sync_cli_logins\":true}",
+            "{\"sync_cli_logins\":false}",
+            "{\"sync_cli_logins\":true,\"sync_cli_providers\":[]}",
+            "{\"sync_cli_logins\":true,\"sync_cli_providers\":[\"codex\",\"claude\",\"grok\",\"gemini\"]}",
+            "{\"guest_home_dir\":\"/home/user\"}",
+            "{\"guest_home_dir\":\"/root\",\"sync_cli_logins\":true}",
+        ] {
+            assert!(validate_sandbox_extra_config(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "{\"sync_cli_logins\":\"true\"}",
+            "{\"sync_cli_logins\":1}",
+            "{\"sync_cli_logins\":null}",
+            "{\"sync_cli_logins\":[true]}",
+            "{\"sync_cli_providers\":\"codex\"}",
+            "{\"sync_cli_providers\":[\"codex\",3]}",
+            "{\"sync_cli_providers\":[\"opencode\"]}",
+            "{\"sync_cli_providers\":[[\"codex\"]]}",
+            "{\"sync_cli_providers\":{\"codex\":true}}",
+            "{\"guest_home_dir\":7}",
+            "{\"guest_home_dir\":\"home/user\"}",
+            "{\"guest_home_dir\":\"/home/../root\"}",
+            "{\"guest_home_dir\":\"/home/user name\"}",
+            "{\"guest_home_dir\":\"/home/$USER\"}",
+            "{\"guest_home_dir\":\"/home/user;id\"}",
+        ] {
+            assert!(validate_sandbox_extra_config(bad).is_err(), "{bad}");
+        }
+        // The last of two equal keys is the one that is read, and both are checked.
+        assert!(
+            validate_sandbox_extra_config("{\"sync_cli_logins\":\"yes\",\"sync_cli_logins\":true}")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_guest_home_folder_is_a_plain_absolute_path() {
+        for good in ["/root", "/home/user", "/home/dev.user_1-a", "/"] {
+            assert!(validate_guest_home_dir(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "home/user",
+            "~",
+            "/home/user name",
+            "/home/user\n",
+            "/home/$HOME",
+            "/home/`id`",
+            "/home/user'",
+            "/home/user\"",
+            "/home/./user",
+            "/home/../root",
+            "/home/us\\er",
+            "/home/us*er",
+            "/home/\u{00e9}",
+        ] {
+            assert!(validate_guest_home_dir(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            profile_with_extra("{\"guest_home_dir\":\"/home/user\"}").guest_home_dir(),
+            Some("/home/user".to_string())
+        );
+        assert_eq!(
+            profile_with_extra("{\"guest_home_dir\":\"/home/user name\"}").guest_home_dir(),
+            None
+        );
+        assert_eq!(profile_with_extra("").guest_home_dir(), None);
+    }
+
+    #[test]
+    fn a_detect_response_reports_cli_logins_as_status_only() {
+        // A response from a daemon that predates the field still reads.
+        let old: SandboxDetectResponse =
+            serde_json::from_value(serde_json::json!({ "providers": [] }))
+                .unwrap_or_else(|err| panic!("old detect response: {err}"));
+        assert!(old.cli_logins.is_empty());
+
+        let mut cli_logins = BTreeMap::new();
+        cli_logins.insert(
+            ProviderPlan::Codex,
+            SandboxCliLoginStatus {
+                available: true,
+                syncable: true,
+                state: SandboxCliLoginState::Syncable,
+                reason: String::new(),
+                fix: String::new(),
+                accounts: vec![
+                    SandboxCliLoginAccount {
+                        account_id: "acc-0a1b2c3d".to_string(),
+                        state: SandboxCliLoginState::Syncable,
+                        reason: String::new(),
+                        fix: String::new(),
+                    },
+                    SandboxCliLoginAccount {
+                        account_id: "acc-4e5f6a7b".to_string(),
+                        state: SandboxCliLoginState::Unresolved,
+                        reason: "Decided when it runs.".to_string(),
+                        fix: "Name its folder.".to_string(),
+                    },
+                ],
+            },
+        );
+        cli_logins.insert(
+            ProviderPlan::Gemini,
+            SandboxCliLoginStatus {
+                available: false,
+                syncable: false,
+                state: SandboxCliLoginState::LocalDaemonOnly,
+                reason: "Runs on this machine only.".to_string(),
+                fix: "Run it here.".to_string(),
+                accounts: Vec::new(),
+            },
+        );
+        let response = SandboxDetectResponse {
+            providers: Vec::new(),
+            cli_logins,
+        };
+        let wire = serde_json::to_value(&response).unwrap_or_default();
+        assert_eq!(
+            wire["cli_logins"]["codex"],
+            serde_json::json!({
+                "available": true,
+                "syncable": true,
+                "state": "syncable",
+                "reason": "",
+                "fix": "",
+                "accounts": [
+                    { "account_id": "acc-0a1b2c3d", "state": "syncable", "reason": "", "fix": "" },
+                    {
+                        "account_id": "acc-4e5f6a7b",
+                        "state": "unresolved",
+                        "reason": "Decided when it runs.",
+                        "fix": "Name its folder.",
+                    },
+                ],
+            })
+        );
+        assert_eq!(wire["cli_logins"]["gemini"]["fix"], "Run it here.");
+        assert_eq!(wire["cli_logins"]["gemini"]["state"], "local_daemon_only");
+        assert_eq!(wire["cli_logins"]["gemini"]["available"], false);
+        assert_eq!(
+            wire["cli_logins"]["gemini"]["accounts"],
+            serde_json::json!([])
+        );
+        // A status from a daemon that knows no accounts list, no state word and no advice still reads.
+        let plain: SandboxCliLoginStatus = serde_json::from_value(serde_json::json!({
+            "available": true,
+            "syncable": true,
+            "reason": "",
+        }))
+        .unwrap_or_else(|err| panic!("plain status: {err}"));
+        assert!(plain.accounts.is_empty());
+        assert!(plain.fix.is_empty());
+        let back: SandboxDetectResponse =
+            serde_json::from_value(wire).unwrap_or_else(|err| panic!("detect response: {err}"));
+        assert_eq!(back, response);
     }
 
     #[test]

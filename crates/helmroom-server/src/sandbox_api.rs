@@ -8,8 +8,9 @@ use axum::Router;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use axum::routing::{get, patch, post};
+use axum::routing::{get, patch, post, put};
 use helmroom_core::auth::Principal;
+use helmroom_core::contract::UpdateMissionSandboxPolicyRequest;
 use helmroom_core::error::CaptainError;
 use helmroom_core::sandbox::{
     CreateSandboxProfileRequest, DeleteSandboxProfileResponse, ExposeSandboxPortRequest,
@@ -71,6 +72,8 @@ pub fn sandbox_routes() -> Router<Arc<AppState>> {
             "/v1/sandboxes/instances/{id}/destroy",
             post(destroy_instance),
         )
+        .route("/v1/missions/{id}/sandbox-policy", patch(update_policy))
+        .route("/v1/missions/{id}/sandbox", put(assign_mission))
         .route("/v1/workers/{id}/sandbox", patch(update_worker_sandbox))
 }
 
@@ -143,6 +146,14 @@ pub fn sandbox_openapi_entries() -> Vec<(&'static str, Value)> {
         (
             "/v1/sandboxes/instances/{id}/destroy",
             json!({ "post": { "summary": "Destroy a sandbox VM; the next turn of its agent starts a new one" } }),
+        ),
+        (
+            "/v1/missions/{id}/sandbox-policy",
+            json!({"patch":{"summary":"Update a Captain’s sandbox pool, scope, VM limit and fallback (operator only)"}}),
+        ),
+        (
+            "/v1/missions/{id}/sandbox",
+            json!({"put":{"summary":"Set or clear a Captain’s single sandbox assignment (operator only)"}}),
         ),
         (
             "/v1/workers/{id}/sandbox",
@@ -505,6 +516,52 @@ async fn destroy_instance(
         Err(err) => return err_response(err),
     };
     let result = state.sandboxes.destroy_instance(&principal, &id).await;
+    respond_changed(&state, &principal, result)
+}
+
+async fn update_policy(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateMissionSandboxPolicyRequest>,
+) -> Response {
+    let (_permit, principal) = match enter(&state, &headers, true) {
+        Ok(entered) => entered,
+        Err(response) => return response,
+    };
+    let result = MissionId::parse(&id).and_then(|mid| {
+        let mission = state
+            .store
+            .patch_mission_sandbox_policy(&principal, &mid, req)?;
+        state.sandboxes.notify_slots(&mid);
+        Ok(mission)
+    });
+    respond_changed(&state, &principal, result)
+}
+
+async fn assign_mission(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateWorkerSandboxRequest>,
+) -> Response {
+    let (_permit, principal) = match enter(&state, &headers, true) {
+        Ok(entered) => entered,
+        Err(response) => return response,
+    };
+    let result = MissionId::parse(&id).and_then(|mid| {
+        let mission = {
+            state.store.set_mission_sandbox_profile(
+                &principal,
+                &mid,
+                req.sandbox_profile_id.as_ref(),
+                true,
+            )?;
+            state.store.get_mission(&principal, &mid)?
+        };
+        state.sandboxes.notify_slots(&mid);
+        Ok(mission)
+    });
     respond_changed(&state, &principal, result)
 }
 

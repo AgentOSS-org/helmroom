@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use helmroom_core::auth::{ActorType, Principal, Scope};
 use helmroom_core::clock::{Clock, SystemClock, Timestamp};
@@ -31,7 +31,7 @@ use helmroom_core::types::{
     InboxKind, InboxStatus, MAX_PROJECT_NESTING_DEPTH, Mission, MissionId, MissionMessage,
     MissionStatus, PlanUsageSummary, Project, ProjectId, PromptCacheTelemetry, ProviderAccount,
     SharedFile, SharedFileMeta, TokenUsage, UsageBucket, Worker, WorkerDefaults, WorkerId,
-    WorkspaceId,
+    WorkerRole, WorkspaceId,
 };
 use parking_lot::Mutex;
 use rusqlite::{
@@ -124,16 +124,31 @@ const MIGRATIONS: &[(i64, &str)] = &[
         30,
         include_str!("../migrations/030_skill_proposal_base_revision.sql"),
     ),
+    (
+        31,
+        include_str!("../migrations/031_mission_sandbox_policy.sql"),
+    ),
+    (
+        32,
+        include_str!("../migrations/032_mission_progress_and_cards.sql"),
+    ),
+    (33, include_str!("../migrations/033_worker_roles.sql")),
+    (34, include_str!("../migrations/034_role_routing.sql")),
+    (
+        35,
+        include_str!("../migrations/035_mission_hillclimb_mode.sql"),
+    ),
+    (36, include_str!("../migrations/036_worker_activity.sql")),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
 
-const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id";
+pub(crate) const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, sandbox_policy_json, EXISTS (SELECT 1 FROM sandbox_profiles p WHERE p.id = missions.sandbox_profile_id AND p.kind = 'local'), hillclimb_enabled";
 
-const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id";
+const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, role";
 
 // why: list views never render full prompts, summaries, or touched files, which are nearly all of the bytes in a large fleet
-const WORKER_LITE_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, '' AS prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, '[]' AS touched_files_json, overlap_with_json, substr(last_summary, 1, 240) AS last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id";
+const WORKER_LITE_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, '' AS prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, '[]' AS touched_files_json, overlap_with_json, substr(last_summary, 1, 240) AS last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, role";
 
 const ACCOUNT_SELECT_COLS: &str = "id, workspace_id, provider, label, config_dir, env_var_name, secret_value, enabled, is_default, five_hour_left_pct, five_hour_resets_at, weekly_left_pct, weekly_resets_at, credit_balance_micros, local_tokens_5h, local_tokens_7d, cache_hit_pct, estimated_cost_micros, status_note, last_probed_at, created_at, updated_at, auth_method, workspace_ref, usage_buckets_json, cli_command";
 
@@ -227,7 +242,9 @@ const SHARED_PATH_LOOKUP_CHUNK: usize = 400;
 const MAX_RECORDED_FILES_WITHOUT_DISK: usize = 600;
 const READ_POOL_SIZE: usize = 4;
 const BUSY_TIMEOUT_MS: i64 = 5_000;
-const PAGE_CACHE_KIB: i64 = 32_768;
+// SQLite's suggested private page budget is per connection: 8 MiB + four 4 MiB readers.
+const WRITER_CACHE_KIB: i64 = 8192;
+const READER_CACHE_KIB: i64 = 4096;
 const MMAP_BYTES: i64 = 268_435_456;
 const WAL_KEEP_BYTES: i64 = 33_554_432;
 // why: the daemon copies the log into the database from its own connection every few seconds, so a commit only does that copy itself, with the writer held, once the log is four times its usual size
@@ -237,10 +254,22 @@ pub const MAX_LISTED_WORKSPACE_FILES: usize = 50_000;
 /// The most folders one full listing of a mission's shared workspace returns.
 pub const MAX_LISTED_WORKSPACE_FOLDERS: usize = 20_000;
 
+// Keep one small, repeatedly requested sidebar snapshot per reader. A busy
+// workspace that commits between every request never pays for a second copy.
+struct MissionSnapshot {
+    workspace: WorkspaceId,
+    version: i64,
+    rows: Option<Vec<Mission>>,
+}
+
 pub struct CaptainStore {
     // why: fields drop in order, and only a writable last connection can checkpoint and remove the WAL, so readers must close before `conn`
     pub(crate) read_pool: Vec<Mutex<Connection>>,
     read_cursor: AtomicUsize,
+    reader_generation: AtomicUsize,
+    // Only IDs, never message bodies. Older events and replay use the original wire format.
+    live_chat: Mutex<BTreeMap<i64, (String, Option<String>)>>,
+    mission_snapshots: [Mutex<Option<MissionSnapshot>>; READ_POOL_SIZE],
     /// Opened on first use and only ever used for passive checkpoints.
     pub(crate) checkpoint_conn: Mutex<Option<Connection>>,
     /// Held by one bulk writer at a time while it waits for and uses the writer, so a request waits behind one of them, not all.
@@ -289,7 +318,7 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(map_sql_err)?;
-        apply_speed_pragmas(&conn)?;
+        apply_speed_pragmas(&conn, WRITER_CACHE_KIB)?;
         // why: without a limit the write-ahead log stays as large as the biggest burst of writes it ever held
         conn.pragma_update(None, "journal_size_limit", WAL_KEEP_BYTES)
             .map_err(map_sql_err)?;
@@ -300,6 +329,9 @@ impl CaptainStore {
         let mut store = Self {
             read_pool: Vec::new(),
             read_cursor: AtomicUsize::new(0),
+            reader_generation: AtomicUsize::new(0),
+            live_chat: Mutex::default(),
+            mission_snapshots: std::array::from_fn(|_| Mutex::new(None)),
             checkpoint_conn: Mutex::new(None),
             bulk_lane: Mutex::new(()),
             conn: Mutex::new(conn),
@@ -326,6 +358,38 @@ impl CaptainStore {
             .collect()
     }
 
+    // A read-only connection loads planner statistics once. Its data_version
+    // counter also starts over on reopen, so discard the paired snapshot
+    // while holding the reader lock in the same order as list_missions.
+    pub(crate) fn reopen_readers(&self) -> Result<(), CaptainError> {
+        for (index, reader) in self.read_pool.iter().enumerate() {
+            let fresh = self.open_reader()?;
+            let mut conn = reader.lock();
+            *self.mission_snapshots[index].lock() = None;
+            *conn = fresh;
+            if index == 0 {
+                self.reader_generation.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare data_version on a single WAL reader, including across reader
+    /// replacement. Single-connection stores also need their own total_changes.
+    pub fn data_revision(&self) -> Result<(usize, i64, u64), CaptainError> {
+        let conn = self.read_pool.first().unwrap_or(&self.conn).lock();
+        let version = conn
+            .prepare_cached("PRAGMA data_version")
+            .map_err(map_sql_err)?
+            .query_row([], |row| row.get(0))
+            .map_err(map_sql_err)?;
+        Ok((
+            self.reader_generation.load(Ordering::Relaxed),
+            version,
+            conn.total_changes(),
+        ))
+    }
+
     pub(crate) fn open_reader(&self) -> Result<Connection, CaptainError> {
         let conn = Connection::open_with_flags(
             &self.db_path,
@@ -334,7 +398,7 @@ impl CaptainStore {
                 | OpenFlags::SQLITE_OPEN_URI,
         )
         .map_err(map_sql_err)?;
-        apply_speed_pragmas(&conn)?;
+        apply_speed_pragmas(&conn, READER_CACHE_KIB)?;
         conn.pragma_update(None, "query_only", "ON")
             .map_err(map_sql_err)?;
         Ok(conn)
@@ -374,16 +438,21 @@ impl CaptainStore {
     /// Borrows a read-only connection that sees every committed write and never waits for a writer.
     /// Falls back to the main connection when the database has no reader pool.
     pub(crate) fn read_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.indexed_reader().1
+    }
+
+    fn indexed_reader(&self) -> (Option<usize>, parking_lot::MutexGuard<'_, Connection>) {
         let size = self.read_pool.len();
         if size == 0 {
-            return self.conn.lock();
+            return (None, self.conn.lock());
         }
         let start = self.read_cursor.fetch_add(1, Ordering::Relaxed) % size;
-        self.read_pool[start..]
-            .iter()
-            .chain(&self.read_pool[..start])
-            .find_map(Mutex::try_lock)
-            .unwrap_or_else(|| self.read_pool[start].lock())
+        for index in (start..size).chain(0..start) {
+            if let Some(conn) = self.read_pool[index].try_lock() {
+                return (Some(index), conn);
+            }
+        }
+        (Some(start), self.read_pool[start].lock())
     }
 
     pub(crate) fn clock_now(&self) -> Timestamp {
@@ -472,6 +541,9 @@ impl CaptainStore {
                     29 => table_has_column(&tx, "missions", "sandbox_profile_id")?,
                     // why: the rebuild copies only the pre-v30 columns, so running it twice would blank the recorded base revisions
                     30 => table_has_column(&tx, "skill_proposals", "base_fingerprint")?,
+                    31 => table_has_column(&tx, "missions", "sandbox_policy_json")?,
+                    33 => table_has_column(&tx, "workers", "role")?,
+                    35 => table_has_column(&tx, "missions", "hillclimb_enabled")?,
                     _ => false,
                 };
                 if !skip_sql {
@@ -607,11 +679,11 @@ impl CaptainStore {
     pub fn has_any_operator(&self, workspace_id: &WorkspaceId) -> Result<bool, CaptainError> {
         let conn = self.read_conn();
         let count: i64 = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT COUNT(*) FROM operators WHERE workspace_id = ?1 AND disabled_at IS NULL",
-                params![workspace_id.as_str()],
-                |r| r.get(0),
             )
+            .map_err(map_sql_err)?
+            .query_row(params![workspace_id.as_str()], |r| r.get(0))
             .map_err(map_sql_err)?;
         Ok(count > 0)
     }
@@ -879,14 +951,16 @@ impl CaptainStore {
         let now = self.clock.now().unix_secs();
         let conn = self.read_conn();
         let row: Option<(String, String, String, i64)> = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT s.workspace_id, s.handle, s.operator_id, s.expires_at
                  FROM operator_sessions s JOIN operators o
                    ON o.id = s.operator_id AND o.workspace_id = s.workspace_id
                  WHERE s.token_hash = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2",
-                params![token_hash, now],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
+            .map_err(map_sql_err)?
+            .query_row(params![token_hash, now], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
             .optional()
             .map_err(map_sql_err)?;
         let Some((ws_raw, handle, id, expires_at)) = row else {
@@ -1002,8 +1076,9 @@ impl CaptainStore {
         let token_hash = hash_token(raw_token);
         let conn = self.read_conn();
         let row = conn
+            .prepare_cached(
+                "SELECT id, workspace_id, actor_type, actor_id, mission_scope, worker_scope, scopes_json, expires_at, revoked_at FROM auth_tokens WHERE token_hash = ?1").map_err(map_sql_err)?
             .query_row(
-                "SELECT id, workspace_id, actor_type, actor_id, mission_scope, worker_scope, scopes_json, expires_at, revoked_at FROM auth_tokens WHERE token_hash = ?1",
                 params![token_hash],
                 |r| {
                     Ok(RawTokenRow {
@@ -1056,11 +1131,9 @@ impl CaptainStore {
         let now = self.clock.now().unix_secs();
         let conn = self.read_conn();
         let row: Option<(Option<i64>, Option<i64>)> = conn
-            .query_row(
-                "SELECT expires_at, revoked_at FROM auth_tokens WHERE id = ?1",
-                params![token_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .prepare_cached("SELECT expires_at, revoked_at FROM auth_tokens WHERE id = ?1")
+            .map_err(map_sql_err)?
+            .query_row(params![token_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
             .map_err(map_sql_err)?;
         Ok(matches!(row, Some((exp, None)) if exp.is_none_or(|e| e > now)))
@@ -1397,20 +1470,73 @@ impl CaptainStore {
             created_at: now,
             updated_at: now,
             sandbox_profile_id: None,
+            sandbox_policy: Default::default(),
+            hillclimb_enabled: false,
         })
     }
 
     pub fn list_missions(&self, principal: &Principal) -> Result<Vec<Mission>, CaptainError> {
         principal.require_scope(Scope::MissionRead)?;
-        let conn = self.read_conn();
-        let sql = format!(
-            "SELECT {MISSION_SELECT_COLS} FROM missions WHERE workspace_id = ?1 ORDER BY sort_order ASC, created_at ASC, rowid ASC LIMIT 200"
-        );
-        let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
-        let rows = stmt
-            .query_map(params![principal.workspace_id.as_str()], map_mission_row)
+        let workspace = &principal.workspace_id;
+        // data_version is comparable only on the same connection and advances
+        // on commits from *other* connections. Preserve reader rotation, pair
+        // each version with its own read-only WAL connection and skip the writer.
+        let (index, conn) = self.indexed_reader();
+        let Some(index) = index else {
+            return Self::missions_on_conn(&conn, workspace);
+        };
+        let version: i64 = conn
+            .prepare_cached("PRAGMA data_version")
+            .map_err(map_sql_err)?
+            .query_row([], |r| r.get(0))
             .map_err(map_sql_err)?;
-        let mut out = Vec::new();
+        let mut slot = self.mission_snapshots[index].lock();
+        let repeated = slot
+            .as_ref()
+            .filter(|m| m.workspace == *workspace && m.version == version);
+        if let Some(rows) = repeated.and_then(|m| m.rows.as_ref()) {
+            return Ok(rows.clone());
+        }
+        let rows = Self::missions_on_conn(&conn, workspace)?;
+        // Don't retain long goals or other large free-form fields across requests.
+        let keep = repeated.is_some()
+            && rows.len() <= 64
+            && rows
+                .iter()
+                .map(|m| {
+                    m.captain_name.len()
+                        + m.captain_avatar.len()
+                        + m.title.len()
+                        + m.goal.len()
+                        + m.repo_path.len()
+                        + m.target_branch.len()
+                        + m.captain_model.len()
+                        + m.captain_session_id.as_ref().map_or(0, String::len)
+                })
+                .sum::<usize>()
+                <= 128 * 1024 / READ_POOL_SIZE;
+        *slot = Some(MissionSnapshot {
+            workspace: workspace.clone(),
+            version,
+            rows: keep.then(|| rows.clone()),
+        });
+        Ok(rows)
+    }
+
+    fn missions_on_conn(
+        conn: &Connection,
+        workspace: &WorkspaceId,
+    ) -> Result<Vec<Mission>, CaptainError> {
+        static SQL: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT {MISSION_SELECT_COLS} FROM missions WHERE workspace_id = ?1 ORDER BY sort_order ASC, created_at ASC, rowid ASC LIMIT 200"
+            )
+        });
+        let mut stmt = conn.prepare_cached(&SQL).map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![workspace.as_str()], map_mission_row)
+            .map_err(map_sql_err)?;
+        let mut out = Vec::with_capacity(16);
         for row in rows {
             out.push(row.map_err(map_sql_err)??);
         }
@@ -1424,24 +1550,27 @@ impl CaptainStore {
     ) -> Result<Mission, CaptainError> {
         principal.require_scope(Scope::MissionRead)?;
         let conn = self.read_conn();
-        let sql = format!(
-            "SELECT {MISSION_SELECT_COLS} FROM missions WHERE workspace_id = ?1 AND id = ?2"
-        );
-        conn.query_row(
-            &sql,
-            params![principal.workspace_id.as_str(), mission_id.as_str()],
-            map_mission_row,
-        )
-        .optional()
-        .map_err(map_sql_err)?
-        .transpose()?
-        .ok_or_else(|| {
-            CaptainError::new(
-                ErrorCode::NotFound,
-                format!("Captain '{}' not found.", mission_id.as_str()),
-                "Run `helmroom mission list` to see available Captains.",
+        static SQL: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT {MISSION_SELECT_COLS} FROM missions WHERE workspace_id = ?1 AND id = ?2"
             )
-        })
+        });
+        conn.prepare_cached(&SQL)
+            .map_err(map_sql_err)?
+            .query_row(
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                map_mission_row,
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .transpose()?
+            .ok_or_else(|| {
+                CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Captain '{}' not found.", mission_id.as_str()),
+                    "Run `helmroom mission list` to see available Captains.",
+                )
+            })
     }
 
     pub fn update_mission_profile(
@@ -2278,7 +2407,7 @@ impl CaptainStore {
         principal.require_scope(Scope::MissionRead)?;
         let conn = self.read_conn();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, workspace_id, from_mission_id, to_mission_id, sender_actor, correlation_id, hop_depth, body, created_at FROM mission_messages WHERE workspace_id = ?1 AND (to_mission_id = ?2 OR from_mission_id = ?2) ORDER BY created_at ASC LIMIT 200",
             )
             .map_err(map_sql_err)?;
@@ -2375,6 +2504,108 @@ impl CaptainStore {
         reasoning_effort: Option<ReasoningEffort>,
         account_id: Option<&AccountId>,
     ) -> Result<Worker, CaptainError> {
+        self.spawn_worker_with_role(
+            principal,
+            mission_id,
+            parent_worker_id,
+            name,
+            avatar,
+            title,
+            WorkerRole::General,
+            prompt,
+            provider,
+            model,
+            reasoning_effort,
+            account_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_worker_with_role(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        parent_worker_id: Option<&WorkerId>,
+        name: Option<&str>,
+        avatar: Option<&str>,
+        title: &str,
+        role: WorkerRole,
+        prompt: &str,
+        provider: Option<ProviderPlan>,
+        model: Option<&str>,
+        reasoning_effort: Option<ReasoningEffort>,
+        account_id: Option<&AccountId>,
+    ) -> Result<Worker, CaptainError> {
+        self.spawn_worker_internal(
+            principal,
+            mission_id,
+            parent_worker_id,
+            name,
+            avatar,
+            title,
+            role,
+            prompt,
+            provider,
+            model,
+            reasoning_effort,
+            account_id,
+            false,
+        )
+    }
+
+    /// Spawn a worker using a profile already resolved once by the server's role-routing resolver.
+    /// Avoids double-resolution across HTTP/MCP and store layers while honoring operator-owned routing
+    /// even when `allow_agent_override` is false.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_worker_with_resolved_profile(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        parent_worker_id: Option<&WorkerId>,
+        name: Option<&str>,
+        avatar: Option<&str>,
+        title: &str,
+        role: WorkerRole,
+        prompt: &str,
+        provider: ProviderPlan,
+        model: &str,
+        reasoning_effort: ReasoningEffort,
+        account_id: Option<&AccountId>,
+    ) -> Result<Worker, CaptainError> {
+        self.spawn_worker_internal(
+            principal,
+            mission_id,
+            parent_worker_id,
+            name,
+            avatar,
+            title,
+            role,
+            prompt,
+            Some(provider),
+            Some(model),
+            Some(reasoning_effort),
+            account_id,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_worker_internal(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        parent_worker_id: Option<&WorkerId>,
+        name: Option<&str>,
+        avatar: Option<&str>,
+        title: &str,
+        role: WorkerRole,
+        prompt: &str,
+        provider: Option<ProviderPlan>,
+        model: Option<&str>,
+        reasoning_effort: Option<ReasoningEffort>,
+        account_id: Option<&AccountId>,
+        profile_pre_resolved: bool,
+    ) -> Result<Worker, CaptainError> {
         principal.require_scope(Scope::WorkerSpawn)?;
         principal.require_mission_access(mission_id)?;
         if parent_worker_id.is_none() {
@@ -2407,36 +2638,72 @@ impl CaptainStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
         verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        crate::progress::check_mission_not_paused_tx(&tx, principal, mission_id)?;
 
-        let defaults = load_mission_worker_defaults_tx(&tx, &principal.workspace_id, mission_id)?;
-        let can_choose_profile = matches!(
-            principal.actor_type,
-            ActorType::Operator | ActorType::System
-        ) || defaults.allow_agent_override;
-        let (eff_provider, eff_model, eff_reasoning) = if can_choose_profile {
-            let p = provider.unwrap_or(defaults.default_provider);
-            let m = match requested_model {
-                Some(ref chosen) => chosen.clone(),
-                None if provider.is_none() || p == defaults.default_provider => {
-                    defaults.default_model.clone()
-                }
-                None => default_model_for(p).id.to_string(),
-            };
+        let (eff_provider, eff_model, eff_reasoning) = if profile_pre_resolved {
+            let p = provider.unwrap_or(ProviderPlan::Claude);
+            let m = requested_model.unwrap_or_else(|| default_model_for(p).id.to_string());
             let spec = lookup_model(p, &m);
-            let r = reasoning_effort.unwrap_or_else(|| {
-                if provider.is_none() && requested_model.is_none() {
-                    defaults.default_reasoning
-                } else {
-                    spec.default_effort
-                }
-            });
+            let r = reasoning_effort.unwrap_or(spec.default_effort);
             (p, m, r)
         } else {
-            (
-                defaults.default_provider,
-                defaults.default_model.clone(),
-                defaults.default_reasoning,
-            )
+            let defaults =
+                load_mission_worker_defaults_tx(&tx, &principal.workspace_id, mission_id)?;
+            let can_choose_profile = matches!(
+                principal.actor_type,
+                ActorType::Operator | ActorType::System
+            ) || defaults.allow_agent_override;
+            let catalog_candidates: Vec<helmroom_core::RoleCandidateModel> =
+                helmroom_core::provider::catalog_live_models()
+                    .into_iter()
+                    .map(|m| helmroom_core::RoleCandidateModel {
+                        provider: m.provider,
+                        model: m.id,
+                        headroom_pct: 80,
+                        supported_efforts: m.supported_efforts,
+                    })
+                    .collect();
+            let routed = if !can_choose_profile || (provider.is_none() && requested_model.is_none())
+            {
+                crate::progress::resolve_role_routing_on_conn(
+                    &tx,
+                    &principal.workspace_id,
+                    mission_id,
+                    role,
+                    parent_worker_id,
+                    &catalog_candidates,
+                )?
+            } else {
+                None
+            };
+            let base_provider = routed
+                .as_ref()
+                .map_or(defaults.default_provider, |d| d.provider);
+            let base_model = routed
+                .as_ref()
+                .map_or(defaults.default_model.as_str(), |d| d.model.as_str());
+            let base_reasoning = routed
+                .as_ref()
+                .map_or(defaults.default_reasoning, |d| d.reasoning_effort);
+            if can_choose_profile {
+                let p = provider.unwrap_or(base_provider);
+                let m = match requested_model {
+                    Some(ref chosen) => chosen.clone(),
+                    None if provider.is_none() || p == base_provider => base_model.to_string(),
+                    None => default_model_for(p).id.to_string(),
+                };
+                let spec = lookup_model(p, &m);
+                let r = reasoning_effort.unwrap_or_else(|| {
+                    if provider.is_none() && requested_model.is_none() {
+                        base_reasoning
+                    } else {
+                        spec.default_effort
+                    }
+                });
+                (p, m, r)
+            } else {
+                (base_provider, base_model.to_string(), base_reasoning)
+            }
         };
         let eff_spec = lookup_model(eff_provider, &eff_model);
 
@@ -2531,7 +2798,7 @@ impl CaptainStore {
 
         tx.execute(
             // why: a crewmate starts in the sandbox its parent crewmate was put into, so one that was moved into a VM cannot spawn its way back out
-            "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, last_summary, created_at, updated_at, sandbox_profile_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'queued', 'ready in chatroom', ?16, ?16, (SELECT sandbox_profile_id FROM workers WHERE workspace_id = ?2 AND id = ?4))",
+            "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, role, prompt, provider, model, reasoning_effort, branch, worktree_path, state, last_summary, created_at, updated_at, sandbox_profile_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'queued', 'ready in chatroom', ?17, ?17, (SELECT sandbox_profile_id FROM workers WHERE workspace_id = ?2 AND id = ?4))",
             params![
                 worker_id.as_str(),
                 principal.workspace_id.as_str(),
@@ -2542,6 +2809,7 @@ impl CaptainStore {
                 clean_name,
                 clean_avatar,
                 clean_title,
+                role.as_str(),
                 clean_prompt,
                 eff_provider.id(),
                 eff_model,
@@ -2615,6 +2883,7 @@ impl CaptainStore {
             name: clean_name,
             avatar: clean_avatar,
             title: clean_title,
+            role,
             prompt: clean_prompt,
             provider: eff_provider,
             model: eff_model,
@@ -2683,37 +2952,129 @@ impl CaptainStore {
     ) -> Result<Vec<Worker>, CaptainError> {
         principal.require_scope(Scope::WorkerRead)?;
         let ws = principal.workspace_id.as_str();
+        static QUERIES: LazyLock<[[String; 2]; 2]> = LazyLock::new(|| {
+            [WORKER_SELECT_COLS, WORKER_LITE_SELECT_COLS].map(|cols| {
+                ["", " AND mission_id = ?2"].map(|filter| {
+                    format!("SELECT {cols} FROM workers WHERE workspace_id = ?1{filter}")
+                })
+            })
+        });
+        let sql = &QUERIES[usize::from(select_cols == WORKER_LITE_SELECT_COLS)]
+            [usize::from(mission_id.is_some())];
         let mut out = Vec::new();
         {
             let conn = self.read_conn();
-            if let Some(mid) = mission_id {
-                let mut stmt = conn
-                    .prepare_cached(&format!(
-                        "SELECT {select_cols} FROM workers WHERE workspace_id = ?1 AND mission_id = ?2"
-                    ))
-                    .map_err(map_sql_err)?;
-                let rows = stmt
-                    .query_map(params![ws, mid.as_str()], map_worker_row)
-                    .map_err(map_sql_err)?;
-                for r in rows {
-                    out.push(r.map_err(map_sql_err)??);
-                }
-            } else {
-                let mut stmt = conn
-                    .prepare_cached(&format!(
-                        "SELECT {select_cols} FROM workers WHERE workspace_id = ?1"
-                    ))
-                    .map_err(map_sql_err)?;
-                let rows = stmt
-                    .query_map(params![ws], map_worker_row)
-                    .map_err(map_sql_err)?;
-                for r in rows {
-                    out.push(r.map_err(map_sql_err)??);
-                }
+            let mut stmt = conn.prepare_cached(sql).map_err(map_sql_err)?;
+            let args = [Some(ws), mission_id.map(MissionId::as_str)];
+            let rows = stmt
+                .query_map(params_from_iter(args.into_iter().flatten()), map_worker_row)
+                .map_err(map_sql_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sql_err)??);
             }
         }
         // why: ordering here costs microseconds, where SQLite sorted every wide worker row twice on each poll
         order_listed_workers(&mut out, limit);
+        Ok(out)
+    }
+
+    /// Counts the Captain's own running or queued workers, excluding grandchildren.
+    pub fn active_direct_workers(
+        &self,
+        workspace: &WorkspaceId,
+        mission: &MissionId,
+    ) -> Result<usize, CaptainError> {
+        self.read_conn()
+            .prepare_cached(
+                "SELECT COUNT(*) FROM workers WHERE workspace_id=?1 AND mission_id=?2
+             AND parent_worker_id IS NULL AND state IN ('queued','running')",
+            )
+            .map_err(map_sql_err)?
+            .query_row(params![workspace.as_str(), mission.as_str()], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .map_err(map_sql_err)
+    }
+
+    /// Live turns can still be busy after a durable state transition. Match only
+    /// those IDs against current parentage, in the same snapshot as the count.
+    pub fn has_busy_direct_worker(
+        &self,
+        workspace: &WorkspaceId,
+        mission: &MissionId,
+        live: &[String],
+    ) -> Result<bool, CaptainError> {
+        if live.is_empty() {
+            return self
+                .active_direct_workers(workspace, mission)
+                .map(|count| count != 0);
+        }
+        let conn = self.read_conn();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM workers WHERE workspace_id=?1 AND mission_id=?2
+             AND parent_worker_id IS NULL AND state IN ('queued','running'))
+             OR EXISTS(SELECT 1 FROM workers WHERE workspace_id=?1 AND mission_id=?2
+             AND parent_worker_id IS NULL AND id IN (SELECT value FROM json_each(?3)))",
+            )
+            .map_err(map_sql_err)?;
+        let ids = serde_json::to_string(live).map_err(|_| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                "Unable to check worker activity.",
+                "Retry shortly.",
+            )
+        })?;
+        stmt.query_row(params![workspace.as_str(), mission.as_str(), ids], |r| {
+            r.get(0)
+        })
+        .map_err(map_sql_err)
+    }
+
+    /// One narrow snapshot across workspaces. Missing owners are distinct from a read error.
+    pub fn unowned_runs(&self) -> Result<Vec<(MissionId, Option<WorkerId>)>, CaptainError> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT r.mission_id, r.worker_id FROM agent_runs r
+             LEFT JOIN missions m ON m.workspace_id=r.workspace_id AND m.id=r.mission_id
+             LEFT JOIN workers w ON w.workspace_id=r.workspace_id AND w.mission_id=r.mission_id AND w.id=r.worker_id
+             WHERE r.status IN ('running','queued') AND
+             (m.id IS NULL OR m.status <> 'active' OR
+             (r.worker_id IS NOT NULL AND (w.id IS NULL OR w.state IN ('merged','aborted','failed'))))"
+        ).map_err(map_sql_err)?;
+        let mut rows = stmt.query([]).map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(map_sql_err)? {
+            let mid: String = row.get(0).map_err(map_sql_err)?;
+            let wid: Option<String> = row.get(1).map_err(map_sql_err)?;
+            out.push((
+                MissionId::parse(&mid)?,
+                wid.as_deref().map(WorkerId::parse).transpose()?,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Only a candidate that isn't tracked by the supervisor needs a full row.
+    pub fn inflight_worker_ids(
+        &self,
+        updated_through: i64,
+    ) -> Result<Vec<(WorkspaceId, WorkerId)>, CaptainError> {
+        let conn = self.read_conn();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT workspace_id, id FROM workers WHERE state IN ('queued','running')
+             AND updated_at <= ?1 ORDER BY updated_at",
+            )
+            .map_err(map_sql_err)?;
+        let mut rows = stmt.query([updated_through]).map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(map_sql_err)? {
+            let ws: String = row.get(0).map_err(map_sql_err)?;
+            let id: String = row.get(1).map_err(map_sql_err)?;
+            out.push((WorkspaceId::parse(&ws)?, WorkerId::parse(&id)?));
+        }
         Ok(out)
     }
 
@@ -2736,25 +3097,46 @@ impl CaptainStore {
         principal: &Principal,
         worker_id: &WorkerId,
     ) -> Result<Worker, CaptainError> {
+        self.worker_by_id(principal, worker_id, false)
+    }
+
+    pub fn get_worker_lite(
+        &self,
+        principal: &Principal,
+        worker_id: &WorkerId,
+    ) -> Result<Worker, CaptainError> {
+        self.worker_by_id(principal, worker_id, true)
+    }
+
+    fn worker_by_id(
+        &self,
+        principal: &Principal,
+        worker_id: &WorkerId,
+        lite: bool,
+    ) -> Result<Worker, CaptainError> {
         principal.require_scope(Scope::WorkerRead)?;
         let conn = self.read_conn();
-        let sql =
-            format!("SELECT {WORKER_SELECT_COLS} FROM workers WHERE workspace_id = ?1 AND id = ?2");
-        conn.query_row(
-            &sql,
-            params![principal.workspace_id.as_str(), worker_id.as_str()],
-            map_worker_row,
-        )
-        .optional()
-        .map_err(map_sql_err)?
-        .transpose()?
-        .ok_or_else(|| {
-            CaptainError::new(
-                ErrorCode::NotFound,
-                format!("Worker '{}' not found.", worker_id.as_str()),
-                "Run `captain worker list` to see active workers.",
+        static SQL: LazyLock<[String; 2]> = LazyLock::new(|| {
+            [WORKER_SELECT_COLS, WORKER_LITE_SELECT_COLS].map(|cols| {
+                format!("SELECT {cols} FROM workers WHERE workspace_id = ?1 AND id = ?2")
+            })
+        });
+        conn.prepare_cached(&SQL[usize::from(lite)])
+            .map_err(map_sql_err)?
+            .query_row(
+                params![principal.workspace_id.as_str(), worker_id.as_str()],
+                map_worker_row,
             )
-        })
+            .optional()
+            .map_err(map_sql_err)?
+            .transpose()?
+            .ok_or_else(|| {
+                CaptainError::new(
+                    ErrorCode::NotFound,
+                    format!("Worker '{}' not found.", worker_id.as_str()),
+                    "Run `captain worker list` to see active workers.",
+                )
+            })
     }
 
     pub fn update_worker_profile(
@@ -3283,20 +3665,21 @@ impl CaptainStore {
         mission_id: &MissionId,
         worker_id: Option<&WorkerId>,
     ) -> Result<PromptCacheTelemetry, CaptainError> {
-        let (table, node_id) = match worker_id {
-            Some(wid) => ("workers", wid.as_str()),
-            None => ("missions", mission_id.as_str()),
+        const WORKER: &str = "SELECT cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens FROM workers WHERE workspace_id = ?1 AND id = ?2";
+        const CAPTAIN: &str = "SELECT cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens FROM missions WHERE workspace_id = ?1 AND id = ?2";
+        let (sql, node_id) = match worker_id {
+            Some(wid) => (WORKER, wid.as_str()),
+            None => (CAPTAIN, mission_id.as_str()),
         };
-        let sql = format!(
-            "SELECT cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens FROM {table} WHERE workspace_id = ?1 AND id = ?2"
-        );
         let conn = self.read_conn();
-        conn.query_row(&sql, params![workspace_id.as_str(), node_id], |r| {
-            read_cache_telemetry(r, 0)
-        })
-        .optional()
-        .map(Option::unwrap_or_default)
-        .map_err(map_sql_err)
+        conn.prepare_cached(sql)
+            .map_err(map_sql_err)?
+            .query_row(params![workspace_id.as_str(), node_id], |r| {
+                read_cache_telemetry(r, 0)
+            })
+            .optional()
+            .map(Option::unwrap_or_default)
+            .map_err(map_sql_err)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3381,6 +3764,7 @@ impl CaptainStore {
             relation: ChatRelation::ContextCheckpoint,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         })
     }
@@ -4585,11 +4969,9 @@ impl CaptainStore {
     pub fn max_event_seq(&self, workspace_id: &WorkspaceId) -> Result<i64, CaptainError> {
         let conn = self.read_conn();
         let seq: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE workspace_id = ?1",
-                params![workspace_id.as_str()],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM events WHERE workspace_id = ?1")
+            .map_err(map_sql_err)?
+            .query_row(params![workspace_id.as_str()], |r| r.get(0))
             .map_err(map_sql_err)?;
         Ok(seq)
     }
@@ -5815,7 +6197,7 @@ impl CaptainStore {
                 "SELECT id, workspace_id, mission_id, worker_id, kind, question, reply, status, created_at, answered_at FROM inbox_items WHERE workspace_id = ?1 ORDER BY created_at DESC LIMIT 200"
             }
         };
-        let mut stmt = conn.prepare(sql).map_err(map_sql_err)?;
+        let mut stmt = conn.prepare_cached(sql).map_err(map_sql_err)?;
         let mut out = Vec::new();
         if let Some(mid) = mission_id {
             let rows = stmt
@@ -5951,32 +6333,64 @@ impl CaptainStore {
         limit: usize,
     ) -> Result<Vec<Event>, CaptainError> {
         principal.require_scope(Scope::MissionRead)?;
+        Self::events_on_conn(&self.read_conn(), &principal.workspace_id, since_seq, limit)
+    }
+
+    /// A missing cursor means history was pruned or belongs to another workspace.
+    /// Sequence numbers are global, so gaps between two retained rows are normal.
+    pub fn replay_events(
+        &self,
+        workspace: &WorkspaceId,
+        since_seq: i64,
+        limit: usize,
+    ) -> Result<Option<Vec<Event>>, CaptainError> {
+        let mut conn = self.read_conn();
+        let tx = conn.transaction().map_err(map_sql_err)?;
+        if since_seq != 0 {
+            let retained: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE workspace_id=?1 AND seq=?2)",
+                )
+                .map_err(map_sql_err)?
+                .query_row(params![workspace.as_str(), since_seq], |r| r.get(0))
+                .map_err(map_sql_err)?;
+            if !retained {
+                return Ok(None);
+            }
+        }
+        let page = Self::events_on_conn(&tx, workspace, since_seq, limit)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(Some(page))
+    }
+
+    fn events_on_conn(
+        conn: &Connection,
+        workspace: &WorkspaceId,
+        since_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<Event>, CaptainError> {
         let cap = i64::try_from(limit.min(500)).unwrap_or(500);
-        let conn = self.read_conn();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT seq, workspace_id, mission_id, worker_id, actor_type, actor_id, kind, summary, created_at FROM events WHERE workspace_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
             )
             .map_err(map_sql_err)?;
         let rows = stmt
-            .query_map(
-                params![principal.workspace_id.as_str(), since_seq, cap],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, String>(7)?,
-                        r.get::<_, i64>(8)?,
-                    ))
-                },
-            )
+            .query_map(params![workspace.as_str(), since_seq, cap], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                ))
+            })
             .map_err(map_sql_err)?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(limit.min(32));
         for row in rows {
             let (seq, ws_raw, mid_raw, wid_raw, actor_type, actor_id, kind, summary, created) =
                 row.map_err(map_sql_err)?;
@@ -6005,7 +6419,7 @@ impl CaptainStore {
         let cap = i64::try_from(limit.min(500)).unwrap_or(500);
         let conn = self.read_conn();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT seq, workspace_id, actor_type, actor_id, action, target_id, summary, created_at FROM audit_log WHERE workspace_id = ?1 ORDER BY seq DESC LIMIT ?2",
             )
             .map_err(map_sql_err)?;
@@ -6052,6 +6466,30 @@ impl CaptainStore {
         kind: &str,
         summary: &str,
     ) -> Result<(), CaptainError> {
+        self.append_linked_event(
+            workspace_id,
+            mission_id,
+            worker_id,
+            actor_type,
+            actor_id,
+            kind,
+            summary,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_linked_event(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: Option<&MissionId>,
+        worker_id: Option<&WorkerId>,
+        actor_type: ActorType,
+        actor_id: &str,
+        kind: &str,
+        summary: &str,
+        message_id: Option<&str>,
+    ) -> Result<(), CaptainError> {
         let now = self.clock.now();
         let mut conn = self.conn.lock();
         let tx = conn
@@ -6068,8 +6506,68 @@ impl CaptainStore {
             summary,
             now,
         )?;
+        if let Some(id) = message_id {
+            let seq = tx.last_insert_rowid();
+            self.commit_chat_event(tx, seq, id, None)
+        } else {
+            tx.commit().map_err(map_sql_err)
+        }
+    }
+
+    // A publisher on a different connection may see the event as soon as
+    // COMMIT returns. Hold the link lock across that boundary so it can never
+    // pick the wrong message from a busy room, even with identical timestamps.
+    pub(crate) fn commit_chat_event(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        seq: i64,
+        id: &str,
+        mirror_id: Option<&str>,
+    ) -> Result<(), CaptainError> {
+        let mut links = self.live_chat.lock();
         tx.commit().map_err(map_sql_err)?;
+        links.insert(seq, (id.to_owned(), mirror_id.map(str::to_owned)));
+        if links.len() > 4096 {
+            links.pop_first();
+        }
         Ok(())
+    }
+
+    /// Look up the primary row by its exact ID. The mirrored copy, if present,
+    /// has a separate cursor even though both copies share the same body.
+    pub fn live_chat_message(
+        &self,
+        principal: &Principal,
+        seq: i64,
+    ) -> Result<Option<(ChatMessage, Option<String>)>, CaptainError> {
+        if principal.require_scope(Scope::MissionRead).is_err() {
+            principal.require_scope(Scope::WorkerRead)?;
+        }
+        let Some((id, mirror)) = self.live_chat.lock().get(&seq).cloned() else {
+            return Ok(None);
+        };
+        static SQL: LazyLock<String> = LazyLock::new(|| {
+            format!("SELECT {CHAT_SELECT_COLS} FROM chat_messages WHERE workspace_id=?1 AND id=?2")
+        });
+        let conn = self.read_conn();
+        let Some(mut msg) = conn
+            .prepare_cached(&SQL)
+            .map_err(map_sql_err)?
+            .query_row(params![principal.workspace_id.as_str(), id], map_chat_row)
+            .optional()
+            .map_err(map_sql_err)?
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        Self::hydrate_chat_cards_on_conn(
+            &conn,
+            &principal.workspace_id,
+            std::slice::from_mut(&mut msg),
+        );
+        drop(conn);
+        self.hydrate_chat_attachments(&mut msg);
+        Ok(Some((msg, mirror)))
     }
 
     pub fn record_audit(
@@ -6288,7 +6786,7 @@ impl CaptainStore {
     pub fn list_unfinished_agent_runs(&self) -> Result<Vec<PersistentAgentRun>, CaptainError> {
         let conn = self.read_conn();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, workspace_id, mission_id, worker_id, actor_name, provider, model, program, workdir, reply_dest_json, had_session, steer_message, status, pid, stdout_path, stderr_path, exit_path, started_at, created_at, updated_at FROM agent_runs WHERE status IN ('running', 'queued') ORDER BY created_at ASC LIMIT 256",
             )
             .map_err(map_sql_err)?;
@@ -6427,6 +6925,10 @@ impl CaptainStore {
                 let (path, author) = row.map_err(map_sql_err)?;
                 authors.insert(path, author);
             }
+            // Do not displace hot statements with hundreds of partial IN lists.
+            if chunk.len() != SHARED_PATH_LOOKUP_CHUNK {
+                stmt.discard();
+            }
         }
         let mut readers = load_shared_file_readers(&conn, principal, mission_id, &paths)?;
         drop(conn);
@@ -6517,8 +7019,11 @@ impl CaptainStore {
         let validated_prefix = if clean_dir.is_empty() {
             String::new()
         } else {
-            validate_shared_rel_path(clean_dir)?
+            let p = validate_shared_rel_path(clean_dir)?;
+            self.enforce_sealed_vault_access(principal, mission_id, &p)?;
+            p
         };
+        let sealed_vaults = self.sealed_vault_paths_for_principal(principal, mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
         if validated_prefix.is_empty() && !disk_root.is_dir() {
             let files = self.list_recorded_shared_files(
@@ -6556,6 +7061,12 @@ impl CaptainStore {
             let Ok(clean_rel) = validate_shared_rel_path(&rel) else {
                 continue;
             };
+            if sealed_vaults
+                .iter()
+                .any(|v| helmroom_core::progress::is_path_inside_vault(&clean_rel, v))
+            {
+                continue;
+            }
             if entry.is_dir {
                 folders.insert(clean_rel);
             } else {
@@ -6631,6 +7142,7 @@ impl CaptainStore {
                 self.list_shared_workspace_adaptive(principal, mission_id, 600)?;
             return Ok((files, folders, lazy));
         }
+        let sealed_vaults = self.sealed_vault_paths_for_principal(principal, mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
         let mut files = BTreeMap::new();
         let mut folders = BTreeSet::new();
@@ -6676,6 +7188,12 @@ impl CaptainStore {
                     let Ok(clean_rel) = validate_shared_rel_path(&rel) else {
                         continue;
                     };
+                    if sealed_vaults
+                        .iter()
+                        .any(|v| helmroom_core::progress::is_path_inside_vault(&clean_rel, v))
+                    {
+                        continue;
+                    }
                     if meta.is_dir() {
                         if is_ignored_workspace_dir(name) {
                             continue;
@@ -6725,8 +7243,9 @@ impl CaptainStore {
     ) -> Result<(Vec<SharedFileMeta>, Vec<String>, usize, bool), CaptainError> {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
+        let sealed_vaults = self.sealed_vault_paths_for_principal(principal, mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
-        let (files, folders, truncated) = if disk_root.is_dir() {
+        let (mut files, mut folders, truncated) = if disk_root.is_dir() {
             // why: an agent's checkout can hold hundreds of thousands of files, and one listing of all of them took hundreds of megabytes that the process then kept
             let (disk_map, folders, truncated) =
                 scan_shared_workspace_disk_bounded(&disk_root, max_files, max_folders);
@@ -6736,6 +7255,18 @@ impl CaptainStore {
             let files = self.list_recorded_shared_files(principal, mission_id, None)?;
             (files, Vec::new(), false)
         };
+        if !sealed_vaults.is_empty() {
+            files.retain(|f| {
+                !sealed_vaults
+                    .iter()
+                    .any(|v| helmroom_core::progress::is_path_inside_vault(&f.path, v))
+            });
+            folders.retain(|d| {
+                !sealed_vaults
+                    .iter()
+                    .any(|v| helmroom_core::progress::is_path_inside_vault(d, v))
+            });
+        }
         let total_files = files.len();
         Ok((files, folders, total_files, truncated))
     }
@@ -6879,6 +7410,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let (db_row, mut read_by) = {
             let conn = self.conn.lock();
             if matches!(principal.actor_type, ActorType::Captain | ActorType::Worker) {
@@ -7049,6 +7581,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let mime_type = infer_shared_file_mime(&rel).to_string();
 
         let disk_root = self.shared_workspace_dir(mission_id);
@@ -7095,6 +7628,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let disk_root = self.shared_workspace_dir(mission_id);
         let not_found = |what: &str| {
             CaptainError::new(
@@ -7138,6 +7672,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let mime_type = infer_shared_file_mime(&rel).to_string();
 
         let disk_root = self.shared_workspace_dir(mission_id);
@@ -7156,6 +7691,32 @@ impl CaptainStore {
         })
     }
 
+    /// The same authorized source as a download, with a scoped canonical
+    /// cache identity. Recorded text without a disk file isn't a raster image.
+    pub fn open_shared_image(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        raw_path: &str,
+    ) -> Result<Option<SharedImageSource>, CaptainError> {
+        let OpenSharedFileDownload::Disk {
+            file, total_len, ..
+        } = self.open_shared_file_for_download(principal, mission_id, raw_path)?
+        else {
+            return Ok(None);
+        };
+        let root = self.shared_workspace_dir(mission_id);
+        let rel = validate_shared_rel_path(raw_path)?;
+        let path = ScopedDir::open(&root)
+            .and_then(|dir| dir.real_path(&rel))
+            .map_err(|_| shared_file_absent_error(&root, &rel))?;
+        Ok(Some(SharedImageSource {
+            path,
+            file,
+            total_len,
+        }))
+    }
+
     pub fn read_shared_file_range(
         &self,
         principal: &Principal,
@@ -7166,6 +7727,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let mime_type = infer_shared_file_mime(&rel).to_string();
 
         let disk_root = self.shared_workspace_dir(mission_id);
@@ -7214,6 +7776,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceWrite)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         if content.len() > 262_144 {
             return Err(CaptainError::new(
                 ErrorCode::InvalidInput,
@@ -7802,8 +8365,10 @@ impl CaptainStore {
         )
         .map_err(map_sql_err)?;
 
+        let mirror_id = mirror_sender_room
+            .as_ref()
+            .map(|_| format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]));
         if let Some((mirror_mid, mirror_wid)) = mirror_sender_room {
-            let mirror_id = format!("chat-{}", &Uuid::new_v4().simple().to_string()[..10]);
             tx.execute(
                 "INSERT INTO chat_messages (id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
@@ -7865,6 +8430,7 @@ impl CaptainStore {
             ),
             now,
         )?;
+        let seq = tx.last_insert_rowid();
         insert_audit_tx(
             &tx,
             &principal.workspace_id,
@@ -7875,7 +8441,7 @@ impl CaptainStore {
             &format!("relation={}", relation.as_str()),
             now,
         )?;
-        tx.commit().map_err(map_sql_err)?;
+        self.commit_chat_event(tx, seq, &msg_id, mirror_id.as_deref())?;
 
         Ok(ChatMessage {
             id: msg_id,
@@ -7892,6 +8458,7 @@ impl CaptainStore {
             relation,
             body: clean_body,
             attachments,
+            card: None,
             created_at: now,
         })
     }
@@ -7943,7 +8510,8 @@ impl CaptainStore {
             &format!("{sender_name}: {}", truncate_chars(&clean_body, 120)),
             now,
         )?;
-        tx.commit().map_err(map_sql_err)?;
+        let seq = tx.last_insert_rowid();
+        self.commit_chat_event(tx, seq, &msg_id, None)?;
         Ok(ChatMessage {
             id: msg_id,
             workspace_id: workspace_id.clone(),
@@ -7959,6 +8527,7 @@ impl CaptainStore {
             relation: ChatRelation::AgentReply,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         })
     }
@@ -8036,7 +8605,8 @@ impl CaptainStore {
             ),
             now,
         )?;
-        tx.commit().map_err(map_sql_err)?;
+        let seq = tx.last_insert_rowid();
+        self.commit_chat_event(tx, seq, &target_msg_id, Some(&sender_msg_id))?;
         Ok(ChatMessage {
             id: target_msg_id,
             workspace_id: workspace_id.clone(),
@@ -8052,6 +8622,7 @@ impl CaptainStore {
             relation,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         })
     }
@@ -8125,7 +8696,8 @@ impl CaptainStore {
             ),
             now,
         )?;
-        tx.commit().map_err(map_sql_err)?;
+        let seq = tx.last_insert_rowid();
+        self.commit_chat_event(tx, seq, &target_msg_id, Some(&sender_msg_id))?;
         Ok(ChatMessage {
             id: target_msg_id,
             workspace_id: workspace_id.clone(),
@@ -8141,6 +8713,7 @@ impl CaptainStore {
             relation,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         })
     }
@@ -8330,7 +8903,13 @@ impl CaptainStore {
             ),
             now,
         )?;
-        tx.commit().map_err(map_sql_err)?;
+        let seq = tx.last_insert_rowid();
+        self.commit_chat_event(
+            tx,
+            seq,
+            &msg_a_id,
+            (mission_a != mission_b || worker_a != worker_b).then_some(msg_b_id.as_str()),
+        )?;
 
         let msg = ChatMessage {
             id: msg_a_id,
@@ -8347,6 +8926,7 @@ impl CaptainStore {
             relation: ChatRelation::AdminInterject,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         };
         Ok((msg, name_a, name_b))
@@ -8370,139 +8950,125 @@ impl CaptainStore {
         limit: Option<usize>,
         before_id: Option<&str>,
     ) -> Result<(Vec<ChatMessage>, bool), CaptainError> {
+        self.chat_page(
+            principal,
+            mission_id,
+            room_worker_id,
+            limit,
+            before_id,
+            false,
+        )
+    }
+
+    /// Fetch the oldest unread entries first so a backlog can be consumed without gaps.
+    pub fn list_chat_messages_after(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        room_worker_id: Option<&WorkerId>,
+        limit: Option<usize>,
+        after_id: &str,
+    ) -> Result<(Vec<ChatMessage>, bool), CaptainError> {
+        self.chat_page(
+            principal,
+            mission_id,
+            room_worker_id,
+            limit,
+            Some(after_id),
+            true,
+        )
+    }
+
+    fn chat_page(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        room_worker_id: Option<&WorkerId>,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+        forward: bool,
+    ) -> Result<(Vec<ChatMessage>, bool), CaptainError> {
         if principal.require_scope(Scope::MissionRead).is_err() {
             principal.require_scope(Scope::WorkerRead)?;
         }
         let take = limit.unwrap_or(120).clamp(1, 300);
-        let fetch_limit = i64::try_from(take + 1).unwrap_or(301);
-        let conn = self.read_conn();
-
-        let before_cursor: Option<(i64, i64)> = if let Some(bid) =
-            before_id.map(str::trim).filter(|s| !s.is_empty())
-        {
-            let found = if let Some(wid) = room_worker_id {
-                conn.query_row(
-                    "SELECT created_at, rowid FROM chat_messages WHERE workspace_id = ?1 AND mission_id = ?2 AND room_worker_id = ?3 AND id = ?4",
-                    params![
-                        principal.workspace_id.as_str(),
-                        mission_id.as_str(),
-                        wid.as_str(),
-                        bid
-                    ],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        let ws = principal.workspace_id.as_str();
+        let mid = mission_id.as_str();
+        let room = room_worker_id.map(WorkerId::as_str);
+        let mut conn = self.read_conn();
+        // Keep the cursor, result, lookahead and cards on one WAL snapshot.
+        let tx = conn.transaction().map_err(map_sql_err)?;
+        let (timestamp, rowid) = if let Some(id) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            let found = tx
+                .prepare_cached(
+                    "SELECT created_at, rowid FROM chat_messages WHERE workspace_id=?1
+                 AND mission_id=?2 AND room_worker_id IS ?3 AND id=?4",
                 )
-                .optional()
                 .map_err(map_sql_err)?
-            } else {
-                conn.query_row(
-                    "SELECT created_at, rowid FROM chat_messages WHERE workspace_id = ?1 AND mission_id = ?2 AND room_worker_id IS NULL AND id = ?3",
-                    params![principal.workspace_id.as_str(), mission_id.as_str(), bid],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-                )
+                .query_row(params![ws, mid, room, id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })
                 .optional()
-                .map_err(map_sql_err)?
-            };
-            if found.is_none() {
+                .map_err(map_sql_err)?;
+            let Some(pair) = found else {
                 return Ok((Vec::new(), false));
-            }
-            found
+            };
+            pair
+        } else if forward {
+            (i64::MIN, i64::MIN)
         } else {
-            None
+            (i64::MAX, i64::MAX)
         };
 
-        let mut out = Vec::new();
-        match (room_worker_id, before_cursor) {
-            (Some(wid), Some((b_ts, b_rowid))) => {
-                let sql = format!(
-                    "SELECT {CHAT_SELECT_COLS} FROM chat_messages WHERE workspace_id = ?1 AND mission_id = ?2 AND room_worker_id = ?3 AND (created_at < ?4 OR (created_at = ?4 AND rowid < ?5)) ORDER BY created_at DESC, rowid DESC LIMIT ?6"
-                );
-                let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
-                let rows = stmt
-                    .query_map(
-                        params![
-                            principal.workspace_id.as_str(),
-                            mission_id.as_str(),
-                            wid.as_str(),
-                            b_ts,
-                            b_rowid,
-                            fetch_limit
-                        ],
-                        map_chat_row,
-                    )
-                    .map_err(map_sql_err)?;
-                for r in rows {
-                    out.push(r.map_err(map_sql_err)??);
-                }
-            }
-            (Some(wid), None) => {
-                let sql = format!(
-                    "SELECT {CHAT_SELECT_COLS} FROM chat_messages WHERE workspace_id = ?1 AND mission_id = ?2 AND room_worker_id = ?3 ORDER BY created_at DESC, rowid DESC LIMIT ?4"
-                );
-                let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
-                let rows = stmt
-                    .query_map(
-                        params![
-                            principal.workspace_id.as_str(),
-                            mission_id.as_str(),
-                            wid.as_str(),
-                            fetch_limit
-                        ],
-                        map_chat_row,
-                    )
-                    .map_err(map_sql_err)?;
-                for r in rows {
-                    out.push(r.map_err(map_sql_err)??);
-                }
-            }
-            (None, Some((b_ts, b_rowid))) => {
-                let sql = format!(
-                    "SELECT {CHAT_SELECT_COLS} FROM chat_messages WHERE workspace_id = ?1 AND mission_id = ?2 AND room_worker_id IS NULL AND (created_at < ?3 OR (created_at = ?3 AND rowid < ?4)) ORDER BY created_at DESC, rowid DESC LIMIT ?5"
-                );
-                let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
-                let rows = stmt
-                    .query_map(
-                        params![
-                            principal.workspace_id.as_str(),
-                            mission_id.as_str(),
-                            b_ts,
-                            b_rowid,
-                            fetch_limit
-                        ],
-                        map_chat_row,
-                    )
-                    .map_err(map_sql_err)?;
-                for r in rows {
-                    out.push(r.map_err(map_sql_err)??);
-                }
-            }
-            (None, None) => {
-                let sql = format!(
-                    "SELECT {CHAT_SELECT_COLS} FROM chat_messages WHERE workspace_id = ?1 AND mission_id = ?2 AND room_worker_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT ?3"
-                );
-                let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
-                let rows = stmt
-                    .query_map(
-                        params![
-                            principal.workspace_id.as_str(),
-                            mission_id.as_str(),
-                            fetch_limit
-                        ],
-                        map_chat_row,
-                    )
-                    .map_err(map_sql_err)?;
-                for r in rows {
-                    out.push(r.map_err(map_sql_err)??);
-                }
+        static QUERIES: LazyLock<[(String, String); 2]> = LazyLock::new(|| {
+            [("<","DESC"), (">","ASC")].map(|(op,order)| {
+                let filter = format!("FROM chat_messages WHERE workspace_id=?1 AND mission_id=?2
+                    AND room_worker_id IS ?3 AND (created_at,rowid) {op} (?4,?5)");
+                (format!("SELECT {CHAT_SELECT_COLS}, rowid {filter} ORDER BY created_at {order},rowid {order} LIMIT ?6"),
+                 format!("SELECT EXISTS(SELECT 1 {filter})"))
+            })
+        });
+        let (page, more) = &QUERIES[usize::from(forward)];
+        let mut out = Vec::with_capacity(take.min(64));
+        let mut last_rowid = rowid;
+        {
+            let mut stmt = tx.prepare_cached(page).map_err(map_sql_err)?;
+            let mut rows = stmt
+                .query(params![
+                    ws,
+                    mid,
+                    room,
+                    timestamp,
+                    rowid,
+                    i64::try_from(take).unwrap_or(300)
+                ])
+                .map_err(map_sql_err)?;
+            while let Some(row) = rows.next().map_err(map_sql_err)? {
+                last_rowid = row.get(15).map_err(map_sql_err)?;
+                out.push(map_chat_row(row).map_err(map_sql_err)??);
             }
         }
-        let has_more = out.len() > take;
-        if has_more {
-            out.truncate(take);
-        }
+        // idx_chat_room covers the existence check. Never read a 301st message body.
+        let has_more = if let Some(last) = out.last().filter(|_| out.len() == take) {
+            tx.prepare_cached(more)
+                .map_err(map_sql_err)?
+                .query_row(
+                    params![ws, mid, room, last.created_at.unix_secs(), last_rowid],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?
+        } else {
+            false
+        };
+        Self::hydrate_chat_cards_on_conn(&tx, &principal.workspace_id, &mut out);
+        tx.commit().map_err(map_sql_err)?;
+        drop(conn);
         for msg in &mut out {
             self.hydrate_chat_attachments(msg);
         }
-        out.reverse();
+        if !forward {
+            out.reverse();
+        }
         Ok((out, has_more))
     }
 
@@ -8592,14 +9158,18 @@ fn load_shared_file_readers(
             let (path, reader) = row.map_err(map_sql_err)?;
             readers.entry(path).or_default().push(reader);
         }
+        // Do not displace hot statements with hundreds of partial IN lists.
+        if chunk.len() != SHARED_PATH_LOOKUP_CHUNK {
+            stmt.discard();
+        }
     }
     Ok(readers)
 }
 
-fn apply_speed_pragmas(conn: &Connection) -> Result<(), CaptainError> {
+fn apply_speed_pragmas(conn: &Connection, cache_kib: i64) -> Result<(), CaptainError> {
     conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)
         .map_err(map_sql_err)?;
-    conn.pragma_update(None, "cache_size", -PAGE_CACHE_KIB)
+    conn.pragma_update(None, "cache_size", -cache_kib)
         .map_err(map_sql_err)?;
     conn.pragma_update(None, "temp_store", "MEMORY")
         .map_err(map_sql_err)?;
@@ -9656,9 +10226,20 @@ fn read_cache_telemetry(
     })
 }
 
-fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, CaptainError>> {
-    let id_s: String = r.get(0)?;
-    let ws_s: String = r.get(1)?;
+// IDs, enum names and JSON are parsed before the row is advanced. Borrow
+// them from SQLite instead of first allocating an intermediate String.
+fn row_text<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> rusqlite::Result<&'a str> {
+    let value = row.get_ref(column)?;
+    value.as_str().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(column, value.data_type(), Box::new(err))
+    })
+}
+
+pub(crate) fn map_mission_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<Mission, CaptainError>> {
+    let id_s = row_text(r, 0)?;
+    let ws_s = row_text(r, 1)?;
     let proj_s: Option<String> = r.get(2)?;
     let acc_s: Option<String> = r.get(3)?;
     let captain_name: String = r.get(4)?;
@@ -9667,9 +10248,9 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
     let goal: String = r.get(7)?;
     let repo_path: String = r.get(8)?;
     let target_branch: String = r.get(9)?;
-    let prov_s: String = r.get(10)?;
+    let prov_s = row_text(r, 10)?;
     let raw_model: String = r.get(11)?;
-    let raw_reasoning: String = r.get(12)?;
+    let raw_reasoning = row_text(r, 12)?;
     let input_tokens: i64 = r.get(13)?;
     let output_tokens: i64 = r.get(14)?;
     let reasoning_tokens: i64 = r.get(15)?;
@@ -9677,16 +10258,19 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
     let cache_write_tokens: i64 = r.get(17)?;
     let estimated_cost_micros: i64 = r.get(18)?;
     let session_id: Option<String> = r.get(19)?;
-    let status_s: String = r.get(20)?;
+    let status_s = row_text(r, 20)?;
     let created: i64 = r.get(21)?;
     let updated: i64 = r.get(22)?;
     let briefing_version: i64 = r.get(23).unwrap_or(0);
     let context_tokens: i64 = r.get(24).unwrap_or(0);
     let sort_order: i64 = r.get(25).unwrap_or(0);
     let cache = read_cache_telemetry(r, 26)?;
-    let sandbox_s: Option<String> = r.get(31).unwrap_or(None);
+    let sandbox_s: Option<String> = r.get(31)?;
+    let policy_json = row_text(r, 32)?;
+    let is_local: bool = r.get(33)?;
+    let hillclimb_i: i64 = r.get(34).unwrap_or(0);
     Ok((|| {
-        let captain_provider = ProviderPlan::parse(&prov_s)?;
+        let captain_provider = ProviderPlan::parse(prov_s)?;
         let captain_model = if raw_model.trim().is_empty() {
             default_model_for(captain_provider).id.to_string()
         } else {
@@ -9694,10 +10278,10 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
         };
         let spec = lookup_model(captain_provider, &captain_model);
         let captain_reasoning =
-            ReasoningEffort::parse(&raw_reasoning).unwrap_or(spec.default_effort);
+            ReasoningEffort::parse(raw_reasoning).unwrap_or(spec.default_effort);
         Ok(Mission {
-            id: MissionId::parse(&id_s)?,
-            workspace_id: WorkspaceId::parse(&ws_s)?,
+            id: MissionId::parse(id_s)?,
+            workspace_id: WorkspaceId::parse(ws_s)?,
             project_id: proj_s.as_deref().map(ProjectId::parse).transpose()?,
             account_id: acc_s.as_deref().map(AccountId::parse).transpose()?,
             captain_name,
@@ -9728,7 +10312,13 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
             last_turn_cache_write_tokens: cache.write_tokens,
             last_turn_input_tokens: cache.input_tokens,
             sandbox_profile_id: parse_stored_sandbox_profile_id(sandbox_s.as_deref()),
-            status: MissionStatus::parse(&status_s)?,
+            sandbox_policy: crate::sandbox::decode_policy(
+                policy_json,
+                sandbox_s.as_deref(),
+                is_local,
+            )?,
+            hillclimb_enabled: hillclimb_i != 0,
+            status: MissionStatus::parse(status_s)?,
             created_at: Timestamp::from_unix_secs(created),
             updated_at: Timestamp::from_unix_secs(updated),
         })
@@ -9767,9 +10357,9 @@ fn retention_rank(worker: &Worker) -> (u8, i64) {
 }
 
 fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, CaptainError>> {
-    let id_s: String = r.get(0)?;
-    let ws_s: String = r.get(1)?;
-    let mid_s: String = r.get(2)?;
+    let id_s = row_text(r, 0)?;
+    let ws_s = row_text(r, 1)?;
+    let mid_s = row_text(r, 2)?;
     let parent_s: Option<String> = r.get(3)?;
     let acc_s: Option<String> = r.get(4)?;
     let depth_i: i64 = r.get(5)?;
@@ -9777,9 +10367,9 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Capt
     let avatar: String = r.get(7)?;
     let title: String = r.get(8)?;
     let prompt: String = r.get(9)?;
-    let prov_s: String = r.get(10)?;
+    let prov_s = row_text(r, 10)?;
     let raw_model: String = r.get(11)?;
-    let raw_reasoning: String = r.get(12)?;
+    let raw_reasoning = row_text(r, 12)?;
     let input_tokens: i64 = r.get(13)?;
     let output_tokens: i64 = r.get(14)?;
     let reasoning_tokens: i64 = r.get(15)?;
@@ -9789,12 +10379,12 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Capt
     let branch: String = r.get(19)?;
     let worktree_path: String = r.get(20)?;
     let session_id: Option<String> = r.get(21)?;
-    let state_s: String = r.get(22)?;
+    let state_s = row_text(r, 22)?;
     let files_changed: i64 = r.get(23)?;
     let lines_added: i64 = r.get(24)?;
     let lines_removed: i64 = r.get(25)?;
-    let touched_json: String = r.get(26)?;
-    let overlap_json: String = r.get(27)?;
+    let touched_json = row_text(r, 26)?;
+    let overlap_json = row_text(r, 27)?;
     let last_summary: String = r.get(28)?;
     let created: i64 = r.get(29)?;
     let updated: i64 = r.get(30)?;
@@ -9802,33 +10392,34 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Capt
     let context_tokens: i64 = r.get(32).unwrap_or(0);
     let cache = read_cache_telemetry(r, 33)?;
     let sandbox_s: Option<String> = r.get(38).unwrap_or(None);
+    let role_s = row_text(r, 39).unwrap_or("general");
     Ok((|| {
-        let touched_files: Vec<String> = serde_json::from_str(&touched_json).unwrap_or_default();
-        let overlap_with: Vec<WorkerId> = serde_json::from_str(&overlap_json).unwrap_or_default();
+        let touched_files: Vec<String> = serde_json::from_str(touched_json).unwrap_or_default();
+        let overlap_with: Vec<WorkerId> = serde_json::from_str(overlap_json).unwrap_or_default();
         let name = if raw_name.trim().is_empty() {
             title.clone()
         } else {
             raw_name
         };
-        let provider = ProviderPlan::parse(&prov_s)?;
+        let provider = ProviderPlan::parse(prov_s)?;
         let model = if raw_model.trim().is_empty() {
             default_model_for(provider).id.to_string()
         } else {
             raw_model
         };
         let spec = lookup_model(provider, &model);
-        let reasoning_effort =
-            ReasoningEffort::parse(&raw_reasoning).unwrap_or(spec.default_effort);
+        let reasoning_effort = ReasoningEffort::parse(raw_reasoning).unwrap_or(spec.default_effort);
         Ok(Worker {
-            id: WorkerId::parse(&id_s)?,
-            workspace_id: WorkspaceId::parse(&ws_s)?,
-            mission_id: MissionId::parse(&mid_s)?,
+            id: WorkerId::parse(id_s)?,
+            workspace_id: WorkspaceId::parse(ws_s)?,
+            mission_id: MissionId::parse(mid_s)?,
             parent_worker_id: parent_s.as_deref().map(WorkerId::parse).transpose()?,
             account_id: acc_s.as_deref().map(AccountId::parse).transpose()?,
             depth: u32::try_from(depth_i.max(1)).unwrap_or(1),
             name,
             avatar,
             title,
+            role: WorkerRole::parse(role_s).unwrap_or_default(),
             prompt,
             provider,
             model,
@@ -9853,7 +10444,7 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Capt
             last_turn_cache_write_tokens: cache.write_tokens,
             last_turn_input_tokens: cache.input_tokens,
             sandbox_profile_id: parse_stored_sandbox_profile_id(sandbox_s.as_deref()),
-            state: WorkerState::parse(&state_s)?,
+            state: WorkerState::parse(state_s)?,
             files_changed: u32::try_from(files_changed.max(0)).unwrap_or(0),
             lines_added: u32::try_from(lines_added.max(0)).unwrap_or(0),
             lines_removed: u32::try_from(lines_removed.max(0)).unwrap_or(0),
@@ -9870,8 +10461,8 @@ pub(crate) fn map_chat_row(
     r: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<Result<ChatMessage, CaptainError>> {
     let id: String = r.get(0)?;
-    let ws_s: String = r.get(1)?;
-    let mid_s: String = r.get(2)?;
+    let ws_s = row_text(r, 1)?;
+    let mid_s = row_text(r, 2)?;
     let room_wid: Option<String> = r.get(3)?;
     let from_wid: Option<String> = r.get(4)?;
     let from_mid: Option<String> = r.get(5)?;
@@ -9880,17 +10471,20 @@ pub(crate) fn map_chat_row(
     let sender_name: String = r.get(8)?;
     let sender_role: String = r.get(9)?;
     let recipient_name: String = r.get(10)?;
-    let rel_s: String = r.get(11)?;
+    let rel_s = row_text(r, 11)?;
     let body: String = r.get(12)?;
     let created: i64 = r.get(13)?;
-    let attachments_json: String = r.get(14).unwrap_or_else(|_| "[]".to_string());
+    let attachments_json = row_text(r, 14).unwrap_or("[]");
     Ok((|| {
-        let attachments: Vec<ChatAttachment> =
-            serde_json::from_str(&attachments_json).unwrap_or_default();
+        let attachments: Vec<ChatAttachment> = if attachments_json == "[]" {
+            Vec::new()
+        } else {
+            serde_json::from_str(attachments_json).unwrap_or_default()
+        };
         Ok(ChatMessage {
             id,
-            workspace_id: WorkspaceId::parse(&ws_s)?,
-            mission_id: MissionId::parse(&mid_s)?,
+            workspace_id: WorkspaceId::parse(ws_s)?,
+            mission_id: MissionId::parse(mid_s)?,
             room_worker_id: room_wid.as_deref().map(WorkerId::parse).transpose()?,
             from_worker_id: from_wid.as_deref().map(WorkerId::parse).transpose()?,
             from_mission_id: from_mid.as_deref().map(MissionId::parse).transpose()?,
@@ -9899,9 +10493,10 @@ pub(crate) fn map_chat_row(
             sender_name,
             sender_role,
             recipient_name,
-            relation: ChatRelation::parse(&rel_s)?,
+            relation: ChatRelation::parse(rel_s)?,
             body,
             attachments,
+            card: None,
             created_at: Timestamp::from_unix_secs(created),
         })
     })())
@@ -10211,7 +10806,7 @@ fn set_file_mode_0600(_path: &Path) -> Result<(), CaptainError> {
     Ok(())
 }
 
-fn resolve_principal_display_name(
+pub(crate) fn resolve_principal_display_name(
     conn: &Connection,
     principal: &Principal,
     mission_id: &MissionId,
@@ -10237,6 +10832,14 @@ fn resolve_principal_display_name(
         return name;
     }
     principal.actor_id.clone()
+}
+
+#[derive(Debug)]
+pub struct SharedImageSource {
+    /// Cache identity only. Read the checked handle, never reopen the path.
+    pub path: PathBuf,
+    pub file: fs::File,
+    pub total_len: u64,
 }
 
 #[derive(Debug)]
@@ -11460,6 +12063,222 @@ mod read_path_tests {
             "",
             ProviderPlan::Claude,
         )
+    }
+
+    #[test]
+    fn mission_snapshot_tracks_external_commits_and_workspace_scope() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("test.db");
+        let store = CaptainStore::open(&path)?;
+        add_mission(&store, "Alpha")?;
+        let op = operator();
+        for _ in 0..3 * READ_POOL_SIZE {
+            assert_eq!(store.list_missions(&op)?[0].title, "Alpha");
+        }
+        assert!(
+            store
+                .mission_snapshots
+                .iter()
+                .all(|slot| slot.lock().as_ref().is_some_and(|m| m.rows.is_some()))
+        );
+        let writer = Connection::open(&path)?;
+        writer.execute("UPDATE missions SET title='New title'", [])?;
+        for _ in 0..2 * READ_POOL_SIZE {
+            assert_eq!(store.list_missions(&op)?[0].title, "New title");
+        }
+        writer.execute("UPDATE missions SET title='After refresh'", [])?;
+        store.refresh_planner_statistics()?;
+        assert!(
+            store
+                .mission_snapshots
+                .iter()
+                .all(|slot| slot.lock().is_none())
+        );
+        for _ in 0..2 * READ_POOL_SIZE {
+            assert_eq!(store.list_missions(&op)?[0].title, "After refresh");
+        }
+        let other = Principal::operator(WorkspaceId::parse("ws-other")?, "other");
+        assert!(store.list_missions(&other)?.is_empty());
+        writer.execute("UPDATE missions SET goal=?1", ["a".repeat(130 * 1024)])?;
+        for _ in 0..3 * READ_POOL_SIZE {
+            assert_eq!(store.list_missions(&op)?[0].goal.len(), 130 * 1024);
+        }
+        assert!(
+            store
+                .mission_snapshots
+                .iter()
+                .all(|slot| slot.lock().as_ref().is_some_and(|m| m.rows.is_none()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn direct_activity_ignores_nested_workers_and_wide_fields() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let store = CaptainStore::open(temp.path().join("test.db"))?;
+        let op = operator();
+        let mid = add_mission(&store, "Crew")?.id;
+        let other = add_mission(&store, "Other")?.id;
+        let ws = &op.workspace_id;
+        let direct = store.spawn_worker(&op, &mid, "Direct", "task", ProviderPlan::Claude)?;
+        let nested = store.spawn_worker_nested(
+            &op,
+            &mid,
+            Some(&direct.id),
+            Some("Nested"),
+            None,
+            "Nested",
+            "task",
+            ProviderPlan::Claude,
+        )?;
+        assert_eq!(store.active_direct_workers(ws, &mid)?, 1);
+        assert!(store.has_busy_direct_worker(ws, &mid, &[])?);
+        assert_eq!(store.active_direct_workers(ws, &other)?, 0);
+        // Invalid prompt text would fail a full Worker read.
+        store.conn.lock().execute(
+            "UPDATE workers SET prompt=zeroblob(1048576),state='ready_for_review' WHERE id=?1",
+            [direct.id.as_str()],
+        )?;
+        assert_eq!(store.active_direct_workers(ws, &mid)?, 0);
+        assert!(!store.has_busy_direct_worker(ws, &mid, &[nested.id.as_str().to_owned()])?);
+        assert!(store.has_busy_direct_worker(ws, &mid, &[direct.id.as_str().to_owned()])?);
+        assert!(!store.has_busy_direct_worker(ws, &other, &[direct.id.as_str().to_owned()])?);
+        assert_eq!(
+            store.inflight_worker_ids(i64::MAX)?,
+            vec![(ws.clone(), nested.id)]
+        );
+        assert!(
+            store
+                .list_workers_lite(&op, Some(&mid))?
+                .iter()
+                .all(|w| w.prompt.is_empty())
+        );
+        assert!(store.list_workers(&op, Some(&mid)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn watchdog_joins_ownership_without_loading_run_or_worker_text() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let store = CaptainStore::open(temp.path().join("test.db"))?;
+        let op = operator();
+        let mid = add_mission(&store, "Crew")?.id;
+        let w = store.spawn_worker(&op, &mid, "Direct", "task", ProviderPlan::Claude)?;
+        for worker in [None, Some(w.id.clone())] {
+            store.create_agent_run(&NewAgentRun {
+                workspace_id: op.workspace_id.clone(),
+                mission_id: mid.clone(),
+                worker_id: worker,
+                actor_name: "run".to_owned(),
+                provider: ProviderPlan::Claude,
+                model: "m".to_owned(),
+                program: "claude".to_owned(),
+                workdir: String::new(),
+                reply_dest_json: "\"Human\"".to_owned(),
+                had_session: false,
+                steer_message: None,
+            })?;
+        }
+        assert!(store.unowned_runs()?.is_empty());
+        store
+            .conn
+            .lock()
+            .execute("UPDATE agent_runs SET steer_message=zeroblob(1048576)", [])?;
+        store.conn.lock().execute(
+            "UPDATE workers SET state='failed' WHERE id=?1",
+            [w.id.as_str()],
+        )?;
+        assert_eq!(store.unowned_runs()?, vec![(mid.clone(), Some(w.id))]);
+        store.conn.lock().execute(
+            "UPDATE missions SET status='archived' WHERE id=?1",
+            [mid.as_str()],
+        )?;
+        assert_eq!(store.unowned_runs()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_cursors_use_rowid_ties_and_never_hydrate_lookahead() -> TestResult {
+        let store = CaptainStore::open(":memory:")?;
+        let op = operator();
+        let mid = add_mission(&store, "Chat")?.id;
+        let other = add_mission(&store, "Other")?.id;
+        let mut ids = Vec::new();
+        for body in ["one", "two", "three", "four"] {
+            ids.push(
+                store
+                    .send_chat_message(&op, &mid, None, None, None, body)?
+                    .id,
+            );
+        }
+        store
+            .conn
+            .lock()
+            .execute("UPDATE chat_messages SET created_at=1", [])?;
+        // Reading the extra row's body as text would return InvalidColumnType.
+        store.conn.lock().execute(
+            "UPDATE chat_messages SET body=zeroblob(1048576) WHERE id=?1",
+            [&ids[3]],
+        )?;
+        let (page, more) = store.list_chat_messages_after(&op, &mid, None, Some(2), &ids[0])?;
+        assert!(more);
+        assert_eq!(
+            page.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            ["two", "three"]
+        );
+        assert_eq!(
+            store.list_chat_messages_after(&op, &other, None, None, &ids[0])?,
+            (Vec::new(), false)
+        );
+        store.conn.lock().execute(
+            "UPDATE chat_messages SET body='four' WHERE id=?1",
+            [&ids[3]],
+        )?;
+        let (page, more) = store.list_chat_messages_after(&op, &mid, None, Some(2), &ids[2])?;
+        assert!(!more);
+        assert_eq!(page[0].id, ids[3]);
+        store.conn.lock().execute(
+            "UPDATE chat_messages SET body=zeroblob(1048576) WHERE id=?1",
+            [&ids[0]],
+        )?;
+        let (page, more) =
+            store.list_chat_messages_page(&op, &mid, None, Some(2), Some(&ids[3]))?;
+        assert!(more);
+        assert_eq!(page[0].id, ids[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_checks_the_workspace_cursor_in_the_same_snapshot() -> TestResult {
+        let store = CaptainStore::open(":memory:")?;
+        let ws = WorkspaceId::default_workspace();
+        let other = WorkspaceId::parse("other")?;
+        for workspace in [&ws, &other, &ws] {
+            store.append_event(
+                workspace,
+                None,
+                None,
+                ActorType::System,
+                "test",
+                "event",
+                "ok",
+            )?;
+        }
+        let cursor = store.max_event_seq(&other)? - 1;
+        assert_eq!(
+            store
+                .replay_events(&ws, cursor, 128)?
+                .ok_or("missing page")?
+                .len(),
+            1
+        );
+        assert!(store.replay_events(&other, cursor, 128)?.is_none());
+        store
+            .conn
+            .lock()
+            .execute("DELETE FROM events WHERE seq=?1", [cursor])?;
+        assert!(store.replay_events(&ws, cursor, 128)?.is_none());
+        Ok(())
     }
 
     fn add_shared_file_row(

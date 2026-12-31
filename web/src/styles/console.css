@@ -641,6 +641,13 @@ summary:focus-visible {
   flex-shrink: 0;
 }
 
+/* why: an icon shown as a picture must not join a text selection, which its drawing never did */
+img.avatar-svg {
+  -webkit-user-select: none;
+  user-select: none;
+  pointer-events: none;
+}
+
 .captain-row-meta {
   flex: 1;
   min-width: 0;
@@ -1337,17 +1344,21 @@ summary:focus-visible {
   text-overflow: ellipsis;
 }
 
+/* one line in every room, so the messages below start at the same height whichever room is opened */
 .chat-header-meta-row {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 5px;
   min-width: 0;
+  min-height: 21px;
 }
 
 .chat-meta-strip {
   display: inline-flex;
   align-items: center;
+  flex: 0 0 auto;
+  max-width: calc(100% - 60px);
   flex-wrap: wrap;
   gap: 4px;
   min-width: 0;
@@ -1419,12 +1430,15 @@ summary:focus-visible {
 }
 
 .chat-subtitle-inline {
-  flex: 1 1 110px;
+  flex: 1 1 0;
   min-width: 0;
   line-height: 1.3;
 }
 
+/* gives way before the pills beside it do, so those stay on the one line */
 .breadcrumbs {
+  flex: 0 1 auto;
+  min-width: 48px;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -1438,6 +1452,14 @@ summary:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+}
+
+.crumb-link,
+.crumb-cur {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .crumb-link {
@@ -1909,28 +1931,10 @@ summary:focus-visible {
 }
 
 /* why: opening a room would otherwise lay out every loaded message, megabytes of Markdown included, before showing the last few.
-   Only where the browser keeps the reader's place when a skipped message above gets its real height. */
-@supports (overflow-anchor: auto) {
-  .chat-thread > .msg-row:not(.msg-thinking),
-  .chat-thread > .msg-route-card,
-  .chatter-drawer-list > .chatter-item {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 96px;
-    overflow-clip-margin: 6px;
-  }
-
-  /* a route card is shorter than a message; a closer guess keeps the scrollbar steadier while scrolling up */
-  .chat-thread > .msg-route-card {
-    contain-intrinsic-size: auto 62px;
-  }
-
-  .chat-thread > .msg-row-silent {
-    contain-intrinsic-size: auto 28px;
-  }
-
-  .md-chunk {
-    content-visibility: auto;
-  }
+   A row gets this mark, and its exact height with it, only after it was laid out once; see lib/rowHeights.ts. */
+[data-cv] {
+  content-visibility: auto;
+  overflow-clip-margin: 6px;
 }
 
 .msg-bubble {
@@ -1946,6 +1950,17 @@ summary:focus-visible {
 .msg-bubble-human {
   background: var(--surface-active);
   border-color: var(--line-strong);
+}
+
+/* why: most messages are taken within a few milliseconds, and only one that is not should look unfinished */
+.msg-row[data-sending] .msg-bubble {
+  animation: msg-sending 160ms linear 400ms forwards;
+}
+
+@keyframes msg-sending {
+  to {
+    opacity: 0.62;
+  }
 }
 
 .msg-meta {
@@ -7386,20 +7401,19 @@ summary:focus-visible {
   min-width: 260px;
   max-width: min(86%, 560px);
   padding: 10px 14px;
-  border-color: rgba(249, 115, 22, 0.48);
+  /* why: this card is painted again on every beat of its live indicators, and a blurred glow cost more than the rest of it */
+  border-color: rgba(249, 115, 22, 0.56);
   contain: none;
   overflow: visible;
   border-left: 3px solid #f97316;
   background: linear-gradient(135deg, rgba(249, 115, 22, 0.1), var(--surface) 68%);
   color: var(--ink);
-  box-shadow: 0 4px 18px rgba(249, 115, 22, 0.08);
 }
 
 .msg-bubble-queued {
-  border-color: rgba(139, 92, 246, 0.45);
+  border-color: rgba(139, 92, 246, 0.54);
   border-left: 3px solid #8b5cf6;
   background: linear-gradient(135deg, rgba(139, 92, 246, 0.11), var(--surface) 68%);
-  box-shadow: 0 4px 16px rgba(139, 92, 246, 0.08);
 }
 
 .model-state-stalled {
@@ -7419,10 +7433,9 @@ summary:focus-visible {
 }
 
 .msg-bubble-stalled {
-  border-color: rgba(245, 158, 11, 0.52);
+  border-color: rgba(245, 158, 11, 0.6);
   border-left: 3px solid var(--warn);
   background: linear-gradient(135deg, rgba(245, 158, 11, 0.12), var(--surface) 70%);
-  box-shadow: 0 4px 18px rgba(245, 158, 11, 0.09);
 }
 
 .thinking-card-head {
@@ -10232,12 +10245,21 @@ summary:focus-visible {
     padding: 7px 12px;
     gap: 8px;
   }
+  .chat-header-meta-row {
+    flex-wrap: wrap;
+  }
+  .chat-meta-strip {
+    max-width: 100%;
+  }
   .chat-header-pin-btn {
     padding: 0 8px;
     gap: 4px;
   }
   .chat-header-left {
     gap: 7px;
+  }
+  .chat-subtitle-inline {
+    flex-basis: 110px;
   }
   .chat-scroll {
     padding: 20px 20px 14px;
@@ -10614,6 +10636,20 @@ summary:focus-visible {
   grid-area: 1 / 1 / 2 / 2;
 }
 
+/* The frame around one room. Several rooms lie in the same place, and all but one are out of sight. */
+.room-pane {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+
+/* why: the browser keeps a room's layout this way, so showing the room again is a matter of painting it. It lies underneath, or it would catch the clicks meant for the room on screen. */
+.room-pane[data-place="away"] {
+  content-visibility: hidden;
+  z-index: -1;
+}
+
 .room-stage > .terminal-region {
   grid-area: 2 / 1 / 3 / 2;
   position: relative;
@@ -10631,7 +10667,8 @@ summary:focus-visible {
   z-index: 1;
 }
 
-.room-stage[data-terminal="max"] > .chat-pane {
+.room-stage[data-terminal="max"] > .chat-pane,
+.room-stage[data-terminal="max"] > .room-pane > .chat-pane {
   visibility: hidden;
 }
 
@@ -10707,46 +10744,47 @@ summary:focus-visible {
    why: the desktop app's WebKitGTK view paints every animation frame on the main thread, the one that also handles
    input, and repaints everything that lies between two indicators that move in the same frame. Dozens of busy
    indicators easing 60 times a second kept that thread 87% busy with nothing else happening. So these indicators run
-   no animation of their own. The page root carries data-live-beat="low" for 0.8 s out of every 1.6 s
-   (lib/liveBeat.ts) and each indicator has two looks, one for each half. They all change in the same frame, once
-   every 0.8 s, however many agents are busy, and they hold still while the user types. Without the attribute every
-   indicator shows its full look, so a page whose beat is not running still reads as busy. */
-:root[data-live-beat="low"] .captain-status-busy .captain-status-dot,
-:root[data-live-beat="low"] .captain-status-working .captain-status-dot,
-:root[data-live-beat="low"] .model-state-busy .model-state-dot,
-:root[data-live-beat="low"] .model-state-queued .model-state-dot,
-:root[data-live-beat="low"] .model-state-stalled .model-state-dot,
-:root[data-live-beat="low"] .thinking-queued-dot,
-:root[data-live-beat="low"] .thinking-health-dot-stalled,
-:root[data-live-beat="low"] .thinking-dots span {
+   no animation of their own. Each region that shows live status (lib/paintLanes.ts) carries data-live-beat="low" for
+   0.8 s out of every 1.6 s (lib/liveBeat.ts) and each indicator has two looks, one for each half. One region changes
+   per frame, so no frame repaints more than a rail or a header, however many agents are busy, and they hold still
+   while the user types or scrolls. Without the attribute every indicator shows its full look, so a page whose beat is
+   not running still reads as busy. */
+[data-live-beat="low"] .captain-status-busy .captain-status-dot,
+[data-live-beat="low"] .captain-status-working .captain-status-dot,
+[data-live-beat="low"] .model-state-busy .model-state-dot,
+[data-live-beat="low"] .model-state-queued .model-state-dot,
+[data-live-beat="low"] .model-state-stalled .model-state-dot,
+[data-live-beat="low"] .thinking-queued-dot,
+[data-live-beat="low"] .thinking-health-dot-stalled,
+[data-live-beat="low"] .thinking-dots span {
   opacity: 0.35;
 }
 
-:root[data-live-beat="low"] .thinking-dots span:nth-child(2) {
+[data-live-beat="low"] .thinking-dots span:nth-child(2) {
   opacity: 1;
 }
 
-:root[data-live-beat="low"] .live-wave-bars span {
+[data-live-beat="low"] .live-wave-bars span {
   transform: scaleY(1);
 }
 
-:root[data-live-beat="low"] .live-wave-bars span:nth-child(2) {
+[data-live-beat="low"] .live-wave-bars span:nth-child(2) {
   transform: scaleY(0.42);
 }
 
-:root[data-live-beat="low"] .live-wave-bars span:nth-child(3) {
+[data-live-beat="low"] .live-wave-bars span:nth-child(3) {
   transform: scaleY(0.86);
 }
 
-:root[data-live-beat="low"] .header-progress-bar::after {
+[data-live-beat="low"] .header-progress-bar::after {
   transform: translateX(117%);
 }
 
-:root[data-live-beat="low"] .thinking-avatar-halo::before {
+[data-live-beat="low"] .thinking-avatar-halo::before {
   opacity: 0.25;
 }
 
-:root[data-live-beat="low"] .thinking-avatar-halo::after {
+[data-live-beat="low"] .thinking-avatar-halo::after {
   opacity: 0;
 }
 

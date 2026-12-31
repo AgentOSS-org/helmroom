@@ -44,9 +44,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 
+use crate::events::{EventBus, Frame};
 use crate::live_probe::LiveUsageRefresher;
 use crate::run_paths::ObservedPaths;
 use crate::sandbox::SandboxManager;
+use crate::stdout_frame::StdoutLines;
 
 #[path = "supervisor_sandbox.rs"]
 mod sandbox_seam;
@@ -100,6 +102,7 @@ struct PendingCrewReport {
 
 #[derive(Debug)]
 struct PendingCaptainWake {
+    changed: Arc<Notify>,
     entries: Vec<PendingCrewReport>,
     started_at: std::time::Instant,
     last_updated_at: std::time::Instant,
@@ -192,7 +195,7 @@ pub struct Supervisor {
     store: Arc<CaptainStore>,
     mode: RuntimeMode,
     daemon_url: String,
-    events_tx: broadcast::Sender<Event>,
+    events_tx: EventBus,
     usage_refresher: Arc<LiveUsageRefresher>,
     provider_probe_cache: Mutex<Option<(Instant, Vec<ProviderStatus>)>>,
     /// When each provider's CLI was last found for a workspace, so sending a message does not search PATH again.
@@ -201,6 +204,7 @@ pub struct Supervisor {
     captain_pids: Mutex<HashMap<MissionId, u32>>,
     active_worker_tasks: Arc<Mutex<HashMap<WorkerId, ActiveWorkerTask>>>,
     run_states: Mutex<HashMap<String, AgentRunStatus>>,
+    run_revision: AtomicU64,
     agent_inboxes: Arc<Mutex<HashMap<String, AgentInbox>>>,
     inbox_seq: AtomicU64,
     pending_crew_reports: Mutex<HashMap<MissionId, PendingCaptainWake>>,
@@ -212,7 +216,7 @@ pub struct Supervisor {
     last_skills_fingerprints: Mutex<HashMap<String, String>>,
     active_worker_slots: Arc<Mutex<usize>>,
     slot_notify: Arc<Notify>,
-    last_published_seq: AtomicI64,
+    published: Mutex<HashMap<WorkspaceId, i64>>,
     bg_queued_timeout_secs: AtomicU64,
     bg_idle_timeout_secs: AtomicU64,
     post_result_grace_secs: AtomicU64,
@@ -255,11 +259,11 @@ impl std::fmt::Debug for Supervisor {
 impl Supervisor {
     #[must_use]
     pub fn new(store: Arc<CaptainStore>, mode: RuntimeMode, daemon_url: String) -> Self {
-        let (events_tx, _) = broadcast::channel(512);
+        let events_tx = EventBus::new(broadcast::channel(512).0);
         let initial_seq = store
             .max_event_seq(&WorkspaceId::default_workspace())
             .unwrap_or(0);
-        let usage_refresher = Arc::new(LiveUsageRefresher::new(
+        let usage_refresher = Arc::new(LiveUsageRefresher::with_bus(
             Arc::clone(&store),
             events_tx.clone(),
         ));
@@ -275,6 +279,7 @@ impl Supervisor {
             captain_pids: Mutex::new(HashMap::new()),
             active_worker_tasks: Arc::new(Mutex::new(HashMap::new())),
             run_states: Mutex::new(HashMap::new()),
+            run_revision: AtomicU64::new(0),
             agent_inboxes: Arc::new(Mutex::new(HashMap::new())),
             inbox_seq: AtomicU64::new(1),
             pending_crew_reports: Mutex::new(HashMap::new()),
@@ -285,7 +290,10 @@ impl Supervisor {
             last_skills_fingerprints: Mutex::new(HashMap::new()),
             active_worker_slots: Arc::new(Mutex::new(0)),
             slot_notify: Arc::new(Notify::new()),
-            last_published_seq: AtomicI64::new(initial_seq),
+            published: Mutex::new(HashMap::from([(
+                WorkspaceId::default_workspace(),
+                initial_seq,
+            )])),
             terminals: Arc::default(),
             sandbox_manager: std::sync::OnceLock::new(),
             sandbox_runs: Arc::new(Mutex::new(HashMap::new())),
@@ -906,21 +914,31 @@ impl Supervisor {
         if self.mode != RuntimeMode::Live {
             return 0;
         }
-        let Ok(inflight) = self.store.list_inflight_workers_all_workspaces() else {
+        let now_secs = SystemClock.now().unix_secs();
+        let cutoff = if on_startup {
+            i64::MAX
+        } else {
+            now_secs.saturating_sub(10)
+        };
+        let Ok(inflight) = self.store.inflight_worker_ids(cutoff) else {
             return 0;
         };
-        let now_secs = SystemClock.now().unix_secs();
         let mut recovered = 0usize;
         let mut touched_workspaces: HashMap<WorkspaceId, ()> = HashMap::new();
-        for w in inflight {
-            let tracked = self.active_worker_tasks.lock().contains_key(&w.id);
-            if tracked {
+        for (workspace, id) in inflight {
+            if self.active_worker_tasks.lock().contains_key(&id) {
                 continue;
             }
-            if !on_startup && now_secs.saturating_sub(w.updated_at.unix_secs()) < 10 {
+            let sys = Principal::operator(workspace, "system:supervisor");
+            let Ok(w) = self.store.get_worker(&sys, &id) else {
+                continue;
+            };
+            if w.updated_at.unix_secs() > cutoff
+                || !matches!(w.state, WorkerState::Queued | WorkerState::Running)
+                || self.active_worker_tasks.lock().contains_key(&id)
+            {
                 continue;
             }
-            let sys = Principal::operator(w.workspace_id.clone(), "system:supervisor");
             let has_session = w
                 .session_id
                 .as_deref()
@@ -1014,7 +1032,7 @@ impl Supervisor {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                 sup.stop_unowned_runs().await;
-                let _ = sup.reconcile_orphaned_workers(false);
+                off_the_async_path(|| sup.reconcile_orphaned_workers(false));
                 let now_secs = SystemClock.now().unix_secs();
                 let snapshot: Vec<(WorkerId, ActiveWorkerTask)> = {
                     let guard = sup.active_worker_tasks.lock();
@@ -1151,6 +1169,8 @@ impl Supervisor {
     }
 
     fn bump_stop_epoch(&self, key: &str) {
+        // Callers hold the inbox lock while discarding queued turns.
+        self.run_revision.fetch_add(1, Ordering::Release);
         *self.stop_epochs.lock().entry(key.to_string()).or_insert(0) += 1;
     }
 
@@ -1278,26 +1298,13 @@ impl Supervisor {
 
     /// Kills processes whose agent was stopped, archived or removed without going through the supervisor.
     async fn stop_unowned_runs(&self) {
-        for run in self.store.list_unfinished_agent_runs().unwrap_or_default() {
-            let sys = Principal::operator(run.workspace_id.clone(), "system:supervisor");
-            let owned = self
-                .store
-                .get_mission(&sys, &run.mission_id)
-                .is_ok_and(|m| m.status == helmroom_core::types::MissionStatus::Active)
-                && run.worker_id.as_ref().is_none_or(|wid| {
-                    self.store
-                        .get_worker(&sys, wid)
-                        .is_ok_and(|w| !w.state.is_terminal())
-                });
-            if owned {
-                continue;
-            }
-            match run.worker_id {
-                Some(wid) => {
-                    self.terminate_worker_pids(&run.mission_id, &[wid], true)
-                        .await;
-                }
-                None => self.terminate_captain(&run.mission_id).await,
+        let Ok(unowned) = off_the_async_path(|| self.store.unowned_runs()) else {
+            return;
+        };
+        for (mission, worker) in unowned {
+            match worker {
+                Some(wid) => self.terminate_worker_pids(&mission, &[wid], true).await,
+                None => self.terminate_captain(&mission).await,
             }
         }
     }
@@ -1610,7 +1617,13 @@ impl Supervisor {
         let summary = format!("{} ({}): {}", status.phase, status.model, status.detail);
         // why: clients apply `run_status` directly, so events must leave in the same order the states were written
         let mut states = self.run_states.lock();
-        states.insert(key, status.clone());
+        let busy = status.is_busy();
+        let old = states.insert(key, status.clone());
+        self.run_revision.fetch_add(1, Ordering::Release);
+        let transition = old
+            .as_ref()
+            .is_none_or(|prev| prev.phase != status.phase || prev.started_at != status.started_at);
+        let was_busy = old.is_some_and(|old| old.is_busy());
         self.emit_run_state_event(
             workspace_id,
             mission_id,
@@ -1618,7 +1631,18 @@ impl Supervisor {
             summary,
             SystemClock.now(),
             status,
+            transition,
         );
+        drop(states);
+        if was_busy != busy {
+            self.notify_pending_reports(mission_id);
+        }
+    }
+
+    fn notify_pending_reports(&self, mission_id: &MissionId) {
+        if let Some(wake) = self.pending_crew_reports.lock().get(mission_id) {
+            wake.changed.notify_one();
+        }
     }
 
     /// The sandbox note a status carries: the stage while a turn runs, and the failure only on the error that follows it.
@@ -1652,25 +1676,31 @@ impl Supervisor {
         summary: String,
         created_at: Timestamp,
         status: AgentRunStatus,
+        transition: bool,
     ) {
-        let _ = self.events_tx.send(Event {
-            seq: self.last_published_seq.load(Ordering::Acquire),
-            workspace_id: workspace_id.clone(),
-            mission_id: Some(mission_id.clone()),
-            worker_id: worker_id.cloned(),
-            actor_type: if worker_id.is_some() {
-                "worker".to_string()
-            } else {
-                "captain".to_string()
+        self.events_tx.status(
+            &run_state_key(mission_id, worker_id),
+            Event {
+                // Like usage updates, a preview has no durable replay position.
+                seq: 0,
+                workspace_id: workspace_id.clone(),
+                mission_id: Some(mission_id.clone()),
+                worker_id: worker_id.cloned(),
+                actor_type: if worker_id.is_some() {
+                    "worker".to_string()
+                } else {
+                    "captain".to_string()
+                },
+                actor_id: worker_id
+                    .map(|w| w.as_str().to_string())
+                    .unwrap_or_else(|| mission_id.as_str().to_string()),
+                kind: "agent.state".to_string(),
+                summary,
+                created_at,
+                run_status: Some(status),
             },
-            actor_id: worker_id
-                .map(|w| w.as_str().to_string())
-                .unwrap_or_else(|| mission_id.as_str().to_string()),
-            kind: "agent.state".to_string(),
-            summary,
-            created_at,
-            run_status: Some(status),
-        });
+            transition,
+        );
     }
 
     fn note_run_activity(
@@ -1686,6 +1716,7 @@ impl Supervisor {
         let Some(st) = states.get_mut(&key).filter(|st| st.is_busy()) else {
             return;
         };
+        self.run_revision.fetch_add(1, Ordering::Release);
         st.last_activity_at = Some(now);
         let new_preview =
             preview.filter(|p| !p.is_empty() && st.last_output_preview.as_ref() != Some(p));
@@ -1697,7 +1728,15 @@ impl Supervisor {
             st.updated_at = now;
             let summary = format!("{} ({}): {}", st.phase, st.model, st.detail);
             let status = st.clone();
-            self.emit_run_state_event(workspace_id, mission_id, worker_id, summary, now, status);
+            self.emit_run_state_event(
+                workspace_id,
+                mission_id,
+                worker_id,
+                summary,
+                now,
+                status,
+                false,
+            );
         }
     }
 
@@ -1765,6 +1804,7 @@ impl Supervisor {
         let key = run_state_key(mission_id, worker_id);
         let (total, human, auto, items) = self.queue_snapshot(&key);
         let mut states = self.run_states.lock();
+        self.run_revision.fetch_add(1, Ordering::Release);
         if let Some(st) = states.get_mut(&key) {
             st.queued_turns = total;
             st.queued_human_turns = human;
@@ -1782,6 +1822,7 @@ impl Supervisor {
                 summary,
                 SystemClock.now(),
                 status,
+                false,
             );
         }
     }
@@ -1975,10 +2016,43 @@ impl Supervisor {
         st
     }
 
+    pub(crate) fn run_revision(&self) -> u64 {
+        self.run_revision.load(Ordering::Acquire)
+    }
+
+    /// PID liveness is computed on reads and may change without a state
+    /// write. Check only the agents included by this view, outside the lock.
+    pub(crate) fn live_pids(&self, mission: Option<&MissionId>) -> Vec<u32> {
+        let mut pids: Vec<_> = self
+            .run_states
+            .lock()
+            .iter()
+            .filter(|(key, state)| {
+                state.is_busy()
+                    && match mission {
+                        Some(mid) => key
+                            .split_once(':')
+                            .is_some_and(|(id, _)| id == mid.as_str()),
+                        None => key.ends_with(":captain"),
+                    }
+            })
+            .filter_map(|(_, state)| state.pid)
+            .collect();
+        pids.retain(|pid| is_os_pid_or_group_alive(*pid));
+        pids.sort_unstable();
+        pids
+    }
+
     pub fn clear_run_state(&self, mission_id: &MissionId, worker_id: Option<&WorkerId>) {
         let key = run_state_key(mission_id, worker_id);
-        self.run_states.lock().remove(&key);
+        {
+            let mut states = self.run_states.lock();
+            states.remove(&key);
+            self.events_tx.clear_status(&key);
+            self.run_revision.fetch_add(1, Ordering::Release);
+        }
         self.sandbox_notes.lock().remove(&key);
+        self.notify_pending_reports(mission_id);
     }
 
     #[must_use]
@@ -2207,6 +2281,13 @@ impl Supervisor {
             .store
             .get_mission_worker_defaults(&mission.workspace_id, &mission.id)
             .ok();
+        let role_routing = if mission.hillclimb_enabled {
+            self.store
+                .get_mission_role_routing_internal(&mission.workspace_id, &mission.id)
+                .ok()
+        } else {
+            None
+        };
         build_captain_system_prompt(
             mission,
             worker,
@@ -2214,6 +2295,7 @@ impl Supervisor {
             project_name,
             skills_section,
             crew_defaults.as_ref(),
+            role_routing.as_ref(),
         )
     }
 
@@ -2321,22 +2403,31 @@ impl Supervisor {
         self.render_node_system_prompt(mission, worker, parent_name, project_name)
     }
 
+    pub(crate) fn subscribe_frames(&self) -> broadcast::Receiver<Arc<Frame>> {
+        self.events_tx.frames()
+    }
+
     pub fn publish_latest_events(&self, principal: &Principal, since_seq: i64) {
-        let cursor = if since_seq > 0 {
-            since_seq
-        } else {
-            self.last_published_seq.load(Ordering::Acquire)
-        };
-        if let Ok(events) = self.store.list_events_since(principal, cursor, 128) {
-            let mut max_seq = cursor;
-            for ev in events {
-                if ev.seq > max_seq {
-                    max_seq = ev.seq;
+        // The read, ordered sends and cursor advance form one operation. Different
+        // workspaces share SQLite sequence numbers but never share a cursor.
+        const PAGE: usize = 128;
+        let mut published = self.published.lock();
+        let cursor = published
+            .entry(principal.workspace_id.clone())
+            .or_insert(since_seq.max(0));
+        while let Ok(events) = self.store.list_events_since(principal, *cursor, PAGE) {
+            let more = events.len() == PAGE;
+            for event in events {
+                if let Some(mid) = &event.mission_id
+                    && event.kind.starts_with("worker.")
+                {
+                    self.notify_pending_reports(mid);
                 }
-                let _ = self.events_tx.send(ev);
+                *cursor = event.seq;
+                self.events_tx.send(event, Some(&self.store));
             }
-            if max_seq > cursor {
-                self.last_published_seq.fetch_max(max_seq, Ordering::AcqRel);
+            if !more {
+                break;
             }
         }
     }
@@ -5224,20 +5315,12 @@ impl Supervisor {
             };
             let turn_lock = sup.agent_turn_lock(&mission_id, None);
             let _turn_guard = turn_lock.lock().await;
-            let sys = Principal::operator(workspace_id.clone(), "system:supervisor");
             loop {
-                let remaining_active = sup.store.list_workers(&sys, Some(&mission_id)).ok().map_or(
-                    0usize,
-                    |workers| {
-                        workers
-                            .iter()
-                            .filter(|w| {
-                                w.parent_worker_id.is_none()
-                                    && matches!(w.state, WorkerState::Running | WorkerState::Queued)
-                            })
-                            .count()
-                    },
-                );
+                let remaining_active = off_the_async_path(|| {
+                    sup.store
+                        .active_direct_workers(&workspace_id, &mission_id)
+                        .unwrap_or_default()
+                });
                 let Some(batch) =
                     sup.pop_coalesced_batch(&workspace_id, &mission_id, None, remaining_active)
                 else {
@@ -7603,6 +7686,7 @@ impl Supervisor {
         let should_spawn = {
             let mut map = self.pending_crew_reports.lock();
             if let Some(wake) = map.get_mut(&mission_id) {
+                wake.changed.notify_one();
                 wake.last_updated_at = now;
                 let same_worker: Vec<(usize, Option<CrewReportKind>)> = wake
                     .entries
@@ -7628,6 +7712,7 @@ impl Supervisor {
                 map.insert(
                     mission_id.clone(),
                     PendingCaptainWake {
+                        changed: Arc::default(),
                         entries: vec![PendingCrewReport {
                             worker_id,
                             worker_name,
@@ -7647,67 +7732,73 @@ impl Supervisor {
         }
         let sup = Arc::clone(self);
         tokio::spawn(async move {
-            let sys = Principal::operator(workspace_id.clone(), "system:supervisor");
+            let prefix = format!("{}:", mission_id.as_str());
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 if sup.is_captain_busy(&mission_id) {
-                    sup.fold_pending_crew_reports_into_inbox(&workspace_id, &mission_id);
-                    return;
+                    break;
                 }
                 let snapshot = {
                     let map = sup.pending_crew_reports.lock();
-                    map.get(&mission_id).map(|w| {
-                        let has_failure =
-                            w.entries.iter().any(|e| e.kind == CrewReportKind::Failed);
-                        let has_explicit = w
-                            .entries
-                            .iter()
-                            .any(|e| e.kind == CrewReportKind::ExplicitMessage);
+                    map.get(&mission_id).map(|wake| {
+                        let urgent = wake.entries.iter().any(|e| {
+                            matches!(
+                                e.kind,
+                                CrewReportKind::Failed | CrewReportKind::ExplicitMessage
+                            )
+                        });
                         (
-                            w.started_at.elapsed(),
-                            w.last_updated_at.elapsed(),
-                            has_failure,
-                            has_explicit,
+                            Arc::clone(&wake.changed),
+                            wake.started_at,
+                            wake.last_updated_at,
+                            urgent,
                         )
                     })
                 };
-                let Some((since_start, since_last, has_failure, has_explicit)) = snapshot else {
+                let Some((changed, start, last, urgent)) = snapshot else {
                     return;
                 };
-
-                let active_direct = sup.store.list_workers(&sys, Some(&mission_id)).ok().map_or(
-                    0usize,
-                    |workers| {
-                        let states = sup.run_states.lock();
-                        workers
-                            .iter()
-                            .filter(|w| w.parent_worker_id.is_none())
-                            .filter(|w| {
-                                let wkey = run_state_key(&mission_id, Some(&w.id));
-                                let live_busy =
-                                    states.get(&wkey).is_some_and(AgentRunStatus::is_busy);
-                                live_busy
-                                    || matches!(w.state, WorkerState::Running | WorkerState::Queued)
-                            })
-                            .count()
-                    },
-                );
-
-                let ready_to_flush = if active_direct == 0 {
-                    since_last >= std::time::Duration::from_millis(1200)
-                } else if has_failure || has_explicit {
-                    since_last >= std::time::Duration::from_millis(4000)
-                        || since_start >= std::time::Duration::from_secs(15)
+                let quiet_until = last + Duration::from_millis(1200);
+                let deadline = if urgent {
+                    (last + Duration::from_secs(4)).min(start + Duration::from_secs(15))
                 } else {
-                    since_start >= std::time::Duration::from_secs(25)
+                    start + Duration::from_secs(25)
                 };
-
-                if ready_to_flush {
+                let now = Instant::now();
+                if now >= deadline {
                     break;
                 }
+                let next = if now < quiet_until {
+                    quiet_until.min(deadline)
+                } else {
+                    // A live turn can outlast its durable running state. Recheck
+                    // parentage without fetching prompts or holding a lock in SQLite.
+                    let live: Vec<_> = sup
+                        .run_states
+                        .lock()
+                        .iter()
+                        .filter_map(|(key, state)| {
+                            let id = key.strip_prefix(&prefix)?;
+                            (id != "captain" && state.is_busy()).then(|| id.to_owned())
+                        })
+                        .collect();
+                    let active = off_the_async_path(|| {
+                        sup.store
+                            .has_busy_direct_worker(&workspace_id, &mission_id, &live)
+                    });
+                    if matches!(active, Ok(false)) {
+                        break;
+                    }
+                    // Fallback for state changes made outside this supervisor.
+                    (now + Duration::from_secs(3)).min(deadline)
+                };
+                tokio::select! {
+                    _ = changed.notified() => {},
+                    _ = tokio::time::sleep_until(next.into()) => {},
+                }
             }
-
-            sup.fold_pending_crew_reports_into_inbox(&workspace_id, &mission_id);
+            off_the_async_path(|| {
+                sup.fold_pending_crew_reports_into_inbox(&workspace_id, &mission_id)
+            });
         });
     }
 
@@ -8285,6 +8376,33 @@ fn env_var_compat(primary: &str, legacy: &str) -> Option<String> {
         .or_else(|| env::var(legacy).ok().filter(|v| !v.trim().is_empty()))
 }
 
+fn format_role_entry_for_prompt(entry: &helmroom_core::RoleEntry) -> String {
+    match &entry.selector {
+        helmroom_core::ModelSelector::Exact { provider, model } => {
+            format!("{} / {} ({})", provider.id(), model, entry.effort.as_str())
+        }
+        helmroom_core::ModelSelector::Match {
+            providers,
+            max_cost,
+        } => {
+            let prov_part = if providers.is_empty() {
+                "any plan".to_string()
+            } else {
+                providers
+                    .iter()
+                    .map(|p| p.id())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            };
+            let cost_part = match max_cost {
+                Some(tier) => format!("any {}", tier.label()),
+                None => "any connected".to_string(),
+            };
+            format!("{cost_part} [{prov_part}] ({})", entry.effort.as_str())
+        }
+    }
+}
+
 fn build_captain_system_prompt(
     mission: &Mission,
     worker: Option<&Worker>,
@@ -8292,6 +8410,7 @@ fn build_captain_system_prompt(
     project_name: Option<&str>,
     skills_section: &str,
     crew_defaults: Option<&WorkerDefaults>,
+    role_routing: Option<&helmroom_core::RoleRoutingConfig>,
 ) -> String {
     let mut lines = vec![
         "You are operating inside Helmroom, a local multi-agent command room desktop app."
@@ -8309,16 +8428,25 @@ fn build_captain_system_prompt(
         } else {
             format!("Captain \"{parent}\"")
         };
+        let role_tag = if w.role != helmroom_core::types::WorkerRole::General {
+            format!(", role: {}", w.role.as_str())
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "Your identity: Crewmate \"{}\" (id: {}, depth: {}, parent: {}, title: \"{}\") under Captain \"{}\" (mission: {}).",
+            "Your identity: Crewmate \"{}\" (id: {}, depth: {}, parent: {}, title: \"{}\"{}) under Captain \"{}\" (mission: {}).",
             w.name,
             w.id.as_str(),
             w.depth,
             parent_desc,
             w.title,
+            role_tag,
             mission.captain_name,
             mission.id.as_str()
         ));
+        if let Some(guidance) = w.role.briefing_guidance() {
+            lines.push(guidance.to_string());
+        }
     } else {
         let mut head = format!(
             "Your identity: Captain \"{}\" (mission: {}).",
@@ -8439,6 +8567,61 @@ fn build_captain_system_prompt(
                 "Human-created pins are protected. Agents may edit or delete only their own pins, ",
                 "and Captains may also manage pins created by their crew.",
             ).to_string(),
+        );
+    }
+    if mission.hillclimb_enabled {
+        lines.push(
+            "- Hillclimb mode is ENABLED for this room: publish benchmarks, lineage, ideas, gaps & brief via `helmroom progress show|set|clear --mission \"$HELMROOM_MISSION_ID\" ...` (with sealed holdout `vault_path` locks enforced against crewmates), inspect configured specialist models anytime via `helmroom progress roles --mission \"$HELMROOM_MISSION_ID\" --json`, post inline cards via `helmroom card post|list|update --mission \"$HELMROOM_MISSION_ID\" ...` (`decision`, `notice`, `media_compare`, `ab_pick`), and spawn specialists with `--role scout|researcher|implementer|reviewer|evaluator`."
+                .to_string(),
+        );
+        lines.push(
+            "- Specialist diversification rule (IMPORTANT): You can inspect each role's allowed models and choose which provider/model/reasoning to spin up yourself (or omit model flags to auto-pick from that role's list). Whenever you spin up multiple `researcher` or `implementer` crewmates, explicitly diversify across different providers and models from their available options (checking `helmroom usage --json` and `helmroom crewmate list --mission \"$HELMROOM_MISSION_ID\" --json`) rather than putting every lane on the same model."
+                .to_string(),
+        );
+        if let Some(cfg) = role_routing {
+            let active_rules: Vec<_> = cfg.roles.iter().filter(|r| !r.entries.is_empty()).collect();
+            if !active_rules.is_empty() {
+                lines.push(
+                    "- Specialist role models available to spin up in this room:".to_string(),
+                );
+                for rule in active_rules {
+                    let entries = rule
+                        .entries
+                        .iter()
+                        .map(format_role_entry_for_prompt)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let note = match rule.role {
+                        helmroom_core::types::WorkerRole::Researcher
+                        | helmroom_core::types::WorkerRole::Implementer => {
+                            " [diversify across providers/models]"
+                        }
+                        helmroom_core::types::WorkerRole::Reviewer
+                            if rule.avoid_author_provider =>
+                        {
+                            " [prefer a different provider than the author]"
+                        }
+                        _ => "",
+                    };
+                    lines.push(format!("  * {}: {entries}{note}", rule.role.as_str()));
+                }
+                if cfg.allow_any_free_models {
+                    lines.push(
+                        "  * free models: any connected `:free` / zero-cost model is allowed."
+                            .to_string(),
+                    );
+                } else if !cfg.approved_free_models.is_empty() {
+                    lines.push(format!(
+                        "  * approved free models: {}",
+                        cfg.approved_free_models.join(", ")
+                    ));
+                }
+            }
+        }
+    } else {
+        lines.push(
+            "- Interactive chat cards & optional progress: `helmroom card post|list|update --mission \"$HELMROOM_MISSION_ID\" ...` (`decision`, `notice`, `media_compare`, `ab_pick`). If the room runs benchmarks or hillclimbing, `helmroom progress show|set|clear --mission \"$HELMROOM_MISSION_ID\" ...` publishes the top progress bar (and enables Hillclimb mode)."
+                .to_string(),
         );
     }
     lines.push(
@@ -8695,6 +8878,15 @@ fn build_augmented_path(resolved: &Path) -> Option<std::ffi::OsString> {
         return None;
     }
     env::join_paths(dirs).ok()
+}
+
+/// The folders, in order, in which a provider CLI started from `resolved` finds a program it names without a path.
+// why: a wrapper script that ends in `exec codex` runs whichever `codex` comes first here, so this is the list that says which program that is
+pub(crate) fn provider_search_dirs(resolved: &Path) -> Vec<PathBuf> {
+    build_augmented_path(resolved)
+        .or_else(|| env::var_os("PATH"))
+        .map(|path| env::split_paths(&path).collect())
+        .unwrap_or_default()
 }
 
 #[cfg(unix)]
@@ -9269,7 +9461,7 @@ fn cleanup_run_files(stdout_path: &Path, stderr_path: &Path, exit_path: &Path) {
 fn drain_stdout_file(
     stdout_file: &mut Option<std::fs::File>,
     stdout_path: &Path,
-    pending: &mut Vec<u8>,
+    pending: &mut StdoutLines,
     provider: ProviderPlan,
     run_id: Option<&str>,
     skills_dir: &str,
@@ -9280,63 +9472,45 @@ fn drain_stdout_file(
     emitted_streaming: &mut bool,
     state_target: &mut RunStateTarget<'_>,
     flush_partial: bool,
-) -> bool {
-    let mut read_any = false;
+) -> usize {
+    let mut emit = |line: &str| {
+        process_harness_line(
+            line,
+            provider,
+            run_id,
+            skills_dir,
+            attached_skills,
+            observed_pulled_skills,
+            observed_paths,
+            out,
+            emitted_streaming,
+            state_target,
+        );
+    };
     if stdout_file.is_none() && !stdout_path.as_os_str().is_empty() {
         *stdout_file = std::fs::File::open(stdout_path).ok();
     }
+    let mut read = 0;
     if let Some(file) = stdout_file.as_mut() {
         let mut buf = [0u8; 8192];
-        loop {
+        // Yield between chunks of backlog, but always drain through EOF at exit.
+        while flush_partial || read < STDOUT_QUANTUM {
             match file.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    read_any = true;
-                    pending.extend_from_slice(&buf[..n]);
+                    read += n;
+                    pending.push(&buf[..n], &mut emit);
                 }
             }
         }
     }
-    while let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
-        let mut raw_line: Vec<u8> = pending.drain(..=nl_pos).collect();
-        while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
-            raw_line.pop();
-        }
-        let line = String::from_utf8_lossy(&raw_line);
-        process_harness_line(
-            &line,
-            provider,
-            run_id,
-            skills_dir,
-            attached_skills,
-            observed_pulled_skills,
-            observed_paths,
-            out,
-            emitted_streaming,
-            state_target,
-        );
+    if flush_partial {
+        pending.finish(emit);
     }
-    if flush_partial && !pending.is_empty() {
-        let mut raw_line = std::mem::take(pending);
-        while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
-            raw_line.pop();
-        }
-        let line = String::from_utf8_lossy(&raw_line);
-        process_harness_line(
-            &line,
-            provider,
-            run_id,
-            skills_dir,
-            attached_skills,
-            observed_pulled_skills,
-            observed_paths,
-            out,
-            emitted_streaming,
-            state_target,
-        );
-    }
-    read_any
+    read
 }
+
+const STDOUT_QUANTUM: usize = 256 * 1024;
 
 fn is_waiting_bg_stderr(line: &str) -> bool {
     let low = line.to_ascii_lowercase();
@@ -9504,8 +9678,8 @@ async fn tail_detached_harness(
     let owned_child = child.is_some();
     // why: a turn that runs in a sandbox VM has no process on this machine; its output reaches the same run files through a task this handle stops
     let remote = state_target.sup.sandbox_run(run_id);
-    let skills_dir = match remote.as_ref() {
-        Some(remote) => remote.guest_skills_dir.clone(),
+    let mut skills_dir = match remote.as_ref() {
+        Some(remote) => remote.guest_skills_dir.lock().clone(),
         None => state_target.sup.store.skills_dir().display().to_string(),
     };
     let (attached_skills, mut observed_paths) = off_the_async_path(|| {
@@ -9532,7 +9706,7 @@ async fn tail_detached_harness(
     let mut emitted_streaming = false;
     let mut stdout_file: Option<std::fs::File> = None;
     let mut stderr_file: Option<std::fs::File> = None;
-    let mut pending: Vec<u8> = Vec::new();
+    let mut pending = StdoutLines::default();
     let mut lost_process = false;
     let mut quiet_ticks = 0u32;
     let mut bg_wait_since: Option<std::time::Instant> = None;
@@ -9588,6 +9762,7 @@ async fn tail_detached_harness(
             let stage = remote.stage();
             if stage != sandbox_stage {
                 sandbox_stage = stage;
+                skills_dir = remote.guest_skills_dir.lock().clone();
                 sandbox_seam::report_stage(state_target, remote, stage);
             }
         }
@@ -9609,7 +9784,7 @@ async fn tail_detached_harness(
         }
         // why: reading the run files, parsing their lines and the writes that follow all block, so each pass runs off the async path and the other tasks on this thread keep moving
         let reattached = child.is_none();
-        let (out_active, err_res, tick_exit_code, pid_gone) = off_the_async_path(|| {
+        let (out_bytes, err_res, tick_exit_code, pid_gone) = off_the_async_path(|| {
             // why: a process seen alive here may end before its exit file is read below, and then the next pass finds it gone
             let pid_gone = reattached && (pid == 0 || !is_os_pid_or_group_alive(pid));
             let out_active = drain_stdout_file(
@@ -9630,6 +9805,7 @@ async fn tail_detached_harness(
             let err_res = drain_stderr_preview(&mut stderr_file, stderr_path, state_target);
             (out_active, err_res, read_exit_code(exit_path), pid_gone)
         });
+        let out_active = out_bytes > 0;
         if out_active {
             last_stdout_at = std::time::Instant::now();
             if out.final_reply.trim().is_empty() {
@@ -9764,7 +9940,16 @@ async fn tail_detached_harness(
             break;
         }
 
-        let sleep_ms = if quiet_ticks < 6 { 45 } else { 150 };
+        if out_bytes >= STDOUT_QUANTUM {
+            tokio::task::yield_now().await;
+            continue;
+        }
+        // Fast follow-up for a burst. Keep the quiet polling interval unchanged.
+        let sleep_ms = match quiet_ticks {
+            0..=1 => 15,
+            2..=4 => 60,
+            _ => 150,
+        };
         tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
     }
 
@@ -9827,6 +10012,7 @@ async fn run_harness_once(
     if let Some((manager, profile)) = sandbox_seam::sandbox_profile_for(state_target)? {
         // why: the agent's session lives in its VM, so a one-off run for it has to happen there too
         return run_harness_once_in_sandbox(
+            resolved,
             manager,
             profile,
             args,
@@ -9931,6 +10117,7 @@ async fn run_harness_once(
 /// The one-off run of an agent that lives in a sandbox: same parsing, with the command running in the agent's VM.
 #[allow(clippy::too_many_arguments)]
 async fn run_harness_once_in_sandbox(
+    resolved: &Path,
     manager: Arc<SandboxManager>,
     profile: helmroom_core::sandbox::SandboxProfile,
     args: &[String],
@@ -9961,6 +10148,7 @@ async fn run_harness_once_in_sandbox(
         state_target,
         manager,
         profile,
+        resolved,
         run_files.path(),
         &run_id,
         0,
@@ -9976,7 +10164,7 @@ async fn run_harness_once_in_sandbox(
     let mut out = HarnessRunOutcome::default();
     let mut emitted_streaming = false;
     let mut stdout_file: Option<std::fs::File> = None;
-    let mut pending: Vec<u8> = Vec::new();
+    let mut pending = StdoutLines::default();
     let mut sandbox_stage = sandbox_seam::TurnStage::StartingVm;
     loop {
         let done = remote.done.is_cancelled();
@@ -9985,14 +10173,14 @@ async fn run_harness_once_in_sandbox(
             sandbox_stage = stage;
             sandbox_seam::report_stage(state_target, &remote, stage);
         }
-        off_the_async_path(|| {
+        let read = off_the_async_path(|| {
             drain_stdout_file(
                 &mut stdout_file,
                 &handle.stdout_path,
                 &mut pending,
                 provider,
                 None,
-                &remote.guest_skills_dir,
+                &remote.guest_skills_dir.lock(),
                 &attached_skills,
                 &mut observed_pulled_skills,
                 &mut observed_paths,
@@ -10005,7 +10193,11 @@ async fn run_harness_once_in_sandbox(
         if done {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        if read >= STDOUT_QUANTUM {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(if read > 0 { 15 } else { 120 })).await;
+        }
     }
     out.exit_code = read_exit_code_off_path(&handle.exit_path);
     out.stderr_raw = off_the_async_path(|| read_stderr_capped(&handle.stderr_path));
@@ -11243,7 +11435,8 @@ mod tests {
             )
             .expect("spawn worker");
 
-        let captain_prompt = build_captain_system_prompt(&mission, None, None, None, "", None);
+        let captain_prompt =
+            build_captain_system_prompt(&mission, None, None, None, "", None, None);
         assert!(captain_prompt.contains("[SILENT]"));
 
         let worker_prompt = build_captain_system_prompt(
@@ -11252,6 +11445,7 @@ mod tests {
             Some(&mission.captain_name),
             None,
             "",
+            None,
             None,
         );
         assert!(!worker_prompt.contains("[SILENT]"));
@@ -11710,7 +11904,7 @@ mod tests {
                 ProviderPlan::Claude,
             )
             .expect("mission");
-        let cap_prompt = build_captain_system_prompt(&mission, None, None, None, "", None);
+        let cap_prompt = build_captain_system_prompt(&mission, None, None, None, "", None, None);
         assert!(cap_prompt.contains("helmroom schedule create"));
         assert!(cap_prompt.contains("--in 1m"));
         assert!(cap_prompt.contains("--every 1m"));
@@ -11726,7 +11920,7 @@ mod tests {
             )
             .expect("worker");
         let worker_prompt =
-            build_captain_system_prompt(&mission, Some(&worker), None, None, "", None);
+            build_captain_system_prompt(&mission, Some(&worker), None, None, "", None, None);
         assert!(worker_prompt.contains("helmroom schedule create"));
         assert!(worker_prompt.contains("--crewmate \"$HELMROOM_CREWMATE_ID\""));
         assert!(worker_prompt.contains("--in 1m"));
@@ -11739,7 +11933,7 @@ mod tests {
         let mission = store
             .create_mission(&op, "Pins", "Reference", "", "main", ProviderPlan::Claude)
             .expect("mission");
-        let cap_prompt = build_captain_system_prompt(&mission, None, None, None, "", None);
+        let cap_prompt = build_captain_system_prompt(&mission, None, None, None, "", None, None);
         assert!(
             cap_prompt
                 .contains("durable standing rules, key commands, and lasting reference notes only")
@@ -11751,6 +11945,76 @@ mod tests {
         assert!(cap_prompt.contains("Update or delete your own obsolete pins"));
         assert!(cap_prompt.contains("helmroom pin delete <pin_id>"));
         assert!(cap_prompt.contains("Human-created pins are protected"));
+    }
+
+    #[test]
+    fn hillclimb_briefing_exposes_role_models_and_diversification_rule() {
+        let (_tmp, store, sup) = setup_live_supervisor();
+        let op = Principal::operator(WorkspaceId::default_workspace(), "local");
+        let mission = store
+            .create_mission(&op, "Remnant", "Climb", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let mission = store
+            .enable_mission_hillclimb(&op, &mission.id)
+            .expect("enable hillclimb");
+        store
+            .put_mission_role_routing(
+                &op,
+                &mission.id,
+                &helmroom_core::RoleRoutingConfig {
+                    roles: vec![
+                        helmroom_core::RoleRouting {
+                            role: helmroom_core::types::WorkerRole::Researcher,
+                            strategy: helmroom_core::RoleStrategy::Council,
+                            entries: vec![
+                                helmroom_core::RoleEntry {
+                                    id: "r1".into(),
+                                    selector: helmroom_core::ModelSelector::Exact {
+                                        provider: ProviderPlan::Claude,
+                                        model: "claude-opus-4-6".into(),
+                                    },
+                                    effort: ReasoningEffort::High,
+                                },
+                                helmroom_core::RoleEntry {
+                                    id: "r2".into(),
+                                    selector: helmroom_core::ModelSelector::Exact {
+                                        provider: ProviderPlan::Gemini,
+                                        model: "gemini-4-neon".into(),
+                                    },
+                                    effort: ReasoningEffort::High,
+                                },
+                            ],
+                            avoid_author_provider: false,
+                        },
+                        helmroom_core::RoleRouting {
+                            role: helmroom_core::types::WorkerRole::Implementer,
+                            strategy: helmroom_core::RoleStrategy::Council,
+                            entries: vec![helmroom_core::RoleEntry {
+                                id: "i1".into(),
+                                selector: helmroom_core::ModelSelector::Exact {
+                                    provider: ProviderPlan::Codex,
+                                    model: "gpt-5.4".into(),
+                                },
+                                effort: ReasoningEffort::High,
+                            }],
+                            avoid_author_provider: false,
+                        },
+                    ],
+                    allow_any_free_models: true,
+                    approved_free_models: Vec::new(),
+                },
+            )
+            .expect("save routing");
+        let prompt = sup.render_node_system_prompt(&mission, None, None, None);
+        assert!(prompt.contains("helmroom progress roles"));
+        assert!(prompt.contains("explicitly diversify across different providers and models"));
+        assert!(prompt.contains("claude / claude-opus-4-6 (high), gemini / gemini-4-neon (high) [diversify across providers/models]"));
+        assert!(
+            prompt.contains(
+                "implementer: codex / gpt-5.4 (high) [diversify across providers/models]"
+            )
+        );
+        assert!(prompt.contains("any connected `:free` / zero-cost model is allowed"));
     }
 
     fn outcome_from_lines(

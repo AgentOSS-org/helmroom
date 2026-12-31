@@ -54,6 +54,60 @@ if (-not $sshKeygen) {
   throw "OpenSSH ssh-keygen is required to verify signed releases (built into Windows 10/11)."
 }
 
+# why: a script, a CI job or a redirected run gets the same plain lines as always, and nothing there waits for a key
+function Test-PersonIsHere {
+  if ($NoRunDemo -or $env:CI -or $env:NO_COLOR) { return $false }
+  if (-not [Environment]::UserInteractive) { return $false }
+  try {
+    return -not ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected)
+  } catch {
+    return $false
+  }
+}
+
+# why: -Version can install a release from before the guided setup, which has none to offer
+function Test-HasSetup([string]$Cli, [string]$Tag) {
+  $before = $ErrorActionPreference
+  try {
+    # why: with "Stop", Windows PowerShell turns a line on stderr of a redirected program into an error of its own
+    $ErrorActionPreference = "Continue"
+    & $Cli setup --installed-version $Tag --help 2>&1 | Out-Null
+    return ($LASTEXITCODE -eq 0)
+  } catch {
+    return $false
+  } finally {
+    $ErrorActionPreference = $before
+  }
+}
+
+# why: an update replaces the files, but a Helmroom that runs on this computer stays the old version until it restarts
+function Write-Restart([string]$Cli, [string]$Tag) {
+  $before = $ErrorActionPreference
+  $said = $null
+  $code = -1
+  try {
+    $ErrorActionPreference = "Continue"
+    $said = (& $Cli status --json 2>$null | Out-String) | ConvertFrom-Json
+    $code = $LASTEXITCODE
+  } catch {
+    $said = $null
+  } finally {
+    $ErrorActionPreference = $before
+  }
+  if (-not $said) {
+    Write-Host "`nIf Helmroom is running, restart it with:`n  $Slug restart"
+  } elseif ($code -eq 0 -and $said.daemon_version -ne $Tag -and $said.url -match "//(127\.0\.0\.1|localhost|\[::1\])") {
+    Write-Host "`nHelmroom still runs the old version. Restart it with:`n  $Slug restart"
+  } else {
+    Write-Host "`nOpen Helmroom:`n  $Slug open"
+  }
+}
+
+$HadOne = Test-Path (Join-Path $BinDir "$Slug.exe")
+# why: Windows PowerShell redraws its progress bar for every block of a download, which makes a download many times slower
+$ProgressBefore = $ProgressPreference
+$ProgressPreference = "SilentlyContinue"
+
 $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("$Slug-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 
@@ -145,12 +199,25 @@ try {
     [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
     Write-Host "Added $BinDir to your user PATH (open a new terminal to use $Slug directly)."
   }
+  # why: the commands named below should also work in the terminal that ran the installer
+  if (($env:Path -split ";") -notcontains $BinDir) {
+    $env:Path = "$env:Path;$BinDir"
+  }
 
   Write-Host "Verified OpenSSH signature + SHA-256 and installed $Slug $Version into $BinDir"
-  if (-not $NoRunDemo) {
-    & (Join-Path $BinDir "$Slug.exe") --version
-    Write-Host "`nOpen Helmroom:`n  $Slug open`n`nOr try a 5-second demo:`n  $Slug demo --once"
+  $Cli = Join-Path $BinDir "$Slug.exe"
+  $Tag = $Version.TrimStart("v")
+  if ($HadOne) {
+    Write-Restart $Cli $Tag
+  } elseif (-not (Test-HasSetup $Cli $Tag)) {
+    Write-Host "`nOpen Helmroom:`n  $Slug open`nOr try a 5-second demo:`n  $Slug demo --once"
+  } elseif (Test-PersonIsHere) {
+    Write-Host ""
+    & $Cli setup --installed-version $Tag
+  } else {
+    Write-Host "`nSet up Helmroom:`n  $Slug setup`nThen open it:`n  $Slug open"
   }
 } finally {
+  $ProgressPreference = $ProgressBefore
   Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
 }

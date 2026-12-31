@@ -1,6 +1,7 @@
 import { useMemo, useRef } from "react";
 import type { Mission, Worker } from "../api/types";
 import type { WorkersByMission } from "./fleetSync";
+import { useKeyedMemo } from "./keyedMemo";
 import {
   buildCrewBreadcrumbs,
   deriveCaptainRefs,
@@ -28,7 +29,8 @@ export interface RoomPeople {
  * Picks out of the whole fleet what the open room draws.
  *
  * why: the chat room only names Captains and crewmates, so it is handed lists that stay the same
- * objects while token counts, summaries, and other Captains' crews change
+ * objects while token counts, summaries, and other Captains' crews change, and are still the same
+ * objects when the reader comes back from another room
  */
 export function useRoomPeople(
   missions: readonly Mission[],
@@ -53,16 +55,16 @@ export function useRoomPeople(
     return next;
   }, [missions]);
 
-  const missionCrewRef = useRef<readonly CrewRef[]>(EMPTY_CREW_REFS);
-  const missionCrew = useMemo(() => {
-    const next = deriveCrewRefs(missionCrewRef.current, missionWorkers);
-    missionCrewRef.current = next;
-    return next;
-  }, [missionWorkers]);
+  const missionCrew = useKeyedMemo<readonly CrewRef[]>(
+    missionId ?? "",
+    (previous = EMPTY_CREW_REFS) => deriveCrewRefs(previous, missionWorkers),
+    [missionWorkers],
+  );
 
-  const breadcrumbs = useMemo(
+  const breadcrumbs = useKeyedMemo(
+    `${missionId ?? ""}:${activeWorkerId ?? ""}`,
     () => buildCrewBreadcrumbs(missionCrew, activeWorkerId),
-    [missionCrew, activeWorkerId],
+    [missionCrew],
   );
 
   return useMemo(

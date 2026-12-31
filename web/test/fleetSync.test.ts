@@ -5,14 +5,20 @@ import {
   applyFleetWorkers,
   applyMissionWorkers,
   createFleetSyncScheduler,
+  createRowPatches,
+  dropPrompts,
   fleetSyncScopeForEvent,
   keepIfSameJson,
   mapSettledWithLimit,
   mergeWorkersPreservingPrompt,
+  overlayRows,
+  patchMissions,
+  patchWorkers,
   readMissionCrews,
   reconcileRowsById,
   replaceMission,
   sameWorkerSummary,
+  withPrompt,
   type FleetSyncRequest,
   type WorkersByMission,
 } from "../src/lib/fleetSync";
@@ -519,5 +525,93 @@ describe("reading several crews at once", () => {
 
   it("answers an empty request with an empty list", async () => {
     assert.deepEqual(await mapSettledWithLimit([], 4, async () => 1), []);
+  });
+});
+
+describe("rows that events bring", () => {
+  it("replace one crewmate and leave every other row, and every other crew, the same objects", () => {
+    const { map } = fleet(3, 4);
+    const row = { ...map.get("m-2")![1]!, state: "ready_for_review" as const };
+    const next = patchWorkers(map, [row]);
+    assert.equal(next.get("m-2")![1]!.state, "ready_for_review");
+    assert.equal(next.get("m-1"), map.get("m-1"));
+    for (const i of [0, 2, 3]) {
+      assert.equal(next.get("m-2")![i], map.get("m-2")![i]);
+    }
+  });
+
+  it("change nothing when they say what is known", () => {
+    const { map } = fleet(2, 3);
+    assert.equal(patchWorkers(map, reread(map.get("m-1")!)), map);
+  });
+
+  it("keep a prompt that was read, since they never carry one", () => {
+    const map = new Map([["m-1", [makeWorker("w-1", "m-1", { prompt: "Do it well." })]]]);
+    const next = patchWorkers(map, [makeWorker("w-1", "m-1", { last_summary: "Half way" })]);
+    assert.equal(next.get("m-1")![0]!.prompt, "Do it well.");
+    assert.equal(next.get("m-1")![0]!.last_summary, "Half way");
+  });
+
+  it("add a new crewmate where the daemon lists it, and move one whose depth changed", () => {
+    const at = (id: string, depth: number, created_at: number) => makeWorker(id, "m-1", { depth, created_at });
+    const map = new Map([["m-1", [at("a", 1, 10), at("b", 1, 30), at("c", 2, 5)]]]);
+    const order = (rows: readonly Worker[]) => patchWorkers(map, rows).get("m-1")!.map((w) => w.id);
+    assert.deepEqual(order([at("n", 1, 20)]), ["a", "n", "b", "c"]);
+    assert.deepEqual(order([at("n", 2, 9)]), ["a", "b", "c", "n"]);
+    assert.deepEqual(order([at("c", 1, 5)]), ["c", "a", "b"]);
+    assert.deepEqual(patchWorkers(new Map(), [at("a", 1, 1)]).get("m-1")!.length, 1);
+  });
+
+  it("put a Captain in its place, new or moved", () => {
+    const missions = [1, 2, 4].map((n) => makeMission(`m-${n}`, { sort_order: n }));
+    const order = (row: Mission) => patchMissions(missions, [row]).map((m) => m.id);
+    assert.deepEqual(order(makeMission("m-3", { sort_order: 3 })), ["m-1", "m-2", "m-3", "m-4"]);
+    assert.deepEqual(order(makeMission("m-1", { sort_order: 9 })), ["m-2", "m-4", "m-1"]);
+    assert.deepEqual(order(makeMission("m-2", { sort_order: 2, title: "New" })), ["m-1", "m-2", "m-4"]);
+    assert.equal(patchMissions(missions, [{ ...missions[0]! }]), missions, "and change nothing when nothing changed");
+  });
+
+  it("win over a read that began before they came, and not over one that began after", () => {
+    const patches = createRowPatches<Worker>();
+    const [old, fresh] = [makeWorker("w-1", "m-1"), makeWorker("w-1", "m-1", { title: "Fresh" })];
+    const other = makeWorker("w-2", "m-1");
+    patches.note(fresh, 5);
+    assert.deepEqual(overlayRows([old, other], patches.since(4)), [fresh, other]);
+    assert.deepEqual(overlayRows([other], patches.since(4)), [other, fresh], "a crewmate made since is added");
+    const read = [old, other];
+    assert.equal(overlayRows(read, patches.since(5)), read);
+    patches.drop("w-1");
+    assert.deepEqual(patches.since(0), []);
+  });
+
+  it("are remembered up to a limit", () => {
+    const patches = createRowPatches<{ readonly id: string }>();
+    for (let i = 0; i < 2_000; i += 1) {
+      patches.note({ id: `w-${i}` }, 1);
+    }
+    const held = patches.since(0);
+    assert.equal(held.length, 512);
+    assert.equal(held.at(-1)!.id, "w-1999");
+  });
+});
+
+describe("prompts of crewmates", () => {
+  it("are put on one crewmate, and taken off all but the open one", () => {
+    const { map } = fleet(2, 3);
+    const read = withPrompt(withPrompt(map, "m-1", "w-1-2", "Long one"), "m-2", "w-2-1", "Long two");
+    assert.equal(read.get("m-1")![1]!.prompt, "Long one");
+    assert.equal(read.get("m-1")![0], map.get("m-1")![0]);
+    const left = dropPrompts(read, (w) => w.id === "w-1-2");
+    assert.equal(left.get("m-1"), read.get("m-1"));
+    assert.equal(left.get("m-2")![0]!.prompt, "");
+    assert.equal(dropPrompts(left, (w) => w.id === "w-1-2"), left, "nothing changes when nothing is held");
+  });
+
+  it("change nothing for a crewmate that is not there, or already has it", () => {
+    const { map } = fleet(1, 1);
+    assert.equal(withPrompt(map, "m-1", "w-9", "x"), map);
+    assert.equal(withPrompt(map, "m-9", "w-1-1", "x"), map);
+    const once = withPrompt(map, "m-1", "w-1-1", "x");
+    assert.equal(withPrompt(once, "m-1", "w-1-1", "x"), once);
   });
 });

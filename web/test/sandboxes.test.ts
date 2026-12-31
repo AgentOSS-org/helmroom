@@ -1952,6 +1952,9 @@ describe("profile usage and driver settings", () => {
       "workspace_dir",
       "state_dir",
       "upload_cli",
+      "guest_home_dir",
+      "sync_cli_logins",
+      "sync_cli_providers",
       "cpu",
     ]);
     assert.equal(sandboxExtraConfigKeys("e2b").includes("envd_url"), true);
@@ -1961,6 +1964,9 @@ describe("profile usage and driver settings", () => {
       "workspace_dir",
       "state_dir",
       "upload_cli",
+      "guest_home_dir",
+      "sync_cli_logins",
+      "sync_cli_providers",
     ]);
   });
 });
