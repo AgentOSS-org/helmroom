@@ -1437,6 +1437,16 @@
   font-weight: 550;
 }
 
+/* why: a choice that cannot be made keeps its pill, so the row stays whole; the pill stays readable and in reach
+   of the keyboard, does not light up under the pointer, and the reason is written under the row */
+.sbx-pill[aria-disabled="true"],
+.sbx-pill[aria-disabled="true"]:hover,
+.sbx-pill[aria-disabled="true"]:focus-visible {
+  border-color: var(--line-strong);
+  color: var(--ink-quiet);
+  cursor: not-allowed;
+}
+
 .sbx-pair {
   align-items: start;
 }
@@ -1668,6 +1678,13 @@
   border-style: dashed;
   background: transparent;
   color: var(--ink-quiet);
+}
+
+/* A setting that is switched on and worth seeing at a glance, such as CLI logins that are copied into VMs. */
+.sbx-chip-accent {
+  border-color: transparent;
+  background: var(--accent-subtle);
+  color: var(--accent-text);
 }
 
 .sbx-profile-facts .sbx-profile-endpoint {

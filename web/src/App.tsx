@@ -169,6 +169,7 @@ import {
   SANDBOX_SOLO_MODE_TEXT,
   describeRoomSandbox,
   describeSandboxError,
+  readSandboxCliLoginSync,
   reconcileSandboxInstances,
   reconcileSandboxKinds,
   reconcileSandboxProfiles,
@@ -2750,6 +2751,34 @@ export function App() {
     () => (planUsage.length > 0 ? planUsage.flatMap((p) => p.accounts) : undefined),
     [planUsage],
   );
+  // why: where an account keeps its CLI login follows how it is connected, so what the daemon found is read again when that changes, and not each time a usage number moves
+  const sandboxLoginSeats = useMemo(
+    () =>
+      sandboxAccounts
+        ? sandboxAccounts
+            .map((account) =>
+              [
+                account.id,
+                account.provider,
+                account.enabled,
+                account.has_secret,
+                account.env_var_name,
+                account.config_dir,
+                account.cli_command ?? "",
+              ].join("\u0001"),
+            )
+            .join("\u0002")
+        : null,
+    [sandboxAccounts],
+  );
+  const sandboxLoginSeatsRef = useRef<string | null>(null);
+  useEffect(() => {
+    const before = sandboxLoginSeatsRef.current;
+    sandboxLoginSeatsRef.current = sandboxLoginSeats;
+    if (auth?.authenticated && before !== null && sandboxLoginSeats !== null && before !== sandboxLoginSeats) {
+      void refreshSandboxDetect();
+    }
+  }, [auth?.authenticated, sandboxLoginSeats, refreshSandboxDetect]);
   const roomAgentProvider = activeWorker ? activeWorker.provider : selectedMission?.captain_provider;
   const roomAgentAccountId = activeWorker ? activeWorker.account_id : selectedMission?.account_id;
   // why: what stands between this room's agent and its VM is said before the first message, not after a turn has failed on it
@@ -2759,10 +2788,16 @@ export function App() {
     }
     const notes: SandboxRoomNote[] = [];
     if (roomAgentProvider && sandboxAccounts) {
+      // why: a profile that copies this machine's CLI login into its VMs signs such an account in there, so the room must not warn that it cannot
+      const roomProfile = sandboxProfiles.find((profile) => profile.id === roomSandbox.profileId);
       const account = sandboxAgentAccountNote(
         { provider: roomAgentProvider, accountId: roomAgentAccountId },
         sandboxAccounts,
         roomSandbox.provider,
+        {
+          sync: roomProfile ? readSandboxCliLoginSync(roomProfile.extra_config_json) : undefined,
+          logins: sandboxDetect?.cli_logins,
+        },
       );
       if (account) {
         // why: this is what is known about the account before a turn, not a turn that failed, so it warns and does not alarm
@@ -2778,7 +2813,14 @@ export function App() {
       notes.push({ key: "solo", tone: "muted", label: "Solo mode", text: SANDBOX_SOLO_MODE_TEXT });
     }
     return notes.length > 0 ? notes : EMPTY_SANDBOX_ROOM_NOTES;
-  }, [roomSandbox, roomAgentProvider, roomAgentAccountId, sandboxAccounts]);
+  }, [
+    roomSandbox,
+    roomAgentProvider,
+    roomAgentAccountId,
+    sandboxAccounts,
+    sandboxProfiles,
+    sandboxDetect,
+  ]);
   const sandboxLoadError = sandboxProfilesError ?? sandboxInstancesError;
   const sandboxesInUse = sandboxProfiles.length > 0 || sandboxInstances.length > 0;
   const sandboxSettingsVisible = settingsOpen && settingsSection === "sandboxes";

@@ -3,6 +3,7 @@ import type {
   Mission,
   MissionSandboxPolicy,
   Project,
+  ProviderPlan,
   SandboxCapabilities,
   SandboxDetectResponse,
   SandboxExposedPortResponse,
@@ -1399,6 +1400,20 @@ function validateGuestPath(raw: string): string | null {
   return null;
 }
 
+/** `extra_config_json` key: copy the local CLI login of an agent's account into the VMs of the profile. */
+export const SANDBOX_SYNC_CLI_LOGINS_KEY = "sync_cli_logins";
+/** `extra_config_json` key: the providers to copy for; left out, every provider whose login can be copied. */
+export const SANDBOX_SYNC_CLI_PROVIDERS_KEY = "sync_cli_providers";
+/** `extra_config_json` key: the home folder of the VM's user, for a VM that gives commands no `HOME`. */
+export const SANDBOX_GUEST_HOME_DIR_KEY = "guest_home_dir";
+
+/** The providers whose local CLI login is a file the daemon can copy, in the order the console lists them. */
+export const SANDBOX_CLI_LOGIN_PROVIDERS: readonly ProviderPlan[] = ["codex", "claude", "grok", "gemini"];
+
+function isCliLoginProvider(value: unknown): value is ProviderPlan {
+  return SANDBOX_CLI_LOGIN_PROVIDERS.some((id) => id === value);
+}
+
 /** Why the driver settings are refused; null when they are empty or one acceptable JSON object. */
 export function validateSandboxExtraConfig(raw: string): string | null {
   const trimmed = raw.trim();
@@ -1427,6 +1442,29 @@ export function validateSandboxExtraConfig(raw: string): string | null {
       return `${key} ${problem}.`;
     }
   }
+  if (Object.hasOwn(parsed, SANDBOX_GUEST_HOME_DIR_KEY)) {
+    const value = parsed[SANDBOX_GUEST_HOME_DIR_KEY];
+    if (typeof value !== "string") {
+      return `${SANDBOX_GUEST_HOME_DIR_KEY} must be a string.`;
+    }
+    // why: the folder ends up in a command inside the VM, so only the characters a plain path is made of are let through
+    if (validateGuestPath(value) !== null || !/^[A-Za-z0-9/._-]+$/.test(value)) {
+      return `${SANDBOX_GUEST_HOME_DIR_KEY} must be an absolute path of letters, digits, '/', '.', '_' and '-', such as /home/user.`;
+    }
+  }
+  // why: the daemon refuses these too, and a switch that reads as off because of a typo is better said here than found out on a turn
+  if (
+    Object.hasOwn(parsed, SANDBOX_SYNC_CLI_LOGINS_KEY) &&
+    typeof parsed[SANDBOX_SYNC_CLI_LOGINS_KEY] !== "boolean"
+  ) {
+    return `${SANDBOX_SYNC_CLI_LOGINS_KEY} must be true or false.`;
+  }
+  if (Object.hasOwn(parsed, SANDBOX_SYNC_CLI_PROVIDERS_KEY)) {
+    const listed = parsed[SANDBOX_SYNC_CLI_PROVIDERS_KEY];
+    if (!Array.isArray(listed) || !listed.every(isCliLoginProvider)) {
+      return `${SANDBOX_SYNC_CLI_PROVIDERS_KEY} must be a list of ${SANDBOX_CLI_LOGIN_PROVIDERS.map((id) => `"${id}"`).join(", ")}.`;
+    }
+  }
   for (const [key, value] of Object.entries(parsed)) {
     if (key.endsWith("_url") && typeof value === "string" && value.trim().length > 0) {
       const problem = validateSandboxEndpointUrl(value);
@@ -1452,8 +1490,19 @@ export function parseSandboxExtraConfig(raw: string): Record<string, unknown> | 
   }
 }
 
-/** A driver setting to store, or null to remove it. A blank string removes it too. */
-export type SandboxExtraSettingValue = string | number | boolean | null;
+/** A driver setting to store, or null to remove it. A blank string and an empty list remove it too. */
+export type SandboxExtraSettingValue = string | number | boolean | readonly string[] | null;
+
+function sameExtraSetting(held: unknown, wanted: string | number | boolean | readonly string[]): boolean {
+  if (typeof wanted !== "object") {
+    return held === wanted;
+  }
+  return (
+    Array.isArray(held) &&
+    held.length === wanted.length &&
+    wanted.every((entry, index) => held[index] === entry)
+  );
+}
 
 /**
  * Sets or removes driver settings in `extra_config_json` and leaves every other key as it was.
@@ -1473,13 +1522,13 @@ export function writeSandboxExtraSettings(
   let changed = false;
   for (const [key, value] of Object.entries(changes)) {
     const cleaned = typeof value === "string" ? value.trim() : value;
-    if (cleaned === null || cleaned === "") {
+    if (cleaned === null || cleaned === "" || (typeof cleaned === "object" && cleaned.length === 0)) {
       if (Object.hasOwn(next, key)) {
         delete next[key];
         changed = true;
       }
-    } else if (!Object.hasOwn(next, key) || next[key] !== cleaned) {
-      next[key] = cleaned;
+    } else if (!Object.hasOwn(next, key) || !sameExtraSetting(next[key], cleaned)) {
+      next[key] = typeof cleaned === "object" ? [...cleaned] : cleaned;
       changed = true;
     }
   }
@@ -1487,6 +1536,87 @@ export function writeSandboxExtraSettings(
     return raw;
   }
   return Object.keys(next).length === 0 ? "" : JSON.stringify(next);
+}
+
+/** A profile's CLI login sync, as its `extra_config_json` holds it. */
+export interface SandboxCliLoginSync {
+  /** `sync_cli_logins`. Off unless the setting is the JSON value `true`. */
+  readonly enabled: boolean;
+  /** `sync_cli_providers`. Empty means every provider in `SANDBOX_CLI_LOGIN_PROVIDERS`. */
+  readonly providers: readonly ProviderPlan[];
+}
+
+export const SANDBOX_CLI_LOGIN_SYNC_OFF: SandboxCliLoginSync = { enabled: false, providers: [] };
+
+/**
+ * Reads a profile's CLI login sync out of its `extra_config_json`, the way the daemon does.
+ *
+ * Only the JSON value `true` turns it on, and a provider list that cannot be read in full turns it off: a setting
+ * with a mistake in it is never taken for a wider one.
+ */
+export function readSandboxCliLoginSync(extraConfigJson: string): SandboxCliLoginSync {
+  const config = parseSandboxExtraConfig(extraConfigJson);
+  if (config === null || config[SANDBOX_SYNC_CLI_LOGINS_KEY] !== true) {
+    return SANDBOX_CLI_LOGIN_SYNC_OFF;
+  }
+  if (!Object.hasOwn(config, SANDBOX_SYNC_CLI_PROVIDERS_KEY)) {
+    return { enabled: true, providers: [] };
+  }
+  const listed = config[SANDBOX_SYNC_CLI_PROVIDERS_KEY];
+  if (!Array.isArray(listed) || !listed.every(isCliLoginProvider)) {
+    return SANDBOX_CLI_LOGIN_SYNC_OFF;
+  }
+  return {
+    enabled: true,
+    providers: SANDBOX_CLI_LOGIN_PROVIDERS.filter((id) => listed.includes(id)),
+  };
+}
+
+/** True when a profile with these settings copies the local CLI login of `provider` into its VMs. */
+export function sandboxCliLoginSyncAllows(sync: SandboxCliLoginSync, provider: ProviderPlan): boolean {
+  return (
+    sync.enabled &&
+    SANDBOX_CLI_LOGIN_PROVIDERS.includes(provider) &&
+    (sync.providers.length === 0 || sync.providers.includes(provider))
+  );
+}
+
+/**
+ * Writes a profile's CLI login sync into `extra_config_json` and leaves every other key as it was.
+ *
+ * Off removes both keys, so a profile that never used the sync keeps the text it had. The text comes back
+ * untouched when it is not one JSON object.
+ */
+export function writeSandboxCliLoginSync(extraConfigJson: string, sync: SandboxCliLoginSync): string {
+  const providers = sync.enabled
+    ? SANDBOX_CLI_LOGIN_PROVIDERS.filter((id) => sync.providers.includes(id))
+    : [];
+  return writeSandboxExtraSettings(extraConfigJson, {
+    [SANDBOX_SYNC_CLI_LOGINS_KEY]: sync.enabled ? true : null,
+    [SANDBOX_SYNC_CLI_PROVIDERS_KEY]: providers.length > 0 ? providers : null,
+  });
+}
+
+/**
+ * The settings after one provider's chip was pressed.
+ *
+ * From "every provider" it narrows to that one. In a list it adds or removes the provider. Removing the last one
+ * turns the sync off: a press that takes a provider out never widens the list to every provider.
+ */
+export function toggleSandboxCliLoginProvider(
+  sync: SandboxCliLoginSync,
+  provider: ProviderPlan,
+): SandboxCliLoginSync {
+  if (!sync.enabled || !SANDBOX_CLI_LOGIN_PROVIDERS.includes(provider)) {
+    return sync;
+  }
+  if (sync.providers.length === 0) {
+    return { enabled: true, providers: [provider] };
+  }
+  const next = sync.providers.includes(provider)
+    ? sync.providers.filter((id) => id !== provider)
+    : SANDBOX_CLI_LOGIN_PROVIDERS.filter((id) => id === provider || sync.providers.includes(id));
+  return next.length === 0 ? SANDBOX_CLI_LOGIN_SYNC_OFF : { enabled: true, providers: next };
 }
 
 export type SandboxSpritesApiVersion = "auto" | "1" | "2" | "other";
@@ -2229,7 +2359,14 @@ export function describeSandboxError(err: unknown, fallback: string): SandboxErr
   };
 }
 
-const COMMON_EXTRA_CONFIG_KEYS: readonly string[] = ["workspace_dir", "state_dir", "upload_cli"];
+const COMMON_EXTRA_CONFIG_KEYS: readonly string[] = [
+  "workspace_dir",
+  "state_dir",
+  "upload_cli",
+  SANDBOX_GUEST_HOME_DIR_KEY,
+  SANDBOX_SYNC_CLI_LOGINS_KEY,
+  SANDBOX_SYNC_CLI_PROVIDERS_KEY,
+];
 
 const KIND_EXTRA_CONFIG_KEYS: Record<SandboxKind, readonly string[]> = {
   local: [],

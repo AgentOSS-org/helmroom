@@ -9,6 +9,9 @@ import {
   type Project,
   type ProviderAccount,
   type ProviderPlan,
+  type SandboxCliLoginAccount,
+  type SandboxCliLoginStatus,
+  type SandboxCliLogins,
   type SandboxDetectResponse,
   type SandboxKind,
   type SandboxKindInfo,
@@ -17,6 +20,8 @@ import {
   type Worker,
 } from "../api/types";
 import {
+  SANDBOX_CLI_LOGIN_PROVIDERS,
+  SANDBOX_CLI_LOGIN_SYNC_OFF,
   SANDBOX_CUSTOM_CLI_PREFIX,
   SANDBOX_NAME_MAX_CHARS,
   SANDBOX_PROVIDER_TITLES,
@@ -27,6 +32,7 @@ import {
   readSandboxNativeSettings,
   sandboxCapabilitiesForKind,
   sandboxCapabilityChips,
+  sandboxCliLoginSyncAllows,
   sandboxCredentialNoun,
   sandboxKindFields,
   sandboxKindNeedsSecret,
@@ -36,6 +42,7 @@ import {
   sandboxRackbayCpuClass,
   sandboxSecretIntent,
   validateSandboxProfileForm,
+  type SandboxCliLoginSync,
   type SandboxProfileFormErrors,
   type SandboxProfileFormField,
   type SandboxProfileFormValues,
@@ -632,7 +639,9 @@ export const SANDBOX_FORWARDED_ACCOUNT_ENV_VARS: readonly string[] = [
 ];
 
 type AccountAuthFacts = Pick<ProviderAccount, "enabled" | "env_var_name" | "has_secret">;
-type ProviderAccountFacts = AccountAuthFacts & Pick<ProviderAccount, "provider">;
+// why: the id ties an account to what the daemon found out about its CLI login; an account without one is judged by how it signs in alone
+type ProviderAccountFacts = AccountAuthFacts &
+  Pick<ProviderAccount, "provider"> & { readonly id?: string | undefined };
 
 /** True when an account hands its agent a key or token that the daemon passes into a VM. */
 export function accountWorksInSandbox(account: AccountAuthFacts): boolean {
@@ -646,10 +655,18 @@ export function accountWorksInSandbox(account: AccountAuthFacts): boolean {
 /**
  * How one provider's accounts fare inside a VM.
  *
- * `host_only` is a sign-in kept in a folder on this machine. `unsupported_env` is a stored token under a
- * variable name the daemon does not pass into a VM. `missing` is a provider an agent needs with no account at all.
+ * `host_only` is a sign-in kept in a folder on this machine. `local_daemon` is a sign-in kept by a daemon on this
+ * machine, which leaves nothing to copy. `login_not_copied` is a profile that copies CLI logins, and a login it
+ * cannot copy. `unsupported_env` is a stored token under a variable name the daemon does not pass into a VM.
+ * `missing` is a provider an agent needs with no account at all.
  */
-export type SandboxProviderReadinessState = "ready" | "host_only" | "unsupported_env" | "missing";
+export type SandboxProviderReadinessState =
+  | "ready"
+  | "host_only"
+  | "local_daemon"
+  | "login_not_copied"
+  | "unsupported_env"
+  | "missing";
 
 export interface SandboxProviderReadiness {
   readonly provider: ProviderPlan;
@@ -662,6 +679,10 @@ export interface SandboxProviderReadiness {
   readonly fix: string;
   /** True when the agents this was asked about run on this provider. */
   readonly needed: boolean;
+  /** Set when the provider is ready because the profile copies its CLI login into the VM. */
+  readonly via?: "cli_login_sync";
+  /** Set when turning CLI login sync on for the profile would let accounts of this provider sign in that cannot now. */
+  readonly syncWouldHelp?: true;
 }
 
 export type SandboxAccountReadinessState = "ready" | "needs_attention" | "no_accounts";
@@ -730,6 +751,18 @@ function providerCliName(provider: ProviderPlan): string {
   }
 }
 
+/** What turns CLI login sync on, as the profile form names it. */
+export const SANDBOX_CLI_LOGIN_SYNC_LABEL = "Sync local CLI logins into VMs";
+
+/** What the switch says it does, under its name. Backticks mark a name to show as code. */
+export const SANDBOX_CLI_LOGIN_SYNC_HELP =
+  "Copies your local CLI login file (`auth.json` / `.credentials.json`, mode `0600`) one-way into VMs on this profile so Codex, Claude, and Grok subscriptions work automatically for every Captain and crewmate — never synced back to your machine.";
+
+/** The name of a provider on its CLI login chip. Gemini's says which of its two programs has a login file. */
+export function sandboxCliLoginProviderLabel(provider: ProviderPlan): string {
+  return provider === "gemini" ? "Gemini CLI" : providerPlanLabel(provider);
+}
+
 /** The variable a VM is given a provider's token as, for the providers whose token is stored under a name. */
 const SANDBOX_TOKEN_VARIABLE: Partial<Record<ProviderPlan, string>> = {
   codex: "OPENAI_API_KEY",
@@ -739,21 +772,73 @@ const SANDBOX_TOKEN_VARIABLE: Partial<Record<ProviderPlan, string>> = {
   openrouter: "OPENROUTER_API_KEY",
 };
 
+/** What is known about copying local CLI logins into the VMs some accounts are judged for. */
+export interface SandboxCliLoginFacts {
+  /** The CLI login sync of the profile those VMs belong to. Left out, nothing is copied. */
+  readonly sync?: SandboxCliLoginSync | undefined;
+  /** What the daemon found on this machine for each provider. Left out while that is not known. */
+  readonly logins?: SandboxCliLogins | null | undefined;
+}
+
+/** One provider's share of those facts. */
+interface ProviderLoginFacts {
+  /** The profile copies the CLI login of this provider. */
+  readonly on: boolean;
+  /** The profile copies CLI logins, and leaves this provider out. */
+  readonly excluded: boolean;
+  readonly status: SandboxCliLoginStatus | undefined;
+}
+
+const NO_LOGIN_FACTS: ProviderLoginFacts = { on: false, excluded: false, status: undefined };
+
+function providerLoginFacts(provider: ProviderPlan, facts: SandboxCliLoginFacts): ProviderLoginFacts {
+  const sync = facts.sync ?? SANDBOX_CLI_LOGIN_SYNC_OFF;
+  const on = sandboxCliLoginSyncAllows(sync, provider);
+  return {
+    on,
+    excluded: sync.enabled && !on && SANDBOX_CLI_LOGIN_PROVIDERS.includes(provider),
+    status: facts.logins?.[provider],
+  };
+}
+
+/**
+ * How CLI login sync could let a provider sign in that cannot now: the profile has it `off`, or has it on and
+ * leaves the provider out (`excluded`). null when it would change nothing.
+ */
+type SyncHelp = "off" | "excluded" | null;
+
 /**
  * What to do about a provider whose accounts cannot sign an agent in inside a VM.
  *
  * `scope` words the same advice for every agent of the provider (`its agents`) or for one (`this agent`).
  */
-// why: each provider signs in its own way, and the advice has to name a thing Helmroom accepts and the console can do. A Claude or Gemini API key is refused, so neither is ever asked for, and a provider that only signs in on this machine is never answered with "add an account".
+// why: each provider signs in its own way, and the advice has to name a thing Helmroom accepts and the console can do. A Claude or Gemini API key is refused, so neither is ever asked for, and a provider that only signs in on this machine is never answered with "add an account". A login that can be copied is named first, because it needs no new token and no image.
 function providerSandboxFix(
   provider: ProviderPlan,
   label: string,
-  state: Exclude<SandboxProviderReadinessState, "ready">,
+  state: "host_only" | "unsupported_env" | "missing",
   scope: "provider" | "agent",
+  help: SyncHelp = null,
 ): string {
   const run = scope === "agent" ? "run this agent on this machine" : "run its agents on this machine";
   const Run = `${run.charAt(0).toUpperCase()}${run.slice(1)}`;
+  const profile = scope === "agent" ? "its sandbox profile" : "the profile";
+  let sync = "";
+  if (help === "off") {
+    sync =
+      scope === "agent"
+        ? `turn on "${SANDBOX_CLI_LOGIN_SYNC_LABEL}" on ${profile}`
+        : `turn on CLI login sync for ${profile}`;
+  } else if (help === "excluded") {
+    sync = `add ${scope === "agent" ? label : "it"} to the providers whose CLI login ${profile} copies`;
+  }
+  const Sync = `${sync.charAt(0).toUpperCase()}${sync.slice(1)}`;
   if (provider === "claude") {
+    if (sync) {
+      return scope === "agent"
+        ? `${Sync}, add a Claude setup token (\`claude setup-token\`), or ${run}.`
+        : `For Claude, ${sync}, or add a setup token (\`claude setup-token\`).`;
+    }
     return scope === "agent"
       ? `Add a Claude setup token (\`claude setup-token\`), or ${run}.`
       : "For Claude, add a setup token (`claude setup-token`).";
@@ -763,6 +848,11 @@ function providerSandboxFix(
     return `Store the token as \`${variable}\`, which a MicroVM is given, or ${run}.`;
   }
   if (!sandboxAccountConnectHelps(provider)) {
+    if (sync) {
+      return scope === "agent"
+        ? `${Sync}, or ${run}.`
+        : `${label} signs in through its CLI on this machine. ${Sync}, or ${run}.`;
+    }
     const image = `use a VM image where \`${providerCliName(provider)}\` is already signed in`;
     return scope === "agent"
       ? `${Run}, or ${image}.`
@@ -773,49 +863,228 @@ function providerSandboxFix(
     : `Add ${sandboxProviderWithArticle(label)} account, or ${run}.`;
 }
 
-function providerReadiness(
+/** What to do about a sign-in a daemon on this machine keeps, which leaves no file to copy. */
+function localDaemonFix(provider: ProviderPlan, scope: "provider" | "agent"): string {
+  const run = scope === "agent" ? "Run this agent on this machine" : "Run its agents on this machine";
+  return `${run}, or use a VM image where \`${providerCliName(provider)}\` is already signed in.`;
+}
+
+// why: the daemon lists what it found by how much it says about the provider, and the console leads with the same one
+const LOGIN_STATE_RANK: Readonly<Record<string, number>> = {
+  blocked: 4,
+  unresolved: 3,
+  local_daemon_only: 2,
+  not_found: 1,
+};
+
+/** What a login that is not copied is called, after the provider's name. */
+function loginNotCopiedStatus(state: string | undefined): string {
+  switch (state) {
+    case "not_found":
+      return "no CLI login found on this machine";
+    case "blocked":
+      return "its CLI login was refused by a safety check";
+    case "unresolved":
+      return "its CLI login folder cannot be told from here";
+    case "local_daemon_only":
+      return "local daemon on this machine only";
+    default:
+      return "its CLI login cannot be copied";
+  }
+}
+
+/** The daemon's own words on why a login is not copied and what to do, as one text. */
+function loginAdvice(
+  entry: Pick<SandboxCliLoginAccount | SandboxCliLoginStatus, "reason" | "fix"> | undefined,
+): string {
+  return `${entry?.reason?.trim() ?? ""} ${entry?.fix?.trim() ?? ""}`.trim();
+}
+
+/** One provider's readiness, with what the daemon said about the login that stands in the way. */
+interface ProviderVerdict {
+  readonly entry: SandboxProviderReadiness;
+  readonly help: SyncHelp;
+  /** Why the login is not copied, in the daemon's words; empty when it gave none. */
+  readonly reason: string;
+  /** What the daemon says to do about it; empty when it gave none. */
+  readonly advice: string;
+  /** Set when the profile copies this provider's login and nothing is known yet about the one on this machine. */
+  readonly unchecked?: true;
+}
+
+function judgeProvider(
   provider: ProviderPlan,
   accounts: readonly ProviderAccountFacts[],
   needed: boolean,
-): SandboxProviderReadiness {
+  login: ProviderLoginFacts,
+): ProviderVerdict {
   const label = providerPlanLabel(provider);
   const own = accounts.filter((account) => account.provider === provider);
   const base = { provider, label, needed };
-  const working = own.filter(accountWorksInSandbox).length;
-  if (working > 0) {
-    // why: the daemon picks the account with the most quota left, so a provider is only sure to sign in inside a VM when each of its accounts can
-    const status =
-      working === own.length
-        ? "ready for MicroVMs"
-        : `ready for MicroVMs (${working} of ${own.length} accounts)`;
-    return { ...base, state: "ready", status, fix: "" };
-  }
+  const listed = login.status?.accounts ?? [];
+  const plain = { help: null, reason: "", advice: "" } as const;
+
   if (own.length === 0) {
+    // why: a turn with no account runs the provider's CLI as it is signed in on this machine, and that is the login the daemon looked at when it found no account
+    const usual = listed.length === 0 && login.status?.syncable === true;
+    if (usual && login.on) {
+      return {
+        ...plain,
+        entry: {
+          ...base,
+          state: "ready",
+          status: "ready via CLI login sync (the login on this machine)",
+          fix: "",
+          via: "cli_login_sync",
+        },
+      };
+    }
+    let help: SyncHelp = null;
+    if (usual) {
+      help = login.excluded ? "excluded" : "off";
+    }
     return {
-      ...base,
-      state: "missing",
-      status: "no account connected",
-      fix: providerSandboxFix(provider, label, "missing", "provider"),
+      ...plain,
+      help,
+      entry: {
+        ...base,
+        state: "missing",
+        status: "no account connected",
+        fix: providerSandboxFix(provider, label, "missing", "provider", help),
+        ...(help === "off" ? { syncWouldHelp: true as const } : {}),
+      },
     };
   }
+
+  const withToken = own.filter(accountWorksInSandbox).length;
+  // The accounts that bring no token a VM is given, each with what the daemon found out about its login.
+  const found = own
+    .filter((account) => !accountWorksInSandbox(account))
+    .map((account) =>
+      account.id === undefined ? undefined : listed.find((entry) => entry.account_id === account.id),
+    );
+  const copyable = found.filter((entry) => entry?.state === "syncable").length;
+  const notCopied = found
+    .filter((entry): entry is SandboxCliLoginAccount => entry !== undefined && entry.state !== "syncable")
+    .sort(
+      (a, b) => (LOGIN_STATE_RANK[b.state ?? ""] ?? 0) - (LOGIN_STATE_RANK[a.state ?? ""] ?? 0),
+    );
+  let help: SyncHelp = null;
+  if (copyable > 0 && !login.on) {
+    help = login.excluded ? "excluded" : "off";
+  }
+  const offer = help === "off" ? { syncWouldHelp: true as const } : {};
+
+  const synced = login.on ? copyable : 0;
+  const working = withToken + synced;
+  if (working > 0) {
+    const how = synced > 0 ? "ready via CLI login sync" : "ready for MicroVMs";
+    // why: the daemon picks the account with the most quota left, so a provider is only sure to sign in inside a VM when each of its accounts can
+    const status = working === own.length ? how : `${how} (${working} of ${own.length} accounts)`;
+    // why: with the sync on, an account that is left out has a reason the daemon can name, and the count alone would not say what to do
+    const gap = login.on ? loginAdvice(notCopied[0]) : "";
+    return {
+      help,
+      reason: notCopied[0]?.reason?.trim() ?? "",
+      advice: notCopied[0]?.fix?.trim() ?? "",
+      entry: {
+        ...base,
+        state: "ready",
+        status,
+        fix: gap,
+        ...(synced > 0 ? { via: "cli_login_sync" as const } : {}),
+        ...offer,
+      },
+    };
+  }
+
   // why: a stored token under another variable name is not a sign-in on this machine, and saying it was would send people to the wrong fix
   const stored = own.find(
     (account) => account.has_secret && account.env_var_name.trim().length > 0,
   );
   if (stored) {
     return {
-      ...base,
-      state: "unsupported_env",
-      status: `its token is stored as \`${stored.env_var_name.trim()}\`, which a MicroVM is not given`,
-      fix: providerSandboxFix(provider, label, "unsupported_env", "provider"),
+      ...plain,
+      help,
+      entry: {
+        ...base,
+        state: "unsupported_env",
+        status: `its token is stored as \`${stored.env_var_name.trim()}\`, which a MicroVM is not given`,
+        fix: providerSandboxFix(provider, label, "unsupported_env", "provider"),
+        ...offer,
+      },
     };
   }
+
+  const first = notCopied[0];
+  // why: a sign-in a daemon keeps has no file, so it is never told as one the sync could copy, whether the sync is on or not
+  if (first !== undefined && notCopied.length === found.length && first.state === "local_daemon_only") {
+    const reason = first.reason?.trim() ?? "";
+    return {
+      help: null,
+      reason,
+      advice: localDaemonFix(provider, "agent"),
+      entry: {
+        ...base,
+        state: "local_daemon",
+        // why: the Gemini plan runs Antigravity, and naming it says which program the daemon belongs to
+        status:
+          provider === "gemini"
+            ? "Antigravity (`agy`): local daemon on this machine only"
+            : "local daemon on this machine only",
+        fix: `${reason} ${localDaemonFix(provider, "provider")}`.trim(),
+      },
+    };
+  }
+
+  if (login.on) {
+    if (first === undefined) {
+      // why: the profile copies this provider's login, and nothing the console holds says whether there is one to copy; "on this machine only" would then be a guess
+      return {
+        ...plain,
+        unchecked: true,
+        entry: {
+          ...base,
+          state: "login_not_copied",
+          status: "CLI login sync is on, and its login on this machine has not been checked yet",
+          fix: "Open Settings → Sandboxes and press Refresh to look at this machine again.",
+        },
+      };
+    }
+    const advice = loginAdvice(first);
+    return {
+      help: null,
+      reason: first.reason?.trim() ?? "",
+      advice: first.fix?.trim() ?? "",
+      entry: {
+        ...base,
+        state: "login_not_copied",
+        status: loginNotCopiedStatus(first.state),
+        fix: advice || `Sign in to ${label} on this machine, or run its agents on this machine.`,
+      },
+    };
+  }
+
   return {
-    ...base,
-    state: "host_only",
-    status: "signed in on this machine only",
-    fix: providerSandboxFix(provider, label, "host_only", "provider"),
+    ...plain,
+    help,
+    entry: {
+      ...base,
+      state: "host_only",
+      status: "signed in on this machine only",
+      fix: providerSandboxFix(provider, label, "host_only", "provider", help),
+      ...offer,
+    },
   };
+}
+
+function providerReadiness(
+  provider: ProviderPlan,
+  accounts: readonly ProviderAccountFacts[],
+  needed: boolean,
+  login: ProviderLoginFacts = NO_LOGIN_FACTS,
+): SandboxProviderReadiness {
+  return judgeProvider(provider, accounts, needed, login).entry;
 }
 
 /**
@@ -823,11 +1092,13 @@ function providerReadiness(
  *
  * One usable account never speaks for another provider: a Codex key does not make a Claude Captain ready. Pass
  * `needed` to judge the providers of the agents that will run in the VM; without it every connected provider is
- * judged. Only what an account is and how it signs in is read, never a secret.
+ * judged. Pass the profile's `sync` and the daemon's `logins` to count an account whose CLI login the profile
+ * copies into the VM; without them an account is judged by its token alone. Only what an account is and how it
+ * signs in is read, never a secret.
  */
 export function sandboxAccountReadiness(
   accounts: readonly ProviderAccountFacts[],
-  options: { readonly needed?: readonly ProviderPlan[] } = {},
+  options: { readonly needed?: readonly ProviderPlan[] } & SandboxCliLoginFacts = {},
 ): SandboxAccountReadiness {
   const enabled = accounts.filter((account) => account.enabled);
   const readyCount = enabled.filter(accountWorksInSandbox).length;
@@ -837,17 +1108,119 @@ export function sandboxAccountReadiness(
       (provider) =>
         needed.includes(provider) || enabled.some((account) => account.provider === provider),
     )
-    .map((provider) => providerReadiness(provider, enabled, needed.includes(provider)));
+    .map((provider) =>
+      providerReadiness(
+        provider,
+        enabled,
+        needed.includes(provider),
+        providerLoginFacts(provider, options),
+      ),
+    );
   const blocked = providers.filter(
     (entry) => entry.state !== "ready" && (needed.length === 0 || entry.needed),
   );
   let state: SandboxAccountReadinessState = "ready";
-  if (enabled.length === 0) {
+  // why: with no account at all, an agent can still sign in with the login this machine's CLI holds, once the profile copies it
+  if (enabled.length === 0 && !providers.some((entry) => entry.state === "ready")) {
     state = "no_accounts";
   } else if (blocked.length > 0) {
     state = "needs_attention";
   }
   return { state, readyCount, hostOnlyCount: enabled.length - readyCount, providers, blocked };
+}
+
+/** What a profile card says, under the pointer, about the CLI logins its profile copies. */
+export function sandboxCliLoginSyncTitle(sync: SandboxCliLoginSync): string {
+  if (!sync.enabled) {
+    return "";
+  }
+  const covered = sync.providers.length === 0 ? SANDBOX_CLI_LOGIN_PROVIDERS : sync.providers;
+  return `Copies the local CLI login of ${joinNames(covered.map(sandboxCliLoginProviderLabel))} from this machine into this profile's VMs before a turn, one way.`;
+}
+
+/** Why one provider's chip cannot be pressed, or why some of its accounts are left out. */
+export interface SandboxCliLoginNote {
+  readonly provider: ProviderPlan;
+  /** The provider as its chip names it, such as `Gemini CLI`. */
+  readonly label: string;
+  /** The daemon's reason and what to do about it. Backticks mark a name to show as code. */
+  readonly text: string;
+}
+
+/**
+ * What to say under the provider chips of CLI login sync: one note for each provider whose login cannot be copied
+ * from this machine, and one for each that can only be copied for some of its accounts.
+ */
+export function sandboxCliLoginNotes(
+  logins: SandboxCliLogins | null | undefined,
+): readonly SandboxCliLoginNote[] {
+  if (!logins) {
+    return [];
+  }
+  const notes: SandboxCliLoginNote[] = [];
+  for (const provider of SANDBOX_CLI_LOGIN_PROVIDERS) {
+    const status = logins[provider];
+    if (status === undefined) {
+      continue;
+    }
+    const label = sandboxCliLoginProviderLabel(provider);
+    if (!status.syncable) {
+      // why: the daemon words its advice for one agent's turn, and a profile's form speaks of every agent of the provider
+      const text =
+        status.state === "local_daemon_only"
+          ? `${status.reason?.trim() ?? ""} ${localDaemonFix(provider, "provider")}`.trim()
+          : loginAdvice(status);
+      notes.push({ provider, label, text: text || "Its login cannot be copied from this machine." });
+      continue;
+    }
+    // why: a provider can be copied as soon as one account can, so the accounts that are left out are told on their own
+    const needFile = (status.accounts ?? []).filter((entry) => entry.state !== "token_forwarded");
+    const leftOut = needFile.filter((entry) => entry.state !== "syncable");
+    const first = leftOut[0];
+    if (first !== undefined) {
+      const count =
+        leftOut.length === 1
+          ? `1 of its ${needFile.length} accounts is left out.`
+          : `${leftOut.length} of its ${needFile.length} accounts are left out.`;
+      notes.push({ provider, label, text: `${count} ${loginAdvice(first)}`.trim() });
+    }
+  }
+  return notes;
+}
+
+/** A list of names as a sentence has it: `Codex`, `Codex and Grok`, `Codex, Claude and Grok`. */
+function joinNames(names: readonly string[]): string {
+  if (names.length <= 1) {
+    return names[0] ?? "";
+  }
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/** What turning CLI login sync on for a profile would do, for the providers that were judged. */
+export interface SandboxCliLoginSyncOffer {
+  /** The providers whose accounts could then sign in inside the profile's VMs. */
+  readonly providers: readonly ProviderPlan[];
+  /** What the switch does, in one line under the button that flips it. Backticks mark a name to show as code. */
+  readonly hint: string;
+}
+
+/**
+ * The offer to turn CLI login sync on; null when no judged provider would gain from it.
+ *
+ * It is only made for a login the daemon found and can copy, so a provider whose sign-in is kept by a daemon on
+ * this machine (Antigravity `agy`) never brings it up.
+ */
+export function sandboxCliLoginSyncOffer(
+  readiness: Pick<SandboxAccountReadiness, "providers">,
+): SandboxCliLoginSyncOffer | null {
+  const helped = readiness.providers.filter((entry) => entry.syncWouldHelp === true);
+  if (helped.length === 0) {
+    return null;
+  }
+  return {
+    providers: helped.map((entry) => entry.provider),
+    hint: `Copies the CLI login file of ${joinNames(helped.map((entry) => entry.label))} from this machine into this profile's VMs (mode \`0600\`), for every Captain and crewmate on it. It is never copied back, and it is switched off again under Edit → More options → Agent logins.`,
+  };
 }
 
 /**
@@ -876,37 +1249,54 @@ function assignedId(id: string | null | undefined): string | null {
 /**
  * The providers of the agents a profile's VMs run: each Captain assigned to it or following a project that is,
  * and each crewmate assigned to it or following such a Captain. Archived Captains and their crews are left out.
+ *
+ * A Captain's sandbox policy may name several profiles. A turn can end up in a VM of any of them,
+ * so its agents count for each one, as far as the policy covers them.
  */
 export function sandboxProfileAgentProviders(
   profileId: string,
   projects: readonly Pick<Project, "id" | "sandbox_profile_id">[],
   missions: readonly Pick<
     Mission,
-    "id" | "project_id" | "captain_provider" | "status" | "sandbox_profile_id"
+    "id" | "project_id" | "captain_provider" | "status" | "sandbox_profile_id" | "sandbox_policy"
   >[],
   workers: Iterable<Pick<Worker, "mission_id" | "provider" | "sandbox_profile_id">>,
 ): readonly ProviderPlan[] {
   const ofProject = new Map(projects.map((p) => [p.id, assignedId(p.sandbox_profile_id)]));
-  const ofCaptain = new Map<string, string | null>();
+  /** Per Captain: the profiles its own turns may run in, and the ones its crewmates inherit. */
+  const ofCaptain = new Map<string, { readonly own: readonly string[]; readonly crew: readonly string[] }>();
   const found = new Set<ProviderPlan>();
   for (const mission of missions) {
     if (mission.status === "archived") {
       continue;
     }
-    const effective =
-      assignedId(mission.sandbox_profile_id) ??
-      (mission.project_id ? (ofProject.get(mission.project_id) ?? null) : null);
-    ofCaptain.set(mission.id, effective);
-    if (effective === profileId) {
+    const policy = mission.sandbox_policy;
+    let own: readonly string[];
+    let crew: readonly string[];
+    if (policy?.mode === "on") {
+      own = policy.scope === "crew_only" ? [] : policy.profile_ids;
+      crew = policy.scope === "captain_only" ? [] : policy.profile_ids;
+    } else {
+      const assigned = assignedId(mission.sandbox_profile_id);
+      // why: a Captain whose sandboxes are off follows no project; the profile it may still name is a local one
+      const inherited =
+        policy?.mode === "off" || !mission.project_id ? null : (ofProject.get(mission.project_id) ?? null);
+      const effective = assigned ?? inherited;
+      own = effective === null ? [] : [effective];
+      crew = own;
+    }
+    ofCaptain.set(mission.id, { own, crew });
+    if (own.includes(profileId)) {
       found.add(mission.captain_provider);
     }
   }
   for (const worker of workers) {
-    if (!ofCaptain.has(worker.mission_id)) {
+    const captain = ofCaptain.get(worker.mission_id);
+    if (!captain) {
       continue;
     }
-    const effective = assignedId(worker.sandbox_profile_id) ?? ofCaptain.get(worker.mission_id);
-    if (effective === profileId) {
+    const assigned = assignedId(worker.sandbox_profile_id);
+    if (assigned === null ? captain.crew.includes(profileId) : assigned === profileId) {
       found.add(worker.provider);
     }
   }
@@ -953,34 +1343,79 @@ export function sandboxAgentAccounts<
  * What stands between one agent and signing in inside a VM; null when nothing does.
  *
  * An agent pinned to an account is judged by that account alone. One that is not is only stopped when none of its
- * provider's accounts carries a token a VM is given: the daemon picks among them when the turn starts.
+ * provider's accounts can sign in there: the daemon picks among them when the turn starts. Pass what is known
+ * about CLI logins to count an account whose login the agent's profile copies into the VM.
  */
 export function sandboxAgentAccountNote(
   agent: { readonly provider: ProviderPlan; readonly accountId?: string | null | undefined },
   accounts: readonly (ProviderAccountFacts & Pick<ProviderAccount, "id">)[],
   sandboxName: string,
+  logins: SandboxCliLoginFacts = {},
 ): SandboxAgentAccountNote | null {
   const judged = sandboxAgentAccounts(agent, accounts).filter(
     (account) => account.enabled && account.provider === agent.provider,
   );
-  const readiness = providerReadiness(agent.provider, judged, true);
-  if (readiness.state === "ready") {
+  const verdict = judgeProvider(
+    agent.provider,
+    judged,
+    true,
+    providerLoginFacts(agent.provider, logins),
+  );
+  const { provider, label, state } = verdict.entry;
+  // why: a note says what is known to stand in the way; while the login on this machine has not been looked at nothing is, and a turn that finds none to copy says so itself
+  if (state === "ready" || verdict.unchecked) {
     return null;
   }
-  const { provider, label, state } = readiness;
-  const fix = providerSandboxFix(provider, label, state, "agent");
-  let pill = `${label} sign-in not in VM`;
-  let text = `This ${label} account is signed in on this machine only, so it cannot be used inside ${sandboxName}.`;
   if (state === "missing") {
-    pill = `No ${label} account`;
-    text = `No ${label} account is connected, so this agent cannot sign in inside ${sandboxName}.`;
-  } else if (state === "unsupported_env") {
+    return {
+      provider,
+      label,
+      state,
+      pill: `No ${label} account`,
+      text: `No ${label} account is connected, so this agent cannot sign in inside ${sandboxName}.`,
+      fix: providerSandboxFix(provider, label, state, "agent", verdict.help),
+    };
+  }
+  if (state === "unsupported_env") {
     const variable =
       judged.find((account) => account.has_secret)?.env_var_name.trim() ?? "another variable";
-    pill = `${label} token not in VM`;
-    text = `This ${label} account stores its token as \`${variable}\`, which a MicroVM is not given, so it cannot be used inside ${sandboxName}.`;
+    return {
+      provider,
+      label,
+      state,
+      pill: `${label} token not in VM`,
+      text: `This ${label} account stores its token as \`${variable}\`, which a MicroVM is not given, so it cannot be used inside ${sandboxName}.`,
+      fix: providerSandboxFix(provider, label, state, "agent", verdict.help),
+    };
   }
-  return { provider, label, state, pill, text, fix };
+  if (state === "local_daemon") {
+    return {
+      provider,
+      label,
+      state,
+      pill: `${label} sign-in not in VM`,
+      text: `This ${label} account signs in through a daemon on this machine, which leaves no login file to copy, so it cannot be used inside ${sandboxName}.`,
+      fix: verdict.advice,
+    };
+  }
+  if (state === "login_not_copied") {
+    return {
+      provider,
+      label,
+      state,
+      pill: `${label} login not copied`,
+      text: `The CLI login of this ${label} account cannot be copied into ${sandboxName}. ${verdict.reason || `${label}: ${verdict.entry.status}.`}`,
+      fix: verdict.advice || verdict.entry.fix,
+    };
+  }
+  return {
+    provider,
+    label,
+    state,
+    pill: `${label} sign-in not in VM`,
+    text: `This ${label} account is signed in on this machine only, so it cannot be used inside ${sandboxName}.`,
+    fix: providerSandboxFix(provider, label, state, "agent", verdict.help),
+  };
 }
 
 export interface SandboxProfileFact {

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use helmroom_core::contract::{PROTOCOL_HEADER, PROTOCOL_VERSION};
+use helmroom_core::provider::ProviderPlan;
 use helmroom_server::{AppConfig, AppState, RuntimeMode, Supervisor, build_router};
 use helmroom_store::CaptainStore;
 use reqwest::{Method, StatusCode};
@@ -53,6 +54,18 @@ pub async fn start(mode: RuntimeMode) -> Daemon {
         )
         .expect("app state"),
     );
+    // why: a login file is looked for under the home folder, and no test may come near the real one; a test that needs a home hands in a temp folder
+    state.sandboxes.set_host_env_lookup(Arc::new(|name| {
+        if matches!(name, "HOME" | "USERPROFILE") {
+            None
+        } else {
+            std::env::var_os(name)
+        }
+    }));
+    // why: which launcher a CLI login is judged by depends on what is installed, and no test may hang on that; here every provider's own program is one that is not installed
+    state
+        .sandboxes
+        .set_cli_program_lookup(Arc::new(|_: ProviderPlan| None::<PathBuf>));
     let router =
         build_router(Arc::clone(&state)).into_make_service_with_connect_info::<SocketAddr>();
     let mut shut_rx = shutdown_tx.subscribe();

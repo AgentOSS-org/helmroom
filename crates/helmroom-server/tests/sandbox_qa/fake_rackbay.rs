@@ -35,6 +35,13 @@ pub struct FakeState {
     slow_file_due: bool,
     /// When true, a copy is named by the rack and not as asked, like a provider whose fork call takes no name.
     pub fork_ignores_name: bool,
+    /// Variables every guest command starts with, such as the `HOME` of the guest user.
+    // why: guest commands run on this machine with a cleared environment, so a guest has no `HOME` until a test names a temp folder here; the home of whoever runs the tests must never stand in for a guest's
+    pub guest_env: Vec<(String, String)>,
+    /// When set, writing a file whose path ends like this fails, and the answer repeats what was sent.
+    pub fail_writes_ending: Option<String>,
+    /// When true, putting a VM back to a snapshot is answered with an error, as a provider does that loses the call half way.
+    pub fail_restore: bool,
 }
 
 #[derive(Debug)]
@@ -136,23 +143,24 @@ async fn exec(state: &Arc<Mutex<FakeState>>, body: &Value) -> MockReply {
                 .collect()
         })
         .unwrap_or_default();
-    let path = {
+    let (path, guest_env) = {
         let mut guard = state.lock();
         if !env.is_empty() {
             guard.last_env.clone_from(&env);
         }
+        let guest_env = guard.guest_env.clone();
         let mut parts: Vec<String> = guard
             .path_prefix
             .iter()
             .map(|p| p.display().to_string())
             .collect();
         parts.push(std::env::var("PATH").unwrap_or_default());
-        parts.join(":")
+        (parts.join(":"), guest_env)
     };
     let mut command = tokio::process::Command::new(program);
     // why: a guest never sees the host's Helmroom session, so the fake starts each command from a clean slate
     command.args(args).env_clear().env("PATH", path);
-    for (key, value) in &env {
+    for (key, value) in guest_env.iter().chain(&env) {
         command.env(key, value);
     }
     if let Some(cwd) = body["cwd"].as_str() {
@@ -192,7 +200,7 @@ async fn exec(state: &Arc<Mutex<FakeState>>, body: &Value) -> MockReply {
     }
 }
 
-fn files(body: &Value) -> MockReply {
+fn files(body: &Value, fail_writes_ending: Option<&str>) -> MockReply {
     let path = body["path"].as_str().unwrap_or_default();
     match body["op"].as_str() {
         Some("write") => {
@@ -201,6 +209,14 @@ fn files(body: &Value) -> MockReply {
             else {
                 return error(400, "E_INVALID_REQUEST", "content_b64 is not base64");
             };
+            if fail_writes_ending.is_some_and(|ending| path.ends_with(ending)) {
+                // why: a careless provider may repeat what it was sent, and that must never surface in an error
+                return error(
+                    500,
+                    "E_INTERNAL",
+                    &format!("could not store {}", String::from_utf8_lossy(&bytes)),
+                );
+            }
             if bytes.len() > 4 * 1024 * 1024 {
                 return error(400, "E_INVALID_REQUEST", "file transfer exceeds 4 MiB");
             }
@@ -326,19 +342,25 @@ async fn handle(state: Arc<Mutex<FakeState>>, request: Recorded) -> MockReply {
                     exec(&state, &body).await
                 }
                 "files" => {
-                    let wait_ms = {
+                    let (wait_ms, fail_writes_ending) = {
                         let mut guard = state.lock();
                         let due = std::mem::take(&mut guard.slow_file_due);
-                        if due { guard.slow_ms } else { 0 }
+                        let wait_ms = if due { guard.slow_ms } else { 0 };
+                        (wait_ms, guard.fail_writes_ending.clone())
                     };
                     if wait_ms > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
                     }
-                    files(&body)
+                    files(&body, fail_writes_ending.as_deref())
                 }
                 "pause" => MockReply::json(200, &set_state("paused")),
                 "resume" => MockReply::json(200, &set_state("running")),
-                "restore" => MockReply::json(200, &set_state("running")),
+                "restore" => {
+                    if state.lock().fail_restore {
+                        return error(500, "E_INTERNAL", "restore did not finish");
+                    }
+                    MockReply::json(200, &set_state("running"))
+                }
                 "fork" => {
                     let mut guard = state.lock();
                     guard.next_id += 1;

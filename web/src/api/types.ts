@@ -2459,8 +2459,47 @@ export interface SandboxProviderDetection {
   readonly ready_hint: string;
 }
 
+/** Where a provider's local CLI login stands for being copied into a VM. A newer daemon may send a word this console does not know. */
+export type SandboxCliLoginState =
+  | "syncable"
+  | "token_forwarded"
+  | "local_daemon_only"
+  | "blocked"
+  | "unresolved"
+  | "not_found";
+
+/** Where the local CLI login of one connected account stands. */
+export interface SandboxCliLoginAccount {
+  readonly account_id: string;
+  readonly state?: SandboxCliLoginState | undefined;
+  /** Why this account's login is not copied; empty when it can be, and when its token already works in a VM. */
+  readonly reason?: string | undefined;
+  /** What to do about it; empty when `reason` is. */
+  readonly fix?: string | undefined;
+}
+
+/** Whether one provider's local CLI login can be copied into a VM. Status only: never a credential, a file's content or a path. */
+export interface SandboxCliLoginStatus {
+  /** A login file was found on the Helmroom host. */
+  readonly available: boolean;
+  /** It can be copied as it is. With several accounts: the login of at least one can. */
+  readonly syncable: boolean;
+  readonly state?: SandboxCliLoginState | undefined;
+  /** Why nothing can be copied; empty when `syncable`. */
+  readonly reason?: string | undefined;
+  /** What to do about it; empty when nothing needs doing. */
+  readonly fix?: string | undefined;
+  /** The same for each connected account. Empty when none is connected: the provider was then judged by its CLI's usual folder. */
+  readonly accounts?: readonly SandboxCliLoginAccount[] | undefined;
+}
+
+/** The local CLI logins the daemon looked for, by provider: codex, claude, grok and gemini. */
+export type SandboxCliLogins = Readonly<Partial<Record<ProviderPlan, SandboxCliLoginStatus>>>;
+
 export interface SandboxDetectResponse {
   readonly providers: readonly SandboxProviderDetection[];
+  /** Left out by a daemon from before CLI login sync. */
+  readonly cli_logins?: SandboxCliLogins | undefined;
 }
 
 export interface SandboxKindInfo {

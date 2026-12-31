@@ -20,6 +20,9 @@ mod onboarding;
 #[path = "sandbox_qa/turns.rs"]
 mod turns;
 
+#[path = "sandbox_qa/login_sync.rs"]
+mod login_sync;
+
 #[path = "sandbox_qa/rackbay.rs"]
 mod rackbay;
 

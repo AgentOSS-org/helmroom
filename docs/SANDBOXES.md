@@ -85,6 +85,9 @@ Settings in `extra_config_json`:
 | `workspace_dir` | all | Guest folder the shared workspace is copied to. |
 | `state_dir` | all | Guest folder for skills and the optional `helmroom` CLI. |
 | `upload_cli` | all | `true` copies the host's `helmroom` CLI into the guest before each turn. Only useful when guest and host have the same OS and CPU. |
+| `sync_cli_logins` | all | `true` copies the local CLI login of an agent's account into the VM before its turn, see [CLI login sync](#cli-login-sync). Off unless set to `true`. |
+| `sync_cli_providers` | all | Limits CLI login sync to the providers listed, such as `["codex", "claude"]`. Allowed: `codex`, `claude`, `grok`, `gemini`. Left out or empty, all four are synced. |
+| `guest_home_dir` | all | Home folder of the VM's user, such as `/home/user`. Only read by CLI login sync, and only needed when the VM does not give commands a `HOME`. Letters, digits and `/ . _ -`. |
 | `cpu` | `rackbay` | CPU class and count, such as `dedicated:2`. Default `shared:<vcpu>`. |
 | `region`, `cli_timeout_secs` | `boxd` | Region, and the time limit for one CLI call. |
 | `type` | `boat` | Sandbox size (`small`, `default`, `large`, `xlarge`) instead of the one derived from vCPU and memory. |
@@ -103,7 +106,7 @@ Right after connecting, the profile can be given to a project or a Captain: pick
 
 What the console tells you before the first turn:
 
-- **Which accounts work in a VM.** A VM gets an account's credential only as an explicit variable (see [Security model](#security-model)), so an account that is signed in on this machine only cannot be used inside one. The console lists this per provider, for the agents that would use the profile, such as `Claude ✓ ready for MicroVMs` and `Codex ✗ signed in on this machine only`. For Claude the credential to add is a setup token (`claude setup-token`), not an API key.
+- **Which accounts work in a VM.** A VM gets an account's credential only as an explicit variable (see [Security model](#security-model)), so an account that is signed in on this machine only cannot be used inside one, unless the profile copies its login in (see [CLI login sync](#cli-login-sync)). The console lists this per provider, for the agents that would use the profile, such as `Claude ✓ ready for MicroVMs`, `Codex ✗ signed in on this machine only`, and with CLI login sync on `Codex ✓ ready via CLI login sync` and ``Gemini ✗ Antigravity (`agy`): local daemon on this machine only``. Where a login on this machine could be copied and the profile has not opted in, the notice offers **Enable CLI login sync on <profile>**, on the step after connecting and on the profile's card. The button is only there for a login the daemon found and can copy, never for Antigravity, and never while this machine has not been looked at. For Claude the credential to add is a setup token (`claude setup-token`), not an API key.
 - **Solo mode**, when the profile has no callback URL, see [Solo mode](#solo-mode).
 - **A `boxd` profile needs the `boxd` CLI on the daemon's host.** Without it the form shows how to install it and a **Check again** button, and **Test & Connect** stays off until the program is found. A token does not replace the program: Helmroom reaches boxd only through it.
 - **The image needs the agent's CLI.** A key the provider accepts says nothing about the image, see [The guest](#the-guest).
@@ -126,6 +129,54 @@ Three routes let a console set up a profile with as little typing as the provide
 An agent talks to Helmroom (to spawn a crewmate, message another agent, read its inbox) through the `helmroom` CLI or MCP, and both need the daemon's address. Inside a VM that address is the profile's `callback_url`. A profile without one therefore runs its agents in **Solo mode**: they can work in the workspace and reply, but they cannot spawn crewmates or message others until a callback URL is set.
 
 The console says so wherever the profile is in use: on the step after connecting, on the profile's card, in the sandbox controls, and in the room of a Captain or crewmate that runs in such a VM, each with a link to the field. A Captain created in Solo mode greets with what it can do there and does not promise a crew.
+
+### CLI login sync
+
+An account that signed in with `codex login`, `claude` or `grok` keeps its login in one file under the user's home on this machine. A VM has no such file, so the account does not work there. A profile can opt in to having that one file copied into its VMs. The account then works inside them without a second sign-in and without an image that was signed in beforehand. It is set once, on the profile, and holds for every Captain and crewmate that runs on it.
+
+It is **off by default**. In the console it is the switch **Sync local CLI logins into VMs** under **More options → Agent logins**, and one click on the step after connecting. Over the API it is `"sync_cli_logins": true` in the profile's `extra_config_json`; `sync_cli_providers` limits it to some providers.
+
+With the switch on, the form shows one chip per provider (**All supported**, or **Codex**, **Claude**, **Grok**, **Gemini CLI**). A provider whose login cannot be copied from this machine keeps its chip, which does nothing when pressed, and the reason is written under the chips. Taking the last provider out turns the switch off: an empty list would mean every provider. A profile that copies logins carries a **CLI logins synced** pill on its card.
+
+What is copied, and nothing else:
+
+| Provider | File on this machine | Place in the VM |
+| --- | --- | --- |
+| Codex | `auth.json` | `~/.codex/auth.json` |
+| Claude | `.credentials.json` | `~/.claude/.credentials.json` |
+| Grok | `auth.json` | `~/.grok/auth.json` |
+| Gemini CLI | `oauth_creds.json`, and `google_accounts.json` when there is one | `~/.gemini/oauth_creds.json`, `~/.gemini/google_accounts.json` |
+
+The file is looked for in the folder a turn of the same account uses on this machine: the account's **Config dir** when it has one, else the folder Helmroom keeps for it, else the CLI's usual folder (`~/.codex`, `~/.claude`, `~/.grok`, `~/.gemini`). A Gemini account always uses `~/.gemini`, because a turn hands its CLI no folder. Nothing else in that folder is opened or listed: no history, no sessions, no logs, no settings.
+
+- **One way.** The file goes from this machine into the VM and is never read back. It is written under the home folder of the VM's user, outside the workspace folder that is copied back after a turn. A profile whose VM home lies inside the synced workspace folder gets no login, and the turn says why. That is asked on every turn, also when the VM already holds the login, and before a file is written the VM is asked where the login folder really is, so a login folder that is a link into the workspace is refused as well. The workspace sync itself leaves out every place a login can lie at (the paths in the table above, at any depth, and the two names Helmroom adds beside them), in both directions, so a login does not travel with a workspace even when a profile's folders are changed later.
+- **Only the turn's own account and provider.** A Codex turn copies the Codex login of the account it runs as, and never a Claude or Grok login, however many accounts are signed in here.
+- **Never another account's login.** Beside a login it copies, Helmroom writes whose it is (`.helmroom-login-sync` in the login folder, holding the account's id). In a VM that several accounts of one provider share, a turn of an account with no login on this machine removes a login that was copied for another account before its CLI starts, so it cannot sign in as that one. A login with no such note came with the image and is never touched.
+- **The profile of the VM decides.** When a Captain's sandbox policy names several profiles, a turn's VM belongs to one of them, and that profile's setting decides whether a login is copied. The setting of another profile in the list never does, so turn the switch on for each profile that should have it. A turn that the policy moves to this machine copies nothing.
+- **Only when it is needed.** An account that already passes a token into the VM (a setup token, an API key) gets no file. For the others, the SHA-256 of the file is compared with what the VM was last given, and an unchanged login is not sent again. After you sign in again on this machine, the next turn sends the new file once. A fork starts with what its parent held. In a VM that several agents share, a turn of another account of the same provider replaces the login; a VM holds one login per provider at a time.
+- **Closed to other users of the VM.** The login folder, and a folder inside it where the file arrives (`.helmroom-login-incoming`), are created with mode `0700` before anything is written. The file is set to `0600` and then moved into place in one step. A CLI that reads its login at that moment gets the old one or the new one, never half of either, and a copy that fails leaves the earlier login as it was.
+- **Checked before it is read.** Only the exact file names above, only a regular file, at most 256 KiB, and a symbolic link that leaves the login folder is refused. The file is opened without following a link and compared with the one that was checked, so a file that is swapped in between is not read.
+- **Never shown.** The content is sent in the body of the provider's file call, never as a command argument. It is in no log, event, audit entry or API reply, and what a provider says about a failed write is cleaned of it, whole or in pieces, before anyone sees it.
+
+When there is nothing to copy (no login file in the account's folder), the turn runs anyway, because the image may hold a login of its own; if the CLI then cannot sign in, the reply says that there was no login to copy. When there is a login that cannot be copied safely or cannot be found for sure, the turn ends before the CLI starts, with the reason and what to do, and nothing runs on this machine instead.
+
+`GET /v1/sandboxes/detect` tells, per provider and per connected account, whether a login could be copied (`cli_logins`, see [Shapes](#shapes)). It reports status only.
+
+What it cannot do:
+
+- **Antigravity (`agy`).** Helmroom's Gemini plan runs `agy`, which keeps its login in a daemon's state on this machine and not in a file. Nothing of it is copied, and it is reported as `local_daemon_only`. A Gemini CLI login (`oauth_creds.json`) is copied when one is found, but whether `agy` in a VM accepts it has not been verified. When `agy` is started through a launcher that cannot be followed (see below), no Gemini CLI login is copied on a guess; the account is reported as `local_daemon_only` all the same, and its turn is not stopped.
+- **Claude Code on macOS** keeps its login in the Keychain, so there is no file to copy. Use a setup token there.
+- **A CLI command of your own.** Which folder a login is read from has to be certain, so the program a turn starts is read, never run, to see what it hands the CLI:
+  - A shell script that is nothing but assignments and plain commands is followed line by line, from program to program, until the provider's own program is reached. The folder it sets is the one that is read.
+  - A program under the provider's own name (`codex`, `claude`, `grok`, `agy`, `gemini`) that cannot be followed that way is taken to be the CLI itself, with its usual folder. That stops when it is a script whose text names the login-folder variable, changes `HOME`, loads other files, or starts the CLI as another user or in another machine (`sudo`, `docker`, `ssh` and the like).
+  - Everything else is reported as `unresolved`. The turn ends before the CLI starts, and no login is guessed.
+
+  To settle it, set the account's **Config dir** in **Settings → Plans & Usage**. A Config dir stands unless the program can be shown to set another folder. This reading is no shell interpreter and errs towards `unresolved`. It cannot see a tool that sets variables for a folder behind the scenes (such as `mise` or a `direnv` hook), nor a compiled program under the provider's own name that picks a folder by itself; with either, set a Config dir. On Windows no script is followed by name, so an account with a wrapper needs a Config dir there.
+- **Two accounts of one provider in one VM at the same moment.** A VM holds one login per provider. In a `shared_captain` VM, two accounts of the same provider that run at the same time use whichever login was written last. Give such agents VMs of their own with `isolated_per_agent`, or use token accounts.
+- **A VM that gives commands no `HOME`.** Set `guest_home_dir` on the profile. No folder is guessed.
+- **Logins that renew themselves.** A CLI may replace its login with a fresh one while it runs. The VM then holds a newer login than this machine, and a provider that accepts only the newest one may ask for a new sign-in here. Helmroom never copies a login back; the next turn sends this machine's file again whenever it changed.
+- **A snapshot or fork of a VM holds the login** that was copied into it. Treat such a snapshot as you treat the login itself, and destroy VMs you no longer need.
+- **Turning it off takes nothing back.** With the switch off, no further login is copied. A login that is already in a VM stays there until that VM is destroyed.
 
 ## Who runs where
 
@@ -150,15 +201,18 @@ Rules that keep an agent where it was put:
 
 1. **Find or start the VM.** The VM that already serves this agent is woken if it is paused, hibernated or stopped. If there is none, one is forked or created and Helmroom waits (up to 240 seconds) until it runs. A VM the provider no longer has is forgotten and replaced.
 2. **Copy in.** Files of the shared workspace that changed on the host since the last turn are uploaded; files deleted on the host are deleted in the guest. Attached skills are uploaded to `<state_dir>/skills`. On a conflict the host wins.
-3. **Run.** The provider CLI is started in the guest workspace through the driver's `exec_stream`. Its standard output and error are appended to the turn's run files as they arrive, so the reply streams as usual.
-4. **Copy out.** Files that are new or changed in the guest are downloaded into the shared workspace. This also happens when the turn was stopped or failed, so no work is lost. A file deleted in the guest is deleted on the host only if the host copy is unchanged since the last copy. If more than half of the tracked files (and more than 25) are missing in the guest at once, none are deleted, because that looks like a broken guest and not like an agent's work.
-5. **Finish.** The exit code is written and the turn ends like any other. Exit code `70` means the sandbox itself failed, `130` that the turn was stopped, `124` that the command ran out of time.
+3. **Sign in**, only on a profile with [CLI login sync](#cli-login-sync) and for an account that passes no token: the account's login file is written under the home folder of the VM's user, unless the VM already holds the same one.
+4. **Run.** The provider CLI is started in the guest workspace through the driver's `exec_stream`. Its standard output and error are appended to the turn's run files as they arrive, so the reply streams as usual.
+5. **Copy out.** Files that are new or changed in the guest are downloaded into the shared workspace. This also happens when the turn was stopped or failed, so no work is lost. A file deleted in the guest is deleted on the host only if the host copy is unchanged since the last copy. If more than half of the tracked files (and more than 25) are missing in the guest at once, none are deleted, because that looks like a broken guest and not like an agent's work.
+6. **Finish.** The exit code is written and the turn ends like any other. Exit code `70` means the sandbox itself failed, `130` that the turn was stopped, `124` that the command ran out of time.
 
 **The room follows along.** The agent's run status says where the turn is, and changes as the turn reaches each step: `Starting VM in <provider>...`, `Copying workspace...`, then `Running <agent> in <provider>...`. The same status carries a `sandbox` note (see [Shapes](#shapes)) with the stage as a word, so a console can show **Starting** and **Running** without reading the sentence. The VM's row is published as soon as it exists or changes state, not when the turn ends.
 
 **A VM that could not be made ready is reported as that.** When the turn fails before the provider CLI ever ran (exit code `70`), the reply does not blame the CLI. It reads `<provider> could not start <agent>'s VM (<what went wrong, in a few words>).`, followed by what to do about it. The run status keeps `"stage": "failed"` with the same few words until the agent's next turn, so the room shows **VM start failed** next to the failed turn and never **Ready**. Such a turn is not retried with a fresh session: the session was not the problem.
 
-**An account that cannot enter the VM says so.** When the agent's account is signed in on this machine only, no credential of it reaches the VM (see [Security model](#security-model)). If its CLI then fails to sign in, the reply says `This <Provider> account is signed in on this machine only, so it cannot be used inside <sandbox>. Add a transferable token account or run this agent on this machine.` and does not ask you to reconnect the seat.
+**An account that cannot enter the VM says so.** When the agent's account is signed in on this machine only, no credential of it reaches the VM (see [Security model](#security-model)). If its CLI then fails to sign in, the reply says `This <Provider> account is signed in on this machine only, so it cannot be used inside <sandbox>. Add a transferable token account or run this agent on this machine.` and does not ask you to reconnect the seat. For a provider whose login is a file, it adds how to turn on [CLI login sync](#cli-login-sync), and names the profile the VM belongs to, which in a pool need not be the first one.
+
+**So does a login that was copied, or could not be.** On a profile with CLI login sync, a CLI that rejects the login it was given is answered with `The login of this <Provider> account was copied from this machine into the VM, and <Provider> did not accept it there. Sign in to <Provider> again on this machine, then send your message again.`, and the next turn sends the login again. When there was no login file to copy, the reply says so and names the file. A login that cannot be copied safely ends the turn before the CLI starts: `<agent>'s <Provider> login could not be copied into its <sandbox> VM: <why>`, with what to do and `Nothing ran on this machine instead.`
 
 **Stopping** a turn (stop, cancel, spin-down, destroy) kills the command in the guest together with everything it started, and waits up to 30 seconds for it to be gone before the stop is reported. Output that arrives after a stop is ignored.
 
@@ -196,16 +250,18 @@ The provider CLI's own session files stay in the guest, in the home folder of th
 
 **The credential never travels to people or agents.** It is not in any API response, CLI output, MCP result, event, audit entry or log line. Provider error text is scrubbed of it before it is stored or shown. This holds for a check of unsaved settings and for a profile that was refused because its provider did not answer: the credential in the request is used for that one call and is neither stored nor repeated.
 
-**Looking at the host tells presence, never content.** `GET /v1/sandboxes/detect` answers whether a credential variable is set and which programs exist. It returns no value, runs nothing it finds and contacts no provider, and like every profile route it refuses agents.
+**Looking at the host tells presence, never content.** `GET /v1/sandboxes/detect` answers whether a credential variable is set, which programs exist, and whether each provider's CLI login file is there and could be copied. It returns no value, no file content and no path, runs nothing it finds and contacts no provider, and like every profile route it refuses agents.
 
-**Nothing from the host's login state enters a VM.** The guest never receives `~/.ssh`, `~/.claude`, a provider config folder, or the daemon's environment. The provider CLI in the guest gets only:
+**Nothing from the host's login state enters a VM unless the profile asks for it.** The guest never receives `~/.ssh`, a provider config folder, or the daemon's environment. The one exception is opt-in and narrow: a profile with [CLI login sync](#cli-login-sync) gets the single login file of the account a turn runs as, and nothing else from that folder. The provider CLI in the guest gets only:
 
 - `HELMROOM_MISSION_ID`, `HELMROOM_CREWMATE_ID`, `HELMROOM_ACCOUNT_ID`, and the guest paths as `HELMROOM_SHARED_DIR` and `HELMROOM_SKILLS_DIR` (with their `CAPTAIN_*` twins);
 - `HELMROOM_URL` set to the profile's `callback_url`, and the agent's own scoped `HELMROOM_TOKEN`, **only when a `callback_url` is configured**;
 - provider credentials an account supplies as an explicit variable: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `OPENCODE_API_KEY`, `OPENCODE_WORKSPACE_ID`, `OPENROUTER_API_KEY`;
 - `HELMROOM_SANDBOX=<kind>`.
 
-Variables that point at folders on the host (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_DATA_HOME`, …) are dropped. An account that signs in through a config folder on the host therefore does not work inside a VM; use an account with an explicit key or token.
+Variables that point at folders on the host (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_DATA_HOME`, …) are dropped. An account that signs in through a config folder on the host therefore does not work inside a VM; use an account with an explicit key or token, or turn on [CLI login sync](#cli-login-sync) for the profile.
+
+**A copied login is handled as a credential.** It is read through an open file handle with a size limit, kept in memory that is wiped after use, written in the guest with mode `0600` in a folder of mode `0700`, and never passed as a command argument. Which login a VM holds is remembered only in the daemon's memory, as a SHA-256, and forgotten when the VM is destroyed or a restore of it is asked for, whether or not the provider reports the restore as done. Helmroom never reads a login back from a VM. Whoever can run commands in a VM can read the login in it, so give a profile with CLI login sync only to agents you would trust with that account.
 
 **Files come back through a guarded door.** Everything downloaded from a guest is written through the store's capability-scoped directory (`cap-std`), which refuses any path that leaves the workspace through `..` or a symbolic link. File names reported by a guest are validated before use. A guest cannot make Helmroom write outside the shared workspace, and a symbolic link in the workspace cannot make Helmroom upload files from outside it.
 
@@ -232,7 +288,7 @@ All routes use the usual protocol header and authentication. Request bodies are 
 | Method and path | Who | Body | Returns |
 | --- | --- | --- | --- |
 | `GET /v1/sandboxes/kinds` | anyone signed in | – | `{ "kinds": [SandboxKindInfo] }` |
-| `GET /v1/sandboxes/detect` | human admin | – | `{ "providers": [SandboxProviderDetection] }` |
+| `GET /v1/sandboxes/detect` | human admin | – | `{ "providers": [SandboxProviderDetection], "cli_logins": { "<provider>": SandboxCliLoginStatus } }` |
 | `GET /v1/sandboxes/profiles` | human admin | – | `{ "profiles": [SandboxProfile] }` |
 | `POST /v1/sandboxes/profiles` | human admin | `CreateSandboxProfileRequest` | `201` `SandboxProfile`; with `verify_on_create`, `422` and nothing saved when the provider did not answer |
 | `POST /v1/sandboxes/profiles/probe-preview` | human admin | `ProbeSandboxPreviewRequest` | `SandboxProbePreviewResponse`; nothing is stored |
@@ -370,6 +426,19 @@ In the `PATCH` bodies, leaving the field out keeps the value and `null` clears i
   "cli_installed": true,
   "discovered_clis": [],             // custom_cli only: ["helmroom-sandbox-mycloud", …]
   "ready_hint": "boxd CLI found on PATH"   // "" when the host has nothing for this kind
+}
+
+// SandboxCliLoginStatus, one for each of codex, claude, grok and gemini. Status only: no content, no path.
+{
+  "available": true,                 // a login file was found on this machine
+  "syncable": true,                  // it can be copied; with several accounts: the login of at least one can
+  "state": "syncable",               // syncable | token_forwarded | local_daemon_only | blocked | unresolved | not_found
+  "reason": "",                      // why not, in words a console can show; "" when syncable
+  "fix": "",                         // what to do about it, in the same kind of words; "" when nothing needs doing
+  "accounts": [                      // one per connected account; [] when none is connected and the usual folder was judged
+    { "account_id": "acc-1a2b3c4d", "state": "syncable", "reason": "", "fix": "" },
+    { "account_id": "acc-5e6f7a8b", "state": "token_forwarded", "reason": "", "fix": "" }
+  ]
 }
 
 // SandboxKindInfo
@@ -795,3 +864,4 @@ Everything below is implemented from the providers' published API descriptions a
 - **Daytona:** whether sizes are accepted together with a snapshot, what a sandbox class that cannot pause answers, `ttlMinutes` on older self-hosted servers. Private preview addresses need a provider token that is not surfaced yet.
 - **Fly Sprites:** both API generations are handled and detected; the stdin exec on generation 1, whether a detached process survives the end of an exec call on generation 2, the deny-all network policy syntax.
 - **Windows hosts:** the `boxd` and `custom_cli` process handling compiles for Windows but was never run there.
+- **CLI login sync:** exercised against the stand-in Rackbay only, with made-up login files. Not verified with a real provider or a real CLI: that each CLI in a VM accepts a login file written on another machine (a login bound to a device or a keychain would not), where each provider's image puts the home of its user, whether `agy` reads a Gemini CLI login, and what a provider does when a VM and this machine renew the same login. The mode bits and the move into place rely on `chmod` and `mv` in the guest. On Windows hosts a login file is not compared with the one that was checked before it is read, and the wrapper reading was never run there.
