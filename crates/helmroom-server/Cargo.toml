@@ -27,8 +27,8 @@ portable-pty = "0.9.0"
 uuid = "1.29.3"
 base64 = "0.23.1"
 blake3 = "1.8.9"
-helmroom-core = { version = "1.4.1", path = "../helmroom-core" }
-helmroom-store = { version = "1.4.1", path = "../helmroom-store" }
+helmroom-core = { version = "1.4.2", path = "../helmroom-core" }
+helmroom-store = { version = "1.4.2", path = "../helmroom-store" }
 clap = { version = "4.6.10", features = ["derive"] }
 futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4.4"

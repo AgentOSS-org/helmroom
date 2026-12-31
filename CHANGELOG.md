@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-31
+
 ### Fixed
 - Long figures in the bar at the top of a Hillclimb room are no longer written over each other. Each one has its own place, with the change under the value when they do not all fit on one line. In a narrow window the bar scrolls sideways, and pointing at a figure shows it in full.
 - Names in the Hillclimb charts and in the timeline of ideas are no longer cut off at the edge or drawn on top of each other, also with every benchmark ticked. The benchmark table, its graph popup and the list of ideas stay readable in a narrow window.
