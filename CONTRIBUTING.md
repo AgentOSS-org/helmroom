@@ -34,6 +34,10 @@ cargo run --bin helmroom -- demo
 ./tests/gates.sh
 ```
 
+## Release Notes
+
+Add a line for users under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md), in the same pull request as the change. If nobody can notice the change, add the label `no-changelog` to the pull request instead. CI asks for one of the two.
+
 ## Commit Hygiene and AI Tools
 
 Install the repository commit hook or verify commits follow our rule:
