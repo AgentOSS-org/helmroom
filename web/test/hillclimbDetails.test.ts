@@ -24,6 +24,7 @@ import {
   type FakeTextControl,
 } from "./helpers/fakeDom";
 import { FIVE_ROLES, RICH_BENCHMARKS, richProgress } from "./helpers/hillclimbFixture";
+import { longProgress } from "./helpers/longProgressFixture";
 
 const win = installFakeDom();
 const { act, createElement } = await import("react");
@@ -621,5 +622,22 @@ describe("the default Hillclimb roles in Settings", () => {
     const card = find(host, "[data-default-hillclimb-roles]");
     assert.match(card.textContent, /have not loaded yet/);
     assert.equal(card.querySelector('[data-action="save-default-roles"]'), null);
+  });
+});
+
+describe("The banner with figures as long as a real Captain writes them", () => {
+  it("keeps every word of a figure in its tooltip, and the parts apart", async () => {
+    const progress = longProgress();
+    const { host } = await render(
+      createElement(MissionProgressBanner, { progress, sheetOpen: false, onToggleSheet: () => {} }),
+    );
+    const slots = host.querySelectorAll(".progress-slots .progress-slot");
+    assert.equal(slots.length, 4);
+    progress.slots.forEach((slot, i) => {
+      assert.equal(slots[i]!.getAttribute("title"), `${slot.label}\n${slot.value}\n${slot.delta}`);
+      assert.equal(slots[i]!.querySelector(".progress-slot-label")?.textContent, slot.label);
+      assert.equal(slots[i]!.querySelector(".progress-slot-value")?.textContent, slot.value);
+      assert.equal(slots[i]!.querySelector(".progress-slot-delta")?.textContent, slot.delta);
+    });
   });
 });
