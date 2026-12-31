@@ -924,13 +924,13 @@ async fn thumbnails_keep_scope_dimensions_and_cache_identity()
     let mission = create_mission(&client, &url, "Images").await?;
     let other = create_mission(&client, &url, "Other").await?;
     let root = state.store.shared_workspace_dir(&mission.id);
-    fs::create_dir_all(&root)?;
+    fs::create_dir_all(root.join("images"))?;
     let endpoint = format!("{url}/v1/missions/{}/workspace/thumb", mission.id.as_str());
-    let src = root.join("wide.png");
+    let src = root.join("images/wide.png");
     let img = DynamicImage::new_rgb8(1200, 600);
     img.save(&src)?;
     let get = |path: &str| client.get(format!("{endpoint}?path={path}"));
-    let first = get("wide.png").send().await?;
+    let first = get("images/wide.png").send().await?;
     assert_eq!(first.status(), 200);
     assert_eq!(first.headers()["cache-control"], "private, max-age=3600");
     assert_eq!(first.headers()["content-type"], "image/png");
@@ -942,20 +942,40 @@ async fn thumbnails_keep_scope_dimensions_and_cache_identity()
     let cache = tmp.path().join("thumbnails");
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink("wide.png", root.join("alias.png"))?;
-        assert_eq!(bytes, get("alias.png").send().await?.bytes().await?);
+        std::os::unix::fs::symlink("images/wide.png", root.join("alias.png"))?;
+        // Raw downloads refuse a link at the last component, even within the
+        // workspace. A link to an in-scope parent directory is permitted.
+        let raw = client
+            .get(format!(
+                "{}?path=alias.png",
+                endpoint.replace("/thumb", "/raw")
+            ))
+            .send()
+            .await?;
+        assert!(raw.status().is_client_error());
+        assert_eq!(get("alias.png").send().await?.status(), raw.status());
+        std::os::unix::fs::symlink("images", root.join("album"))?;
+        assert_eq!(
+            bytes,
+            get("album/wide.png")
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?
+        );
     }
     let cached = fs::read_dir(&cache)?
         .next()
         .ok_or("missing thumbnail")??
         .path();
     let modified = fs::metadata(&cached)?.modified()?;
-    assert_eq!(bytes, get("wide.png").send().await?.bytes().await?);
+    assert_eq!(bytes, get("images/wide.png").send().await?.bytes().await?);
     assert_eq!(fs::metadata(&cached)?.modified()?, modified);
     assert_eq!(fs::read_dir(&cache)?.count(), 1);
     for (width, expected) in [(-1, 64), (2000, 1024)] {
         let bytes = client
-            .get(format!("{endpoint}?path=wide.png&w={width}"))
+            .get(format!("{endpoint}?path=images/wide.png&w={width}"))
             .send()
             .await?
             .bytes()
@@ -963,7 +983,7 @@ async fn thumbnails_keep_scope_dimensions_and_cache_identity()
         assert_eq!(image::load_from_memory(&bytes)?.width(), expected);
     }
     DynamicImage::new_rgb8(40, 30).save(&src)?;
-    let bytes = get("wide.png").send().await?.bytes().await?;
+    let bytes = get("images/wide.png").send().await?.bytes().await?;
     assert_eq!(image::load_from_memory(&bytes)?.width(), 40);
     for path in ["small.webp", "small.jpg"] {
         DynamicImage::new_rgb8(40, 30).save(root.join(path))?;
@@ -985,7 +1005,7 @@ async fn thumbnails_keep_scope_dimensions_and_cache_identity()
         );
     }
     assert_eq!(
-        get("wide.png")
+        get("images/wide.png")
             .bearer_auth(uuid::Uuid::new_v4())
             .send()
             .await?
@@ -1004,7 +1024,11 @@ async fn thumbnails_keep_scope_dimensions_and_cache_identity()
         None,
     )?;
     assert_eq!(
-        get("wide.png").bearer_auth(token).send().await?.status(),
+        get("images/wide.png")
+            .bearer_auth(token)
+            .send()
+            .await?
+            .status(),
         403
     );
     assert!(get("../wide.png").send().await?.status().is_client_error());
