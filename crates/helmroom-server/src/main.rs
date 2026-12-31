@@ -37,7 +37,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    #[command(about = "Create the first human operator account for VPC deployments")]
+    #[command(about = "Create the first account, for a server other people reach")]
     Init {
         #[arg(
             long,
@@ -55,7 +55,7 @@ enum Commands {
         #[arg(long, help = "Read initial password from file instead of argv")]
         password_file: Option<PathBuf>,
     },
-    #[command(about = "Run the production Helmroom daemon")]
+    #[command(about = "Run Helmroom on this computer or server")]
     Serve {
         #[arg(long, default_value_t = default_listen(), help = "Bind address (default 127.0.0.1:7710)")]
         listen: SocketAddr,
@@ -76,14 +76,14 @@ enum Commands {
         #[arg(long, help = "Disable the local operator terminal")]
         no_terminal: bool,
     },
-    #[command(about = "Start a zero-config simulated 3-crewmate demo on loopback")]
+    #[command(about = "Try Helmroom with a simulated Captain and 3 crewmates")]
     Demo {
         #[arg(long, default_value_t = default_listen(), help = "Bind address (loopback only)")]
         listen: SocketAddr,
         #[arg(long, help = "Path to compiled web/dist console assets")]
         assets_dir: Option<PathBuf>,
     },
-    #[command(about = "Reset a human operator password and revoke active sessions")]
+    #[command(about = "Set a new password for somebody and sign them out")]
     ResetPassword {
         #[arg(
             long,
@@ -98,7 +98,7 @@ enum Commands {
         #[arg(long, help = "Read new password from file instead of argv")]
         password_file: Option<PathBuf>,
     },
-    #[command(about = "Inspect storage health, provider harnesses, and settings")]
+    #[command(about = "Check the saved data and the AI tools")]
     Doctor {
         #[arg(
             long,
@@ -113,7 +113,7 @@ enum Commands {
         )]
         bundle: bool,
     },
-    #[command(about = "Create a WAL-consistent 0600 SQLite backup")]
+    #[command(about = "Save everything to one private backup file")]
     Backup {
         #[arg(
             long,
@@ -124,7 +124,7 @@ enum Commands {
         #[arg(help = "Destination backup file path")]
         dest: PathBuf,
     },
-    #[command(about = "Verify and atomically restore a SQLite backup")]
+    #[command(about = "Bring everything back from a backup file")]
     Restore {
         #[arg(
             long,
@@ -135,7 +135,7 @@ enum Commands {
         #[arg(help = "Source backup file path")]
         src: PathBuf,
     },
-    #[command(about = "Check for or install signed Helmroom releases")]
+    #[command(about = "Install the newest signed release")]
     Update(UpdateArgs),
 }
 
@@ -198,9 +198,11 @@ impl UpdateArgs {
 /// The groups of `helmroomd --help`, in reading order.
 // why: clap lists subcommands in one flat block. Every command stands in exactly one group here, and a test keeps it so. They are few enough for one screen, so this page is also the page of every command
 const HELP_GROUPS: &[(&str, &[&str])] = &[
-    ("Run", &["serve", "demo"]),
-    ("Maintenance", &["update", "doctor", "backup", "restore"]),
-    ("Auth & VPC", &["init", "reset-password"]),
+    ("Get Started", &["serve", "demo", "update"]),
+    (
+        "Manage",
+        &["doctor", "backup", "restore", "init", "reset-password"],
+    ),
 ];
 
 /// The command line of `helmroomd`, with a help page that lists the commands in groups, laid out like `helmroom --help`.
@@ -209,7 +211,7 @@ fn command() -> clap::Command {
     let cmd = Cli::command();
     let styles = cmd.get_styles().clone();
     let (header, literal) = (styles.get_header(), styles.get_literal());
-    let mut page = String::from("{before-help}{about-with-newline}\n{usage-heading} {usage}\n\n");
+    let mut page = String::from("{usage-heading} {usage}\n\n");
     for (title, names) in HELP_GROUPS {
         let _ = writeln!(page, "{header}{title}:{header:#}");
         for sub in names.iter().filter_map(|name| cmd.find_subcommand(name)) {
@@ -220,7 +222,7 @@ fn command() -> clap::Command {
     }
     let _ = write!(
         page,
-        "{header}Options:{header:#}\n{{options}}\n\nRun '{literal}helmroomd <cmd> --help{literal:#}' for details.{{after-help}}"
+        "This runs in the background. '{literal}helmroom setup{literal:#}' starts it for you.\nRun '{literal}helmroomd <cmd> --help{literal:#}' for details."
     );
     cmd.help_template(page)
 }
@@ -456,6 +458,13 @@ async fn update_from_here(args: &UpdateArgs) -> Result<String, CaptainError> {
     let target = parse_semver(wanted.as_deref().unwrap_or(&found.latest_version))?.canonical_tag();
     if check_upgrade_policy(&cfg.current_version, &target)? == UpgradeDecision::UpToDate {
         return Ok(up_to_date_report(&found, &target, args.json));
+    }
+    if !args.json && found.can_self_update {
+        println!(
+            "Updating Helmroom {} -> {target}\n{}",
+            found.current_version,
+            whats_new(&target)
+        );
     }
     let done = updater::apply_update(&cfg, wanted.as_deref()).await?;
     Ok(updated_report(&done, args.json))
@@ -1052,38 +1061,32 @@ mod tests {
     fn help_lists_every_command_once_under_its_group() {
         let cmd = command();
         let page = cmd.clone().render_help().to_string();
-        let mut from = 0;
-        for heading in [
-            "Usage: helmroomd <COMMAND>",
-            "Run:",
-            "  serve           Run the production Helmroom daemon",
-            "  demo            ",
-            "Maintenance:",
-            "  update          Check for or install signed Helmroom releases",
-            "  doctor          ",
-            "  backup          ",
-            "  restore         ",
-            "Auth & VPC:",
-            "  init            ",
-            "  reset-password  ",
-            "Options:",
-            "  -h, --help",
-            "Run 'helmroomd <cmd> --help' for details.",
-        ] {
-            let at = page[from..].find(heading);
-            assert!(
-                at.is_some(),
-                "`{heading}` is missing or out of order:\n{page}"
-            );
-            from += at.unwrap_or(0) + heading.len();
-        }
-        assert!(!page.contains("Commands:"), "{page}");
-        assert!(!page.contains('\x1b'), "plain help has no control codes");
-        // why: the page is for one screen: a window of 24 rows shows 23 lines and the next prompt, and one of 80 columns breaks a longer line in two
-        assert_eq!(page.lines().count(), 23, "{page}");
+        // why: the page is for one small screen: a terminal pane of 19 rows shows 18 lines and the next prompt, and one of 80 columns breaks a longer line in two
+        assert!(page.lines().count() <= 18, "{page}");
         for line in page.lines() {
             assert!(line.chars().count() <= 80, "wider than 80: `{line}`");
         }
+        assert_eq!(
+            page,
+            "\
+Usage: helmroomd <COMMAND>
+
+Get Started:
+  serve           Run Helmroom on this computer or server
+  demo            Try Helmroom with a simulated Captain and 3 crewmates
+  update          Install the newest signed release
+
+Manage:
+  doctor          Check the saved data and the AI tools
+  backup          Save everything to one private backup file
+  restore         Bring everything back from a backup file
+  init            Create the first account, for a server other people reach
+  reset-password  Set a new password for somebody and sign them out
+
+This runs in the background. 'helmroom setup' starts it for you.
+Run 'helmroomd <cmd> --help' for details.
+"
+        );
 
         let asks = |args: &[&str]| {
             asks_for_everything(

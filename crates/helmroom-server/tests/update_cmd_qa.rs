@@ -165,18 +165,16 @@ fn help_groups_the_commands_and_update_lists_the_flags_of_the_cli() -> TestResul
     let mut from = 0;
     for heading in [
         first_line.as_str(),
-        "Run:",
+        "Get Started:",
         "  serve ",
         "  demo ",
-        "Maintenance:",
         "  update ",
+        "Manage:",
         "  doctor ",
         "  backup ",
         "  restore ",
-        "Auth & VPC:",
         "  init ",
         "  reset-password ",
-        "Options:",
         "Run 'helmroomd <cmd> --help' for details.",
     ] {
         let at = page[from..].find(heading);
@@ -190,8 +188,8 @@ fn help_groups_the_commands_and_update_lists_the_flags_of_the_cli() -> TestResul
         !page.contains('\x1b'),
         "piped help has no control codes: {page:?}"
     );
-    // why: the page is one screen: fewer rows than a window of 24, and no line that a window of 80 columns breaks in two
-    assert!(page.lines().count() < 24, "{page}");
+    // why: a terminal pane of 19 rows shows all of it and the next prompt, and one of 80 columns breaks no line in two
+    assert!(page.lines().count() <= 18, "{page}");
     for line in page.lines() {
         assert!(line.chars().count() <= 80, "wider than 80: `{line}`");
     }

@@ -1,4 +1,4 @@
-//! The help pages of `helmroom`: one screen of the commands most people need for `helmroom --help`, every command for `helmroom help --all`, and the few lines a bare `helmroom` prints before it opens the command room.
+//! The help pages of `helmroom`: the commands most people need for `helmroom --help`, short enough for a small terminal pane, and every command for `helmroom help --all`.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -6,12 +6,22 @@ use std::path::Path;
 
 use clap::Command;
 
-/// The groups of the commands, in reading order.
+/// The commands of `helmroom --help`, in reading order.
+// why: with its other lines the page has 18 rows, so all of it and the next prompt stand in a terminal pane of 19 rows
+const SHORT: &[(&str, &[&str])] = &[
+    (
+        "Get Started",
+        &["setup", "open", "status", "doctor", "update"],
+    ),
+    ("Manage", &["captain", "crewmate", "chat", "workspace"]),
+];
+
+/// Every command of `helmroom help --all`, in reading order.
 // why: clap lists subcommands in one flat block. Every command that is not hidden stands in exactly one group here, and a test keeps it so
 const GROUPS: &[(&str, &[&str])] = &[
     (
         "Get Started",
-        &["open", "setup", "hello", "demo", "doctor", "update"],
+        &["setup", "open", "status", "doctor", "update", "demo"],
     ),
     (
         "Command Room",
@@ -29,21 +39,12 @@ const GROUPS: &[(&str, &[&str])] = &[
         "Knowledge, Timers & Sandboxes",
         &["pin", "skill", "schedule", "sandbox"],
     ),
-    ("Plans & Models", &["providers", "models", "usage"]),
+    ("Plans & Models", &["usage", "providers", "models"]),
     ("System", &["restart", "config", "mcp", "uninstall"]),
 ];
 
-/// The commands of those groups that are needed seldom, or that agents type and people do not.
-// why: with a line for each of them `helmroom --help` is longer than a terminal window. It names them in one line, and `helmroom help --all` lists them in full
-const RARE: &[&str] = &[
-    "project",
-    "progress",
-    "card",
-    "restart",
-    "config",
-    "mcp",
-    "uninstall",
-];
+/// The widest line of the short page.
+const COLS: usize = 80;
 
 /// The heading of `helmroom help --all` over the commands that are hidden everywhere else.
 const SELDOM: &str = "Rarely Needed";
@@ -94,26 +95,45 @@ fn write_groups(page: &mut String, cmd: &Command, groups: &[Group]) {
     }
 }
 
-/// Gives `cmd` the help page that fits on one screen: the commands most people need, in groups, and one line that names the rest.
+/// `names` after `More:`, in lines that a terminal does not break.
+fn more_lines(names: &[&str]) -> String {
+    const INDENT: &str = "     ";
+    let mut lines = String::new();
+    let mut used = INDENT.len();
+    for (n, name) in names.iter().enumerate() {
+        let word = if n + 1 < names.len() {
+            format!(" {name},")
+        } else {
+            format!(" {name}")
+        };
+        if used + word.len() > COLS {
+            lines += "\n";
+            lines += INDENT;
+            used = INDENT.len();
+        }
+        used += word.len();
+        lines += &word;
+    }
+    // why: the first line has the word `More:` in place of the indent
+    lines
+}
+
+/// Gives `cmd` the help page that fits on one screen: the commands most people need, in two groups, and the names of the rest.
 // why: the names and one-line descriptions are read from the command itself, so the page cannot drift from what clap parses
 pub(crate) fn short(cmd: Command) -> Command {
-    let groups: Vec<Group> = GROUPS
+    let groups: Vec<Group> = SHORT
         .iter()
         .map(|(title, names)| {
-            let rows = names
-                .iter()
-                .filter(|name| !RARE.contains(name))
-                .filter_map(|name| cmd.find_subcommand(name))
-                .map(|sub| (sub.get_name().to_string(), about(sub)))
-                .collect();
-            ((*title).to_string(), rows)
+            let subs = names.iter().filter_map(|name| cmd.find_subcommand(name));
+            let rows = subs.map(|sub| (sub.get_name().to_string(), about(sub)));
+            ((*title).to_string(), rows.collect())
         })
-        .filter(|(_, rows): &Group| !rows.is_empty())
         .collect();
+    let is_shown = |name: &&str| SHORT.iter().any(|(_, names)| names.contains(name));
     let more: Vec<&str> = GROUPS
         .iter()
         .flat_map(|(_, names)| names.iter().copied())
-        .filter(|name| RARE.contains(name) && cmd.find_subcommand(name).is_some())
+        .filter(|name| !is_shown(name))
         .collect();
 
     let styles = cmd.get_styles().clone();
@@ -121,7 +141,7 @@ pub(crate) fn short(cmd: Command) -> Command {
     let name = cmd.get_name().to_string();
     let mut page = String::from("{usage-heading} {usage}\n\n");
     write_groups(&mut page, &cmd, &groups);
-    let _ = writeln!(page, "{header}More:{header:#} {}", more.join(", "));
+    let _ = writeln!(page, "{header}More:{header:#}{}", more_lines(&more));
     let _ = write!(
         page,
         "Run '{literal}{name} <cmd> --help{literal:#}' for details, '{literal}{name} help --all{literal:#}' for everything."
@@ -186,30 +206,6 @@ pub(crate) fn named_as(cmd: Command, started: Option<&OsStr>) -> Command {
     }
 }
 
-/// What a bare `helmroom` prints in a terminal before it opens the command room.
-pub(crate) fn welcome(is_colored: bool) -> String {
-    let (wheel, bold, dim, plain) = if is_colored {
-        ("\x1b[1;38;5;202m", "\x1b[1m", "\x1b[2m", "\x1b[0m")
-    } else {
-        ("", "", "", "")
-    };
-    let version = env!("CARGO_PKG_VERSION");
-    let mut text = format!(
-        "{wheel}☸ helmroom{plain} {dim}{version} · your local multi-agent command room{plain}\n\n"
-    );
-    for (command, what) in [
-        (
-            "helmroom open",
-            "start helmroomd and open the app (starting now)",
-        ),
-        ("helmroom setup", "guided setup, ready check and quickstart"),
-        ("helmroom --help", "the main commands on one screen"),
-    ] {
-        let _ = writeln!(text, "  {bold}{command:<16}{plain} {dim}{what}{plain}");
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
@@ -253,11 +249,13 @@ mod tests {
                 sub.get_name()
             );
         }
-        for name in RARE {
-            assert!(grouped.contains(name), "`{name}` is rare and in no group");
+        for (_, names) in SHORT {
+            for name in *names {
+                assert!(grouped.contains(name), "`{name}` is in no group");
+            }
         }
         let hidden: Vec<&str> = hidden(&cmd).map(Command::get_name).collect();
-        assert_eq!(hidden, ["inbox", "feedback", "completions"]);
+        assert_eq!(hidden, ["hello", "inbox", "feedback", "completions"]);
     }
 
     #[test]
@@ -268,60 +266,65 @@ mod tests {
             crate::command().render_long_help().to_string(),
             "-h and --help print the same page"
         );
-        // why: a terminal window of 30 rows shows 29 lines and the next prompt, and one of 80 columns breaks a longer line in two
-        assert_eq!(page.lines().count(), 29, "{page}");
+        // why: a terminal pane of 19 rows shows 18 lines and the next prompt, and one of 80 columns breaks a longer line in two
+        assert!(page.lines().count() <= 18, "{page}");
         for line in page.lines() {
-            assert!(line.chars().count() <= 80, "wider than 80: `{line}`");
+            assert!(line.chars().count() <= COLS, "wider than 80: `{line}`");
             assert_eq!(line, line.trim_end(), "`{line}` ends in spaces");
         }
-        in_order(
-            &page,
-            &[
-                "Usage: helmroom [OPTIONS] [COMMAND]\n\n",
-                "Get Started:\n",
-                "  open       Start helmroomd and open the Helmroom desktop app or console\n",
-                "  setup      Interactive guided setup, provider check, and quickstart TUI\n",
-                "  hello      Interactive first-install crew card (saveable PNG)\n",
-                "  demo       Run a 5-second simulated 3-crewmate walkthrough\n",
-                "  doctor     Check daemon health and AI provider readiness\n",
-                "  update     Check for or install signed Helmroom releases\n\n",
-                "Command Room:\n",
-                "  captain    Create and manage Captains and Captain-to-Captain messaging\n",
-                "  crewmate   Spawn, list, steer, or stop nested crewmates\n",
-                "  chat       Read and send Captain and crewmate chatroom messages\n",
-                "  workspace  Read and write files in a Captain's shared workspace\n\n",
-                "Knowledge, Timers & Sandboxes:\n",
-                "  pin        Manage durable Captain Pins\n",
-                "  skill      Manage reusable folder-based skills and proposals\n",
-                "  schedule   Manage daemon-owned scheduled timers\n",
-                "  sandbox    Manage MicroVM sandbox profiles and VMs\n\n",
-                "Plans & Models:\n",
-                "  providers  List connected AI plans and local CLI readiness\n",
-                "  models     List live runnable models and reasoning levels\n",
-                "  usage      Inspect multi-account quota headroom and cache hit rates\n\n",
-                "More: project, progress, card, restart, config, mcp, uninstall\n",
-                "Run 'helmroom <cmd> --help' for details, 'helmroom help --all' for everything.\n",
-            ],
+        assert_eq!(
+            page,
+            "\
+Usage: helmroom [OPTIONS] [COMMAND]
+
+Get Started:
+  setup      Choose your settings and start Helmroom
+  open       Start Helmroom and open it in its app or your browser
+  status     See whether Helmroom runs, and which AI tools are ready
+  doctor     Find out what is wrong when something does not work
+  update     Install the newest signed release
+
+Manage:
+  captain    Create, list and message your Captains
+  crewmate   Add, list, steer or stop the crewmates of a Captain
+  chat       Read and send messages in a chatroom
+  workspace  Read and write the files a crew shares
+
+More: demo, project, progress, card, pin, skill, schedule, sandbox, usage,
+      providers, models, restart, config, mcp, uninstall
+Run 'helmroom <cmd> --help' for details, 'helmroom help --all' for everything.
+"
         );
         for left_out in ["System:", "Options:", "Examples:", "Commands:"] {
             assert!(!page.contains(left_out), "`{left_out}` in:\n{page}");
         }
         assert!(!page.contains('\x1b'), "plain help has no control codes");
 
-        // why: a command that is not hidden has a line of its own or is named in `More:`, once, so nobody has to guess that it exists. A hidden one is on neither
+        // why: a command that is not hidden has a line of its own with its own description, or is named in `More:`, once, so nobody has to guess that it exists. A hidden one is on neither
         let cmd = Cli::command();
+        let more: Vec<&str> = page
+            .split_once("More: ")
+            .and_then(|(_, rest)| rest.split_once("\nRun "))
+            .map_or_else(Vec::new, |(names, _)| {
+                names.split(',').map(str::trim).collect()
+            });
         for sub in cmd.get_subcommands() {
             let name = sub.get_name();
-            let is_row = page.contains(&format!("\n  {name} "));
-            let is_named = page
-                .lines()
-                .filter_map(|line| line.strip_prefix("More: "))
-                .any(|more| more.split(", ").any(|other| other == name));
+            let row = format!("\n  {name:<9}  {}\n", about(sub));
+            let is_row = page.contains(&row);
+            let is_named = more.contains(&name);
             if sub.is_hide_set() {
                 assert!(!is_row && !is_named, "`{name}` is hidden");
             } else {
                 assert!(is_row != is_named, "`{name}` on the one-screen help");
             }
+        }
+        for (old, new) in [("mission", "captain"), ("crew", "crewmate"), ("up", "open")] {
+            assert_eq!(
+                cmd.find_subcommand(old).map(Command::get_name),
+                Some(new),
+                "`{old}` keeps working"
+            );
         }
     }
 
@@ -344,11 +347,12 @@ mod tests {
             ],
         );
         for line in [
-            "  open (up)             Start helmroomd and open the Helmroom desktop app or console",
-            "  setup                 Interactive guided setup, provider check, and quickstart TUI",
-            "  hello                 Interactive first-install crew card (saveable PNG)",
-            "  captain (mission)     Create and manage Captains and Captain-to-Captain messaging",
-            "  crewmate (crew)       Spawn, list, steer, or stop nested crewmates",
+            "  open (up)             Start Helmroom and open it in its app or your browser",
+            "  setup                 Choose your settings and start Helmroom",
+            "  status                See whether Helmroom runs, and which AI tools are ready",
+            "  hello                 Show your AI tools as a crew card (saveable PNG)",
+            "  captain (mission)     Create, list and message your Captains",
+            "  crewmate (crew)       Add, list, steer or stop the crewmates of a Captain",
             "  project (projects)    Organize Captains into sidebar projects",
             "  card (cards)          Publish, list, update, or respond to interactive chat cards",
             "  schedule (schedules)  Manage daemon-owned scheduled timers",
@@ -437,21 +441,5 @@ mod tests {
             unnamed.starts_with("Usage: helmroom [OPTIONS] [COMMAND]\n"),
             "{unnamed}"
         );
-    }
-
-    #[test]
-    fn the_welcome_names_the_three_ways_in_and_is_plain_without_colour() {
-        let plain = welcome(false);
-        assert!(!plain.contains('\x1b'), "{plain:?}");
-        for text in [
-            concat!("☸ helmroom ", env!("CARGO_PKG_VERSION")),
-            "helmroom open",
-            "helmroom setup",
-            "helmroom --help",
-        ] {
-            assert!(plain.contains(text), "{text} in {plain}");
-        }
-        assert!(plain.lines().all(|line| line.chars().count() <= 76));
-        assert!(welcome(true).contains("\x1b[1;38;5;202m☸ helmroom\x1b[0m"));
     }
 }
