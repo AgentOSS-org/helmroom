@@ -31,6 +31,7 @@ struct Fixture {
     addr: SocketAddr,
     url: String,
     mission: MissionId,
+    passphrase: String,
     clock: Arc<FixedClock>,
     client: Client,
     task: tokio::task::JoinHandle<()>,
@@ -117,6 +118,7 @@ impl Fixture {
             addr,
             url,
             mission,
+            passphrase: format!("pw-{}", uuid::Uuid::new_v4()),
             clock,
             task,
             client: Client::builder()
@@ -226,7 +228,7 @@ impl Fixture {
         let raw = self
             .state
             .store
-            .verify_login_sync(&ws, "fixture", name, "fixture-only-login")?;
+            .verify_login_sync(&ws, "fixture", name, &self.passphrase)?;
         Ok(format!("helmroom_session={raw}"))
     }
 }
@@ -423,9 +425,7 @@ async fn cookie_ownership_logout_and_expiration() -> Result {
     let f = Fixture::new().await?;
     let ws = WorkspaceId::default_workspace();
     for user in ["local", "other"] {
-        f.state
-            .store
-            .create_operator(&ws, user, "fixture-only-login")?;
+        f.state.store.create_operator(&ws, user, &f.passphrase)?;
     }
     check(f.list(), 401).await?;
     check(f.create(1), 401).await?;
@@ -868,7 +868,7 @@ async fn initial_bootstrap_revokes_anonymous_attachments() -> Result {
     f.client
         .post(format!("{}/v1/auth/bootstrap", f.url))
         .header("x-helmroom-protocol", "1")
-        .json(&json!({"handle":"local","password":"fixture-only-login"}))
+        .json(&json!({"handle":"local","password": f.passphrase}))
         .send()
         .await?
         .error_for_status()?;

@@ -1,9 +1,11 @@
 //! Dedicated browser-only routes. These are merged *outside* the Tauri CORS
 //! and general API error/body layers so no preflight or extractor runs first.
 use axum::{
-    Extension, Router,
-    body::Bytes,
-    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade},
+    Extension, Json, Router,
+    extract::{
+        ConnectInfo, DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade,
+        rejection::JsonRejection,
+    },
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -192,6 +194,13 @@ async fn guard(State(state): State<Arc<AppState>>, mut req: Request, next: Next)
         }
         Err(e) => return private(err_response(e)),
     }
+    if req.method() == Method::POST
+        && one(req.headers(), "content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|len| len > 4096)
+    {
+        return private(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+    }
     if req.method() != Method::POST
         && (req.headers().contains_key(header::TRANSFER_ENCODING)
             || req
@@ -226,70 +235,78 @@ async fn list(
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Target {
-    kind: String,
-    root: Root,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum TargetRequest {
+    Host {
+        root: Root,
+    },
+    Sandbox {
+        #[serde(default)]
+        #[allow(dead_code)]
+        instance_id: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Create {
+struct CreateRequest {
     mission_id: String,
-    target: serde_json::Value,
+    target: TargetRequest,
     cols: u16,
     rows: u16,
 }
 
-fn decode<T: serde::de::DeserializeOwned>(
-    headers: &HeaderMap,
-    body: &Bytes,
-) -> Result<T, CaptainError> {
-    if !one(headers, "content-type")
-        .is_some_and(|v| v.split(';').next() == Some("application/json"))
-    {
-        return Err(invalid());
-    }
-    serde_json::from_slice(body).map_err(|_| invalid())
-}
-
-fn launch(
-    headers: &HeaderMap,
-    body: &Bytes,
-    restart: Option<String>,
-) -> Result<Launch, CaptainError> {
-    let key = one(headers, "idempotency-key")
+fn idempotency_key(headers: &HeaderMap) -> Result<Uuid, CaptainError> {
+    one(headers, "idempotency-key")
         .filter(|v| v.len() == 36)
         .and_then(|v| Uuid::parse_str(v).ok())
         .filter(|v| !v.is_nil())
-        .ok_or_else(invalid)?;
-    let (target, size) = if restart.is_some() {
-        (None, decode::<Size>(headers, body)?)
-    } else {
-        let create: Create = decode(headers, body)?;
-        if create.target["kind"]
-            .as_str()
-            .is_some_and(|kind| kind != "host")
-        {
-            return Err(error(ErrorCode::ProviderUnavailable));
-        }
-        let target: Target = serde_json::from_value(create.target).map_err(|_| invalid())?;
-        if target.kind != "host" {
-            return Err(error(ErrorCode::ProviderUnavailable));
-        }
-        (
-            Some((MissionId::parse(&create.mission_id)?, target.root)),
-            Size {
-                cols: create.cols,
-                rows: create.rows,
-            },
-        )
+        .ok_or_else(invalid)
+}
+
+fn launch_create(headers: &HeaderMap, create: &CreateRequest) -> Result<Launch, CaptainError> {
+    let key = idempotency_key(headers)?;
+    let root = match create.target {
+        TargetRequest::Host { root } => root,
+        TargetRequest::Sandbox { .. } => return Err(error(ErrorCode::ProviderUnavailable)),
     };
+    let mission = MissionId::parse(&create.mission_id)?;
+    let size = Size {
+        cols: create.cols,
+        rows: create.rows,
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"create\0");
+    hasher.update(mission.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(match root {
+        Root::Shared => b"shared" as &[u8],
+        Root::Repo => b"repo",
+    });
+    hasher.update(size.cols.to_be_bytes());
+    hasher.update(size.rows.to_be_bytes());
     Ok(Launch {
         key,
-        body: Sha256::digest(body).into(),
-        restart,
-        target,
+        body: hasher.finalize().into(),
+        restart: None,
+        target: Some((mission, root)),
+        size,
+    })
+}
+
+fn launch_restart(headers: &HeaderMap, id: String, size: Size) -> Result<Launch, CaptainError> {
+    let key = idempotency_key(headers)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"restart\0");
+    hasher.update(id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(size.cols.to_be_bytes());
+    hasher.update(size.rows.to_be_bytes());
+    Ok(Launch {
+        key,
+        body: hasher.finalize().into(),
+        restart: Some(id),
+        target: None,
         size,
     })
 }
@@ -308,22 +325,38 @@ async fn start(state: &AppState, access: Access, launch: Result<Launch, CaptainE
         Err(e) => err_response(e),
     }
 }
+fn json_err(rejection: &JsonRejection) -> Response {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        StatusCode::PAYLOAD_TOO_LARGE.into_response()
+    } else {
+        err_response(invalid())
+    }
+}
+
 async fn create(
     State(state): State<Arc<AppState>>,
     Extension(access): Extension<Access>,
     headers: HeaderMap,
-    body: Bytes,
+    payload: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Response {
-    start(&state, access, launch(&headers, &body, None)).await
+    let Json(body) = match payload {
+        Ok(v) => v,
+        Err(err) => return json_err(&err),
+    };
+    start(&state, access, launch_create(&headers, &body)).await
 }
 async fn restart(
     State(state): State<Arc<AppState>>,
     Extension(access): Extension<Access>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    payload: Result<Json<Size>, JsonRejection>,
 ) -> Response {
-    start(&state, access, launch(&headers, &body, Some(id))).await
+    let Json(size) = match payload {
+        Ok(v) => v,
+        Err(err) => return json_err(&err),
+    };
+    start(&state, access, launch_restart(&headers, id, size)).await
 }
 
 async fn remove(
@@ -349,12 +382,11 @@ async fn ticket(
     State(state): State<Arc<AppState>>,
     Extension(access): Extension<Access>,
     Path(id): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
+    payload: Result<Json<TicketRequest>, JsonRejection>,
 ) -> Response {
-    let request = match decode::<TicketRequest>(&headers, &body) {
+    let Json(request) = match payload {
         Ok(v) => v,
-        Err(e) => return err_response(e),
+        Err(err) => return json_err(&err),
     };
     let Ok(resume) = request.resume.as_deref().map(protocol::decimal).transpose() else {
         return err_response(invalid());
