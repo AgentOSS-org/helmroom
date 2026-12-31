@@ -33,9 +33,24 @@
   --accent-hover: #ff6b38;
   --accent-ink: #ffffff;
   --accent-subtle: rgba(240, 90, 40, 0.14);
+  /* Words in the accent colour (links, tags): a step off the brand orange, so they clear 4.5:1 on the accent
+     tint as well as on a plain surface. */
+  --accent-text: #f6794c;
+  /* The filled primary button: its text clears 4.5:1 on its fill, which white on the brand orange does not. */
+  --cta-bg: #f05a28;
+  --cta-bg-hover: #ff6b38;
+  --cta-ink: #111214;
+  /* Helper text: the quietest ink that still clears 4.5:1 on a dialog's surface. */
+  --ink-quiet: #8b92a2;
+  /* The resting outline of a field: 3:1 against the surface it sits on. */
+  --field-line: #666c7b;
   --ok: #34d399;
   --ok-subtle: rgba(52, 211, 153, 0.14);
   --warn: #f59e0b;
+  /* Words in a status colour, which sit on a tint of that colour. Here the status colours already clear 4.5:1
+     there; the light theme needs darker ones. */
+  --ok-text: #34d399;
+  --warn-text: #f59e0b;
   --danger: #f87171;
   --danger-subtle: rgba(248, 113, 113, 0.14);
   --backdrop: rgba(6, 7, 10, 0.72);
@@ -69,9 +84,17 @@
   --accent-hover: #bf4014;
   --accent-ink: #ffffff;
   --accent-subtle: rgba(217, 76, 26, 0.1);
+  --accent-text: #b93a0a;
+  --cta-bg: #c2410c;
+  --cta-bg-hover: #a8380a;
+  --cta-ink: #ffffff;
+  --ink-quiet: #626876;
+  --field-line: #8a877e;
   --ok: #15803d;
   --ok-subtle: rgba(21, 128, 61, 0.1);
   --warn: #b45309;
+  --ok-text: #166534;
+  --warn-text: #92400e;
   --danger: #b91c1c;
   --danger-subtle: rgba(185, 28, 28, 0.1);
   --backdrop: rgba(16, 20, 28, 0.36);

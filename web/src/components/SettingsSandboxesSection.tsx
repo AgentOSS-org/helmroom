@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { CaptainClient } from "../api/client";
 import type {
   Mission,
   Project,
   ProviderAccount,
+  ProviderPlan,
   SandboxDetectResponse,
   SandboxInstance,
   SandboxKind,
@@ -12,25 +13,39 @@ import type {
   Worker,
 } from "../api/types";
 import {
+  SANDBOX_CALLBACK_INPUT_ID,
+  SANDBOX_SOLO_MODE_TEXT,
   countSandboxProfileUsage,
   describeSandboxError,
   formatSandboxAge,
   formatSandboxProfileUsage,
-  listSandboxProfileUsers,
+  isRestingSandboxState,
+  isSoloSandboxProfile,
   liveSandboxInstances,
   sandboxCapabilityChips,
+  sandboxMoveTargets,
   sandboxProbeStatus,
+  sandboxProfileLabel,
+  sandboxProfileReadiness,
+  sandboxProfileReadinessNote,
+  sandboxProfileReadinessText,
+  sandboxProfileUsers,
   sandboxSecretStatus,
+  splitSandboxProviderMessage,
   type SandboxErrorText,
+  type SandboxProfileUser,
+  type SandboxSettingsRequest,
 } from "../utils/sandboxes";
 import {
   sandboxAccountReadiness,
+  sandboxProfileAgentProviders,
   sandboxProfileFacts,
   sandboxProfileWhere,
   sandboxProfileNamedAfterProvider,
   sandboxProviderTitle,
   sandboxTopologyChoiceLabel,
 } from "../utils/sandboxOnboarding";
+import { SandboxAccountNote } from "./SandboxAccountNote";
 import { SandboxConnectModal } from "./SandboxConnectModal";
 import { SandboxErrorBanner, SandboxInstanceCard, sandboxOwnerLabel } from "./SandboxControlsModal";
 import { SandboxStateDot } from "./SandboxPicker";
@@ -40,34 +55,62 @@ import { SandboxProviderIcon } from "./SandboxProviderIcons";
 interface ProfileCardProps {
   readonly profile: SandboxProfile;
   readonly kinds: readonly SandboxKindInfo[];
+  readonly profiles: readonly SandboxProfile[];
   readonly client: CaptainClient;
   readonly projects: readonly Project[];
   readonly missions: readonly Mission[];
   readonly workers: readonly Worker[];
   readonly instances: readonly SandboxInstance[];
+  /** The connected accounts; undefined while they are not known, and then nothing is said about them. */
+  readonly accounts: readonly ProviderAccount[] | undefined;
+  readonly detect: SandboxDetectResponse | null;
   readonly nowSecs: number;
-  readonly onEdit: (profile: SandboxProfile) => void;
-  readonly onChanged: () => void | Promise<void>;
+  readonly onEdit: (profile: SandboxProfile, focusInputId?: string) => void;
+  /** Takes the profile the daemon answered a change with. */
+  readonly onSaved: (profile: SandboxProfile) => void;
+  /** Reads the profiles again: after a test, after a delete, and when a call gave no clear answer. */
+  readonly onReload: () => void | Promise<void>;
+  /** Called once the profile is gone, so the keyboard is not left on a card that no longer exists. */
+  readonly onDeleted: () => void;
+  readonly onAssignProject: (projectId: string, profileId: string | null) => Promise<void>;
+  readonly onAssignCaptain: (missionId: string, profileId: string | null) => Promise<void>;
+  readonly onAssignWorker?: ((workerId: string, profileId: string | null) => Promise<void>) | undefined;
+  readonly onOpenAccounts?: ((provider?: ProviderPlan) => void) | undefined;
 }
 
-type CardBusy = "probe" | "toggle" | "delete";
+type CardBusy = "probe" | "toggle" | "delete" | "move";
 
 function SandboxProfileCard({
   profile,
   kinds,
+  profiles,
   client,
   projects,
   missions,
   workers,
   instances,
+  accounts,
+  detect,
   nowSecs,
   onEdit,
-  onChanged,
+  onSaved,
+  onReload,
+  onDeleted,
+  onAssignProject,
+  onAssignCaptain,
+  onAssignWorker,
+  onOpenAccounts,
 }: ProfileCardProps) {
   const [busy, setBusy] = useState<CardBusy | null>(null);
   const [confirm, setConfirm] = useState<"disable" | "delete" | null>(null);
   const [error, setError] = useState<SandboxErrorText | null>(null);
+  // The profile a profile in use hands its users to; empty means none of their own.
+  const [moveTo, setMoveTo] = useState("");
   const mountedRef = useRef(true);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const deleteRef = useRef<HTMLButtonElement | null>(null);
+  const toggleRef = useRef<HTMLInputElement | null>(null);
+  const shownConfirmRef = useRef<"disable" | "delete" | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -76,12 +119,28 @@ function SandboxProfileCard({
     };
   }, []);
 
+  // why: a panel that opens under the card is where the next key press belongs, and closing it must not drop the keyboard onto the page
+  useEffect(() => {
+    const before = shownConfirmRef.current;
+    shownConfirmRef.current = confirm;
+    if (confirm) {
+      panelRef.current?.querySelector<HTMLElement>("[data-autofocus]")?.focus();
+    } else if (before) {
+      (before === "delete" ? deleteRef.current : toggleRef.current)?.focus();
+    }
+  }, [confirm]);
+
   const isLocal = profile.kind === "local";
   const usage = countSandboxProfileUsage(profile.id, projects, missions, workers, instances);
-  const users = listSandboxProfileUsers(profile.id, projects, missions, workers, instances);
+  const users = sandboxProfileUsers(profile.id, projects, missions, workers, instances);
   const usageText = formatSandboxProfileUsage(usage);
   const secret = sandboxSecretStatus(profile, kinds);
-  const probe = sandboxProbeStatus(profile);
+  const readiness = sandboxProfileReadiness(profile, detect);
+  // why: a profile with no key at all cannot work, and "Not tested yet" would hide that
+  const probe =
+    readiness === "needs_key"
+      ? sandboxProfileReadinessText(readiness, profile.kind)
+      : sandboxProbeStatus(profile);
   const probedAgo = formatSandboxAge(profile.last_probed_at, nowSecs);
   const controls = sandboxCapabilityChips(profile.capabilities);
   const where = sandboxProfileWhere(profile, kinds);
@@ -90,24 +149,58 @@ function SandboxProfileCard({
   // why: a profile that kept its automatic name already says which provider it is
   const namedAfterProvider = sandboxProfileNamedAfterProvider(profile);
   const probeFailed = profile.last_probe_ok === false && profile.last_probed_at !== null;
+  const failure = probeFailed ? splitSandboxProviderMessage(profile.last_probe_detail) : null;
+  const solo = isSoloSandboxProfile(profile);
+  const awakeVms = liveSandboxInstances(instances).filter(
+    (vm) => vm.profile_id === profile.id && !isRestingSandboxState(vm.state),
+  ).length;
 
-  async function run(kind: CardBusy, task: () => Promise<void>, fallback: string) {
+  // why: only the agents this profile runs are judged, so a card never warns about a provider nobody uses here
+  const agentProviders = isLocal
+    ? []
+    : sandboxProfileAgentProviders(profile.id, projects, missions, workers);
+  const accountReadiness =
+    accounts && agentProviders.length > 0
+      ? sandboxAccountReadiness(accounts, { needed: agentProviders })
+      : null;
+
+  const movable = users.filter(
+    (user) =>
+      user.type === "project" ||
+      user.type === "captain" ||
+      (user.type === "crewmate" && onAssignWorker !== undefined),
+  );
+  const vmUsers = users.filter((user) => user.type === "vm");
+  const moveTargets = sandboxMoveTargets(profiles, profile.id);
+  const moveEmptiesIt = movable.length === users.length;
+  const inUseTextId = `sbx-in-use-${profile.id}`;
+
+  async function run(
+    kind: CardBusy,
+    task: () => Promise<void>,
+    fallback: string,
+    keepPanel = false,
+  ) {
     setBusy(kind);
     setError(null);
     try {
       await task();
-      if (mountedRef.current) {
+      if (mountedRef.current && !keepPanel) {
         setConfirm(null);
       }
     } catch (eObj) {
+      const problem = describeSandboxError(eObj, fallback);
       if (mountedRef.current) {
-        setError(describeSandboxError(eObj, fallback));
+        setError(problem);
+      }
+      // why: a clear refusal changed nothing, so only a call that gave no answer makes the list worth reading again
+      if (problem.definite === false) {
+        void onReload();
       }
     } finally {
       if (mountedRef.current) {
         setBusy(null);
       }
-      void onChanged();
     }
   }
 
@@ -115,7 +208,7 @@ function SandboxProfileCard({
     void run(
       "toggle",
       async () => {
-        await client.updateSandboxProfile(profile.id, { enabled });
+        onSaved(await client.updateSandboxProfile(profile.id, { enabled }));
       },
       enabled ? "Could not enable the profile." : "Could not disable the profile.",
     );
@@ -136,19 +229,57 @@ function SandboxProfileCard({
       "probe",
       async () => {
         await client.probeSandboxProfile(profile.id);
+        // why: the answer of a test is kept on the profile, so the profile is what is read again
+        await onReload();
       },
-      "Could not probe the profile.",
+      "Could not test the connection.",
     );
   }
 
+  async function deleteProfile() {
+    await client.deleteSandboxProfile(profile.id);
+    await onReload();
+    onDeleted();
+  }
+
   function handleDelete() {
+    void run("delete", deleteProfile, "Could not delete the profile.");
+  }
+
+  function handleMove() {
+    const target = moveTo === "" ? null : moveTo;
     void run(
-      "delete",
+      "move",
       async () => {
-        await client.deleteSandboxProfile(profile.id);
+        for (const user of movable) {
+          if (user.type === "project") {
+            await onAssignProject(user.id, target);
+          } else if (user.type === "captain") {
+            await onAssignCaptain(user.id, target);
+          } else if (onAssignWorker) {
+            await onAssignWorker(user.id, target);
+          }
+        }
+        if (moveEmptiesIt) {
+          await deleteProfile();
+        }
       },
-      "Could not delete the profile.",
+      "Could not move what uses the profile.",
+      !moveEmptiesIt,
     );
+  }
+
+  // why: Escape belongs to the panel that is open, so it closes that and not the whole of Settings
+  function handlePanelKey(e: KeyboardEvent<HTMLDivElement>) {
+    if (e.key === "Escape" && busy === null) {
+      e.preventDefault();
+      e.stopPropagation();
+      setConfirm(null);
+    }
+  }
+
+  function userRow(user: SandboxProfileUser) {
+    return <li key={`${user.type}:${user.id}`}>{user.label}</li>;
   }
 
   return (
@@ -186,6 +317,7 @@ function SandboxProfileCard({
             }
           >
             <input
+              ref={toggleRef}
               type="checkbox"
               className="toggle-check"
               checked={profile.enabled}
@@ -204,7 +336,7 @@ function SandboxProfileCard({
               disabled={busy !== null}
               onClick={handleProbe}
             >
-              {busy === "probe" ? "Probing..." : "Probe"}
+              {busy === "probe" ? "Testing..." : "Test connection"}
             </button>
           )}
           <button
@@ -217,8 +349,9 @@ function SandboxProfileCard({
             Edit
           </button>
           <button
+            ref={deleteRef}
             type="button"
-            className="btn-pill btn-pill-subtle btn-pill-danger-subtle"
+            className="btn-pill btn-pill-subtle"
             data-action="delete-sandbox-profile"
             disabled={busy !== null}
             aria-expanded={confirm === "delete"}
@@ -234,7 +367,7 @@ function SandboxProfileCard({
 
       {isLocal ? (
         <div className="sp-row-sub">
-          Runs on the Helmroom host. Assign it to a Captain or crewmate to opt out of a sandbox set
+          Runs on this machine. Assign it to a Captain or crewmate to keep it out of a sandbox set
           higher up.
         </div>
       ) : (
@@ -283,8 +416,17 @@ function SandboxProfileCard({
         )}
         {!isLocal && (
           <div className="sbx-profile-meta-item sbx-profile-meta-probe">
-            <dt>Last probe</dt>
-            <dd title={probeFailed ? undefined : profile.last_probe_detail || undefined}>
+            <dt>Last test</dt>
+            <dd
+              data-sandbox-probe={readiness}
+              title={
+                probeFailed
+                  ? undefined
+                  : readiness === "needs_key"
+                    ? sandboxProfileReadinessNote(readiness, profile)
+                    : profile.last_probe_detail || undefined
+              }
+            >
               <SandboxStateDot tone={probe.tone} />
               <span>{probe.label}</span>
               {probedAgo && <span className="sbx-profile-meta-dim">{probedAgo}</span>}
@@ -298,44 +440,86 @@ function SandboxProfileCard({
               {controls.length > 0
                 ? controls.map((chip) => chip.label).join(" · ")
                 : profile.kind === "custom_cli"
-                  ? "Probe to ask the driver"
+                  ? "Test to ask the driver"
                   : "None"}
             </dd>
           </div>
         )}
         <div className="sbx-profile-meta-item">
           <dt>Used by</dt>
-          <dd title={users.names.join(", ")}>{usageText}</dd>
+          <dd title={users.map((user) => user.label).join(", ")}>{usageText}</dd>
         </div>
       </dl>
 
-      {!isLocal && probeFailed && profile.last_probe_detail && (
-        <div className="sbx-profile-probe-detail sbx-profile-probe-detail-bad">
-          {profile.last_probe_detail}
+      {!isLocal && failure && failure.lead && (
+        <div className="sbx-profile-probe-detail sbx-profile-probe-detail-bad" data-sandbox-probe-failed>
+          <span>{failure.lead}</span>
+          {failure.detail && (
+            <details className="sbx-error-details">
+              <summary>Show details</summary>
+              <span className="sbx-error-detail mono">{failure.detail}</span>
+            </details>
+          )}
         </div>
+      )}
+
+      {solo && (
+        <div className="sbx-solo" role="note" data-sandbox-solo>
+          <span className="sbx-solo-tag">Crew access</span>
+          <span className="sbx-solo-text">{SANDBOX_SOLO_MODE_TEXT}</span>
+          <button
+            type="button"
+            className="sbx-link-btn"
+            data-action="edit-sandbox-callback"
+            disabled={busy !== null}
+            onClick={() => onEdit(profile, SANDBOX_CALLBACK_INPUT_ID)}
+          >
+            Set a Callback URL
+          </button>
+        </div>
+      )}
+
+      {accountReadiness && accountReadiness.state === "needs_attention" && (
+        <SandboxAccountNote
+          readiness={accountReadiness}
+          title="Agents that use this profile cannot all sign in inside a MicroVM"
+          onOpenAccounts={onOpenAccounts}
+        />
       )}
 
       {!profile.enabled && confirm !== "disable" && (
         <div className="m-banner m-banner-warn" role="status">
           {isLocal
-            ? "Disabled: it can no longer be assigned. Agents already assigned to it keep running on the Helmroom host."
-            : `Disabled: agents assigned to this profile cannot run. Their turns are refused until it is enabled again, and Helmroom never falls back to the host.${
+            ? "Disabled: it can no longer be assigned. Agents already assigned to it keep running on this machine."
+            : `Disabled: agents assigned to this profile cannot run. Their turns are refused until it is enabled again, and Helmroom never moves them to this machine on its own.${
                 usage.total > 0 ? ` In use by ${usageText}.` : ""
+              }${
+                awakeVms > 0
+                  ? ` ${awakeVms === 1 ? "Its VM is" : `Its ${awakeVms} VMs are`} still running and may incur cost; pause or destroy ${awakeVms === 1 ? "it" : "them"} below.`
+                  : ""
               }`}
         </div>
       )}
 
       {confirm === "disable" && (
-        <div className="sbx-vm-panel sbx-vm-panel-danger" role="alertdialog" aria-label="Disable profile">
+        <div
+          ref={panelRef}
+          className="sbx-vm-panel sbx-vm-panel-danger"
+          role="alertdialog"
+          aria-label="Disable profile"
+          onKeyDown={handlePanelKey}
+        >
           <p className="sbx-vm-confirm-copy">
             Disable <strong>{profile.name}</strong>? Agents assigned to it stop running: their turns
-            are refused until the profile is enabled again. Helmroom never falls back to the host.
+            are refused until the profile is enabled again. Helmroom never moves them to this
+            machine on its own.
             {usage.total > 0 ? ` In use by ${usageText}.` : " Nothing is assigned to it right now."}
           </p>
           <div className="sbx-vm-panel-row sbx-vm-panel-row-end">
             <button
               type="button"
               className="btn-pill btn-pill-ghost"
+              data-autofocus
               disabled={busy !== null}
               onClick={() => setConfirm(null)}
             >
@@ -354,26 +538,23 @@ function SandboxProfileCard({
         </div>
       )}
 
-      {confirm === "delete" && (
-        <div className="sbx-vm-panel sbx-vm-panel-danger" role="alertdialog" aria-label="Delete profile">
+      {confirm === "delete" && users.length === 0 && (
+        <div
+          ref={panelRef}
+          className="sbx-vm-panel sbx-vm-panel-danger"
+          role="alertdialog"
+          aria-label="Delete profile"
+          onKeyDown={handlePanelKey}
+        >
           <p className="sbx-vm-confirm-copy">
-            Delete <strong>{profile.name}</strong>?{" "}
-            {usage.total > 0
-              ? "It is still in use, and a profile in use cannot be deleted. Move these to another profile and destroy its VMs first:"
-              : "Nothing is assigned to it. Its stored credential is deleted with it."}
+            Delete <strong>{profile.name}</strong>? Nothing is assigned to it. Its stored credential
+            is deleted with it.
           </p>
-          {users.names.length > 0 && (
-            <ul className="sbx-user-list">
-              {users.names.map((name, idx) => (
-                <li key={`${name}:${idx}`}>{name}</li>
-              ))}
-              {users.more > 0 && <li>and {users.more} more</li>}
-            </ul>
-          )}
           <div className="sbx-vm-panel-row sbx-vm-panel-row-end">
             <button
               type="button"
               className="btn-pill btn-pill-ghost"
+              data-autofocus
               disabled={busy !== null}
               onClick={() => setConfirm(null)}
             >
@@ -387,6 +568,87 @@ function SandboxProfileCard({
               onClick={handleDelete}
             >
               {busy === "delete" ? "Deleting..." : "Delete profile"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {confirm === "delete" && users.length > 0 && (
+        <div
+          ref={panelRef}
+          className="sbx-vm-panel sbx-in-use"
+          role="group"
+          aria-label="Profile in use"
+          data-sandbox-in-use={users.length}
+          onKeyDown={handlePanelKey}
+        >
+          <p className="sbx-vm-confirm-copy" id={inUseTextId}>
+            <strong>{profile.name}</strong> is in use, so it cannot be deleted yet. It is used by:
+          </p>
+          <ul className="sbx-user-list">{users.map(userRow)}</ul>
+          {movable.length > 0 && (
+            <div className="sbx-move">
+              <label htmlFor={`sbx-move-${profile.id}`} className="m-label">
+                Choose what {movable.length === 1 ? "it" : "they"} should use instead
+              </label>
+              <div className="sbx-move-row">
+                <select
+                  id={`sbx-move-${profile.id}`}
+                  className="m-select"
+                  data-autofocus
+                  value={moveTo}
+                  disabled={busy !== null}
+                  onChange={(e) => setMoveTo(e.target.value)}
+                >
+                  <option value="">No profile of its own</option>
+                  {moveTargets.map((target) => (
+                    <option key={target.id} value={target.id}>
+                      {sandboxProfileLabel(target)}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn-pill"
+                  data-action="move-sandbox-profile-users"
+                  disabled={busy !== null}
+                  onClick={handleMove}
+                >
+                  {busy === "move" && "Moving..."}
+                  {busy !== "move" && (moveEmptiesIt ? "Move and delete" : "Move")}
+                </button>
+              </div>
+              <span className="m-hint">
+                With no profile of its own, a project runs on this machine, and a Captain or
+                crewmate follows what is set above it.
+              </span>
+            </div>
+          )}
+          {vmUsers.length > 0 && (
+            <span className="m-hint" data-sandbox-in-use-vms>
+              {vmUsers.length === 1 ? "Its VM has" : `Its ${vmUsers.length} VMs have`} to be
+              destroyed first, under Active Sandbox VMs below.
+            </span>
+          )}
+          <div className="sbx-vm-panel-row sbx-vm-panel-row-end">
+            <button
+              type="button"
+              className="btn-pill btn-pill-ghost"
+              data-autofocus={movable.length === 0 ? "" : undefined}
+              disabled={busy !== null}
+              onClick={() => setConfirm(null)}
+            >
+              Close
+            </button>
+            <button
+              type="button"
+              className="btn-pill"
+              data-action="confirm-delete-sandbox-profile"
+              disabled
+              aria-describedby={inUseTextId}
+              title="A profile in use cannot be deleted."
+            >
+              Delete profile
             </button>
           </div>
         </div>
@@ -415,19 +677,35 @@ interface SectionProps {
   readonly loaded: boolean;
   /** Reads profiles, kinds and VMs again. */
   readonly onRefresh: () => Promise<void>;
+  /** Reads only the profiles again. Left out, everything is read. */
+  readonly onRefreshProfiles?: (() => Promise<void>) | undefined;
+  /** Reads only the VMs again. Left out, everything is read. */
+  readonly onRefreshInstances?: (() => Promise<void>) | undefined;
+  /** Takes a profile the daemon just answered with, so the list shows it without being read again. */
+  readonly onProfileSaved?: ((profile: SandboxProfile) => void) | undefined;
   /** Tells the page that a dialog of this section is open, so Escape closes the dialog and not Settings. */
   readonly onModalOpenChange?: ((open: boolean) => void) | undefined;
-  /** The connected provider accounts, read for how each signs in. No secret is part of them. */
+  /** The connected provider accounts, read for how each signs in. No secret is part of them. Undefined while not known. */
   readonly accounts?: readonly ProviderAccount[] | undefined;
   /** Puts a project into a profile; the profile dialog offers it right after a profile is saved. */
   readonly onAssignProject: (projectId: string, profileId: string | null) => Promise<void>;
   /** Puts a Captain into a profile. */
   readonly onAssignCaptain: (missionId: string, profileId: string | null) => Promise<void>;
-  /** Opens the part of Settings where accounts are connected. */
-  readonly onOpenAccounts?: (() => void) | undefined;
+  /** Puts a crewmate into a profile; a profile in use needs it to hand its crewmates to another. */
+  readonly onAssignWorker?: ((workerId: string, profileId: string | null) => Promise<void>) | undefined;
+  /** Opens where accounts are connected, for that provider when one is named. */
+  readonly onOpenAccounts?: ((provider?: ProviderPlan) => void) | undefined;
+  /** Opens a Captain's room. */
+  readonly onSelectMission?: ((missionId: string) => void) | undefined;
+  /** What the host has for each provider, when the page already read it. Left out, this section reads it itself. */
+  readonly detect?: SandboxDetectResponse | null | undefined;
+  /** Reads what the host has again; goes with `detect`. */
+  readonly onRefreshDetect?: (() => Promise<void>) | undefined;
+  /** A request to open one profile's edit dialog on one of its inputs. A new object asks again. */
+  readonly editRequest?: SandboxSettingsRequest | null | undefined;
+  /** Called once such a request has opened its dialog. */
+  readonly onEditRequestHandled?: (() => void) | undefined;
 }
-
-const NO_ACCOUNTS: readonly ProviderAccount[] = [];
 
 /** Settings → Sandboxes: the profiles, and every live VM across Captains. */
 export function SettingsSandboxesSection({
@@ -441,20 +719,39 @@ export function SettingsSandboxesSection({
   loadError,
   loaded,
   onRefresh,
+  onRefreshProfiles,
+  onRefreshInstances,
+  onProfileSaved,
   onModalOpenChange,
-  accounts = NO_ACCOUNTS,
+  accounts,
   onAssignProject,
   onAssignCaptain,
+  onAssignWorker,
   onOpenAccounts,
+  onSelectMission,
+  detect: pageDetect,
+  onRefreshDetect,
+  editRequest,
+  onEditRequestHandled,
 }: SectionProps) {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  // The input an edit dialog opens on, for a request that names one.
+  const [editFocus, setEditFocus] = useState<string | undefined>(undefined);
   // The provider picked in the gallery on the page; the dialog then opens on that provider's form.
   const [startKind, setStartKind] = useState<SandboxKind | null>(null);
-  const [detect, setDetect] = useState<SandboxDetectResponse | null>(null);
+  const [ownDetect, setOwnDetect] = useState<SandboxDetectResponse | null>(null);
+  // The profile the dialog saved last; it stands in until the list that is passed down holds it.
+  const [lastSaved, setLastSaved] = useState<SandboxProfile | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [nowSecs, setNowSecs] = useState(() => Date.now() / 1000);
   const aliveRef = useRef(true);
+  const profilesRef = useRef<HTMLElement | null>(null);
+  const vmsRef = useRef<HTMLElement | null>(null);
+  // True from the moment a profile is deleted until its card has left the page.
+  const cardLeavingRef = useRef(false);
+  // True from the moment a VM card here did something until the list of VMs has been read again.
+  const vmActedRef = useRef(false);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -463,8 +760,15 @@ export function SettingsSandboxesSection({
     };
   }, []);
 
+  const pageReadsDetect = pageDetect !== undefined;
+  const detect = pageReadsDetect ? pageDetect : ownDetect;
+
   // why: what the host already has decides how little a person must type, and it can change while the page is open
   const refreshDetect = useCallback(async () => {
+    if (onRefreshDetect) {
+      await onRefreshDetect();
+      return;
+    }
     let next: SandboxDetectResponse | null = null;
     try {
       next = await client.detectSandboxProviders();
@@ -473,12 +777,17 @@ export function SettingsSandboxesSection({
       next = null;
     }
     if (aliveRef.current) {
-      setDetect(next);
+      setOwnDetect(next);
     }
-  }, [client]);
+  }, [client, onRefreshDetect]);
 
+  // why: the host is looked at once when the section opens; a reading the page already holds is used as it is, and opening the dialog never asks again
+  const detectKnownRef = useRef(pageReadsDetect && pageDetect !== null);
   useEffect(() => {
-    void refreshDetect();
+    if (!detectKnownRef.current) {
+      detectKnownRef.current = true;
+      void refreshDetect();
+    }
   }, [refreshDetect]);
 
   useEffect(() => {
@@ -521,7 +830,13 @@ export function SettingsSandboxesSection({
     return ordered;
   }, [liveVms, missions]);
 
-  const editing = editingId ? (profiles.find((p) => p.id === editingId) ?? null) : null;
+  // why: a profile saved a moment ago is shown at once, even while the list that is passed down has not caught up
+  const knownProfiles = useMemo(
+    () =>
+      lastSaved && !profiles.some((p) => p.id === lastSaved.id) ? [...profiles, lastSaved] : profiles,
+    [profiles, lastSaved],
+  );
+  const editing = editingId ? (knownProfiles.find((p) => p.id === editingId) ?? null) : null;
   // why: a profile deleted elsewhere while its dialog is open must not turn the dialog into "add a new one"
   const editingGone = editingId !== null && editing === null;
 
@@ -531,31 +846,108 @@ export function SettingsSandboxesSection({
     }
   }, [modalOpen, editingGone]);
 
+  const reloadProfiles = onRefreshProfiles ?? onRefresh;
+  const reloadInstances = onRefreshInstances ?? onRefresh;
+
+  // why: the card that held the keyboard goes when its profile is deleted or its VM destroyed, and the keyboard would be left on nothing; the list it was in takes it instead
+  const keepKeyboardOn = useCallback((list: HTMLElement | null) => {
+    const active = document.activeElement;
+    if (active === null || active === document.body) {
+      list?.focus({ preventScroll: true });
+    }
+  }, []);
+
+  function handleProfileDeleted() {
+    cardLeavingRef.current = true;
+    keepKeyboardOn(profilesRef.current);
+  }
+
+  useEffect(() => {
+    if (cardLeavingRef.current) {
+      cardLeavingRef.current = false;
+      keepKeyboardOn(profilesRef.current);
+    }
+  }, [profiles, keepKeyboardOn]);
+
+  const handleVmChanged = useCallback(async () => {
+    vmActedRef.current = true;
+    await reloadInstances();
+    keepKeyboardOn(vmsRef.current);
+  }, [reloadInstances, keepKeyboardOn]);
+
+  useEffect(() => {
+    if (vmActedRef.current) {
+      vmActedRef.current = false;
+      keepKeyboardOn(vmsRef.current);
+    }
+  }, [instances, keepKeyboardOn]);
+
   async function handleRefresh() {
     setRefreshing(true);
     try {
       await Promise.all([onRefresh(), refreshDetect()]);
+      setLastSaved(null);
       setNowSecs(Date.now() / 1000);
     } finally {
       setRefreshing(false);
     }
   }
 
+  function handleSaved(profile: SandboxProfile) {
+    setLastSaved(profile);
+    if (onProfileSaved) {
+      onProfileSaved(profile);
+    } else {
+      void reloadProfiles();
+    }
+  }
+
   function openCreate(kind: SandboxKind | null) {
     setEditingId(null);
+    setEditFocus(undefined);
     setStartKind(kind);
     setModalOpen(true);
-    void refreshDetect();
   }
 
-  function openEdit(profile: SandboxProfile) {
+  const openEdit = useCallback((profile: SandboxProfile, focusInputId?: string) => {
     setEditingId(profile.id);
+    setEditFocus(focusInputId);
     setStartKind(null);
     setModalOpen(true);
-  }
+  }, []);
 
-  const readiness = sandboxAccountReadiness(accounts);
+  // why: a room can ask for one profile's dialog, and the request may arrive before the profiles have been read
+  useEffect(() => {
+    if (!editRequest) {
+      return;
+    }
+    const profile = profiles.find((p) => p.id === editRequest.profileId);
+    if (!profile) {
+      return;
+    }
+    openEdit(profile, editRequest.focusInputId);
+    onEditRequestHandled?.();
+  }, [editRequest, profiles, openEdit, onEditRequestHandled]);
+
   const hasMicroVmProfile = profiles.some((p) => p.kind !== "local" && p.enabled);
+  const sandboxedProviders = useMemo(
+    () => [
+      ...new Set(
+        profiles
+          .filter((p) => p.kind !== "local")
+          .flatMap((p) => sandboxProfileAgentProviders(p.id, projects, missions, allWorkers)),
+      ),
+    ],
+    [profiles, projects, missions, allWorkers],
+  );
+  // why: a card speaks for the agents its own profile runs, so the section only speaks while no agent is in a MicroVM yet, or when there is no account at all
+  const readiness = accounts ? sandboxAccountReadiness(accounts) : null;
+  const showAccountNote =
+    hasMicroVmProfile &&
+    readiness !== null &&
+    (readiness.state === "no_accounts" ||
+      (readiness.state === "needs_attention" && sandboxedProviders.length === 0));
+  const showGallery = profiles.length === 0 && (loaded || loadError !== null);
 
   return (
     <div className="sp-stack" data-settings-section="sandboxes">
@@ -575,56 +967,47 @@ export function SettingsSandboxesSection({
           >
             {refreshing ? "Refreshing..." : "↻ Refresh"}
           </button>
-          <button
-            type="button"
-            className="btn-pill btn-pill-accent"
-            data-action="add-sandbox-profile"
-            onClick={() => openCreate(null)}
-          >
-            + Connect Provider
-          </button>
+          {/* why: with no profile yet the providers are laid out on the page itself, and a second way in would only repeat them */}
+          {profiles.length > 0 && (
+            <button
+              type="button"
+              className="btn-pill btn-pill-accent"
+              data-action="add-sandbox-profile"
+              onClick={() => openCreate(null)}
+            >
+              + Connect Provider
+            </button>
+          )}
         </div>
       </div>
 
       {loadError && <SandboxErrorBanner error={loadError} />}
 
-      <section className="sp-section" aria-label="Sandbox profiles">
+      <section
+        ref={profilesRef}
+        className="sp-section"
+        aria-label="Sandbox profiles"
+        tabIndex={-1}
+      >
         <div className="sp-sec-head">
           <div>
             <div className="sp-sec-label">
               Profiles <span className="sub-count-pill mono">{profiles.length}</span>
             </div>
             <p className="sp-sec-hint">
-              A profile is one connected provider. Assign it to a project, a Captain or a crewmate;
-              the nearest one applies, and with none an agent runs on the Helmroom host.
+              Choose where agents run. Set it for a project, then override it for any Captain or
+              crewmate. With no profile, an agent runs on this machine.
             </p>
           </div>
         </div>
-        {hasMicroVmProfile && readiness.state === "host_only" && (
-          <div className="sbx-note" role="note" data-sandbox-accounts="host_only">
-            <span className="sbx-note-title">Agents need a key inside a MicroVM</span>
-            <span>
-              Your connected accounts sign in through this machine, and that sign-in stays here. A
-              MicroVM needs an account that brings its own API key or token. Add one under Settings
-              → Plans &amp; Usage.
-            </span>
-            {onOpenAccounts && (
-              <button
-                type="button"
-                className="sbx-link-btn"
-                data-action="open-sandbox-accounts"
-                onClick={onOpenAccounts}
-              >
-                Open Plans &amp; Usage
-              </button>
-            )}
-          </div>
+        {showAccountNote && readiness && (
+          <SandboxAccountNote readiness={readiness} onOpenAccounts={onOpenAccounts} />
         )}
         <div className="sp-list-stack">
           {profiles.length === 0 && !(loaded || loadError) && (
             <div className="sp-card sp-empty">Loading sandbox profiles...</div>
           )}
-          {profiles.length === 0 && (loaded || loadError) && (
+          {showGallery && (
             <div className="sp-card sbx-start" data-sandbox-start>
               <div className="sbx-start-head">
                 <span className="sbx-start-title">Choose a provider</span>
@@ -642,20 +1025,29 @@ export function SettingsSandboxesSection({
                 key={profile.id}
                 profile={profile}
                 kinds={kinds}
+                profiles={profiles}
                 client={client}
                 projects={projects}
                 missions={missions}
                 workers={allWorkers}
                 instances={instances}
+                accounts={accounts}
+                detect={detect}
                 nowSecs={nowSecs}
                 onEdit={openEdit}
-                onChanged={onRefresh}
+                onSaved={handleSaved}
+                onReload={reloadProfiles}
+                onDeleted={handleProfileDeleted}
+                onAssignProject={onAssignProject}
+                onAssignCaptain={onAssignCaptain}
+                onAssignWorker={onAssignWorker}
+                onOpenAccounts={onOpenAccounts}
               />
             ))}
         </div>
       </section>
 
-      <section className="sp-section" aria-label="Active sandbox VMs">
+      <section ref={vmsRef} className="sp-section" aria-label="Active sandbox VMs" tabIndex={-1}>
         <div className="sp-sec-head">
           <div>
             <div className="sp-sec-label">
@@ -701,7 +1093,7 @@ export function SettingsSandboxesSection({
                         kinds={kinds}
                         client={client}
                         ownerLabel={sandboxOwnerLabel(vm, mission, crew, profiles)}
-                        onChanged={onRefresh}
+                        onChanged={handleVmChanged}
                       />
                     ))}
                   </div>
@@ -714,25 +1106,40 @@ export function SettingsSandboxesSection({
 
       {modalOpen && !editingGone && (
         <SandboxConnectModal
-          key={editingId ?? `new:${startKind ?? ""}`}
+          key={editingId ? `edit:${editingId}:${editFocus ?? ""}` : `new:${startKind ?? ""}`}
           editing={editing}
           initialKind={startKind}
           kinds={kinds}
-          profiles={profiles}
+          profiles={knownProfiles}
           detect={detect}
           client={client}
           projects={projects}
           missions={missions}
           accounts={accounts}
+          focusInputId={editing ? editFocus : undefined}
           onClose={() => setModalOpen(false)}
-          onSaved={onRefresh}
+          onSaved={handleSaved}
+          onUncertain={onRefresh}
           onAssignProject={onAssignProject}
           onAssignCaptain={onAssignCaptain}
+          onRecheckDetect={refreshDetect}
+          onEditProfile={openEdit}
           onOpenAccounts={
             onOpenAccounts
-              ? () => {
+              ? (provider) => {
+                  // why: a named provider opens its own dialog over this one; without a name the page moves to Plans & Usage, and this dialog would be left behind it
+                  if (!provider) {
+                    setModalOpen(false);
+                  }
+                  onOpenAccounts(provider);
+                }
+              : undefined
+          }
+          onSelectMission={
+            onSelectMission
+              ? (missionId) => {
                   setModalOpen(false);
-                  onOpenAccounts();
+                  onSelectMission(missionId);
                 }
               : undefined
           }

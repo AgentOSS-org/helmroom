@@ -1,4 +1,12 @@
-import { useState, type ReactNode } from "react";
+import {
+  cloneElement,
+  useEffect,
+  useRef,
+  useState,
+  type ReactElement,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import type { SandboxKindInfo, SandboxProfile, SandboxProviderDetection } from "../api/types";
 import {
   SANDBOX_CUSTOM_CLI_PREFIX,
@@ -17,6 +25,9 @@ import {
 } from "../utils/sandboxes";
 import {
   SANDBOX_BOAT_SIZES,
+  SANDBOX_BOXD_INSTALL_COMMAND,
+  SANDBOX_BOXD_LOGIN_COMMAND,
+  SANDBOX_BOXD_SITE_URL,
   autoSandboxProfileName,
   resolveSandboxBoatSize,
   sandboxCliDisplayName,
@@ -31,10 +42,48 @@ import {
   sandboxKindNeedsSecret,
   sandboxKindSettings,
   sandboxTopologyChoiceLabel,
+  type SandboxCredentialCopy,
   type SandboxDurationPresetId,
 } from "../utils/sandboxOnboarding";
+import { CopyButton } from "./SandboxControlsModal";
 import { SandboxCheckGlyph } from "./SandboxProviderGallery";
 import { SandboxInlineText } from "./SandboxProviderIcons";
+
+/** What a field tells its input, so the mistake or the hint under it is read out together with it. */
+interface FieldAriaProps {
+  readonly "aria-invalid"?: true | undefined;
+  readonly "aria-describedby"?: string | undefined;
+}
+
+/** The text under an input belongs to it: `<id>-error` while there is a mistake, else `<id>-hint`. */
+function fieldAria(id: string, error: string | undefined, hasHint: boolean): FieldAriaProps {
+  if (error) {
+    return { "aria-invalid": true, "aria-describedby": `${id}-error` };
+  }
+  return hasHint ? { "aria-describedby": `${id}-hint` } : {};
+}
+
+/**
+ * Keeps the keyboard when one control gives way to another.
+ *
+ * A button that swaps what is shown is gone once it is pressed, and the keyboard would be left on nothing. After
+ * `shown` changes, a keyboard in that state moves to the first control inside the element the returned ref is on.
+ */
+function useKeyboardHandover<T extends HTMLElement>(shown: string): RefObject<T | null> {
+  const ref = useRef<T | null>(null);
+  const shownRef = useRef(shown);
+  useEffect(() => {
+    if (shownRef.current === shown) {
+      return;
+    }
+    shownRef.current = shown;
+    const active = document.activeElement;
+    if (active === null || active === document.body || !active.isConnected) {
+      ref.current?.querySelector<HTMLElement>("input, button")?.focus({ preventScroll: true });
+    }
+  }, [shown]);
+  return ref;
+}
 
 function FormField({
   id,
@@ -51,7 +100,8 @@ function FormField({
   readonly required?: boolean;
   readonly error?: string | undefined;
   readonly hint?: ReactNode;
-  readonly children: ReactNode;
+  /** The one input of the field. It is told which text under it describes it. */
+  readonly children: ReactElement<FieldAriaProps>;
 }) {
   return (
     <div className="m-field">
@@ -65,13 +115,17 @@ function FormField({
         )}
         {optional && <span className="m-opt"> (optional)</span>}
       </label>
-      {children}
+      {cloneElement(children, fieldAria(id, error, Boolean(hint)))}
       {error ? (
-        <span className="sbx-field-error" role="alert">
+        <span id={`${id}-error`} className="sbx-field-error" role="alert">
           {error}
         </span>
       ) : (
-        hint && <span className="m-hint">{hint}</span>
+        hint && (
+          <span id={`${id}-hint`} className="m-hint">
+            {hint}
+          </span>
+        )
       )}
     </div>
   );
@@ -107,7 +161,13 @@ function ChoicePills<T extends string>({
       <span className="m-label" id={`${id}-label`}>
         {label}
       </span>
-      <div className="sbx-pills" role="group" aria-labelledby={`${id}-label`} data-sandbox-pills={id}>
+      <div
+        className="sbx-pills"
+        role="group"
+        aria-labelledby={`${id}-label`}
+        aria-describedby={hint ? `${id}-hint` : undefined}
+        data-sandbox-pills={id}
+      >
         {options.map((option) => (
           <button
             key={option.value}
@@ -122,7 +182,11 @@ function ChoicePills<T extends string>({
           </button>
         ))}
       </div>
-      {hint && <span className="m-hint">{hint}</span>}
+      {hint && (
+        <span id={`${id}-hint`} className="m-hint">
+          {hint}
+        </span>
+      )}
     </div>
   );
 }
@@ -134,7 +198,8 @@ function DurationPills({
   value,
   onChange,
   hint,
-  clearable = false,
+  emptyLabel,
+  emptyTitle,
 }: {
   readonly id: string;
   readonly label: string;
@@ -142,17 +207,30 @@ function DurationPills({
   /** The form field, in seconds as text; empty for no time. */
   readonly value: string;
   readonly onChange: (next: string) => void;
+  /** Says what starts the clock. */
   readonly hint?: ReactNode;
-  /** Choosing the selected pill again clears it. For a control with no pill that means "none". */
-  readonly clearable?: boolean;
+  /** What the provider does with no time set, for a control whose presets all set one. It is shown as a choice of its own. */
+  readonly emptyLabel?: string;
+  readonly emptyTitle?: string;
 }) {
-  const presets = sandboxDurationPresets(presetId, value);
+  const listed = sandboxDurationPresets(presetId, value);
+  // why: one pill is always the chosen one, so what applies with nothing set is never left to guesswork
+  const presets =
+    emptyLabel !== undefined && !listed.some((preset) => preset.secs === null)
+      ? [{ secs: null, label: emptyLabel }, ...listed]
+      : listed;
   return (
     <div className="m-field">
       <span className="m-label" id={`${id}-label`}>
         {label}
       </span>
-      <div className="sbx-pills" role="group" aria-labelledby={`${id}-label`} data-sandbox-pills={id}>
+      <div
+        className="sbx-pills"
+        role="group"
+        aria-labelledby={`${id}-label`}
+        aria-describedby={hint ? `${id}-hint` : undefined}
+        data-sandbox-pills={id}
+      >
         {presets.map((preset) => {
           const selected = sandboxDurationSelected(preset, value);
           return (
@@ -161,15 +239,20 @@ function DurationPills({
               type="button"
               className={`sbx-pill ${selected ? "sbx-pill-on" : ""}`}
               aria-pressed={selected}
+              title={preset.secs === null ? emptyTitle : undefined}
               data-sandbox-choice={preset.secs ?? "none"}
-              onClick={() => onChange(clearable && selected ? "" : sandboxDurationField(preset))}
+              onClick={() => onChange(sandboxDurationField(preset))}
             >
               {preset.label}
             </button>
           );
         })}
       </div>
-      {hint && <span className="m-hint">{hint}</span>}
+      {hint && (
+        <span id={`${id}-hint`} className="m-hint">
+          {hint}
+        </span>
+      )}
     </div>
   );
 }
@@ -227,7 +310,9 @@ function SettingTextInput({
   onChange,
   placeholder,
   error,
-}: {
+  "aria-invalid": ariaInvalid,
+  "aria-describedby": ariaDescribedBy,
+}: FieldAriaProps & {
   readonly id: string;
   /** The setting as stored. */
   readonly value: string;
@@ -248,7 +333,156 @@ function SettingTextInput({
       placeholder={placeholder}
       autoComplete="off"
       spellCheck={false}
+      aria-invalid={ariaInvalid}
+      aria-describedby={ariaDescribedBy}
     />
+  );
+}
+
+/**
+ * Where a credential comes from, in one line: the provider's own site as a link that opens in the browser, and
+ * the command that makes a credential with a button that copies it.
+ */
+function CredentialHelper({ copy }: { readonly copy: SandboxCredentialCopy }) {
+  const link = copy.link;
+  const at = link ? copy.helper.indexOf(link.label) : -1;
+  const anchor = link && (
+    <a
+      className="sbx-ext-link"
+      href={link.href}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={`Opens ${link.href} in your browser`}
+    >
+      {link.label}
+    </a>
+  );
+  return (
+    <>
+      {link && at !== -1 ? (
+        <>
+          <SandboxInlineText text={copy.helper.slice(0, at)} />
+          {anchor}
+          <SandboxInlineText text={copy.helper.slice(at + link.label.length)} />
+        </>
+      ) : (
+        <>
+          <SandboxInlineText text={copy.helper} />
+          {anchor && <> {anchor}</>}
+        </>
+      )}
+      {copy.command && (
+        <span className="sbx-inline-copy">
+          <CopyButton text={copy.command} ariaLabel={`Copy the command ${copy.command}`} />
+        </span>
+      )}
+    </>
+  );
+}
+
+/**
+ * What stands in for the boxd sign-in while the machine has no `boxd` program: how to install it, and a way to
+ * look again. A token is named only as a way to sign in afterwards, because it never replaces the program.
+ */
+function BoxdCliMissingNotice({
+  onRecheck,
+}: {
+  readonly onRecheck: (() => Promise<void>) | undefined;
+}) {
+  const [looked, setLooked] = useState<"no" | "looking" | "yes">("no");
+
+  async function recheck() {
+    if (!onRecheck || looked === "looking") {
+      return;
+    }
+    setLooked("looking");
+    try {
+      await onRecheck();
+    } finally {
+      // why: when the program was found this notice is already gone, and the line below is never seen
+      setLooked("yes");
+    }
+  }
+
+  let progress = "";
+  if (looked === "looking") {
+    progress = "Looking for boxd on this machine…";
+  } else if (looked === "yes") {
+    progress =
+      "Not found yet. Helmroom looks on its own PATH, so restart it if boxd went into a new folder, or name the program under More options.";
+  }
+
+  return (
+    <div
+      className="sbx-cred sbx-cred-warn sbx-cli-missing"
+      id="sbx-cli-notice"
+      data-sandbox-cli="missing"
+    >
+      <span className="sbx-cred-text">
+        <strong>
+          <code className="sbx-code">boxd</code> CLI required on this machine.
+        </strong>{" "}
+        Install <code className="sbx-code">boxd</code> first, then run{" "}
+        <code className="sbx-code">{SANDBOX_BOXD_LOGIN_COMMAND}</code> or paste a token.
+      </span>
+      <span className="sbx-cli-install">
+        <code className="sbx-code sbx-cli-command">{SANDBOX_BOXD_INSTALL_COMMAND}</code>
+        <CopyButton text={SANDBOX_BOXD_INSTALL_COMMAND} ariaLabel="Copy the install command" />
+      </span>
+      <span className="sbx-cli-actions">
+        <span className="sbx-cli-other">
+          Other systems:{" "}
+          <a
+            className="sbx-ext-link"
+            href={SANDBOX_BOXD_SITE_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={`Opens ${SANDBOX_BOXD_SITE_URL} in your browser`}
+          >
+            boxd.sh
+          </a>
+        </span>
+        {onRecheck && (
+          <button
+            type="button"
+            className="btn-pill btn-pill-subtle"
+            data-action="recheck-sandbox-cli"
+            disabled={looked === "looking"}
+            onClick={() => void recheck()}
+          >
+            Check again
+          </button>
+        )}
+      </span>
+      <span className="sbx-cli-progress" role="status" aria-live="polite">
+        {progress}
+      </span>
+    </div>
+  );
+}
+
+/** One headed part of More options: the VM an agent gets, or how Helmroom and the provider reach each other. */
+function MoreGroup({
+  id,
+  title,
+  children,
+}: {
+  readonly id: "vm" | "connection";
+  readonly title: string;
+  readonly children: ReactNode;
+}) {
+  return (
+    <div
+      className="sbx-more-group"
+      role="group"
+      aria-labelledby={`sbx-more-${id}`}
+      data-sandbox-more-group={id}
+    >
+      <h3 className="sbx-more-title" id={`sbx-more-${id}`}>
+        {title}
+      </h3>
+      {children}
+    </div>
   );
 }
 
@@ -303,12 +537,18 @@ function CredentialField({
     face = "env";
   }
 
+  const fieldRef = useKeyboardHandover<HTMLDivElement>(face);
+
   function stopTyping() {
     onTyping(false);
     patch({ secretValue: "" });
   }
 
-  let inputHint: ReactNode = <SandboxInlineText text={copy.helper} />;
+  const refused = errors.secretValue;
+  // why: a line that is not an input cannot be marked invalid, so the control next to it is tied to the mistake instead
+  const describedBy = refused ? "sbx-secret-error" : undefined;
+
+  let inputHint: ReactNode = <CredentialHelper copy={copy} />;
   if (hasStoredSecret) {
     inputHint = (
       <>
@@ -330,14 +570,14 @@ function CredentialField({
   } else if ((detection === null || readsOwnVariable) && envVar) {
     inputHint = (
       <>
-        <SandboxInlineText text={copy.helper} /> Left empty, the daemon reads{" "}
+        <CredentialHelper copy={copy} /> Left empty, the daemon reads{" "}
         <code className="sbx-code">{envVar}</code> from its environment.
       </>
     );
   }
 
   return (
-    <div className="m-field" data-sandbox-secret={face}>
+    <div ref={fieldRef} className="m-field" data-sandbox-secret={face}>
       {face === "input" ? (
         <label htmlFor="sbx-secret" className="m-label">
           {copy.label}
@@ -363,6 +603,7 @@ function CredentialField({
             // why: there is no box to type in here, so a refused test moves to the button that takes the removal back
             id="sbx-secret"
             className="btn-pill btn-pill-subtle"
+            aria-describedby={describedBy}
             onClick={() => patch({ clearSecret: false })}
           >
             Keep stored {shortNoun}
@@ -371,10 +612,13 @@ function CredentialField({
       )}
 
       {face === "stored" && (
-        <div className="sbx-cred sbx-cred-ok">
-          <span className="sbx-cred-mark">
-            <SandboxCheckGlyph />
-          </span>
+        <div className={`sbx-cred ${refused ? "sbx-cred-bad" : "sbx-cred-ok"}`}>
+          {/* why: a tick beside a credential the provider just refused would say the opposite */}
+          {!refused && (
+            <span className="sbx-cred-mark">
+              <SandboxCheckGlyph />
+            </span>
+          )}
           <span className="sbx-cred-text">
             {noun === "API key" ? "API key" : "Token"} stored encrypted. It is never shown again.
           </span>
@@ -383,6 +627,7 @@ function CredentialField({
               type="button"
               className="btn-pill btn-pill-subtle"
               data-action="replace-sandbox-secret"
+              aria-describedby={describedBy}
               onClick={() => onTyping(true)}
             >
               Replace
@@ -400,10 +645,13 @@ function CredentialField({
       )}
 
       {face === "env" && (
-        <div className="sbx-cred sbx-cred-ok">
-          <span className="sbx-cred-mark">
-            <SandboxCheckGlyph />
-          </span>
+        <div className={`sbx-cred ${refused ? "sbx-cred-bad" : "sbx-cred-ok"}`}>
+          {/* why: a tick beside a credential the provider just refused would say the opposite */}
+          {!refused && (
+            <span className="sbx-cred-mark">
+              <SandboxCheckGlyph />
+            </span>
+          )}
           <span className="sbx-cred-text">
             Using <code className="sbx-code">{envVar}</code> from daemon environment
           </span>
@@ -411,6 +659,7 @@ function CredentialField({
             type="button"
             className="btn-pill btn-pill-subtle"
             data-action="type-sandbox-secret"
+            aria-describedby={describedBy}
             onClick={() => onTyping(true)}
           >
             Use a different {shortNoun}
@@ -430,15 +679,21 @@ function CredentialField({
           autoComplete="new-password"
           spellCheck={false}
           autoFocus={autoFocus || typing}
+          aria-invalid={refused ? true : undefined}
+          aria-describedby={refused ? "sbx-secret-error" : "sbx-secret-hint"}
         />
       )}
 
-      {errors.secretValue ? (
-        <span className="sbx-field-error" role="alert">
-          {errors.secretValue}
+      {refused ? (
+        <span id="sbx-secret-error" className="sbx-field-error" role="alert">
+          {refused}
         </span>
       ) : (
-        face === "input" && <span className="m-hint">{inputHint}</span>
+        face === "input" && (
+          <span id="sbx-secret-hint" className="m-hint">
+            {inputHint}
+          </span>
+        )
       )}
     </div>
   );
@@ -469,6 +724,8 @@ export interface SandboxProfileFieldsProps {
   readonly onToggleAdvanced: () => void;
   /** A control tried to change a driver setting while the settings are not valid JSON. */
   readonly onExtraBlocked: () => void;
+  /** Looks at the machine again for the provider's program; absent when nothing can look. */
+  readonly onRecheckCli?: (() => Promise<void>) | undefined;
 }
 
 /**
@@ -490,9 +747,10 @@ export function SandboxProfileFields({
   advancedOpen,
   onToggleAdvanced,
   onExtraBlocked,
+  onRecheckCli,
 }: SandboxProfileFieldsProps) {
   const [typingDriver, setTypingDriver] = useState(false);
-  // why: boxd shows its token up front or under More options, and moving between the two must not forget that the person asked to replace it
+  // why: the boxd token sits under More options, and closing and opening them must not forget that the person asked to replace it
   const [typingSecret, setTypingSecret] = useState(false);
   const kind = form.kind;
   const kindInfo = kinds.find((k) => k.kind === kind);
@@ -503,6 +761,14 @@ export function SandboxProfileFields({
   const autoName = autoSandboxProfileName(kind, form.cliCommand, profiles);
   const canFork = sandboxCapabilitiesForKind(kind, kinds).fork;
   const defaultEndpoint = kindInfo?.default_endpoint_url ?? "";
+
+  // A custom driver: the programs found on this machine are offered as a list, until one is typed instead.
+  const discovered = detection?.discovered_clis ?? [];
+  const chosenDriver = form.cliCommand.trim();
+  const ownDriver = chosenDriver.length > 0 && !discovered.includes(chosenDriver);
+  const showDriverChips = discovered.length > 0 && !typingDriver && !ownDriver;
+  // why: the list and the box to type in stand in for each other, and the keyboard follows the swap
+  const driverChipsRef = useKeyboardHandover<HTMLDivElement>(showDriverChips ? "list" : "box");
 
   function setNative(
     change: Partial<SandboxNativeSettings>,
@@ -631,9 +897,14 @@ export function SandboxProfileFields({
   const topologyField = (
     <div className="m-field">
       <span className="m-label" id="sbx-topology-label">
-        Topology
+        Who shares a VM
       </span>
-      <div className="seg-control" role="group" aria-labelledby="sbx-topology-label">
+      <div
+        className="seg-control"
+        role="group"
+        aria-labelledby="sbx-topology-label"
+        aria-describedby="sbx-topology-hint"
+      >
         {TOPOLOGIES.map((topology) => (
           <button
             key={topology}
@@ -647,7 +918,7 @@ export function SandboxProfileFields({
           </button>
         ))}
       </div>
-      <span className="m-hint">
+      <span id="sbx-topology-hint" className="m-hint">
         {form.topology === "shared_captain"
           ? "One VM per Captain. The Captain and all of its crewmates run in it and share its files."
           : canFork
@@ -708,7 +979,7 @@ export function SandboxProfileFields({
       label="Callback URL"
       optional
       error={errors.callbackUrl}
-      hint="The address of this Helmroom daemon as seen from inside the VM. Leave empty when VMs cannot reach the daemon."
+      hint="The address of this Helmroom daemon as seen from inside the VM. Left empty, agents in the VM work in Solo mode: they cannot spawn crewmates or message others."
     >
       <input
         id="sbx-callback"
@@ -790,7 +1061,7 @@ export function SandboxProfileFields({
       presetId="idle_pause"
       value={form.idlePauseSecs}
       onChange={(next) => patch({ idlePauseSecs: next })}
-      hint="The provider stops an idle VM after this long. The next turn wakes it."
+      hint="Counts from the VM's last activity. The provider pauses it then, and the next turn wakes it."
     />
   );
 
@@ -801,7 +1072,7 @@ export function SandboxProfileFields({
       presetId="ttl"
       value={form.ttlSecs}
       onChange={(next) => patch({ ttlSecs: next })}
-      hint="The provider ends a VM this long after it started."
+      hint="Counts from when the VM starts (even while busy). The provider ends it then."
     />
   );
 
@@ -838,11 +1109,17 @@ export function SandboxProfileFields({
     </Disclosure>
   );
 
-  function more(children: ReactNode) {
+  /** More options, in two parts: everyday choices about the VM, then how Helmroom and the provider reach each other. */
+  function more(vm: ReactNode, connection: ReactNode) {
     return (
       <Disclosure id="sbx-more" label="More options" open={moreOpen} onToggle={onToggleMore}>
         {!isEdit && nameField}
-        {children}
+        <MoreGroup id="vm" title="VM">
+          {vm}
+        </MoreGroup>
+        <MoreGroup id="connection" title="Connection">
+          {connection}
+        </MoreGroup>
         {advancedJson}
       </Disclosure>
     );
@@ -905,10 +1182,11 @@ export function SandboxProfileFields({
         </div>
         <DurationPills
           id="sbx-ttl"
-          label="Auto-stop"
+          label="Stop after"
           presetId="boat_auto_stop"
           value={form.ttlSecs}
           onChange={(next) => patch({ ttlSecs: next })}
+          hint="Counts from when the VM starts (even while busy). With Never, it runs until paused or destroyed."
         />
         {more(
           <>
@@ -919,6 +1197,8 @@ export function SandboxProfileFields({
             )}
             {topologyField}
             {networkToggle}
+          </>,
+          <>
             {endpointField(
               "Custom API URL",
               defaultEndpoint || "https://boat.dev/api/v1",
@@ -935,9 +1215,6 @@ export function SandboxProfileFields({
 
   if (kind === "boxd") {
     const ownProgram = form.cliCommand.trim();
-    const cliMissing = detection !== null && !detection.cli_installed;
-    // why: with no boxd program to sign in with, a token is the only way in, so its field moves up beside the notice
-    const tokenUpFront = cliMissing && ownProgram.length === 0;
     let notice: ReactNode;
     if (ownProgram.length > 0) {
       notice = (
@@ -967,20 +1244,13 @@ export function SandboxProfileFields({
         </div>
       );
     } else {
-      notice = (
-        <div className="sbx-cred sbx-cred-warn" data-sandbox-cli="missing">
-          <span className="sbx-cred-text">
-            boxd CLI not found on PATH — install boxd and run{" "}
-            <code className="sbx-code">boxd login</code>, or paste a token below
-          </span>
-        </div>
-      );
+      // why: a token replaces the sign-in, never the program, so nothing here offers one in place of installing
+      notice = <BoxdCliMissingNotice onRecheck={onRecheckCli} />;
     }
     return (
       <>
         {isEdit && nameField}
         {notice}
-        {tokenUpFront && credentialField(false)}
         {extraTextField(
           "sbx-region",
           "Region",
@@ -991,14 +1261,16 @@ export function SandboxProfileFields({
         )}
         {more(
           <>
-            {!tokenUpFront && credentialField(false)}
-            {envVarField}
             {sizeFields()}
             {imageField("Starting snapshot", "boxd's base image")}
             {idlePills}
             {ttlPills}
             {topologyField}
             {networkToggle}
+          </>,
+          <>
+            {credentialField(false)}
+            {envVarField}
             <FormField
               id="sbx-cli"
               label="Custom CLI path"
@@ -1031,6 +1303,14 @@ export function SandboxProfileFields({
 
   if (kind === "e2b") {
     const idleSet = form.idlePauseSecs.trim().length > 0;
+    // why: E2B has one timer. With no time set it runs an hour from the last command; a set time runs from the start and is not pushed back
+    let lifetimeHint =
+      "Counts from the sandbox's last command: E2B ends it an hour later. A fixed time counts from when it starts instead.";
+    if (idleSet) {
+      lifetimeHint = "Not used while an idle pause is set under More options.";
+    } else if (form.ttlSecs.trim().length > 0) {
+      lifetimeHint = "Counts from when the sandbox starts (even while busy). E2B ends it then.";
+    }
     return (
       <>
         {isEdit && nameField}
@@ -1043,12 +1323,9 @@ export function SandboxProfileFields({
             presetId="e2b_lifetime"
             value={form.ttlSecs}
             onChange={(next) => patch({ ttlSecs: next })}
-            clearable
-            hint={
-              idleSet
-                ? "Not used while an idle pause is set under More options."
-                : "E2B ends a sandbox this long after it starts. With none chosen: one hour after its last command."
-            }
+            emptyLabel="1h idle"
+            emptyTitle="E2B's own default: the sandbox ends one hour after its last command."
+            hint={lifetimeHint}
           />
         </div>
         {more(
@@ -1069,10 +1346,12 @@ export function SandboxProfileFields({
               presetId="e2b_idle_pause"
               value={form.idlePauseSecs}
               onChange={(next) => patch({ idlePauseSecs: next })}
-              hint="E2B pauses the sandbox after this long without a command, in place of the lifetime above."
+              hint="Counts from the sandbox's last command. E2B pauses it then, in place of the lifetime above."
             />
             {topologyField}
             {networkToggle}
+          </>,
+          <>
             {endpointField(
               "Custom endpoint",
               defaultEndpoint || "https://api.e2b.app",
@@ -1105,11 +1384,11 @@ export function SandboxProfileFields({
           {imageField("Image / Snapshot", "Daytona's default")}
           <DurationPills
             id="sbx-idle"
-            label="Auto-stop"
+            label="Stop when idle"
             presetId="daytona_auto_stop"
             value={form.idlePauseSecs}
             onChange={(next) => patch({ idlePauseSecs: next })}
-            hint="Daytona stops an idle sandbox after this long."
+            hint="Counts from the sandbox's last activity. Daytona stops it then, and the next turn starts it again."
           />
         </div>
         {more(
@@ -1118,6 +1397,8 @@ export function SandboxProfileFields({
             {ttlPills}
             {topologyField}
             {networkToggle}
+          </>,
+          <>
             {endpointField(
               "Self-hosted API URL",
               defaultEndpoint || "https://app.daytona.io/api",
@@ -1197,12 +1478,14 @@ export function SandboxProfileFields({
                   presetId="sprites_idle"
                   value={form.idlePauseSecs}
                   onChange={(next) => patch({ idlePauseSecs: next })}
-                  hint="A sprite goes to sleep after this long without a command."
+                  hint="Counts from the sprite's last command. It goes to sleep then, and wakes on the next one."
                 />
               </>
             )}
             {topologyField}
             {networkToggle}
+          </>,
+          <>
             {endpointField(
               "Custom endpoint",
               defaultEndpoint || "https://api.sprites.dev/v1",
@@ -1262,6 +1545,8 @@ export function SandboxProfileFields({
             {ttlPills}
             {topologyField}
             {networkToggle}
+          </>,
+          <>
             {callbackField}
             {envVarField}
             {cliDefaultToggle}
@@ -1272,15 +1557,11 @@ export function SandboxProfileFields({
   }
 
   // custom_cli
-  const discovered = detection?.discovered_clis ?? [];
-  const chosen = form.cliCommand.trim();
-  const ownProgram = chosen.length > 0 && !discovered.includes(chosen);
-  const showChips = discovered.length > 0 && !typingDriver && !ownProgram;
   return (
     <>
       {isEdit && nameField}
-      {showChips ? (
-        <div className="m-field">
+      {showDriverChips ? (
+        <div ref={driverChipsRef} className="m-field">
           <span className="m-label" id="sbx-driver-label">
             Driver program
             <span className="sbx-req" title="Required">
@@ -1295,14 +1576,15 @@ export function SandboxProfileFields({
             className="sbx-pills"
             role="group"
             aria-labelledby="sbx-driver-label"
+            aria-describedby={errors.cliCommand ? "sbx-cli-error" : "sbx-cli-hint"}
             data-sandbox-pills="sbx-driver"
           >
             {discovered.map((program) => (
               <button
                 key={program}
                 type="button"
-                className={`sbx-pill sbx-pill-mono ${chosen === program ? "sbx-pill-on" : ""}`}
-                aria-pressed={chosen === program}
+                className={`sbx-pill sbx-pill-mono ${chosenDriver === program ? "sbx-pill-on" : ""}`}
+                aria-pressed={chosenDriver === program}
                 title={program}
                 data-sandbox-choice={program}
                 onClick={() => patch({ cliCommand: program })}
@@ -1320,11 +1602,13 @@ export function SandboxProfileFields({
             </button>
           </div>
           {errors.cliCommand ? (
-            <span className="sbx-field-error" role="alert">
+            <span id="sbx-cli-error" className="sbx-field-error" role="alert">
               {errors.cliCommand}
             </span>
           ) : (
-            <span className="m-hint">Found on the daemon&apos;s PATH.</span>
+            <span id="sbx-cli-hint" className="m-hint">
+              Found on the daemon&apos;s PATH.
+            </span>
           )}
         </div>
       ) : (
@@ -1346,7 +1630,7 @@ export function SandboxProfileFields({
                     className="sbx-link-btn"
                     onClick={() => {
                       setTypingDriver(false);
-                      if (ownProgram) {
+                      if (ownDriver) {
                         patch({ cliCommand: "" });
                       }
                     }}
@@ -1370,21 +1654,14 @@ export function SandboxProfileFields({
             placeholder={`${SANDBOX_CUSTOM_CLI_PREFIX}mycloud`}
             autoComplete="off"
             spellCheck={false}
-            autoFocus={!isEdit}
+            // why: asked for in place of the list, the box takes the keyboard from the button that is now gone
+            autoFocus={!isEdit || typingDriver}
           />
         </FormField>
       )}
       {credentialField(false)}
       {more(
         <>
-          <DurationPills
-            id="sbx-cli-timeout"
-            label="CLI timeout"
-            presetId="cli_timeout"
-            value={native.cliTimeoutSecs}
-            onChange={(next) => setNative({ cliTimeoutSecs: next })}
-            hint="How long one call to your driver may take."
-          />
           <div className="m-grid-2 sbx-pair">
             {extraTextField(
               "sbx-workspace-dir",
@@ -1411,6 +1688,16 @@ export function SandboxProfileFields({
           {ttlPills}
           {topologyField}
           {networkToggle}
+        </>,
+        <>
+          <DurationPills
+            id="sbx-cli-timeout"
+            label="CLI timeout"
+            presetId="cli_timeout"
+            value={native.cliTimeoutSecs}
+            onChange={(next) => setNative({ cliTimeoutSecs: next })}
+            hint="Counts from the start of each call to your driver. A call that takes longer is ended."
+          />
           {endpointField(
             "Endpoint URL",
             "https://cloud.example.com",

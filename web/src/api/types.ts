@@ -1239,6 +1239,18 @@ export type CancelTurnMode =
   | "deliver_human_only"
   | "clear_auto_backlog";
 
+/** Where a sandboxed turn is: the VM is starting, files are being copied in, the agent runs, or the VM never started. */
+export type SandboxRunStage = "starting_vm" | "copying" | "running" | "failed";
+
+/** What the daemon says about the MicroVM side of a turn. Absent on a turn that runs on the host, and between turns. */
+export interface SandboxRunNote {
+  readonly stage: SandboxRunStage | string;
+  /** The provider's name as the daemon writes it, such as `boat`. */
+  readonly provider: string;
+  /** A few plain words on a failed start, such as `boat: temporarily unavailable, HTTP 502`. */
+  readonly detail?: string;
+}
+
 export interface AgentRunStatus extends PromptCacheTelemetry {
   readonly phase:
     | "idle"
@@ -1266,6 +1278,8 @@ export interface AgentRunStatus extends PromptCacheTelemetry {
   readonly waiting_on_background?: boolean;
   readonly last_output_preview?: string | null;
   readonly pid_alive?: boolean | null;
+  /** Set while a turn runs in a MicroVM, and left as `failed` after a VM that could not start. */
+  readonly sandbox?: SandboxRunNote | null;
 }
 
 export interface SseEventPayload {
@@ -1437,6 +1451,8 @@ export interface AuthStatus {
   readonly actor_id: string | null;
   readonly mode: string;
   readonly listen: string;
+  /** True when the daemon offers the signed-in person a terminal. Absent on a daemon that has none. */
+  readonly terminal_enabled?: boolean;
 }
 
 export interface DoctorReport {

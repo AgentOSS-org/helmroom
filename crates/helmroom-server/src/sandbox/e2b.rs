@@ -48,13 +48,24 @@ fn provider_changed(message: impl Into<String>) -> CaptainError {
     )
 }
 
+// why: these calls go to the sandbox's own address and not to the E2B API, so the message names the sandbox
 fn unreachable(ctx: &DriverContext, what: &str, detail: &dyn std::fmt::Display) -> CaptainError {
     CaptainError::new(
         ErrorCode::ProviderUnavailable,
         ctx.redact(&format!(
-            "{what} failed: the E2B sandbox could not be reached: {detail}"
+            "Could not reach the E2B sandbox.\n{what} failed: {detail}"
         )),
         "Check that the sandbox is running and that the provider is up, then try again.",
+    )
+}
+
+fn no_reply(ctx: &DriverContext, what: &str) -> CaptainError {
+    CaptainError::new(
+        ErrorCode::ProviderUnavailable,
+        ctx.redact(&format!(
+            "The E2B sandbox did not respond in time.\n{what} failed: no reply in time"
+        )),
+        "The sandbox may be busy or stopped. Try again in a moment.",
     )
 }
 
@@ -648,7 +659,7 @@ impl E2bDriver {
             let response = match tokio::time::timeout(timeout, build(&link)?.send()).await {
                 Ok(Ok(response)) => response,
                 Ok(Err(err)) => return Err(link.scrub(unreachable(ctx, what, &err.without_url()))),
-                Err(_) => return Err(unreachable(ctx, what, &"no reply in time")),
+                Err(_) => return Err(no_reply(ctx, what)),
             };
             let status = response.status();
             if status.is_success() {
@@ -1126,7 +1137,7 @@ impl SandboxDriver for E2bDriver {
             };
             match tokio::time::timeout(SLOW_REQUEST_TIMEOUT, read).await {
                 Ok(result) => result.map_err(|err| link.scrub(err)),
-                Err(_) => Err(unreachable(ctx, what, &"no reply in time")),
+                Err(_) => Err(no_reply(ctx, what)),
             }
         })
     }

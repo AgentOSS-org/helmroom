@@ -112,6 +112,27 @@ fn not_found_profile(id: &SandboxProfileId) -> CaptainError {
     )
 }
 
+/// What still points at a profile, naming only what there is: `1 project and 2 VMs`.
+fn profile_users(projects: i64, missions: i64, workers: i64, instances: i64) -> String {
+    let counted = |n: i64, one: &str, many: &str| {
+        (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }))
+    };
+    let parts: Vec<String> = [
+        counted(projects, "project", "projects"),
+        counted(missions, "Captain", "Captains"),
+        counted(workers, "crewmate", "crewmates"),
+        counted(instances, "VM", "VMs"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    match parts.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
 fn not_found_instance(id: &SandboxInstanceId) -> CaptainError {
     CaptainError::new(
         ErrorCode::NotFound,
@@ -817,10 +838,11 @@ impl CaptainStore {
             return Err(CaptainError::new(
                 ErrorCode::Conflict,
                 format!(
-                    "Sandbox profile '{}' is still in use: {instances} sandbox(es), {projects} project(s), {missions} Captain(s), {workers} crewmate(s).",
-                    profile.name
+                    "Sandbox profile '{}' is still in use by {}.",
+                    profile.name,
+                    profile_users(projects, missions, workers, instances)
                 ),
-                "Destroy its sandboxes and move the projects, Captains and crewmates to another profile first.",
+                "Move them to another profile and destroy its VMs first, then delete it.",
             ));
         }
         tx.execute(

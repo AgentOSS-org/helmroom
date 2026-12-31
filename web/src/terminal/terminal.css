@@ -1,0 +1,639 @@
+/* Terminal drawer.
+   why: this file is fetched with the drawer the first time it is shown. The stage that makes room for the drawer
+   and the button that shows it are in styles/console.css.
+   Nothing here animates. The desktop app's WebKitGTK view paints on the thread that handles keys, and a drawer that
+   is open all day must cost nothing while the shell is quiet. */
+
+.terminal-drawer,
+.terminal-dialog {
+  /* The Host marker. The brand orange reaches only 3.4:1 on paper, so the light theme uses a darker relative of it. */
+  --terminal-host: #ff9063;
+  --terminal-host-bg: #321f19;
+}
+
+:root[data-theme="light"] .terminal-drawer,
+:root[data-theme="light"] .terminal-dialog {
+  --terminal-host: #ac3b13;
+  --terminal-host-bg: #ffeadf;
+}
+
+.terminal-drawer {
+  position: relative;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  font-size: 12.5px;
+}
+
+/* The rule between the room and the drawer. Its 11px hit area straddles the 1px line. */
+.terminal-grip {
+  position: absolute;
+  top: -6px;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  height: 11px;
+  display: grid;
+  place-items: center;
+  cursor: ns-resize;
+  touch-action: none;
+  outline: none;
+}
+
+.terminal-grip::after {
+  content: "";
+  width: 44px;
+  height: 3px;
+  border-radius: 3px;
+  background: var(--ink-muted);
+}
+
+.terminal-grip:hover::after,
+.terminal-grip:focus-visible::after {
+  background: var(--accent);
+}
+
+.terminal-grip:focus-visible::after {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* A drag far enough down hides the drawer when the pointer lets go; until then the drawer shows that it would. */
+.terminal-drawer[data-collapsing] > :not(.terminal-grip) {
+  opacity: 0.4;
+}
+
+.terminal-toolbar {
+  position: relative;
+  flex: none;
+  height: 41px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 0 12px;
+  background: var(--rail);
+  border-bottom: 1px solid var(--line);
+}
+
+.terminal-tabs {
+  align-self: stretch;
+  display: flex;
+  align-items: stretch;
+  gap: 1px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.terminal-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.terminal-tab {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 13px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.terminal-tab:hover {
+  color: var(--ink);
+}
+
+.terminal-tab:focus-visible {
+  outline-offset: -2px;
+}
+
+.terminal-tab-on {
+  background: var(--bg);
+  color: var(--ink);
+  font-weight: 620;
+  box-shadow: inset 0 2px var(--accent);
+}
+
+.terminal-tab-on .terminal-icon {
+  color: var(--terminal-host);
+}
+
+.terminal-tab-ended .terminal-tab-label {
+  font-style: italic;
+}
+
+.terminal-action {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.terminal-action:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.terminal-action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.terminal-action-kill:hover:not(:disabled) {
+  background: var(--danger-subtle);
+  color: var(--danger);
+}
+
+/* The tab picker only shows where there is room for one tab; see the container rules at the end. */
+.terminal-tabs-more {
+  display: none;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.terminal-actions {
+  flex: none;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.terminal-actions-rule {
+  width: 1px;
+  height: 15px;
+  margin: 0 4px;
+  background: var(--line-strong);
+}
+
+.terminal-menu {
+  position: absolute;
+  top: 38px;
+  left: 6px;
+  z-index: 6;
+  width: 284px;
+  max-width: calc(100% - 12px);
+  padding: 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-popover);
+}
+
+.terminal-menu-label {
+  padding: 6px 9px;
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.terminal-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.terminal-menu-item:hover:not(:disabled),
+.terminal-menu-item:focus-visible {
+  background: var(--surface-hover);
+}
+
+.terminal-menu-item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.terminal-menu-item-danger {
+  color: var(--danger);
+}
+
+.terminal-menu-icon {
+  flex: none;
+  width: 18px;
+  display: inline-flex;
+  justify-content: center;
+  color: var(--terminal-host);
+}
+
+.terminal-menu-item-danger .terminal-menu-icon {
+  color: inherit;
+}
+
+.terminal-menu-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.terminal-menu-text small,
+.terminal-launch-text small {
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-notice {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px 6px 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--danger-subtle);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.terminal-body,
+.terminal-view {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.terminal-empty {
+  margin: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: var(--ink-secondary);
+  text-align: center;
+}
+
+.terminal-empty p {
+  margin: 0;
+  max-width: 44ch;
+}
+
+.terminal-targetbar {
+  flex: none;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 20px 4px;
+}
+
+.terminal-target {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border: 1px solid color-mix(in srgb, var(--terminal-host) 30%, transparent);
+  border-radius: 99px;
+  background: var(--terminal-host-bg);
+  color: var(--terminal-host);
+  font-size: 11.5px;
+  font-weight: 630;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.terminal-target .terminal-icon {
+  flex: none;
+}
+
+.terminal-target-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.terminal-owner {
+  flex: none;
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.terminal-status {
+  flex: none;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.terminal-note {
+  color: var(--ink-muted);
+}
+
+.terminal-note-warn {
+  color: var(--warn);
+}
+
+.terminal-flag {
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: var(--surface-hover);
+  color: var(--ink-secondary);
+  font-size: 11px;
+}
+
+.terminal-exit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ok);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.terminal-exit b {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.terminal-exit:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.terminal-exit:disabled {
+  cursor: progress;
+}
+
+.terminal-exit-failed {
+  color: var(--danger);
+}
+
+.terminal-screen {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  padding: 7px 7px 12px 21px;
+  cursor: text;
+}
+
+.terminal-screen-host {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.terminal-screen-host > .xterm {
+  height: 100%;
+}
+
+/* why: the emulator keeps an empty layer behind the screen that is black and always shows a scrollbar; both show as a
+   strip below the last row whenever the drawer is not a whole number of rows tall */
+.terminal-screen .xterm-viewport {
+  overflow: hidden !important;
+  background-color: transparent !important;
+}
+
+/* why: a program can ask the emulator for a blinking cursor, and a blink repaints the screen twice a second for as
+   long as the drawer is open. The cursor holds still whatever the program asks. */
+.terminal-screen .xterm-cursor.xterm-cursor-blink {
+  animation: none !important;
+}
+
+/* why: a shell that has ended reads no keys, so its screen shows no cursor. The emulator's own cursor rules are
+   marked important and name five classes, so this one names the cursor three times to come out ahead of them. */
+.terminal-view:is([data-link="exited"], [data-link="ended"])
+  .terminal-screen
+  .terminal-screen-host
+  .xterm-rows
+  .xterm-cursor.xterm-cursor.xterm-cursor {
+  background-color: transparent !important;
+  color: inherit !important;
+  outline: none !important;
+  box-shadow: none !important;
+  border-bottom-color: transparent !important;
+}
+
+/* why: the emulator fades its scrollbar in and out as output scrolls, which is one more repaint per burst of output */
+.terminal-screen .xterm-scrollable-element > .scrollbar {
+  transition: none !important;
+}
+
+.terminal-screen .xterm-scrollable-element > .shadow {
+  display: none !important;
+}
+
+.terminal-launch {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow-y: auto;
+  padding: 12px 20px 14px;
+}
+
+.terminal-launch-card {
+  width: min(100%, 520px);
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.terminal-launch-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.terminal-launch-copy,
+.terminal-launch-note {
+  margin: 0;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.terminal-launch-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.terminal-launch-choice {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.terminal-launch-choice:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.terminal-launch-choice:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.terminal-launch-choice-on {
+  border-color: color-mix(in srgb, var(--terminal-host) 55%, transparent);
+  background: var(--terminal-host-bg);
+}
+
+.terminal-launch-choice-on:hover:not(:disabled) {
+  background: var(--terminal-host-bg);
+}
+
+.terminal-launch-icon,
+.terminal-launch-mark {
+  flex: none;
+  width: 18px;
+  display: inline-flex;
+  justify-content: center;
+  color: var(--terminal-host);
+}
+
+.terminal-launch-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.terminal-launch-choice-on .terminal-launch-text small {
+  color: var(--ink-secondary);
+}
+
+.terminal-launch-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.terminal-launch-foot .btn-pill {
+  flex: none;
+}
+
+.terminal-dialog-target {
+  margin: 0 0 12px;
+  display: flex;
+}
+
+.terminal-paste-preview,
+.terminal-paste-box {
+  width: 100%;
+  max-height: 220px;
+  margin: 0 0 10px;
+  padding: 9px 11px;
+  overflow: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre;
+}
+
+.terminal-paste-box {
+  display: block;
+  resize: vertical;
+}
+
+.terminal-paste-more {
+  margin: -4px 0 10px;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+}
+
+/* Under 700px of center column: tighter margins, and the path gives way before the status does. */
+@container terminal-region (max-width: 700px) {
+  .terminal-toolbar {
+    padding: 0 6px;
+  }
+  .terminal-tab {
+    padding: 0 9px;
+    font-size: 12px;
+  }
+  .terminal-targetbar {
+    padding: 9px 12px 4px;
+  }
+  .terminal-screen {
+    padding: 7px 5px 10px 13px;
+  }
+  .terminal-launch {
+    padding: 10px 12px 12px;
+  }
+  .terminal-launch-note {
+    display: none;
+  }
+  .terminal-launch-foot {
+    justify-content: flex-end;
+  }
+  .terminal-owner {
+    display: none;
+  }
+}
+
+/* Under 490px: one tab, and a picker for the rest. Killing a shell moves into the picker. */
+@container terminal-region (max-width: 490px) {
+  .terminal-tab {
+    padding: 0 6px;
+    font-size: 11px;
+  }
+  .terminal-tab:not(.terminal-tab-on) {
+    display: none;
+  }
+  .terminal-tabs-more {
+    display: inline-flex;
+  }
+  .terminal-action-kill,
+  .terminal-actions-rule {
+    display: none;
+  }
+  .terminal-flag {
+    display: none;
+  }
+}

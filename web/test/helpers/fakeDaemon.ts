@@ -1,4 +1,4 @@
-import type { AgentRunStatus, Mission, Worker } from "../../src/api/types";
+import type { AgentRunStatus, ChatMessage, Mission, Worker } from "../../src/api/types";
 import { CONNECTED_PLAN } from "./fixtures";
 
 /** One request the console made. */
@@ -20,6 +20,50 @@ export interface FleetCrewRead {
   /** The number of finished crewmates asked for, or null when the read asked for all of them. */
   readonly terminalLimit: number | null;
   readonly activeOnly: boolean;
+}
+
+/** What one Captain's shared workspace holds. */
+export interface FakeWorkspace {
+  /** Each file's text by its path. */
+  readonly files: Readonly<Record<string, string>>;
+  /** Folders with nothing in them; a folder that holds a file needs no entry here. */
+  readonly emptyFolders?: readonly string[];
+  /** True makes the first listing hold only the top folder, as the daemon's does for a very large workspace. */
+  readonly lazy?: boolean;
+  /** True answers a read of a folder with "not found", as a daemon up to 1.2.0 does. */
+  readonly folderReadsSayNotFound?: boolean;
+  /** Paths whose read fails inside the daemon. */
+  readonly brokenReads?: readonly string[];
+}
+
+/** Every folder of a workspace: the empty ones, and each folder above a file or above another folder. */
+function foldersOf(ws: FakeWorkspace): string[] {
+  const folders = new Set<string>();
+  const addWithParents = (dir: string) => {
+    const parts = dir.split("/");
+    for (let i = 1; i <= parts.length; i += 1) {
+      folders.add(parts.slice(0, i).join("/"));
+    }
+  };
+  for (const dir of ws.emptyFolders ?? []) {
+    addWithParents(dir);
+  }
+  for (const path of Object.keys(ws.files)) {
+    if (path.includes("/")) {
+      addWithParents(path.slice(0, path.lastIndexOf("/")));
+    }
+  }
+  return Array.from(folders).sort();
+}
+
+function fileMeta(path: string, text: string) {
+  return { path, size_bytes: text.length, updated_by: "agent", updated_at: 1_800_000_000, read_by: [] };
+}
+
+/** True when `path` lies directly in `dir`, where "" is the top of the workspace. */
+function liesIn(dir: string, path: string): boolean {
+  const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+  return parent === dir;
 }
 
 function isFinished(w: Worker): boolean {
@@ -119,6 +163,12 @@ export interface FakeDaemon {
   readonly setHonorsCrewLimit: (honors: boolean) => void;
   /** Holds back the answer to every later read of `path` until the returned function is called. */
   readonly hold: (path: string) => () => void;
+  /** Sets the messages of one Captain's own room. */
+  readonly setChat: (missionId: string, messages: readonly ChatMessage[]) => void;
+  /** Sets what one Captain's shared workspace holds. Until this is called for a Captain, its workspace routes answer 404. */
+  readonly setWorkspace: (missionId: string, workspace: FakeWorkspace) => void;
+  /** The shared files the console asked to read, as `<Captain id>:<path>`, in order. */
+  readonly fileReads: () => string[];
   /** The stream the console has open now. */
   readonly stream: () => FakeEventSource;
 }
@@ -138,6 +188,77 @@ export function installFakeDaemon(
   let workerRunStates: Readonly<Record<string, AgentRunStatus>> = {};
   let honorsCrewLimit = true;
   const gates = new Map<string, Promise<void>>();
+  const chats = new Map<string, readonly ChatMessage[]>();
+  const workspaces = new Map<string, FakeWorkspace>();
+
+  const notFound = (message: string, hint = "") =>
+    json({ error: { code: "E_NOT_FOUND", message, hint } }, 404);
+
+  /** Answers the routes of one Captain's shared workspace the way the daemon does. */
+  const answerWorkspace = (missionId: string, route: string, query: URLSearchParams): Response => {
+    const ws = workspaces.get(missionId);
+    if (!ws) {
+      return notFound(`No route for /v1/missions/${missionId}/workspace${route}.`);
+    }
+    const folders = foldersOf(ws);
+    const paths = Object.keys(ws.files).sort();
+    if (route === "/file") {
+      const path = query.get("path") ?? "";
+      if (ws.brokenReads?.includes(path)) {
+        return json(
+          { error: { code: "E_INTERNAL", message: `Failed reading shared file '${path}': disk error`, hint: "" } },
+          500,
+        );
+      }
+      const text = ws.files[path];
+      if (text !== undefined) {
+        return json({ mission_id: missionId, content: text, is_binary: false, ...fileMeta(path, text) });
+      }
+      if (folders.includes(path) && ws.folderReadsSayNotFound !== true) {
+        return json(
+          {
+            error: {
+              code: "E_INVALID_INPUT",
+              message: `'${path}' is a folder in the shared workspace, not a file.`,
+              hint: "List the mission shared workspace and read a file inside this folder.",
+            },
+          },
+          400,
+        );
+      }
+      return notFound(`Shared file '${path}' not found.`, "List files in the mission shared workspace first.");
+    }
+    if (route !== "") {
+      return notFound(`No route for /v1/missions/${missionId}/workspace${route}.`);
+    }
+    const listing = (files: readonly string[], dirs: readonly string[], lazy: boolean) =>
+      json({
+        mission_id: missionId,
+        shared_dir: `/data/shared/${missionId}`,
+        files: files.map((path) => fileMeta(path, ws.files[path] ?? "")),
+        folders: dirs,
+        total_files: files.length,
+        truncated: false,
+        lazy,
+      });
+    const dir = query.get("dir");
+    if (dir !== null) {
+      const clean = dir.replace(/^\/+|\/+$/g, "");
+      return listing(
+        paths.filter((path) => liesIn(clean, path)),
+        folders.filter((path) => liesIn(clean, path)),
+        true,
+      );
+    }
+    if (ws.lazy === true) {
+      return listing(
+        paths.filter((path) => liesIn("", path)),
+        folders.filter((path) => liesIn("", path)),
+        true,
+      );
+    }
+    return listing(paths, folders, false);
+  };
 
   const answer = (method: string, url: URL): Response => {
     const path = url.pathname;
@@ -200,7 +321,13 @@ export function installFakeDaemon(
       return json({ workers });
     }
     if (path === "/v1/chat") {
-      return json({ messages: [], has_more: false });
+      const roomOf = url.searchParams.get("mission_id") ?? "";
+      const messages = url.searchParams.get("worker_id") === null ? (chats.get(roomOf) ?? []) : [];
+      return json({ messages, has_more: false });
+    }
+    const workspace = /^\/v1\/missions\/([^/]+)\/workspace(\/[^/]+)?$/.exec(path);
+    if (workspace) {
+      return answerWorkspace(workspace[1]!, workspace[2] ?? "", url.searchParams);
     }
     const detail = /^\/v1\/missions\/([^/]+)$/.exec(path);
     const mission = detail ? rows.get(detail[1]!) : undefined;
@@ -289,6 +416,16 @@ export function installFakeDaemon(
         open();
       };
     },
+    setChat: (missionId, messages) => {
+      chats.set(missionId, messages);
+    },
+    setWorkspace: (missionId, workspace) => {
+      workspaces.set(missionId, workspace);
+    },
+    fileReads: () =>
+      calls
+        .filter((c) => c.method === "GET" && c.path.endsWith("/workspace/file"))
+        .map((c) => `${c.path.split("/")[3]}:${c.query.get("path")}`),
     stream: () => {
       const open = FakeEventSource.instances.filter((es) => es.readyState !== FakeEventSource.CLOSED);
       const latest = open[open.length - 1];

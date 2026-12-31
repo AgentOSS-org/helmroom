@@ -50,6 +50,7 @@ async fn spawn_test_server(mode: RuntimeMode) -> Result<TestServerHandle, String
                 data_dir: tmp.path().to_path_buf(),
                 assets_dir: None,
                 secure_cookies: false,
+                no_terminal: false,
                 allow_unbootstrapped_loopback: true,
             },
             rx,
@@ -2012,6 +2013,10 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
         .expect("wrk pin json");
     assert_eq!(pin_from_msg.body, "Worker A1 pinned snippet body");
     assert_eq!(
+        pin_from_msg.pinned_by,
+        format!("worker:{}", worker_a1.id.as_str())
+    );
+    assert_eq!(
         pin_from_msg.source_message_id.as_deref(),
         Some(msg_a1_room.id.as_str())
     );
@@ -2279,6 +2284,23 @@ async fn pins_http_mcp_auth_source_message_sse_audit_and_context_injection() {
         .parent()
         .map(|p| p.join("helmroom"));
     if let Some(cli_bin) = cli_bin.filter(|p| p.is_file()) {
+        let human_pin = pin_worker_a2.id.as_str();
+        for args in [
+            vec!["edit", human_pin, "--title", "Replacement"],
+            vec!["delete", human_pin],
+        ] {
+            let denied = tokio::process::Command::from(common::cli_command(&cli_bin))
+                .args(["--url", &url, "--json", "pin"])
+                .args(args)
+                .env("HELMROOM_TOKEN", &cap_a_tok)
+                .output()
+                .await
+                .expect("CLI ownership check");
+            assert_eq!(denied.status.code(), Some(3));
+            let err: Value = serde_json::from_slice(&denied.stderr).expect("CLI ownership error");
+            assert_eq!(err["error"]["code"], "E_FORBIDDEN");
+        }
+
         let snippet_path = _tmp.path().join("snippet.txt");
         std::fs::write(&snippet_path, "echo hello-from-cli-file").expect("write snippet");
 
@@ -2634,6 +2656,48 @@ async fn captain_only_pins_are_hidden_from_crewmates_in_api_mcp_events_and_promp
     }))
     .await;
     assert!(legacy.visible_to_crewmates);
+
+    // These agents can read and write in the room, but this visible pin is human-owned.
+    let pin_url = format!("{url}/v1/pins/{}", legacy.id.as_str());
+    for token in [&cap_tok, &wrk_tok] {
+        for request in [
+            client
+                .patch(&pin_url)
+                .json(&json!({ "title": "Replacement" })),
+            client.delete(&pin_url),
+        ] {
+            let response = request
+                .bearer_auth(token)
+                .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+                .send()
+                .await
+                .expect("attempt human pin mutation");
+            assert_eq!(response.status(), 403);
+            let err: Value = response.json().await.expect("ownership error");
+            assert_eq!(err["error"]["code"], "E_FORBIDDEN");
+            assert_eq!(
+                err["error"]["message"],
+                "Agents cannot edit or delete pins created by a human operator."
+            );
+        }
+        for (tool, args) in [
+            (
+                "pin_update",
+                json!({ "pin_id": legacy.id, "title": "Replacement" }),
+            ),
+            ("pin_delete", json!({ "pin_id": legacy.id })),
+        ] {
+            let resp = mcp_pin_call(&client, &url, token, tool, args)
+                .await
+                .expect("MCP ownership check");
+            assert_eq!(resp["result"]["isError"], true);
+            assert_eq!(
+                resp["result"]["structuredContent"]["error"]["code"],
+                "E_FORBIDDEN"
+            );
+        }
+    }
+
     let own_worker_pin = create(json!({
         "scope": "worker",
         "worker_id": worker.id.as_str(),
@@ -2755,6 +2819,10 @@ async fn captain_only_pins_are_hidden_from_crewmates_in_api_mcp_events_and_promp
     .expect("mcp pin call");
     let mcp_pin = &mcp_created["result"]["structuredContent"];
     assert_eq!(mcp_pin["visible_to_crewmates"], false);
+    assert_eq!(
+        mcp_pin["pinned_by"],
+        format!("captain:{}", mission.id.as_str())
+    );
     let mcp_updated = mcp_pin_call(
         &client,
         &url,

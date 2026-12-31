@@ -4,6 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use helmroom_core::auth::Principal;
+use helmroom_core::error::ErrorCode;
 use helmroom_core::provider::ProviderPlan;
 use helmroom_core::skills::CreateSkillRequest;
 use helmroom_core::types::{Mission, WorkspaceId};
@@ -163,6 +164,65 @@ fn paths_that_are_not_plain_relative_paths_are_refused_by_every_file_call() -> T
 }
 
 #[test]
+fn reading_a_folder_says_it_is_a_folder_and_only_a_missing_path_says_not_found() -> TestResult {
+    let fx = Fixture::new()?;
+    fs::create_dir_all(fx.shared.join("docs/empty"))?;
+    let (store, op, mid) = (&fx.store, &fx.op, &fx.mission.id);
+
+    for (asked, folder) in [
+        ("docs", "docs"),
+        ("docs/empty", "docs/empty"),
+        ("./docs", "docs"),
+    ] {
+        let expected = (
+            ErrorCode::InvalidInput,
+            format!("'{folder}' is a folder in the shared workspace, not a file."),
+        );
+        let err = store
+            .read_shared_file(op, mid, asked)
+            .expect_err("a folder has no content");
+        assert_eq!((err.code, err.message), expected, "read of {asked:?}");
+        assert!(!err.hint.is_empty());
+        let err = store
+            .read_shared_file_bytes(op, mid, asked)
+            .expect_err("a folder has no bytes");
+        assert_eq!((err.code, err.message), expected, "raw read of {asked:?}");
+        let err = store
+            .read_shared_file_range(op, mid, asked, None)
+            .expect_err("a folder has no byte range");
+        assert_eq!((err.code, err.message), expected, "range read of {asked:?}");
+    }
+
+    for missing in ["absent", "docs/absent.md", "docs/plan.md/child"] {
+        let expected = (
+            ErrorCode::NotFound,
+            format!("Shared file '{missing}' not found."),
+        );
+        let err = store
+            .read_shared_file(op, mid, missing)
+            .expect_err("nothing is there");
+        assert_eq!((err.code, err.message), expected, "read of {missing:?}");
+        let err = store
+            .read_shared_file_bytes(op, mid, missing)
+            .expect_err("nothing is there");
+        assert_eq!((err.code, err.message), expected, "raw read of {missing:?}");
+    }
+
+    assert_eq!(
+        store.read_shared_file(op, mid, "docs/plan.md")?.content,
+        "the plan"
+    );
+    // why: the console reveals a clicked folder by finding it among its parent's folders
+    let (files, folders) = store.list_shared_dir_entries(op, mid, "docs")?;
+    assert_eq!(folders, ["docs/empty"]);
+    assert_eq!(
+        files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+        ["docs/plan.md"]
+    );
+    fx.outside_is_untouched()
+}
+
+#[test]
 fn skill_files_refuse_paths_that_are_not_plain_relative_paths() -> TestResult {
     let fx = Fixture::new()?;
     let skill = fx.store.create_skill(
@@ -238,6 +298,17 @@ mod links {
                 store.list_shared_dir_entries(op, mid, dir).is_err(),
                 "listing {dir:?} followed the link"
             );
+            // why: calling it a folder would say what a link out of the workspace leads to
+            for err in [
+                store.read_shared_file(op, mid, dir).err(),
+                store.read_shared_file_bytes(op, mid, dir).map(|_| ()).err(),
+            ] {
+                assert_eq!(
+                    err.map(|e| e.code),
+                    Some(ErrorCode::NotFound),
+                    "a read of {dir:?} described the link's target"
+                );
+            }
             assert!(
                 store
                     .send_chat_message_with_attachments(

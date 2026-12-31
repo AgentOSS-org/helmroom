@@ -48,7 +48,6 @@ import {
   sandboxExtraConfigKeys,
   sandboxFixedExposePort,
   sandboxKindFields,
-  sandboxKindLabel,
   sandboxProbeStatus,
   sandboxProfileToForm,
   sandboxSecretIntent,
@@ -273,13 +272,13 @@ describe("describeSandboxPlacement", () => {
     });
   });
 
-  it("warns clearly that a disabled profile stops the agent and never falls back to the host", () => {
+  it("warns clearly that a disabled profile stops the agent and never falls back to this machine", () => {
     const info = describeSandboxPlacement({ profile: DISABLED, source: "mission" });
     assert.equal(info.placement, "disabled");
     assert.equal(info.runsOnHost, false);
     assert.equal(info.canRun, false);
     assert.match(info.warning ?? "", /"Old rack" is disabled, so this agent cannot run/);
-    assert.match(info.warning ?? "", /never moved to the host/);
+    assert.match(info.warning ?? "", /never moved to this machine on its own/);
   });
 
   it("refuses to guess for a profile it cannot find", () => {
@@ -297,15 +296,16 @@ describe("describeSandboxPlacement", () => {
 
 describe("effective summaries and inherit labels", () => {
   it("summarizes where an agent ends up", () => {
-    assert.equal(effectiveSandboxSummary({ profile: null, source: "host" }), "Helmroom host");
-    assert.equal(effectiveSandboxSummary({ profile: RACK, source: "project" }), "Rack one · Rackbay");
+    assert.equal(effectiveSandboxSummary({ profile: null, source: "host" }), "This machine");
+    // why: the provider leads, so it is what stays in view when a narrow select cuts the text short
+    assert.equal(effectiveSandboxSummary({ profile: RACK, source: "project" }), "Rackbay · Rack one");
     assert.equal(
       effectiveSandboxSummary({ profile: LOCAL, source: "mission" }),
-      "Stay on host · Helmroom host",
+      "This machine · Stay on host",
     );
     assert.equal(
       effectiveSandboxSummary({ profile: DISABLED, source: "mission" }),
-      "Old rack · Rackbay (disabled)",
+      "Rackbay · Old rack (disabled)",
     );
     assert.equal(
       effectiveSandboxSummary({ profile: null, source: "worker", missingProfileId: "sbx-x" }),
@@ -314,27 +314,35 @@ describe("effective summaries and inherit labels", () => {
   });
 
   it("names the project a Captain inherits from", () => {
-    assert.equal(captainInheritLabel(null, PROFILES), "No sandbox (Helmroom host)");
+    assert.equal(captainInheritLabel(null, PROFILES), "No sandbox (this machine)");
     assert.equal(
       captainInheritLabel({ name: "Acme", sandbox_profile_id: "sbx-rack" }, PROFILES),
-      "Inherit from project (Acme): Rack one · Rackbay",
+      "Rackbay · Rack one (from Acme)",
     );
     assert.equal(
       captainInheritLabel({ name: "Acme", sandbox_profile_id: null }, PROFILES),
-      "Inherit from project (Acme): Helmroom host",
+      "This machine (from Acme)",
+    );
+    // why: a long project name sits at the end, where cutting it off loses nothing a person needs
+    assert.match(
+      captainInheritLabel(
+        { name: "Atlas API platform rewrite", sandbox_profile_id: "sbx-rack" },
+        PROFILES,
+      ),
+      /^Rackbay · Rack one \(from /,
     );
   });
 
   it("names what a crewmate inherits from its Captain", () => {
     assert.equal(
       crewmateInheritLabel({ sandbox_profile_id: "sbx-e2b" }, null, PROFILES),
-      "Inherit from Captain: E2B cloud · E2B",
+      "E2B cloud (from its Captain)",
     );
     assert.equal(
       crewmateInheritLabel({}, { sandbox_profile_id: "sbx-rack" }, PROFILES),
-      "Inherit from Captain: Rack one · Rackbay",
+      "Rackbay · Rack one (from its Captain)",
     );
-    assert.equal(crewmateInheritLabel(null, null, PROFILES), "Inherit from Captain: Helmroom host");
+    assert.equal(crewmateInheritLabel(null, null, PROFILES), "This machine (from its Captain)");
   });
 });
 
@@ -346,14 +354,16 @@ describe("buildSandboxPickerOptions", () => {
       ["", "sbx-rack", "sbx-local", "sbx-e2b", "sbx-off"],
     );
     assert.equal(options[0]?.label, "Inherit");
-    assert.equal(options[1]?.label, "Rack one · Rackbay");
+    assert.equal(options[1]?.label, "Rackbay · Rack one");
+    // why: a profile that already leads with its provider's name is not given it a second time
+    assert.equal(options[3]?.label, "E2B cloud");
   });
 
-  it("marks the local profile as the host opt-out", () => {
+  it("marks the profile that keeps an agent on this machine, apart from having no profile", () => {
     const local = buildSandboxPickerOptions(PROFILES, null, "Inherit").find(
       (o) => o.value === "sbx-local",
     );
-    assert.equal(local?.label, "Stay on host · Helmroom host (opt out)");
+    assert.equal(local?.label, "This machine · Stay on host (always)");
     assert.equal(local?.disabled, false);
   });
 
@@ -1387,7 +1397,7 @@ describe("describeRoomSandbox", () => {
     assert.match(failed.title, /destroy failed: timeout/);
   });
 
-  it("says Ready when the VM has not been started yet", () => {
+  it("never says Ready for a profile nobody has tested", () => {
     const status = describeRoomSandbox({
       mission,
       worker: null,
@@ -1395,8 +1405,22 @@ describe("describeRoomSandbox", () => {
       profiles: PROFILES,
       instances: [],
     });
-    assert.equal(status.label, "Rackbay · Ready");
-    assert.match(status.title, /starts on the next turn/);
+    assert.equal(status.label, "Rackbay · Untested");
+    assert.equal(status.tone, "warn");
+    assert.match(status.title, /saved without a test/);
+  });
+
+  it("says a verified profile is ready for the next turn while it has no VM yet", () => {
+    const status = describeRoomSandbox({
+      mission,
+      worker: null,
+      project: null,
+      profiles: [profile({ last_probe_ok: true, last_probed_at: NOW })],
+      instances: [],
+    });
+    assert.equal(status.label, "Rackbay · Ready (next turn)");
+    assert.equal(status.tone, "muted");
+    assert.match(status.title, /A VM starts on the next turn/);
   });
 
   it("follows a crewmate's inherited profile into the Captain's shared VM", () => {
@@ -1418,7 +1442,7 @@ describe("describeRoomSandbox", () => {
       profiles: PROFILES,
       instances: [instance({ id: "sbi-fork", detached: true, forked_from: "sbi-1" })],
     });
-    assert.equal(status.label, "Rackbay · Ready");
+    assert.equal(status.label, "Rackbay · Untested");
   });
 
   it("flags a disabled profile as a problem", () => {
@@ -1442,7 +1466,7 @@ describe("describeRoomSandbox", () => {
       profiles: PROFILES,
       instances: [instance()],
     });
-    assert.equal(status.label, "Host (opt-out) · 1 VM");
+    assert.equal(status.label, "This machine (always) · 1 VM");
     assert.equal(status.tone, "muted");
   });
 
@@ -1455,7 +1479,7 @@ describe("describeRoomSandbox", () => {
       instances: [instance(), instance({ id: "sbi-2", detached: true })],
     });
     assert.equal(status.visible, true);
-    assert.equal(status.label, "Host · 2 VMs");
+    assert.equal(status.label, "This machine · 2 VMs");
   });
 
   it("offers a quiet Host pill once profiles exist", () => {
@@ -1467,7 +1491,7 @@ describe("describeRoomSandbox", () => {
       instances: [],
     });
     assert.equal(status.visible, true);
-    assert.equal(status.label, "Host");
+    assert.equal(status.label, "This machine");
     assert.equal(status.tone, "muted");
   });
 
@@ -1583,9 +1607,9 @@ describe("list reconciliation", () => {
 });
 
 describe("why a VM has no controls", () => {
-  it("explains a custom driver that has not been probed", () => {
+  it("explains a custom driver that has not been tested", () => {
     const note = sandboxControlsNote("custom_cli", NO_SANDBOX_CAPABILITIES);
-    assert.match(note ?? "", /Probe its profile/);
+    assert.match(note ?? "", /Test its profile's connection in Settings → Sandboxes/);
   });
 
   it("says nothing once the driver reported an ability, or for a built-in kind", () => {
@@ -1610,7 +1634,7 @@ describe("what a new crewmate inherits", () => {
         null,
         [rack, e2b],
       ),
-      "Same as Scout: Cloud · E2B",
+      "E2B · Cloud (same as Scout)",
     );
   });
 
@@ -1619,41 +1643,34 @@ describe("what a new crewmate inherits", () => {
       spawnInheritLabel({ name: "Scout", sandbox_profile_id: null }, { sandbox_profile_id: "sbx-rack" }, null, [
         rack,
       ]),
-      "Inherit from Captain: Rack one · Rackbay",
+      "Rackbay · Rack one (from its Captain)",
     );
     assert.equal(
       spawnInheritLabel(null, {}, { sandbox_profile_id: "sbx-rack" }, [rack]),
-      "Inherit from Captain: Rack one · Rackbay",
+      "Rackbay · Rack one (from its Captain)",
     );
-    assert.equal(spawnInheritLabel(null, {}, null, []), "Inherit from Captain: Helmroom host");
+    assert.equal(spawnInheritLabel(null, {}, null, []), "This machine (from its Captain)");
   });
 
   it("says so when the parent's profile is not in the list", () => {
     assert.equal(
       spawnInheritLabel({ name: "Scout", sandbox_profile_id: "sbx-gone" }, {}, null, [rack]),
-      "Same as Scout: unknown profile sbx-gone",
+      "unknown profile sbx-gone (same as Scout)",
     );
   });
 });
 
 describe("labels and formatting", () => {
-  it("labels all 8 kinds", () => {
-    assert.deepEqual(
-      SANDBOX_KINDS.map((k) => sandboxKindLabel(k)),
-      ["Local host", "Rackbay", "boxd", "boat", "E2B", "Daytona", "Fly Sprites", "Custom CLI"],
-    );
-    assert.equal(sandboxKindLabel("warp_drive"), "warp_drive");
-  });
-
   it("labels every VM state and gives it a tone", () => {
     assert.deepEqual(
       ALL_STATES.map((s) => [sandboxStateLabel(s), sandboxStateTone(s)]),
       [
         ["Starting", "busy"],
         ["Running", "ok"],
+        // why: Resume wakes all three, so a person is shown one word for them
         ["Paused", "idle"],
-        ["Hibernated", "idle"],
-        ["Stopped", "idle"],
+        ["Paused", "idle"],
+        ["Paused", "idle"],
         ["Destroying", "warn"],
         ["Destroyed", "muted"],
         ["Failed", "danger"],
@@ -1671,7 +1688,7 @@ describe("labels and formatting", () => {
   it("lists capability chips in a fixed order", () => {
     assert.deepEqual(
       sandboxCapabilityChips(sandboxCapabilitiesForKind("boxd")).map((c) => c.label),
-      ["Pause", "Fork", "Snapshot", "Restore", "Ports", "Host-bound secrets", "Desktop"],
+      ["Pause", "Fork", "Snapshot", "Restore", "Ports", "Secrets", "Desktop"],
     );
     assert.deepEqual(
       sandboxCapabilityChips(sandboxCapabilitiesForKind("e2b")).map((c) => c.label),
@@ -1707,15 +1724,53 @@ describe("labels and formatting", () => {
     assert.equal(sandboxSecretStatus(LOCAL).label, "No credential");
   });
 
-  it("summarizes the last probe", () => {
-    assert.deepEqual(sandboxProbeStatus(profile()), { tone: "muted", label: "Never probed" });
+  it("summarizes the last test, and tells a refused key from a provider that cannot be reached", () => {
+    const failed = (kind: SandboxKind, detail: string) =>
+      sandboxProbeStatus(
+        profile({ kind, last_probe_ok: false, last_probed_at: NOW, last_probe_detail: detail }),
+      );
+    assert.deepEqual(sandboxProbeStatus(profile()), { tone: "muted", label: "Not tested yet" });
     assert.deepEqual(
       sandboxProbeStatus(profile({ last_probe_ok: true, last_probed_at: NOW })),
       { tone: "ok", label: "Reachable" },
     );
     assert.deepEqual(
-      sandboxProbeStatus(profile({ last_probe_ok: false, last_probed_at: NOW })),
+      failed(
+        "boat",
+        "boat rejected this API key.\nChecking the boat API key failed: HTTP 401 Unauthorized: invalid api key",
+      ),
+      { tone: "danger", label: "Key rejected" },
+    );
+    assert.deepEqual(
+      failed(
+        "fly_sprites",
+        "Fly Sprites denied access for this account or token.\nListing sprites failed: HTTP 403 Forbidden",
+      ),
+      { tone: "danger", label: "Token rejected" },
+    );
+    assert.deepEqual(
+      failed(
+        "boat",
+        "boat is temporarily unavailable (HTTP 502). Try again in a moment.\nChecking the boat API key failed: HTTP 502 Bad Gateway",
+      ),
+      { tone: "warn", label: "Unavailable" },
+    );
+    assert.deepEqual(
+      failed("rackbay", "Could not reach Rackbay.\nChecking Rackbay failed: connection refused"),
       { tone: "danger", label: "Unreachable" },
+    );
+    assert.deepEqual(
+      failed("rackbay", "Rackbay did not respond in time.\nChecking Rackbay failed: timed out"),
+      { tone: "danger", label: "Unreachable" },
+    );
+    assert.deepEqual(failed("rackbay", "The driver printed nothing."), {
+      tone: "danger",
+      label: "Check failed",
+    });
+    // why: a daemon from before the two-line message is still read right
+    assert.deepEqual(
+      failed("boat", 'Checking the boat API key failed: boat answered HTTP 401: {"error":"invalid api key"}'),
+      { tone: "danger", label: "Key rejected" },
     );
   });
 
@@ -1763,16 +1818,60 @@ describe("describeSandboxError", () => {
   it("surfaces a 409 with the daemon's message and hint", () => {
     const err = new ApiError(
       "E_CONFLICT",
-      "Sandbox profile 'Rack one' is still in use: 1 sandbox(es), 0 project(s), 2 Captain(s), 0 crewmate(s).",
-      "Destroy its sandboxes and move the projects, Captains and crewmates to another profile first.",
+      "Sandbox profile 'Rack one' is still in use by 2 Captains and 1 VM.",
+      "Move them to another profile and destroy its VMs first, then delete it.",
       409,
     );
     assert.deepEqual(describeSandboxError(err, "Failed."), {
-      message:
-        "Sandbox profile 'Rack one' is still in use: 1 sandbox(es), 0 project(s), 2 Captain(s), 0 crewmate(s).",
-      hint: "Destroy its sandboxes and move the projects, Captains and crewmates to another profile first.",
+      message: "Sandbox profile 'Rack one' is still in use by 2 Captains and 1 VM.",
+      hint: "Move them to another profile and destroy its VMs first, then delete it.",
       conflict: true,
+      failure: "other",
+      definite: true,
     });
+  });
+
+  it("leads with the plain sentence of a provider failure and keeps its raw line as the detail", () => {
+    const err = new ApiError(
+      "E_PROVIDER_UNAVAILABLE",
+      "boat rejected this API key.\nChecking the boat API key failed: HTTP 401 Unauthorized: invalid api key",
+      "Nothing was saved. Check the key, or create a new one with `boat api-key create helmroom`.",
+      422,
+    );
+    const text = describeSandboxError(err, "Failed.");
+    assert.equal(text.message, "boat rejected this API key.");
+    assert.equal(
+      text.detail,
+      "Checking the boat API key failed: HTTP 401 Unauthorized: invalid api key",
+    );
+    assert.equal(text.failure, "credential");
+    assert.equal(text.definite, true);
+    assert.match(text.hint, /^Nothing was saved\./);
+    assert.doesNotMatch(text.message, /[{}<>]|\b401\b/);
+  });
+
+  it("never leads with the raw answer of a daemon that still writes one line", () => {
+    const html = new ApiError(
+      "E_PROVIDER_UNAVAILABLE",
+      "Creating the boat VM failed: boat answered HTTP 502: <html><head><title>502 Bad Gateway</title></head></html>",
+      "",
+      422,
+    );
+    const text = describeSandboxError(html, "Failed.");
+    assert.doesNotMatch(text.message, /[<>{}]/);
+    assert.match(text.detail ?? "", /<title>502 Bad Gateway<\/title>/);
+    assert.equal(text.failure, "outage");
+  });
+
+  it("knows a call that gave no answer from a refusal", () => {
+    // why: only a call that gave no answer may have changed something, so only it makes the lists worth reading again
+    const timeout = new ApiError("E_TIMEOUT", "The request timed out.", "", 504);
+    const unreachable = new ApiError("E_UNREACHABLE", "Could not reach the daemon.", "", 0);
+    const refused = new ApiError("E_INVALID", "Bad port.", "", 400);
+    assert.equal(describeSandboxError(timeout, "Failed.").definite, false);
+    assert.equal(describeSandboxError(unreachable, "Failed.").definite, false);
+    assert.equal(describeSandboxError(refused, "Failed.").definite, true);
+    assert.equal(describeSandboxError("boom", "Failed.").definite, false);
   });
 
   it("shows message and hint when the provider could not be reached", () => {
@@ -1811,17 +1910,15 @@ describe("describeSandboxError", () => {
       message: "Bad port.",
       hint: "",
       conflict: false,
+      failure: "other",
+      definite: true,
     });
-    assert.deepEqual(describeSandboxError("boom", "Failed."), {
-      message: "Failed.",
-      hint: "",
-      conflict: false,
-    });
-    assert.deepEqual(describeSandboxError(null, "Failed."), {
-      message: "Failed.",
-      hint: "",
-      conflict: false,
-    });
+    for (const thrown of ["boom", null]) {
+      const text = describeSandboxError(thrown, "Failed.");
+      assert.equal(text.message, "Failed.");
+      assert.equal(text.hint, "");
+      assert.equal(text.conflict, false);
+    }
     assert.equal(describeSandboxError(new Error("plain"), "Failed.").message, "plain");
   });
 });

@@ -614,11 +614,16 @@
 
 .pin-row-snippet {
   font-size: 11.5px;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
   line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.pin-author {
+  color: var(--ink);
+  font-weight: 600;
 }
 
 .pin-row-meta {
@@ -787,6 +792,7 @@
 
 .pin-detail-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -1009,7 +1015,8 @@
 
 .pin-card-meta {
   font-size: 11px;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
 }
 
 .pin-card-actions {

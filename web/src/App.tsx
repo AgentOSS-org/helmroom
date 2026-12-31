@@ -27,7 +27,9 @@ import type {
   PlanUsageResponse,
   PlanUsageSummary,
   Project,
+  ProviderPlan,
   ProviderStatus,
+  SandboxDetectResponse,
   SandboxInstance,
   SandboxKindInfo,
   SandboxProfile,
@@ -41,6 +43,7 @@ import type {
   Worker,
   WorkerDefaults,
 } from "./api/types";
+import { PROVIDER_PLANS } from "./api/types";
 import { HelmroomLogo } from "./components/Avatars";
 import { BroadcastModal } from "./components/BroadcastModal";
 import { CaptainSidebar } from "./components/CaptainSidebar";
@@ -97,16 +100,33 @@ import {
   writeReloadGuardVersion,
   type DesktopShellSyncState,
 } from "./utils/daemonSync";
-import { extractErrorMessage } from "./utils/fileViewer";
 import {
+  cleanWorkspacePath,
+  describeDownloadFailure,
+  describeFolderElsewhere,
+  describeMissingPath,
+  describeOpenFailure,
+  isListedWorkspaceFolder,
+  parentWorkspaceFolder,
+  saysNoFileThere,
+  type WorkspaceFolderReveal,
+  type WorkspaceNotice,
+} from "./lib/workspaceOpen";
+import {
+  SANDBOX_SOLO_MODE_TEXT,
+  applySandboxRunNote,
   describeRoomSandbox,
   describeSandboxError,
   reconcileSandboxInstances,
   reconcileSandboxKinds,
   reconcileSandboxProfiles,
   spawnInheritLabel,
+  type RoomSandboxStatus,
   type SandboxErrorText,
+  type SandboxRoomNote,
+  type SandboxSettingsRequest,
 } from "./utils/sandboxes";
+import { sandboxAgentAccountNote } from "./utils/sandboxOnboarding";
 import {
   createTurnEndWatch,
   foldTopologyRunStates,
@@ -115,6 +135,7 @@ import {
 } from "./lib/runStatus";
 import { isRunStateBusy } from "./utils/workerActivity";
 import { CrewRail } from "./components/CrewRail";
+import { DismissButton } from "./components/DismissButton";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FleetPlane } from "./components/FleetPlane";
 import { PeerConvoView } from "./components/PeerConvoView";
@@ -137,6 +158,8 @@ import { SettingsPage, type SettingsSection } from "./components/SettingsPage";
 import { SchedulesPanel } from "./components/SchedulesPanel";
 import { SkillsPanel } from "./components/SkillsPanel";
 import { WorkspaceFilePane } from "./components/WorkspaceFilePane";
+import { RoomStage } from "./terminal/RoomStage";
+import { isTerminalKeyTarget } from "./terminal/terminalShortcut";
 
 const INITIAL_WORKER_DEFAULTS: WorkerDefaults = {
   workspace_id: "default",
@@ -180,6 +203,7 @@ function mergeChatPages(
 const EMPTY_SANDBOX_PROFILES: readonly SandboxProfile[] = [];
 const EMPTY_SANDBOX_KINDS: readonly SandboxKindInfo[] = [];
 const EMPTY_SANDBOX_INSTANCES: readonly SandboxInstance[] = [];
+const EMPTY_SANDBOX_ROOM_NOTES: readonly SandboxRoomNote[] = [];
 // why: without live events VM state would go stale, so it is read again at this pace while sandboxes are in use
 const SANDBOX_POLL_INTERVAL_MS = 10_000;
 const SANDBOX_INSTANCE_SYNC_MIN_GAP_MS = 1_200;
@@ -283,10 +307,36 @@ type ChatRoomProps = ComponentProps<typeof ChatRoom>;
  * The open room, with the live status of whoever it belongs to read here and not in the console above.
  * why: a status report for the open room's agent draws the room, and the console around it stays as it was
  */
-const LiveChatRoom = memo(function LiveChatRoom(props: Omit<ChatRoomProps, "runStatus">) {
+const LiveChatRoom = memo(function LiveChatRoom({
+  roomSandbox,
+  ...props
+}: Omit<
+  ChatRoomProps,
+  "runStatus" | "sandboxPillLabel" | "sandboxPillTone" | "sandboxPillTitle"
+> & {
+  /** The room's sandbox status as the lists last had it; a turn in progress has the last word here. */
+  readonly roomSandbox: RoomSandboxStatus;
+}) {
   const runStatus = useRoomRunState(props.mission?.id, props.activeWorker?.id);
-  return <ChatRoom {...props} runStatus={runStatus} />;
+  const sandbox = applySandboxRunNote(roomSandbox, runStatus?.sandbox);
+  return (
+    <ChatRoom
+      {...props}
+      runStatus={runStatus}
+      sandboxPillLabel={sandbox.visible ? sandbox.label : ""}
+      sandboxPillTone={sandbox.tone}
+      sandboxPillTitle={sandbox.title}
+    />
+  );
 });
+
+type SandboxControlsModalProps = ComponentProps<typeof SandboxControlsModal>;
+
+/** The VM controls of the open room, with the live word of its agent's turn read here for the same reason. */
+function LiveSandboxControlsModal(props: Omit<SandboxControlsModalProps, "runNote">) {
+  const runStatus = useRoomRunState(props.mission?.id, props.worker?.id);
+  return <SandboxControlsModal {...props} runNote={runStatus?.sandbox ?? null} />;
+}
 
 type BroadcastModalProps = ComponentProps<typeof BroadcastModal>;
 
@@ -442,6 +492,14 @@ export function App() {
   const wsLoadedMissionRef = useRef<string | null>(null);
   const [openedFilePane, setOpenedFilePane] = useState<SharedFile | null>(null);
   const [filePaneLoading, setFilePaneLoading] = useState(false);
+  const [workspaceNotice, setWorkspaceNotice] = useState<WorkspaceNotice | null>(null);
+  const [folderReveal, setFolderReveal] = useState<WorkspaceFolderReveal | null>(null);
+  // why: the answer to an earlier click must not replace what a later click opened
+  const fileOpenSeqRef = useRef(0);
+  const sharedFilesRef = useRef(sharedFiles);
+  sharedFilesRef.current = sharedFiles;
+  const sharedFoldersRef = useRef(sharedFolders);
+  sharedFoldersRef.current = sharedFolders;
   const [newFileFolder, setNewFileFolder] = useState("");
   const [openInboxCounts, setOpenInboxCounts] = useState<Readonly<Record<string, number>>>({});
   // why: fleet reads leave most finished crewmates out, so "Past crew" is counted only for Captains named here, whose crew has been read whole
@@ -496,6 +554,11 @@ export function App() {
   const [skillsDisplayMode, setSkillsDisplayMode] = useState<"page" | "modal">("page");
   const skillsPageOpen = skillsOpen && skillsDisplayMode === "page";
   const toolPageOpen = pinsPageOpen || schedulesPageOpen || skillsPageOpen;
+  // why: a notice answers a click made in one room, so neither it nor a late answer follows the reader to another room, to Settings, or to a page that takes the room's place
+  const noticeScreen = settingsOpen ? "settings" : toolPageOpen ? "tool-page" : viewMode;
+  const noticeContextKey = `${noticeScreen}|${desiredRoomKey}|${activePeerKey}`;
+  const noticeContextKeyRef = useRef(noticeContextKey);
+  noticeContextKeyRef.current = noticeContextKey;
   const [skills, setSkills] = useState<readonly SkillSummary[]>([]);
   const [skillsDir, setSkillsDir] = useState("");
   const [skillsRevision, setSkillsRevision] = useState(0);
@@ -514,6 +577,13 @@ export function App() {
     null,
   );
   const [sandboxesLoaded, setSandboxesLoaded] = useState(false);
+  // What the host has for each sandbox provider; null until it has been read, and after a read that failed.
+  const [sandboxDetect, setSandboxDetect] = useState<SandboxDetectResponse | null>(null);
+  const sandboxDetectSeqRef = useRef(0);
+  // A room's request to open one profile's edit dialog in Settings; cleared once the dialog is open.
+  const [sandboxEditRequest, setSandboxEditRequest] = useState<SandboxSettingsRequest | null>(null);
+  // A room's request to connect an account of one provider; Settings opens that provider's dialog and clears it.
+  const [accountConnectRequest, setAccountConnectRequest] = useState<ProviderPlan | null>(null);
   const [sandboxControlsOpen, setSandboxControlsOpen] = useState(false);
   const sandboxProfilesSeqRef = useRef(0);
   const sandboxInstancesSeqRef = useRef(0);
@@ -626,6 +696,9 @@ export function App() {
 
   useEffect(() => {
     function onKey(e: globalThis.KeyboardEvent) {
+      if (isTerminalKeyTarget(e.target)) {
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
         e.preventDefault();
         if (e.shiftKey) {
@@ -744,6 +817,14 @@ export function App() {
     typeof window !== "undefined" &&
     daemonConfig.kind === "local" &&
     isTauriEmbeddedLocation(window.location);
+
+  // why: a terminal is for the person signed in on this computer, so it is offered only on a page the local daemon itself served, and never to a connection that carries a token
+  const terminalAvailable =
+    auth?.terminal_enabled === true &&
+    daemonConfig.kind === "local" &&
+    daemonConfig.url.trim() === "" &&
+    daemonConfig.bearerToken.trim() === "" &&
+    !isEmbeddedTauriLocal;
 
   const liveLocalConsoleUrl =
     typeof window !== "undefined"
@@ -1274,6 +1355,35 @@ export function App() {
     ]);
   }, [refreshSandboxProfiles, refreshSandboxInstances, refreshSandboxKinds]);
 
+  // why: whether the daemon has a key or a provider's program decides what a profile with no stored key can be said to be, in Settings and in a room alike
+  const refreshSandboxDetect = useCallback(async () => {
+    const seq = ++sandboxDetectSeqRef.current;
+    let next: SandboxDetectResponse | null = null;
+    try {
+      next = await client.detectSandboxProviders();
+    } catch {
+      // why: a daemon that cannot look leaves every profile as it reads without detection: untested, never "needs a key"
+      next = null;
+    }
+    if (seq === sandboxDetectSeqRef.current) {
+      setSandboxDetect(next);
+    }
+  }, [client]);
+
+  // why: the daemon answers a save with the profile itself, so the list takes it as it is and nothing is read a second time; a read already under way is older than this answer and is dropped
+  const handleSandboxProfileSaved = useCallback((profile: SandboxProfile) => {
+    sandboxProfilesSeqRef.current += 1;
+    setSandboxProfiles((prev) =>
+      reconcileSandboxProfiles(
+        prev,
+        prev.some((p) => p.id === profile.id)
+          ? prev.map((p) => (p.id === profile.id ? profile : p))
+          : [...prev, profile],
+      ),
+    );
+    setSandboxProfilesError(null);
+  }, []);
+
   // why: sandboxes load beside the workspace, not inside it, so a daemon without them still opens normally
   useEffect(() => {
     sandboxProfilesSeqRef.current += 1;
@@ -1284,10 +1394,13 @@ export function App() {
     setSandboxProfilesError(null);
     setSandboxInstancesError(null);
     setSandboxesLoaded(false);
+    sandboxDetectSeqRef.current += 1;
+    setSandboxDetect(null);
     if (auth?.authenticated) {
       void refreshSandboxes();
+      void refreshSandboxDetect();
     }
-  }, [auth?.authenticated, refreshSandboxes]);
+  }, [auth?.authenticated, refreshSandboxes, refreshSandboxDetect]);
 
   const refreshMissionDetail = useCallback(
     async (missionId: string) => {
@@ -1573,6 +1686,9 @@ export function App() {
 
   useEffect(() => {
     function onViewShortcut(e: globalThis.KeyboardEvent) {
+      if (isTerminalKeyTarget(e.target)) {
+        return;
+      }
       if (isAltShortcut(e, "m")) {
         e.preventDefault();
         setSettingsOpen(false);
@@ -1771,6 +1887,8 @@ export function App() {
       void refreshWorkspace();
       void refreshSkills();
       void refreshSandboxes();
+      // why: a daemon that came back may have been restarted with other keys in its environment
+      void refreshSandboxDetect();
       const curMissionId = desiredMissionIdRef.current;
       if (curMissionId) {
         void refreshActiveRoom(curMissionId, activeWorkerIdRef.current);
@@ -2316,9 +2434,51 @@ export function App() {
         project: selectedProject,
         profiles: sandboxProfiles,
         instances: sandboxInstances,
+        detect: sandboxDetect,
       }),
-    [selectedMission, activeWorker, selectedProject, sandboxProfiles, sandboxInstances],
+    [
+      selectedMission,
+      activeWorker,
+      selectedProject,
+      sandboxProfiles,
+      sandboxInstances,
+      sandboxDetect,
+    ],
   );
+  // why: every provider has a plan entry once usage has been read, so an empty list means the accounts are not known yet
+  const sandboxAccounts = useMemo(
+    () => (planUsage.length > 0 ? planUsage.flatMap((p) => p.accounts) : undefined),
+    [planUsage],
+  );
+  const roomAgentProvider = activeWorker ? activeWorker.provider : selectedMission?.captain_provider;
+  const roomAgentAccountId = activeWorker ? activeWorker.account_id : selectedMission?.account_id;
+  // why: what stands between this room's agent and its VM is said before the first message, not after a turn has failed on it
+  const roomSandboxNotes = useMemo((): readonly SandboxRoomNote[] => {
+    if (roomSandbox.placement !== "microvm" || !roomSandbox.provider) {
+      return EMPTY_SANDBOX_ROOM_NOTES;
+    }
+    const notes: SandboxRoomNote[] = [];
+    if (roomAgentProvider && sandboxAccounts) {
+      const account = sandboxAgentAccountNote(
+        { provider: roomAgentProvider, accountId: roomAgentAccountId },
+        sandboxAccounts,
+        roomSandbox.provider,
+      );
+      if (account) {
+        // why: this is what is known about the account before a turn, not a turn that failed, so it warns and does not alarm
+        notes.push({
+          key: "account",
+          tone: "warn",
+          label: account.pill,
+          text: `${account.text} ${account.fix}`,
+        });
+      }
+    }
+    if (roomSandbox.solo) {
+      notes.push({ key: "solo", tone: "muted", label: "Solo mode", text: SANDBOX_SOLO_MODE_TEXT });
+    }
+    return notes.length > 0 ? notes : EMPTY_SANDBOX_ROOM_NOTES;
+  }, [roomSandbox, roomAgentProvider, roomAgentAccountId, sandboxAccounts]);
   const sandboxLoadError = sandboxProfilesError ?? sandboxInstancesError;
   const sandboxesInUse = sandboxProfiles.length > 0 || sandboxInstances.length > 0;
   const sandboxSettingsVisible = settingsOpen && settingsSection === "sandboxes";
@@ -2338,6 +2498,8 @@ export function App() {
     }
     if (sandboxSettingsVisible) {
       void refreshSandboxes();
+      // why: a program installed or signed in since the last look is found when the page opens; the dialogs opened from it then reuse this one reading
+      void refreshSandboxDetect();
     } else if (sandboxControlsOpen) {
       void refreshSandboxProfiles();
       void refreshSandboxInstances();
@@ -2347,6 +2509,7 @@ export function App() {
     sandboxSettingsVisible,
     sandboxControlsOpen,
     refreshSandboxes,
+    refreshSandboxDetect,
     refreshSandboxProfiles,
     refreshSandboxInstances,
   ]);
@@ -2511,6 +2674,9 @@ export function App() {
 
   useEffect(() => {
     function onPinsShortcut(e: globalThis.KeyboardEvent) {
+      if (isTerminalKeyTarget(e.target)) {
+        return;
+      }
       if (!isAltShortcut(e, "p")) {
         return;
       }
@@ -2561,7 +2727,14 @@ export function App() {
   }, []);
 
   // why: the link sits inside dialogs, and Settings would open behind one that stayed up
-  const openSandboxSettings = useCallback(() => {
+  const openSandboxSettings = useCallback((request?: unknown) => {
+    // why: some callers pass this straight to a click handler, so only a real request is taken as one
+    const asked = request as Partial<SandboxSettingsRequest> | null | undefined;
+    setSandboxEditRequest(
+      asked && typeof asked === "object" && typeof asked.profileId === "string"
+        ? { profileId: asked.profileId, focusInputId: asked.focusInputId }
+        : null,
+    );
     setSandboxControlsOpen(false);
     setNewCaptainOpen(false);
     setEditingCaptain(null);
@@ -2636,19 +2809,118 @@ export function App() {
     setActiveWorkerId(cur.parent_worker_id);
   }, []);
 
+  const dismissWorkspaceNotice = useCallback(() => setWorkspaceNotice(null), []);
+  const dismissLoadErr = useCallback(() => setLoadErr(null), []);
+  const handleFolderRevealed = useCallback(() => setFolderReveal(null), []);
+
+  // why: a notice about one room's link means nothing in the next room
+  useEffect(() => {
+    setWorkspaceNotice(null);
+    setFolderReveal(null);
+  }, [noticeContextKey]);
+
+  // why: before the console has loaded, the error is the daemon's state, and it is retried until it clears by itself
+  const loadErrDismissible = loadErr !== null && !connectionLost && auth?.authenticated === true;
+  const topNotice = workspaceNotice !== null ? "workspace" : loadErrDismissible ? "load" : null;
+  useEffect(() => {
+    if (topNotice === null) {
+      return;
+    }
+    function onKey(e: globalThis.KeyboardEvent) {
+      // why: a dialog on top owns Escape
+      if (e.key !== "Escape" || e.isComposing || document.querySelector('[aria-modal="true"]')) {
+        return;
+      }
+      // why: the notice is the newest thing on screen, so Escape takes it alone and leaves the file pane and the conversation behind it open
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (topNotice === "workspace") {
+        setWorkspaceNotice(null);
+      } else {
+        setLoadErr(null);
+      }
+    }
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [topNotice]);
+
+  /** Shows a folder of the open Captain's workspace in the Workspace list; an empty path shows the list itself. */
+  const revealWorkspaceFolder = useCallback((missionId: string, path: string) => {
+    setWorkspaceNotice(null);
+    setRightRailCollapsed(false);
+    setFolderReveal({ missionId, path });
+  }, []);
+
   const handleOpenFileForMission = useCallback(
-    async (missionId: string, path: string) => {
+    async (missionId: string, rawPath: string) => {
+      const path = cleanWorkspacePath(rawPath);
+      if (path.length === 0) {
+        return;
+      }
+      const seq = ++fileOpenSeqRef.current;
+      const context = noticeContextKeyRef.current;
+      /** False once a later click or another room has taken over, so this click has nothing left to say. */
+      const stillAsked = () =>
+        seq === fileOpenSeqRef.current && context === noticeContextKeyRef.current;
+      const onScreen = () => missionId === desiredMissionIdRef.current;
+      setWorkspaceNotice(null);
+      // why: a folder has no contents to open, and the list already shows this one, so go straight to it
+      if (
+        onScreen() &&
+        isListedWorkspaceFolder(path, sharedFilesRef.current, sharedFoldersRef.current)
+      ) {
+        setFilePaneLoading(false);
+        revealWorkspaceFolder(missionId, path);
+        return;
+      }
       setFilePaneLoading(true);
       try {
         const file = await client.readWorkspaceFile(missionId, path);
-        setOpenedFilePane(file);
+        if (seq === fileOpenSeqRef.current) {
+          setOpenedFilePane(file);
+        }
+        return;
       } catch (eObj) {
-        setLoadErr(eObj instanceof Error ? eObj.message : "Could not open file.");
+        if (seq === fileOpenSeqRef.current) {
+          setFilePaneLoading(false);
+        }
+        if (!stillAsked()) {
+          return;
+        }
+        if (!saysNoFileThere(eObj)) {
+          setWorkspaceNotice(describeOpenFailure(path, eObj));
+          return;
+        }
+        // why: the daemon lists a folder among its parent's folders whether or not it holds anything, so this tells a folder from a path with nothing at it
+        const isFolder = await client
+          .listWorkspace(missionId, { dir: parentWorkspaceFolder(path) })
+          .then(
+            (res) => (res.folders ?? []).includes(path),
+            () => false,
+          );
+        if (!stillAsked()) {
+          return;
+        }
+        const captainName =
+          missionsRef.current.find((m) => m.id === missionId)?.captain_name ?? "this Captain";
+        if (isFolder && onScreen()) {
+          revealWorkspaceFolder(missionId, path);
+        } else if (isFolder) {
+          setWorkspaceNotice(describeFolderElsewhere(path, captainName));
+        } else {
+          setWorkspaceNotice(describeMissingPath(path, captainName, onScreen()));
+        }
+        if (onScreen()) {
+          // why: the list on screen was behind the disk: it lacked a folder that is there, or still showed a file that is gone
+          void refreshMissionWorkspace(missionId, true);
+        }
       } finally {
-        setFilePaneLoading(false);
+        if (seq === fileOpenSeqRef.current) {
+          setFilePaneLoading(false);
+        }
       }
     },
-    [client],
+    [client, revealWorkspaceFolder, refreshMissionWorkspace],
   );
 
   const handleOpenFile = useCallback(
@@ -2732,6 +3004,30 @@ export function App() {
       setPlaneFocusMissionId(id);
     }
   }, []);
+
+  // why: "Open the Captain's room" is pressed inside Settings, and the room would stay hidden behind it
+  const handleOpenCaptainFromSettings = useCallback(
+    (id: string) => {
+      setSettingsOpen(false);
+      handleSelectCaptain(id);
+    },
+    [handleSelectCaptain],
+  );
+
+  const clearSandboxEditRequest = useCallback(() => setSandboxEditRequest(null), []);
+  const clearAccountConnectRequest = useCallback(() => setAccountConnectRequest(null), []);
+
+  // why: a room's sandbox dialog names the provider whose account cannot sign in inside a VM, so the way to its fix opens on that provider
+  const openAccountsFromRoom = useCallback(
+    (provider?: unknown) => {
+      setAccountConnectRequest(
+        PROVIDER_PLANS.find((plan) => plan.id === provider)?.id ?? null,
+      );
+      setSandboxControlsOpen(false);
+      openSettings("usage");
+    },
+    [openSettings],
+  );
 
   const handleChangeViewMode = useCallback(
     (mode: "chat" | "map") => {
@@ -3167,7 +3463,7 @@ export function App() {
   const handleDownloadFileForMission = useCallback(
     (missionId: string, path: string) => {
       void client.downloadWorkspaceFile(missionId, path).catch((eObj: unknown) => {
-        setLoadErr(extractErrorMessage(eObj, "Could not download file."));
+        setWorkspaceNotice(describeDownloadFailure(path, eObj));
       });
     },
     [client],
@@ -3503,7 +3799,7 @@ export function App() {
           </div>
         )}
         {loadErr && !connectionLost && (
-          <div className="top-toast" role="alert">
+          <div className="top-toast" role="alert" data-load-error="true">
             <span>{loadErr}</span>
             <div className="top-toast-actions">
               <button
@@ -3520,6 +3816,35 @@ export function App() {
               >
                 Settings
               </button>
+              {loadErrDismissible && <DismissButton label="Dismiss error" onDismiss={dismissLoadErr} />}
+            </div>
+          </div>
+        )}
+        {workspaceNotice && (
+          <div
+            className={`top-toast ${workspaceNotice.tone === "info" ? "top-toast-notice" : ""}`}
+            role={workspaceNotice.tone === "error" ? "alert" : "status"}
+            data-workspace-notice={workspaceNotice.tone}
+          >
+            <span className="top-toast-text">
+              <strong className="top-toast-title">{workspaceNotice.title}</strong>
+              <span className="top-toast-detail">{workspaceNotice.detail}</span>
+            </span>
+            <div className="top-toast-actions">
+              {workspaceNotice.canBrowse && selectedMissionId && (
+                <button
+                  type="button"
+                  className="btn-pill btn-pill-ghost"
+                  data-action="browse-workspace"
+                  onClick={() => revealWorkspaceFolder(selectedMissionId, "")}
+                >
+                  Browse workspace
+                </button>
+              )}
+              <DismissButton
+                label={workspaceNotice.tone === "error" ? "Dismiss error" : "Dismiss notice"}
+                onDismiss={dismissWorkspaceNotice}
+              />
             </div>
           </div>
         )}
@@ -3584,6 +3909,17 @@ export function App() {
             onRefreshSandboxes={refreshSandboxes}
             onUpdateProjectSandbox={handleUpdateProjectSandbox}
             onAssignCaptainSandbox={handleAssignCaptainSandbox}
+            onAssignWorkerSandbox={handleAssignWorkerSandbox}
+            sandboxDetect={sandboxDetect}
+            onRefreshSandboxDetect={refreshSandboxDetect}
+            onRefreshSandboxProfiles={refreshSandboxProfiles}
+            onRefreshSandboxInstances={refreshSandboxInstances}
+            onSandboxProfileSaved={handleSandboxProfileSaved}
+            onSelectMission={handleOpenCaptainFromSettings}
+            sandboxEditRequest={sandboxEditRequest}
+            onSandboxEditRequestHandled={clearSandboxEditRequest}
+            accountConnectRequest={accountConnectRequest}
+            onAccountConnectRequestHandled={clearAccountConnectRequest}
           />
         ) : (
           <div
@@ -3672,6 +4008,13 @@ export function App() {
               />
             ) : (
               <>
+                <RoomStage
+                  missionId={selectedMissionId}
+                  captainName={selectedMission?.captain_name ?? "Captain"}
+                  showCaptain={activePeerConvo !== null}
+                  enabled={terminalAvailable}
+                  theme={theme}
+                >
                 {activePeerConvo ? (
                   <PeerConvoView
                     target={activePeerConvo}
@@ -3725,9 +4068,8 @@ export function App() {
                     onOpenRoomPins={openRoomPins}
                     onOpenRoomTimers={openRoomTimers}
                     onOpenRoomSkills={openRoomSkills}
-                    sandboxPillLabel={roomSandbox.visible ? roomSandbox.label : ""}
-                    sandboxPillTone={roomSandbox.tone}
-                    sandboxPillTitle={roomSandbox.title}
+                    roomSandbox={roomSandbox}
+                    sandboxNotes={roomSandboxNotes}
                     onOpenSandboxControls={openSandboxControls}
                     globalWorkerDefaults={workerDefaults}
                     effectiveWorkerDefaults={selectedProject?.worker_defaults ?? workerDefaults}
@@ -3750,6 +4092,7 @@ export function App() {
                     onSendChat={handleSendChat}
                   />
                 )}
+                </RoomStage>
 
                 {!rightRailCollapsed && (
                   <CrewRail
@@ -3775,6 +4118,8 @@ export function App() {
                     onOpenFile={handleOpenWorkspaceFile}
                     onDownloadFile={handleDownloadFile}
                     onRefreshWorkspace={handleRefreshCurrentWorkspace}
+                    revealFolder={folderReveal}
+                    onFolderRevealed={handleFolderRevealed}
                     onCollapseRightRail={handleCollapseRightRail}
                     resizingRightRail={resizingRightRail}
                     onResizeRightRailDown={handleRightRailResizeDown}
@@ -3841,6 +4186,8 @@ export function App() {
                     }
                     variant="chat"
                     onClose={() => {
+                      // why: a read still on its way must not reopen the pane the reader has just closed
+                      fileOpenSeqRef.current += 1;
                       setOpenedFilePane(null);
                       setFilePaneLoading(false);
                     }}
@@ -4096,7 +4443,7 @@ export function App() {
         />
 
         {sandboxControlsOpen && (
-          <SandboxControlsModal
+          <LiveSandboxControlsModal
             mission={selectedMission}
             worker={activeWorker}
             project={selectedProject}
@@ -4105,11 +4452,15 @@ export function App() {
             kinds={sandboxKinds}
             instances={sandboxInstances}
             client={client}
+            detect={sandboxDetect}
+            accounts={sandboxAccounts}
             onClose={closeSandboxControls}
             onInstancesChanged={refreshSandboxInstances}
             onAssignCaptain={handleAssignCaptainSandbox}
             onAssignWorker={handleAssignWorkerSandbox}
             onOpenSandboxSettings={openSandboxSettings}
+            onProfileSaved={handleSandboxProfileSaved}
+            onOpenAccounts={openAccountsFromRoom}
           />
         )}
 

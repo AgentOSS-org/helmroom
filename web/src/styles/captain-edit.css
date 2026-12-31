@@ -79,6 +79,8 @@
 
 .capy-captain-modal-expanded {
   max-width: 432px;
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
 }
 
 .avatar-picker-panel {
@@ -230,46 +232,166 @@
   color: var(--ink-muted);
 }
 
-.avatar-picker-illustrated-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
-  max-height: 214px;
-  overflow-y: auto;
-  padding-right: 2px;
+.plate-picker-now {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 2px 0;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
 }
 
-.avatar-illustrated-pick {
+.plate-picker-now > * {
+  white-space: nowrap;
+}
+
+.plate-picker-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.plate-picker-name strong {
+  margin-right: 4px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.plate-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+}
+
+.plate-swatch-default {
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--ease), border-color var(--ease), color var(--ease);
+}
+
+.plate-swatch-default:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.plate-swatch-default[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+  color: var(--ink);
+}
+
+.plate-swatch {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* why: graphite sits on the dark panel and bone on the light one; a faint ink edge keeps both visible */
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 34%, transparent);
+  cursor: pointer;
+  transition: box-shadow var(--ease);
+}
+
+.plate-swatch:hover {
+  box-shadow: 0 0 0 1.5px var(--bg), 0 0 0 3px var(--ink-muted);
+}
+
+.plate-swatch[aria-pressed="true"] {
+  box-shadow: 0 0 0 1.5px var(--bg), 0 0 0 3px var(--accent);
+}
+
+.plate-swatch-own {
+  width: 5px;
+  height: 5px;
+  border-radius: 99px;
+  background: currentColor;
+}
+
+.plate-grid-scroll {
+  /* why: gives up height first on a short screen, where the rest of the form needs 600px, and holds still while searching */
+  height: clamp(154px, calc(100vh - 600px), 274px);
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 3px;
-  padding: 6px 4px;
-  border-radius: 10px;
+  gap: 6px;
+  scrollbar-width: thin;
+}
+
+.plate-grid-label {
+  padding-left: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.plate-grid {
+  display: grid;
+  grid-template-columns: repeat(10, minmax(0, 1fr));
+  gap: 1px;
+}
+
+.plate-pick {
+  height: 34px;
+  padding: 0;
   border: 1.5px solid transparent;
-  background: var(--surface);
+  border-radius: 10px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
-  transition: border-color var(--ease), background-color var(--ease);
+  transition: background-color var(--ease), border-color var(--ease);
 }
 
-.avatar-illustrated-pick:hover {
-  background: var(--surface-hover);
-  border-color: var(--line-strong);
+.plate-pick:hover {
+  background: var(--surface-active);
 }
 
-.avatar-illustrated-pick-active {
+.plate-pick[aria-pressed="true"] {
   border-color: var(--accent);
   background: var(--accent-subtle);
 }
 
-.avatar-illustrated-label {
-  font-size: 10px;
-  font-weight: 550;
-  color: var(--ink-secondary);
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+/* why: the scroll area would cut off a ring drawn outside the button */
+.plate-pick:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+}
+
+.plate-swatch:focus-visible,
+.plate-swatch-default:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
+@media (max-width: 440px) {
+  .plate-swatches {
+    justify-content: flex-start;
+    gap: 9px;
+  }
+
+  .plate-grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+
+.crewmate-icon-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 
 .avatar-custom-bar {
@@ -301,8 +423,9 @@
   padding: 0 11px;
   border: none;
   border-radius: 7px;
-  background: var(--accent);
-  color: var(--accent-ink);
+  /* why: white on the brand orange is under 4.5:1, so this button takes the primary button's fill and ink */
+  background: var(--cta-bg);
+  color: var(--cta-ink);
   font-size: 11.5px;
   font-weight: 650;
   cursor: pointer;
@@ -311,11 +434,13 @@
 }
 
 .avatar-custom-apply:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--cta-bg-hover);
 }
 
+/* why: switched off like the primary pill, so its label can still be read */
 .avatar-custom-apply:disabled {
-  opacity: 0.4;
+  background: color-mix(in srgb, var(--cta-bg) 38%, var(--surface-elevated));
+  color: var(--ink-secondary);
   cursor: not-allowed;
 }
 
