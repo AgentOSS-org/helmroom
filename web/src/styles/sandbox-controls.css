@@ -1,0 +1,187 @@
+/* A room's VM controls, the sandbox picker, and the list of ports a VM has opened.
+   Every colour comes from tokens.css, so dark and light themes need no rules of their own here. */
+
+/* ---------- pickers ---------- */
+
+/* The sandbox picker of the Captain dialogs: the label on its own line and the picker across the whole row,
+   so what the Captain inherits is read in full. */
+.sbx-picker-full-row {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 3px;
+}
+
+.sbx-picker-full-row > .sbx-row-select {
+  width: 100%;
+  max-width: none;
+  text-align: left;
+}
+
+/* ---------- room controls dialog: status ---------- */
+
+.sbx-controls-status-note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.sbx-controls-status-note .sbx-link-btn {
+  font-size: inherit;
+}
+
+.sbx-controls-status[data-sandbox-tone="danger"] .sbx-controls-status-text {
+  color: var(--danger);
+}
+
+/* A warning that can be put right where it is shown: its words, then the buttons that do it. */
+.sbx-controls-fix {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
+.sbx-controls-fix > span:first-child {
+  flex: 1 1 280px;
+  line-height: 1.5;
+}
+
+.sbx-controls-fix-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sbx-controls-fix-actions .btn-pill {
+  background: var(--surface-elevated);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.sbx-controls-solo {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.sbx-controls-solo-label {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.sbx-controls-solo .sbx-link-btn {
+  font-size: inherit;
+}
+
+/* ---------- VM card: addresses and ports ---------- */
+
+/* A VM that rests serves nothing at its addresses, so they step back until it is resumed. */
+.sbx-address-resting .sbx-address-url,
+.sbx-port-row-resting .sbx-port-url {
+  color: var(--ink-quiet);
+}
+
+.sbx-address-wait {
+  font-size: 11.5px;
+  color: var(--ink-quiet);
+  white-space: nowrap;
+}
+
+.sbx-vm-ports {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sbx-ports {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sbx-port-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+  padding: 6px 8px 6px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+}
+
+.modal-body .sbx-port-row {
+  background: var(--surface);
+}
+
+.sbx-port-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.sbx-port-access {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-active);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: default;
+}
+
+/* The warning colour on its own tint reads about 4:1 in the light theme; a share of the ink carries these
+   small words past 4.5:1 in both themes. */
+.sbx-port-access-public {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: color-mix(in srgb, var(--warn) 60%, var(--ink));
+}
+
+.sbx-port-url {
+  flex: 1 1 140px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sbx-port-row .sbx-address-actions {
+  margin-left: auto;
+}
+
+/* ---------- VM card: actions ---------- */
+
+/* Destroy sits apart from the other actions and stays quiet until it is reached for, so the card of a VM that
+   is well shows no red. */
+.sbx-vm-actions .sbx-action-destroy {
+  margin-left: auto;
+}
+
+.sbx-vm-actions .sbx-action-destroy:hover:not(:disabled),
+.sbx-vm-actions .sbx-action-destroy:focus-visible,
+.sbx-vm-actions .sbx-action-destroy[aria-expanded="true"] {
+  background: var(--danger-subtle);
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+  color: var(--danger);
+}
+
+@media (max-width: 720px) {
+  .sbx-vm-actions .sbx-action-destroy {
+    margin-left: 0;
+  }
+}

@@ -1,0 +1,202 @@
+/* Settings → Sandboxes: profile cards and what they say about a profile in use, and a room's sandbox notes.
+   Every colour comes from tokens.css, so dark and light themes need no rules of their own here. */
+
+/* The provider's own wording of an error, folded away under what it means. */
+.sbx-error-details {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.sbx-error-details > summary {
+  width: fit-content;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.sbx-error-details > summary:hover {
+  color: var(--ink);
+}
+
+.sbx-error-detail {
+  display: block;
+  margin-top: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* ---------- which accounts can sign in inside a MicroVM ---------- */
+
+.sbx-account-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sbx-account {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 6px;
+}
+
+.sbx-account-mark {
+  width: 1em;
+  font-weight: 700;
+  color: var(--ok);
+}
+
+.sbx-account:not([data-state="ready"]) .sbx-account-mark {
+  color: var(--danger);
+}
+
+.sbx-account-name {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.sbx-account-status {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sbx-account-fix {
+  color: var(--ink);
+}
+
+.sbx-account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+
+/* ---------- a profile whose VMs cannot call Helmroom back ---------- */
+
+.sbx-solo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.sbx-solo-tag {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--surface-active);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.sbx-solo-text {
+  flex: 1 1 18em;
+  min-width: 0;
+}
+
+.sbx-solo .sbx-link-btn {
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+/* ---------- a profile in use: what uses it, and where to move that ---------- */
+
+.sbx-in-use {
+  gap: 9px;
+}
+
+.sbx-move {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sbx-move-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.sbx-move-row .m-select {
+  flex: 1 1 14em;
+  min-width: 0;
+}
+
+/* why: the reason a test failed is a sentence with its raw line folded under it, so the two stack */
+.sbx-profile-probe-detail > span {
+  display: block;
+}
+
+.sbx-profile-probe-detail .sbx-error-details {
+  color: inherit;
+}
+
+/* why: the section takes the keyboard after a profile is deleted, and a ring around the whole list would only be noise */
+.sp-section[tabindex="-1"]:focus {
+  outline: none;
+}
+
+/* The way back to the page that sent someone to another part of Settings. */
+.sp-breadcrumb {
+  align-self: flex-start;
+  border: none;
+  padding: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sp-breadcrumb:hover {
+  color: var(--ink);
+}
+
+/* ---------- a room's sandbox notes, under the greeting of an empty room ---------- */
+
+.chat-empty-note {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  max-width: 58ch;
+  margin: 12px auto 0;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.chat-empty-note-warn {
+  border-color: color-mix(in srgb, var(--warn) 50%, transparent);
+  color: var(--ink);
+}
+
+.chat-empty-note-danger {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  color: var(--ink);
+}
+
+.chat-empty-note .chatter-inline-hint {
+  margin-top: 6px;
+}

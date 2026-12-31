@@ -26,6 +26,7 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::detect::{HostEnvLookup, detect_providers, process_env, usable_env_value};
+use super::http_util::{ProviderFailure, provider_failure};
 use super::secrets::SecretSealer;
 use super::sync::{SyncLimits, SyncReport, SyncState, SyncTarget, pull_tree, push_tree};
 use super::{
@@ -39,6 +40,15 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 /// What a probe of a `local` profile says.
 const LOCAL_PROBE_DETAIL: &str = "Runs on the Helmroom host, so there is nothing to reach.";
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// What getting a VM ready for a turn is doing, reported as it moves on so the room can say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStage {
+    /// The VM is being found, woken or created.
+    StartingVm,
+    /// The VM runs; the workspace and the attached skills are being copied into it.
+    CopyingWorkspace,
+}
 
 /// Everything a turn needs to run inside its VM.
 #[derive(Debug, Clone)]
@@ -158,14 +168,30 @@ fn checked_secret(raw: &str) -> Result<Option<&str>, CaptainError> {
     Ok(Some(secret))
 }
 
-/// What to try when a provider did not answer a profile that was about to be saved.
-fn unverified_profile_hint(kind: SandboxKind) -> &'static str {
+/// What to try when a provider did not accept a profile that was about to be saved.
+// why: the advice follows what went wrong, so an outage or a dead address never sends someone off to make a new key
+fn unverified_profile_hint(kind: SandboxKind, failure: ProviderFailure) -> String {
+    let provider = kind.display_name();
+    match failure {
+        ProviderFailure::Outage => {
+            return format!(
+                "Nothing was saved. {provider} is having trouble on its side, so wait a moment and try again. Your credential may be fine."
+            );
+        }
+        ProviderFailure::Unreachable | ProviderFailure::TimedOut if !kind.uses_cli() => {
+            return format!(
+                "Nothing was saved. Check the API address and that the Helmroom host can reach {provider}, then try again."
+            );
+        }
+        _ => {}
+    }
     match kind {
         SandboxKind::Boat => {
             "Nothing was saved. Check the API key (`boat api-key create helmroom` makes one) and the API address, then try again."
         }
         SandboxKind::Boxd => {
-            "Nothing was saved. Install boxd on the Helmroom host and run `boxd login`, or enter a token, then try again."
+            // why: a token replaces the sign-in, never the program, so installing comes first and the token is not offered in its place
+            "Nothing was saved. Helmroom runs the `boxd` CLI on its host, so install it there first. Then run `boxd auth login`, or enter a token, and try again."
         }
         SandboxKind::E2b => {
             "Nothing was saved. Check the API key from the E2B dashboard and the API address, then try again."
@@ -184,6 +210,7 @@ fn unverified_profile_hint(kind: SandboxKind) -> &'static str {
         }
         SandboxKind::Local => "Nothing was saved. Try again.",
     }
+    .to_string()
 }
 
 impl SandboxManager {
@@ -328,10 +355,11 @@ impl SandboxManager {
         let report = self.probe_with(&ctx).await;
         let detail: String = report.detail.chars().take(500).collect();
         if !report.ok {
+            let hint = unverified_profile_hint(req.kind, provider_failure(&detail));
             return Err(CaptainError::new(
                 ErrorCode::ProviderUnavailable,
                 detail,
-                unverified_profile_hint(req.kind),
+                hint,
             ));
         }
         // why: the credential is sealed only now, so a profile that is refused leaves no key file and no ciphertext behind
@@ -393,7 +421,8 @@ impl SandboxManager {
             Ok(Ok(report)) => report,
             Ok(Err(err)) => ProbeReport::failed(err.message),
             Err(_) => ProbeReport::failed(format!(
-                "No answer within {} seconds.",
+                "{} did not respond in time.\nNo answer within {} seconds.",
+                ctx.profile.kind.display_name(),
                 PROBE_TIMEOUT.as_secs()
             )),
         };
@@ -733,10 +762,15 @@ impl SandboxManager {
         }
     }
 
-    fn info_update(info: &VmInfo, touch: bool) -> SandboxInstanceUpdate {
+    fn info_update(current: &SandboxInstance, info: &VmInfo, touch: bool) -> SandboxInstanceUpdate {
+        // why: only a copy is ever named by a person, and that name stays whatever the provider calls the VM; a name equal to the VM id was a stand-in for a reply that carried none
+        let keeps_name = current.forked_from.is_some()
+            && !current.provider_vm_name.is_empty()
+            && current.provider_vm_name != current.provider_vm_id;
         SandboxInstanceUpdate {
             state: Some(info.state),
-            provider_vm_name: Some(info.name.clone()).filter(|name| !name.is_empty()),
+            provider_vm_name: Some(info.name.clone())
+                .filter(|name| !name.is_empty() && !keeps_name),
             preview_url: info.preview_url.clone().map(Some),
             vcpu: info.vcpu,
             memory_mib: info.memory_mib,
@@ -806,7 +840,7 @@ impl SandboxManager {
                             let instance = self.store.update_sandbox_instance(
                                 ws,
                                 &existing.id,
-                                &Self::info_update(&info, true),
+                                &Self::info_update(&existing, &info, true),
                             )?;
                             Ok((instance, driver, ctx))
                         }
@@ -929,6 +963,9 @@ impl SandboxManager {
     }
 
     /// Gets the VM ready for a turn and copies the workspace and the attached skills into it.
+    ///
+    /// `on_stage` hears what is being done, as it begins, so whoever waits for the turn can say so.
+    #[allow(clippy::too_many_arguments)]
     pub async fn begin_turn(
         &self,
         profile: SandboxProfile,
@@ -937,10 +974,13 @@ impl SandboxManager {
         parent_worker_id: Option<&WorkerId>,
         skills: &[AttachedSkillRef],
         cancel: &CancelToken,
+        on_stage: &(dyn Fn(TurnStage) + Send + Sync),
     ) -> Result<SandboxTurn, CaptainError> {
+        on_stage(TurnStage::StartingVm);
         let (instance, driver, ctx) = self
             .ensure_instance(&profile, mission_id, worker_id, parent_worker_id)
             .await?;
+        on_stage(TurnStage::CopyingWorkspace);
         let guest_state_dir = profile.guest_state_dir();
         let mut turn = SandboxTurn {
             host_workspace_dir: self.store.shared_workspace_dir(mission_id),
@@ -1227,7 +1267,7 @@ impl SandboxManager {
             Ok(info) => self.store.update_sandbox_instance(
                 &instance.workspace_id,
                 &instance.id,
-                &Self::info_update(&info, false),
+                &Self::info_update(instance, &info, false),
             ),
             Err(err) => {
                 self.record_failure(instance, &err);
@@ -1284,7 +1324,7 @@ impl SandboxManager {
     ) -> Result<SandboxInstance, CaptainError> {
         let (instance, profile, driver, ctx) =
             self.prepare_action(principal, id, |caps| caps.fork, "fork")?;
-        let name = match name.map(str::trim).filter(|n| !n.is_empty()) {
+        let requested_name = match name.map(str::trim).filter(|n| !n.is_empty()) {
             Some(name) => Some(validate_sandbox_vm_ref(name)?.to_ascii_lowercase()),
             None => None,
         };
@@ -1292,10 +1332,12 @@ impl SandboxManager {
             &profile,
             &instance.mission_id,
             instance.worker_id.as_ref(),
-            name,
+            requested_name.clone(),
         )?;
         let started = driver.fork(&ctx, &instance.provider_vm_id, &spec).await?;
         let vm_id = validate_sandbox_vm_ref(&started.vm_id)?.to_string();
+        // why: not every provider names a copy as asked, and the name someone typed is how they will look for it
+        let vm_name = requested_name.unwrap_or_else(|| started.name.clone());
         let inserted = self.store.insert_sandbox_instance(&NewSandboxInstance {
             workspace_id: instance.workspace_id.clone(),
             profile_id: instance.profile_id.clone(),
@@ -1303,7 +1345,7 @@ impl SandboxManager {
             worker_id: instance.worker_id.clone(),
             provider_kind: instance.provider_kind,
             provider_vm_id: vm_id.clone(),
-            provider_vm_name: started.name.clone(),
+            provider_vm_name: vm_name,
             state: started.state,
             preview_url: started.preview_url.clone(),
             vcpu: started.vcpu.or(instance.vcpu),
@@ -1434,14 +1476,7 @@ impl SandboxManager {
                 return Err(err);
             }
         };
-        let _ = self.store.update_sandbox_instance(
-            &instance.workspace_id,
-            &instance.id,
-            &SandboxInstanceUpdate {
-                preview_url: Some(Some(exposed.url.clone())),
-                ..SandboxInstanceUpdate::default()
-            },
-        );
+        // why: `preview_url` is the VM's own address; a port's address goes back to the caller and never replaces it
         self.audit(
             principal,
             "sandbox.instance.expose_port",

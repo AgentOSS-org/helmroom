@@ -753,6 +753,14 @@ async fn the_sandbox_is_inherited_from_project_to_captain_to_crewmate() {
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert!(
+        text.contains("is still in use by 1 Captain."),
+        "the refusal names what uses the profile: {text}"
+    );
+    assert!(
+        !text.contains("(s)") && !text.contains(" 0 "),
+        "the refusal counts nothing that is not there: {text}"
+    );
 
     // Clearing each level falls back to the next one, and finally to the host.
     let (status, cleared) = daemon

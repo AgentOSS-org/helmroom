@@ -56,10 +56,12 @@
   }
 }
 
+/* A badge, tag or chip takes its height from its own type (18px at its size), so it grows with the text when that
+   is enlarged and never cuts it off. */
 .sbx-badge {
   display: inline-flex;
   align-items: center;
-  height: 18px;
+  height: 1.715em;
   padding: 0 7px;
   border-radius: 999px;
   background: var(--surface-active);
@@ -71,17 +73,17 @@
 
 .sbx-badge-ok {
   background: var(--ok-subtle);
-  color: var(--ok);
+  color: var(--ok-text);
 }
 
 .sbx-badge-busy {
   background: var(--accent-subtle);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .sbx-badge-warn {
   background: color-mix(in srgb, var(--warn) 16%, transparent);
-  color: var(--warn);
+  color: var(--warn-text);
 }
 
 .sbx-badge-danger {
@@ -92,13 +94,13 @@
 .sbx-badge-muted {
   background: transparent;
   border: 1px solid var(--line-strong);
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sbx-kind-badge {
   display: inline-flex;
   align-items: center;
-  height: 18px;
+  height: 1.8em;
   padding: 0 6px;
   border-radius: 5px;
   border: 1px solid var(--line-strong);
@@ -113,11 +115,11 @@
 .sbx-tag {
   display: inline-flex;
   align-items: center;
-  height: 18px;
+  height: 1.715em;
   padding: 0 6px;
   border-radius: 5px;
   border: 1px solid var(--line);
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   font-size: 10.5px;
   font-weight: 550;
   white-space: nowrap;
@@ -126,7 +128,7 @@
 .sbx-tag-accent {
   border-color: transparent;
   background: var(--accent-subtle);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .sbx-tag-detached {
@@ -145,7 +147,7 @@
 .sbx-chip {
   display: inline-flex;
   align-items: center;
-  height: 19px;
+  height: 1.81em;
   padding: 0 7px;
   border-radius: 999px;
   border: 1px solid var(--line-strong);
@@ -159,9 +161,11 @@
 
 .sbx-link-btn {
   border: none;
+  /* why: the ring follows the shape of the words and not a sharp box around them */
+  border-radius: 3px;
   padding: 0;
   background: transparent;
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: inherit;
   font-weight: 600;
   cursor: pointer;
@@ -175,7 +179,11 @@
 .sbx-link-btn:focus-visible {
   color: var(--accent-hover);
   text-decoration-color: currentColor;
-  outline: none;
+}
+
+/* why: the button has no padding, so the ring stands off the words a little */
+.sbx-link-btn:focus-visible {
+  outline-offset: 2px;
 }
 
 .sbx-error {
@@ -194,7 +202,7 @@
   padding: 14px;
   border-radius: var(--radius-sm);
   border: 1px dashed var(--line-strong);
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   font-size: 12.5px;
   text-align: center;
 }
@@ -202,7 +210,7 @@
 .sbx-form .m-opt,
 .sbx-vm-panel .m-opt {
   font-weight: 400;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 /* why: the mono face runs wide, so inside a sentence it is set a step smaller to sit on the same line height */
@@ -240,7 +248,7 @@
 
 .sbx-meta-pill-warn {
   border-color: color-mix(in srgb, var(--warn) 45%, transparent);
-  color: var(--warn);
+  color: var(--warn-text);
 }
 
 .sbx-meta-pill-danger {
@@ -251,7 +259,7 @@
 
 .sbx-meta-pill-warn:hover,
 .sbx-meta-pill-warn:focus-visible {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 
 .sbx-meta-pill-danger:hover,
@@ -268,7 +276,7 @@
   align-items: center;
   gap: 6px;
   font-size: 11.5px;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   line-height: 1.45;
 }
 
@@ -320,7 +328,7 @@
   gap: 6px;
   font-size: 12px;
   font-weight: 550;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   white-space: nowrap;
 }
 
@@ -362,8 +370,9 @@
   background: var(--bg);
 }
 
+/* why: the room's own VM stands out by a firmer edge and its "This room" tag; an orange edge on a healthy card read as a warning */
 .sbx-vm-primary {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong));
+  border-color: var(--field-line);
 }
 
 .sbx-vm-detached {
@@ -396,7 +405,7 @@
 
 .sbx-vm-owner {
   font-size: 11.5px;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -425,7 +434,7 @@
   font-weight: 650;
   letter-spacing: 0.05em;
   text-transform: uppercase;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sbx-vm-meta-item dd,
@@ -459,7 +468,7 @@
 }
 
 .sbx-vm-section-label {
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sbx-vm-preview,
@@ -509,7 +518,7 @@
 
 .sbx-address-note {
   font-size: 11.5px;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sbx-vm-actions {
@@ -633,11 +642,11 @@
 .sbx-controls-source {
   display: inline-flex;
   align-items: center;
-  height: 18px;
+  height: 1.715em;
   padding: 0 7px;
   border-radius: 999px;
   background: var(--surface-active);
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   font-size: 10.5px;
   font-weight: 550;
   white-space: nowrap;
@@ -711,19 +720,36 @@
   gap: 8px 14px;
 }
 
+/* why: the title asks for little and takes what the buttons leave, so a long name is cut short and the buttons
+   keep their place on the line; they go under the title only once the card is too narrow for both */
 .sbx-profile-title {
   display: flex;
+  flex: 1 1 14em;
   flex-wrap: wrap;
   align-items: center;
   gap: 7px;
   min-width: 0;
 }
 
+.sbx-profile-title > * {
+  flex: 0 0 auto;
+}
+
+/* why: the name counts as a few letters wide when the line is laid out, then grows into the room that is left;
+   were it counted at its full length, a long name would push its badges onto a line of their own */
+.sbx-profile-title > .sbx-profile-name {
+  flex: 1 1 6em;
+  min-width: 0;
+  max-width: max-content;
+}
+
 .sbx-profile-name {
   font-size: 13.5px;
   font-weight: 600;
   color: var(--ink);
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sbx-profile-actions {
@@ -740,7 +766,7 @@
   margin-right: 4px;
   font-size: 11.5px;
   font-weight: 550;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   cursor: pointer;
 }
 
@@ -755,20 +781,20 @@
 
 .sbx-profile-endpoint {
   font-size: 11px;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .sbx-profile-meta-dim {
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sbx-secret-pill {
   display: inline-flex;
   align-items: center;
-  height: 18px;
+  height: 1.8em;
   padding: 0 7px;
   border-radius: 999px;
   border: 1px solid var(--line-strong);
@@ -779,9 +805,10 @@
 }
 
 .sbx-secret-pill-stored {
+  height: 1.715em;
   border-color: transparent;
   background: var(--ok-subtle);
-  color: var(--ok);
+  color: var(--ok-text);
   font-family: var(--font-sans);
   font-size: 10.5px;
   font-weight: 650;
@@ -791,7 +818,7 @@
   padding: 6px 9px;
   border-radius: var(--radius-xs);
   background: var(--bg);
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   font-size: 11.5px;
   line-height: 1.45;
   overflow-wrap: anywhere;
@@ -810,7 +837,7 @@
 
 .sbx-empty-icon {
   flex-shrink: 0;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 /* ---------- Settings: live VMs ---------- */
@@ -842,7 +869,7 @@
 
 .sbx-fleet-group-sub {
   font-size: 12px;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 /* ---------- profile dialog ---------- */
@@ -857,7 +884,7 @@
   gap: 7px;
   font-size: 11.5px;
   line-height: 1.45;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sbx-form-section {
@@ -876,11 +903,11 @@
   width: 100%;
   margin: 0 0 1px;
   padding: 0;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 650;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sbx-form-section-title + * {
@@ -888,7 +915,7 @@
 }
 
 .sbx-req {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .sbx-field-error {
@@ -915,11 +942,11 @@
   flex: 1 1 220px;
   font-size: 11.5px;
   line-height: 1.45;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sbx-secret-status-warn {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 
 .sbx-advanced {
@@ -930,13 +957,17 @@
   border-top: 1px solid var(--line);
 }
 
+/* why: the padding gives the focus ring room around the words, and the margin takes it back so the words still
+   line up with the fields above them */
 .sbx-advanced-toggle {
   display: inline-flex;
   align-items: center;
   align-self: flex-start;
   gap: 7px;
+  margin: 0 -6px;
   border: none;
-  padding: 2px 0;
+  border-radius: var(--radius-xs);
+  padding: 2px 6px;
   background: transparent;
   color: var(--ink-secondary);
   font-size: 12px;
@@ -947,13 +978,12 @@
 .sbx-advanced-toggle:hover,
 .sbx-advanced-toggle:focus-visible {
   color: var(--ink);
-  outline: none;
 }
 
 .sbx-advanced-caret {
   width: 10px;
   font-size: 10px;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sbx-advanced-body {
@@ -985,16 +1015,20 @@
   min-width: 0;
 }
 
+/* The type in the gallery is set from the root size and the columns are measured in the same type, so with the
+   text enlarged a card keeps as many letters to a line and the grid drops a column instead of squeezing them. */
 .sbx-gallery-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 17.7em), 1fr));
   gap: 10px;
+  font-size: 1rem;
 }
 
 .sbx-gallery-utility {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17.7em), 1fr));
   gap: 10px;
+  font-size: 1rem;
 }
 
 .sbx-gallery-cell {
@@ -1026,7 +1060,6 @@
 .sbx-provider-card:focus-visible {
   border-color: color-mix(in srgb, var(--accent) 60%, var(--line-strong));
   background: var(--surface-hover);
-  outline: none;
 }
 
 .sbx-provider-card:disabled,
@@ -1058,7 +1091,7 @@
 
 .sbx-provider-title {
   min-width: 0;
-  font-size: 13.5px;
+  font-size: 1.0385rem;
   font-weight: 650;
   letter-spacing: -0.01em;
   overflow: hidden;
@@ -1068,7 +1101,7 @@
 
 .sbx-provider-go {
   margin-left: auto;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   font-size: 13px;
   opacity: 0;
   transition:
@@ -1083,7 +1116,7 @@
 }
 
 .sbx-provider-tagline {
-  font-size: 12px;
+  font-size: 0.9231rem;
   line-height: 1.45;
   color: var(--ink-secondary);
 }
@@ -1097,12 +1130,12 @@
 .sbx-cap {
   display: inline-flex;
   align-items: center;
-  height: 17px;
-  padding: 0 6px;
+  height: 1.65em;
+  padding: 0 0.55em;
   border-radius: 999px;
   border: 1px solid var(--line-strong);
-  color: var(--ink-muted);
-  font-size: 10px;
+  color: var(--ink-quiet);
+  font-size: 0.8462rem;
   font-weight: 550;
   white-space: nowrap;
 }
@@ -1112,32 +1145,33 @@
   display: inline-flex;
   align-items: center;
   max-width: 100%;
-  height: 20px;
+  min-height: 1.82em;
   margin-top: auto;
-  font-size: 10.5px;
-  white-space: nowrap;
+  font-size: 0.8462rem;
 }
 
 .sbx-ready-badge {
   gap: 5px;
-  padding: 0 8px 0 6px;
+  padding: 0 0.73em 0 0.55em;
   border-radius: 999px;
   background: var(--ok-subtle);
-  color: var(--ok);
+  color: var(--ok-text);
   font-weight: 650;
   letter-spacing: 0.01em;
+  white-space: nowrap;
 }
 
 .sbx-ready-badge-slim {
-  height: 17px;
+  min-height: 1.55em;
   margin-top: 0;
-  padding: 0 7px;
-  font-size: 10px;
+  padding: 0 0.64em;
 }
 
+/* why: what a provider needs is a sentence, so it takes a second line where one is too short for it */
 .sbx-provider-need {
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   font-weight: 500;
+  line-height: 1.35;
 }
 
 .sbx-utility-card {
@@ -1163,14 +1197,13 @@
 .sbx-utility-card:focus-visible {
   border-color: var(--ink-muted);
   background: var(--surface-hover);
-  outline: none;
 }
 
 .sbx-utility-icon {
   display: inline-flex;
   flex-shrink: 0;
   margin-top: 1px;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sbx-utility-copy {
@@ -1185,15 +1218,15 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 7px;
-  font-size: 12px;
+  font-size: 0.9231rem;
   font-weight: 600;
   color: var(--ink);
 }
 
 .sbx-utility-sub {
-  font-size: 11px;
+  font-size: 0.8462rem;
   line-height: 1.4;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sbx-start {
@@ -1217,7 +1250,7 @@
 .sbx-start-sub {
   font-size: 12px;
   line-height: 1.45;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 /* ---------- quick connect ---------- */
@@ -1226,7 +1259,7 @@
   margin: 0;
   font-size: 12px;
   line-height: 1.5;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sbx-cred {
@@ -1274,10 +1307,18 @@
   gap: 6px;
 }
 
+/* The sizes stand four across while every card has room for its longest line, and two across once one does not:
+   below 42em and three gaps, the least a column may be jumps from 10.5em to just under half of the row, which
+   leaves room for two and never for three and one left over. The cards are set in the root size and measured
+   in their own type, so they keep their shape when the text is enlarged. */
 .sbx-size-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(clamp(10.5em, calc((42em + 24px - 100%) * 999), calc(50% - 5px)), 1fr)
+  );
   gap: 8px;
+  font-size: 1rem;
 }
 
 .sbx-size-card {
@@ -1286,7 +1327,7 @@
   align-items: flex-start;
   gap: 4px;
   min-width: 0;
-  padding: 9px 10px;
+  padding: 0.65em 0.6em;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line-strong);
   background: var(--bg);
@@ -1313,16 +1354,18 @@
 }
 
 .sbx-size-name {
-  font-size: 12.5px;
+  font-size: 0.9616em;
   font-weight: 650;
   color: var(--ink);
 }
 
+/* why: the line is never set under 11px, and where a card is too narrow for it, it folds in two even halves */
 .sbx-size-spec {
   font-family: var(--font-mono);
-  font-size: 9.5px;
-  color: var(--ink-muted);
-  white-space: nowrap;
+  font-size: 0.8462em;
+  line-height: 1.4;
+  color: var(--ink-quiet);
+  text-wrap: balance;
 }
 
 .sbx-size-card-on .sbx-size-spec {
@@ -1333,16 +1376,23 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  outline: none;
 }
 
+/* why: a save that is refused can send the keyboard to a whole group, and the ring says which group that is */
+.sbx-pills:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: var(--radius-xs);
+}
+
+/* why: a pill is as tall as its words and its padding ask, so enlarged words are not cut off at a fixed height */
 .sbx-pill {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   max-width: 100%;
-  height: 26px;
-  padding: 0 11px;
+  min-height: 26px;
+  padding: 0.25em 0.92em;
   border-radius: 999px;
   border: 1px solid var(--line-strong);
   background: var(--bg);
@@ -1375,7 +1425,7 @@
 
 .sbx-pill-mono {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1383,7 +1433,7 @@
 
 .sbx-pill-quiet {
   border-style: dashed;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   font-weight: 550;
 }
 
@@ -1394,6 +1444,14 @@
 /* why: the dialog takes the keyboard when a step has nothing to type in, and a ring around all of it would say nothing */
 .sbx-dialog:focus {
   outline: none;
+}
+
+/* why: the pinned foot reaches the edges of the dialog. The step and its form are stretched over the dialog's
+   side padding and padded back by as much, so the foot stays inside both and nothing hangs out of its parent */
+.sbx-dialog,
+.sbx-connect {
+  margin-inline: -16px;
+  padding-inline: 16px;
 }
 
 /* why: a long form scrolls inside the dialog, so what the provider said and the buttons stay pinned at its foot */
@@ -1417,9 +1475,11 @@
   overflow-y: auto;
 }
 
-/* why: a field reached with Tab scrolls clear of the pinned foot instead of stopping underneath it */
+/* why: a field reached with Tab scrolls clear of the pinned foot instead of stopping underneath it. The room
+   left is measured in the field's own type, so it holds for the line under a field, and for a taller foot,
+   when the text is enlarged */
 .sbx-connect * {
-  scroll-margin-bottom: 120px;
+  scroll-margin-bottom: 13em;
 }
 
 .sbx-foot,
@@ -1443,14 +1503,14 @@
 }
 
 .sbx-quiet-btn {
-  height: 28px;
-  padding: 0 6px;
+  min-height: 28px;
+  padding: 0.25em 0.5em;
   border: none;
   border-radius: var(--radius-xs);
   background: transparent;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   font-family: inherit;
-  font-size: 12px;
+  font-size: 0.9231rem;
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
@@ -1466,7 +1526,6 @@
 .sbx-quiet-btn:focus-visible {
   color: var(--ink);
   text-decoration-color: currentColor;
-  outline: none;
 }
 
 .sbx-quiet-btn:disabled {
@@ -1544,23 +1603,7 @@
 
 .sbx-assign .m-opt {
   font-weight: 400;
-  color: var(--ink-muted);
-}
-
-.sbx-assign-row {
-  display: flex;
-  align-items: stretch;
-  gap: 8px;
-}
-
-/* why: the button stands as tall as the list beside it */
-.sbx-assign-row .btn-pill {
-  height: auto;
-}
-
-.sbx-assign-row .m-select {
-  flex: 1 1 auto;
-  min-width: 0;
+  color: var(--ink-quiet);
 }
 
 .sbx-assigned {
@@ -1569,7 +1612,7 @@
   gap: 7px;
   font-size: 12px;
   font-weight: 600;
-  color: var(--ok);
+  color: var(--ok-text);
   overflow-wrap: anywhere;
 }
 
@@ -1624,7 +1667,7 @@
 .sbx-chip-quiet {
   border-style: dashed;
   background: transparent;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sbx-profile-facts .sbx-profile-endpoint {
@@ -1640,10 +1683,6 @@
 
   .sbx-vm-actions .btn-pill-danger-subtle {
     margin-left: 0;
-  }
-
-  .sbx-size-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .sbx-actions-start {

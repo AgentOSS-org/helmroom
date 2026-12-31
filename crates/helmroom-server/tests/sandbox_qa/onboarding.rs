@@ -1065,3 +1065,173 @@ async fn the_api_description_lists_the_onboarding_routes() {
             .is_some_and(|summary| summary.contains("verify_on_create"))
     );
 }
+
+/// What a proxy in front of a provider answers while the provider is down.
+const BAD_GATEWAY_PAGE: &str = "<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n<center><h1>502 Bad Gateway</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n";
+
+#[tokio::test]
+async fn a_refused_profile_tells_a_bad_key_from_a_provider_that_is_down() {
+    const WRONG_KEY: &str = "boat_live_WRONG_KEY_9f00c1";
+    let daemon = daemon::start(RuntimeMode::SimulatedDemo).await;
+    set_host_env(&daemon, &[]);
+    let attempt = |endpoint: &str| {
+        json!({
+            "name": "boat.dev",
+            "kind": "boat",
+            "endpoint_url": endpoint,
+            "secret_value": WRONG_KEY,
+            "verify_on_create": true,
+        })
+    };
+    /// The two lines of a provider error: the words for a person, and the detail behind "Show details".
+    fn lines(message: &Value) -> (String, String) {
+        let text = message.as_str().expect("text");
+        let mut lines = text.lines();
+        let lead = lines.next().unwrap_or("").to_string();
+        let detail = lines.next().unwrap_or("").to_string();
+        assert!(lines.next().is_none(), "more than two lines: {text}");
+        assert!(
+            !lead.contains('<') && !lead.contains('{'),
+            "the lead holds a wire format: {lead}"
+        );
+        (lead, detail)
+    }
+
+    // The provider refuses the key: that is what is said, and making a new key is the advice.
+    let boat = fake_boat().await;
+    let (status, text) = daemon
+        .call_raw(Method::POST, PROFILES, None, Some(&attempt(&boat.url)))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+    assert!(!text.contains(WRONG_KEY), "{text}");
+    let refused: Value = serde_json::from_str(&text).expect("error json");
+    let (lead, detail) = lines(&refused["error"]["message"]);
+    assert_eq!(lead, "boat rejected this API key.");
+    assert!(
+        detail.starts_with("Checking the boat API key failed: HTTP 401 Unauthorized"),
+        "{detail}"
+    );
+    let hint = refused["error"]["hint"].as_str().expect("hint");
+    assert!(
+        hint.contains("Nothing was saved") && hint.contains("boat api-key create helmroom"),
+        "{hint}"
+    );
+    // A check of unsaved settings says the same, as a check that failed.
+    let (status, preview) = daemon
+        .post(
+            PREVIEW,
+            &json!({ "kind": "boat", "endpoint_url": boat.url, "secret_value": WRONG_KEY }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["ok"], false);
+    assert_eq!(lines(&preview["detail"]).0, "boat rejected this API key.");
+
+    // The provider is down behind its proxy: nobody is sent off to make a new key, and no page markup is shown.
+    let down =
+        mock_server(|_| MockReply::bytes(502, "text/html", BAD_GATEWAY_PAGE.as_bytes().to_vec()))
+            .await;
+    let (status, text) = daemon
+        .call_raw(Method::POST, PROFILES, None, Some(&attempt(&down.url)))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+    let lower = text.to_ascii_lowercase();
+    for never in ["<html", "<title", "<center", "nginx", "api-key create"] {
+        assert!(!lower.contains(never), "the answer holds {never:?}: {text}");
+    }
+    let outage: Value = serde_json::from_str(&text).expect("error json");
+    assert_eq!(
+        outage["error"]["message"],
+        "boat is temporarily unavailable (HTTP 502). Try again in a moment.\nChecking the boat API key failed: HTTP 502 Bad Gateway"
+    );
+    let hint = outage["error"]["hint"].as_str().expect("hint");
+    assert!(
+        hint.contains("Nothing was saved") && hint.contains("Your credential may be fine"),
+        "{hint}"
+    );
+    let (_, preview) = daemon
+        .post(
+            PREVIEW,
+            &json!({ "kind": "boat", "endpoint_url": down.url, "secret_value": WRONG_KEY }),
+        )
+        .await;
+    assert_eq!(preview["ok"], false);
+    assert_eq!(
+        lines(&preview["detail"]).0,
+        "boat is temporarily unavailable (HTTP 502). Try again in a moment."
+    );
+
+    // Nothing listens at the address: the address is what to check, not the key.
+    let (status, dead) = daemon.post(PROFILES, &attempt("http://127.0.0.1:9")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{dead}");
+    let (lead, detail) = lines(&dead["error"]["message"]);
+    assert_eq!(lead, "Could not reach boat.");
+    assert!(
+        detail.starts_with("Checking the boat API key failed: "),
+        "{detail}"
+    );
+    let hint = dead["error"]["hint"].as_str().expect("hint");
+    assert!(
+        hint.contains("Nothing was saved")
+            && hint.contains("API address")
+            && !hint.contains("api-key create"),
+        "{hint}"
+    );
+
+    assert!(profiles(&daemon).await.is_empty(), "no profile row exists");
+    assert_nothing_stored(&daemon, WRONG_KEY);
+}
+
+#[tokio::test]
+async fn a_saved_profile_remembers_that_its_key_was_refused() {
+    const REVOKED_KEY: &str = "boat_live_REVOKED_KEY_55d1e2";
+    let daemon = daemon::start(RuntimeMode::SimulatedDemo).await;
+    set_host_env(&daemon, &[]);
+    let boat = fake_boat().await;
+    let (status, saved) = daemon
+        .post(
+            PROFILES,
+            &json!({
+                "name": "boat.dev",
+                "kind": "boat",
+                "endpoint_url": boat.url,
+                "secret_value": REVOKED_KEY,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    let (status, probe) = daemon
+        .post(&format!("{PROFILES}/{}/probe", id_of(&saved)), &json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{probe}");
+    assert_eq!(probe["ok"], false, "{probe}");
+    // why: a card reads this to say "Key rejected" and not "Unreachable", so the refusal has to be told from a dead address by what is stored
+    let listed = profiles(&daemon).await;
+    assert_eq!(listed[0]["last_probe_ok"], false);
+    let stored = listed[0]["last_probe_detail"].as_str().expect("detail");
+    assert_eq!(stored.lines().next(), Some("boat rejected this API key."));
+    assert!(
+        stored
+            .lines()
+            .nth(1)
+            .is_some_and(|detail| detail.contains("failed: HTTP 401 ")),
+        "{stored}"
+    );
+    assert!(!stored.contains("REVOKED_KEY"), "{stored}");
+
+    let (status, updated) = daemon
+        .patch(
+            &format!("{PROFILES}/{}", id_of(&saved)),
+            &json!({ "endpoint_url": "http://127.0.0.1:9" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let (_, probe) = daemon
+        .post(&format!("{PROFILES}/{}/probe", id_of(&saved)), &json!({}))
+        .await;
+    assert_eq!(probe["ok"], false, "{probe}");
+    let listed = profiles(&daemon).await;
+    let stored = listed[0]["last_probe_detail"].as_str().expect("detail");
+    assert_eq!(stored.lines().next(), Some("Could not reach boat."));
+    assert!(!stored.contains("HTTP 401"), "{stored}");
+}

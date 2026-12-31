@@ -2602,17 +2602,19 @@ async fn create_mission_on_pool(
                 },
                 None => mission,
             };
-            let intro = if mission.title == mission.captain_name {
-                format!(
-                    "Hi, I am {}. Ready to coordinate and spin up specialist crewmates whenever you are.",
-                    mission.captain_name
-                )
-            } else {
-                format!(
-                    "Hi, I am {}. Ready to coordinate \"{}\" and spin up specialist crewmates whenever you are.",
-                    mission.captain_name, mission.title
-                )
-            };
+            // why: a Captain in a VM with no callback URL has no way back to Helmroom, so it must not promise a crew
+            let solo_sandbox = state
+                .store
+                .resolve_effective_sandbox_profile(&mission.workspace_id, &mission.id, None)
+                .ok()
+                .flatten()
+                .filter(|profile| {
+                    !profile.kind.is_local()
+                        && profile.enabled
+                        && profile.callback_url.trim().is_empty()
+                })
+                .map(|profile| profile.kind.display_name());
+            let intro = captain_intro(&mission.captain_name, &mission.title, solo_sandbox);
             let _ = state.store.append_chat_reply(
                 &mission.workspace_id,
                 &mission.id,
@@ -2625,6 +2627,30 @@ async fn create_mission_on_pool(
             ok_json(mission)
         }
         Err(err) => err_response(err),
+    }
+}
+
+/// The first message in a new Captain's room. `solo_sandbox` names the provider when the Captain runs in a VM that cannot call back.
+fn captain_intro(captain_name: &str, title: &str, solo_sandbox: Option<&str>) -> String {
+    let about = if title == captain_name {
+        String::new()
+    } else {
+        format!(" \"{title}\"")
+    };
+    match solo_sandbox {
+        Some(provider) => {
+            let work = if about.is_empty() {
+                String::new()
+            } else {
+                format!(" on{about}")
+            };
+            format!(
+                "Hi, I am {captain_name}. I run in a MicroVM ({provider}) in Solo mode: I can work{work} and reply here, but I cannot spawn crewmates or message others until a Callback URL is set on the sandbox profile."
+            )
+        }
+        None => format!(
+            "Hi, I am {captain_name}. Ready to coordinate{about} and spin up specialist crewmates whenever you are."
+        ),
     }
 }
 
@@ -6641,5 +6667,34 @@ mod model_validation_tests {
         .expect("catalog model");
         // A lookup always fills the cache, so a cold cache proves none happened.
         assert!(state.model_cache.get_fresh().is_none());
+    }
+}
+
+#[cfg(test)]
+mod captain_intro_tests {
+    use super::captain_intro;
+
+    #[test]
+    fn a_captain_on_this_machine_offers_a_crew() {
+        assert_eq!(
+            captain_intro("Atlas", "Atlas", None),
+            "Hi, I am Atlas. Ready to coordinate and spin up specialist crewmates whenever you are."
+        );
+        assert_eq!(
+            captain_intro("Atlas", "Ship v2", None),
+            "Hi, I am Atlas. Ready to coordinate \"Ship v2\" and spin up specialist crewmates whenever you are."
+        );
+    }
+
+    #[test]
+    fn a_solo_mode_captain_never_promises_a_crew() {
+        let plain = captain_intro("Atlas", "Atlas", Some("boat"));
+        assert_eq!(
+            plain,
+            "Hi, I am Atlas. I run in a MicroVM (boat) in Solo mode: I can work and reply here, but I cannot spawn crewmates or message others until a Callback URL is set on the sandbox profile."
+        );
+        let titled = captain_intro("Atlas", "Ship v2", Some("E2B"));
+        assert!(titled.contains("I can work on \"Ship v2\" and reply here"));
+        assert!(!titled.contains("Ready to coordinate"));
     }
 }

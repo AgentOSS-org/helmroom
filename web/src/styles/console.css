@@ -49,7 +49,9 @@ textarea {
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
-textarea:focus-visible {
+textarea:focus-visible,
+a:focus-visible,
+summary:focus-visible {
   outline: 1.5px solid var(--accent);
   outline-offset: 1px;
 }
@@ -1141,9 +1143,23 @@ textarea:focus-visible {
   transition: background-color var(--ease), color var(--ease);
 }
 
-.icon-btn:hover {
+.icon-btn:hover:not(:disabled) {
   background: var(--surface-hover);
   color: var(--ink);
+}
+
+/* why: a dialog that has to stay open switches its close button off, and it must look switched off as well */
+.icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* why: the ✕ of a dialog is a character, and the muted ink is 4.1:1 on a dialog's surface in the dark theme.
+   The hover rule above is the more specific one, so the ✕ still brightens under the pointer. */
+.modal-head .icon-btn,
+.capy-modal-top .icon-btn,
+.broadcast-head .icon-btn {
+  color: var(--ink-quiet);
 }
 
 .btn-pill {
@@ -1173,15 +1189,34 @@ textarea:focus-visible {
   cursor: not-allowed;
 }
 
+/* why: white on the brand orange is 3.4:1 in the dark theme and 4.2:1 in the light one, so the filled primary
+   button takes its fill and its text from a pair that clears 4.5:1 in both (see tokens.css) */
 .btn-pill-accent {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-ink);
+  background: var(--cta-bg);
+  border-color: var(--cta-bg);
+  color: var(--cta-ink);
 }
 
-.btn-pill-accent:hover:not(:disabled) {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
+.btn-pill-accent:hover:not(:disabled),
+.btn-pill-accent:active:not(:disabled) {
+  background: var(--cta-bg-hover);
+  border-color: var(--cta-bg-hover);
+}
+
+/* why: the ring is the colour of the fill, so it stands a little further off and the gap shows it */
+.btn-pill-accent:focus-visible {
+  outline-offset: 2px;
+}
+
+/* why: a busy primary button often carries the only word about what is going on, so it is told apart by a
+   quieter fill and its label stays readable; fading the whole button took the label down to 2:1. A button that
+   only says it is switched off, so that it keeps the keyboard, looks the same, under the pointer too. */
+.btn-pill-accent:disabled,
+.btn-pill.btn-pill-accent[aria-disabled="true"] {
+  opacity: 1;
+  background: color-mix(in srgb, var(--cta-bg) 38%, var(--surface-elevated));
+  border-color: transparent;
+  color: var(--ink-secondary);
 }
 
 .btn-pill-subtle {
@@ -1545,15 +1580,15 @@ textarea:focus-visible {
 }
 
 .scroll-latest-btn-unread {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--accent-ink);
+  border-color: var(--cta-bg);
+  background: var(--cta-bg);
+  color: var(--cta-ink);
 }
 
 .scroll-latest-btn-unread:hover {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
-  color: var(--accent-ink);
+  background: var(--cta-bg-hover);
+  border-color: var(--cta-bg-hover);
+  color: var(--cta-ink);
 }
 
 .scroll-latest-arrow {
@@ -3390,7 +3425,7 @@ textarea:focus-visible {
 .sp-subtitle {
   margin: 0;
   font-size: 13px;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sp-section {
@@ -3408,7 +3443,7 @@ textarea:focus-visible {
 .sp-sec-hint {
   margin: 2px 0 0;
   font-size: 12px;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sp-card {
@@ -3452,11 +3487,11 @@ textarea:focus-visible {
 .sp-row-sub {
   margin-top: 2px;
   font-size: 12px;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .sp-empty {
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   font-size: 12.5px;
 }
 
@@ -4277,10 +4312,12 @@ textarea:focus-visible {
   justify-content: space-between;
 }
 
+/* why: the words of the Captain dialogs sit on a dialog's surface, where the muted ink is 4.1:1 in the dark
+   theme, so the heading, the caption, the row labels and the placeholder are written in the quiet ink */
 .capy-modal-heading {
   font-size: 13px;
   font-weight: 600;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .capy-avatar-stage {
@@ -4310,7 +4347,7 @@ textarea:focus-visible {
   padding: 2px 6px;
   font-size: 11px;
   font-weight: 550;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   cursor: pointer;
 }
 
@@ -4355,7 +4392,7 @@ textarea:focus-visible {
 }
 
 .capy-name-input::placeholder {
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   font-weight: 500;
 }
 
@@ -4373,7 +4410,7 @@ textarea:focus-visible {
 .capy-row-label {
   font-size: 12px;
   font-weight: 500;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .capy-row-select {
@@ -4392,8 +4429,8 @@ textarea:focus-visible {
   height: 38px;
   border: none;
   border-radius: 10px;
-  background: var(--accent);
-  color: var(--accent-ink);
+  background: var(--cta-bg);
+  color: var(--cta-ink);
   font-size: 13px;
   font-weight: 650;
   cursor: pointer;
@@ -4401,11 +4438,14 @@ textarea:focus-visible {
 }
 
 .capy-create-btn:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--cta-bg-hover);
 }
 
+/* why: the switched-off look of the primary pill, a quieter fill under a label that can still be read. Fading
+   the whole button left the label at 2:1, and it is the only word on the button while a Captain is made. */
 .capy-create-btn:disabled {
-  opacity: 0.4;
+  background: color-mix(in srgb, var(--cta-bg) 38%, var(--surface-elevated));
+  color: var(--ink-secondary);
   cursor: not-allowed;
 }
 
@@ -4424,6 +4464,13 @@ textarea:focus-visible {
 
 .modal-card-wide {
   max-width: 620px;
+}
+
+/* why: a dialog holds the keyboard itself only until a control inside takes it, and a ring around the whole
+   of it would point at nothing */
+.modal-card:focus,
+.capy-captain-modal:focus {
+  outline: none;
 }
 
 .modal-head {
@@ -4445,7 +4492,7 @@ textarea:focus-visible {
 .modal-subtitle {
   margin: 2px 0 0;
   font-size: 12px;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
 }
 
 .modal-body {
@@ -4497,7 +4544,7 @@ textarea:focus-visible {
 
 .toggle-sub {
   font-size: 11.5px;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   line-height: 1.45;
 }
 
@@ -4550,20 +4597,27 @@ textarea:focus-visible {
 
 .m-hint {
   font-size: 11.5px;
-  color: var(--ink-muted);
+  color: var(--ink-quiet);
   line-height: 1.45;
 }
 
+/* why: the edge of a field is what says where to type, so it is drawn at 3:1 against the surface around it */
 .m-input,
 .m-select,
 .m-textarea {
   width: 100%;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--field-line);
   border-radius: var(--radius-xs);
   background: var(--bg);
   color: var(--ink);
   padding: 7px 10px;
   font-size: 12.5px;
+}
+
+.m-input::placeholder,
+.m-textarea::placeholder {
+  color: var(--ink-quiet);
+  opacity: 1;
 }
 
 .m-select {
@@ -4593,9 +4647,11 @@ textarea:focus-visible {
   color: var(--danger);
 }
 
+/* why: a status colour on its own tint is about 4:1 in the light theme, so the words of a banner take the
+   darker text colour of that status (see tokens.css) */
 .m-banner-ok {
   background: var(--ok-subtle);
-  color: var(--ok);
+  color: var(--ok-text);
 }
 
 .m-banner-info {
@@ -4606,7 +4662,7 @@ textarea:focus-visible {
 
 .m-banner-warn {
   background: rgba(245, 158, 11, 0.14);
-  color: var(--warn);
+  color: var(--warn-text);
 }
 
 .sp-update-top {
@@ -10458,6 +10514,57 @@ textarea:focus-visible {
   }
 }
 
+/* Narrow Settings.
+   why: stacked above the page, the list of sections took half of a 720px-tall window. Below 900px it is one row
+   about 48px tall: back, then the sections side by side, which scroll sideways where they do not all fit. */
+@media (max-width: 900px) {
+  .settings-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .settings-nav {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 8px 10px;
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+  }
+  .settings-back-btn {
+    flex-shrink: 0;
+    padding: 5px 9px;
+  }
+  .settings-nav-list {
+    flex: 1 1 auto;
+    flex-direction: row;
+    align-items: center;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .settings-nav-list::-webkit-scrollbar {
+    display: none;
+  }
+  .settings-nav-item {
+    flex: 0 0 auto;
+    width: auto;
+    padding: 5px 10px;
+    white-space: nowrap;
+  }
+  /* why: the row scrolls, and a ring drawn outside a button would be cut off at the row's edge */
+  .settings-back-btn:focus-visible,
+  .settings-nav-item:focus-visible {
+    outline-offset: -2px;
+  }
+  .settings-nav-foot {
+    display: none;
+  }
+  .settings-main {
+    padding: 20px 20px 40px;
+  }
+}
+
 @media (max-width: 760px) {
   .app-columns {
     grid-template-columns: 1fr;
@@ -10465,9 +10572,6 @@ textarea:focus-visible {
   .left-rail,
   .right-rail {
     display: none;
-  }
-  .settings-shell {
-    grid-template-columns: 1fr;
   }
   .model-popover {
     width: calc(100vw - 32px);

@@ -25,7 +25,7 @@ use helmroom_core::{CaptainError, ErrorCode};
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
-pub use manager::{SandboxManager, SandboxTurn};
+pub use manager::{SandboxManager, SandboxTurn, TurnStage};
 pub use secrets::SecretSealer;
 
 /// What every driver method returns: a boxed future, because the drivers are used as trait objects.
