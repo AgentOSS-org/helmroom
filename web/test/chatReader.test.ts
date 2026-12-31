@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { ChatMessage, SseEventPayload } from "../src/api/types";
 import {
+  CHAT_OPEN_SIZE,
   CHAT_PAGE_SIZE,
   CHAT_TAIL_SIZE,
+  CHAT_WARM_SIZE,
   createChatReader,
   messageInRoom,
   type ChatAsk,
@@ -95,7 +97,7 @@ describe("asking for what is newer than the last message held", () => {
     await room.answer();
     assert.deepEqual(room.asks, [{ limit: CHAT_PAGE_SIZE, afterId: "c-99" }]);
     assert.deepEqual(room.ids().slice(-3), ["c-99", "c-100", "c-101"]);
-    assert.equal(room.ids().length, CHAT_PAGE_SIZE + 2);
+    assert.equal(room.ids().length, CHAT_OPEN_SIZE + 2);
     assert.equal(room.inFlight(), 0);
   });
 
@@ -162,13 +164,57 @@ describe("asking for what is newer than the last message held", () => {
     assert.deepEqual(
       asks.map((a) => [a.afterId, a.limit]),
       [
-        [undefined, CHAT_PAGE_SIZE],
+        [undefined, CHAT_OPEN_SIZE],
         ["c-99", CHAT_PAGE_SIZE],
         [undefined, CHAT_TAIL_SIZE],
         [undefined, CHAT_TAIL_SIZE],
       ],
     );
-    assert.equal(store.get(KEY)?.messages.length, CHAT_PAGE_SIZE + 3);
+    assert.equal(store.get(KEY)?.messages.length, CHAT_PAGE_SIZE + 2);
+  });
+});
+
+describe("how much of a room is read", () => {
+  it("is thirty messages of one that is opened, and twenty-five of one read ahead, which then opens with no read", async () => {
+    const opened = daemonRoom(100);
+    void opened.reader.refresh(ROOM);
+    await opened.answer();
+    assert.deepEqual(opened.asks, [{ limit: CHAT_OPEN_SIZE }]);
+
+    const ahead = daemonRoom(100);
+    void ahead.reader.refresh(ROOM, "check", CHAT_WARM_SIZE);
+    await ahead.answer();
+    assert.deepEqual(ahead.asks, [{ limit: CHAT_WARM_SIZE }]);
+    assert.equal(ahead.ids().length, CHAT_WARM_SIZE);
+    assert.equal(ahead.reader.isCurrent(KEY), true);
+    assert.equal(ahead.store.get(KEY)?.hasMore, true, "older ones can still be asked for");
+    ahead.asks.length = 0;
+    ahead.say(message(100));
+    void ahead.reader.refresh(ROOM);
+    await ahead.answer();
+    assert.deepEqual(ahead.asks, [{ limit: CHAT_PAGE_SIZE, afterId: "c-99" }], "and is brought up to date as any other");
+  });
+
+  it("is a whole page after a gap in the live events, however few messages the room was opened with", async () => {
+    const room = daemonRoom(100);
+    await room.load();
+    void room.reader.refresh(ROOM, "page");
+    await room.answer();
+    assert.deepEqual(room.asks, [{ limit: CHAT_PAGE_SIZE }]);
+    assert.equal(room.ids().length, CHAT_PAGE_SIZE);
+  });
+
+  it("is enough of a short room whatever its length, and not of a long one cut down to a few messages", () => {
+    const room = daemonRoom(100);
+    const last = (n: number) => Array.from({ length: n }, (_, i) => message(100 - n + i));
+    room.store.put(KEY, { messages: last(3), hasMore: false });
+    assert.equal(room.reader.isCurrent(KEY), true);
+    room.store.put(KEY, { messages: last(CHAT_WARM_SIZE - 1), hasMore: true });
+    assert.equal(room.reader.isCurrent(KEY), false);
+    room.store.put(KEY, { messages: last(CHAT_WARM_SIZE), hasMore: true });
+    assert.equal(room.reader.isCurrent(KEY), true);
+    room.reader.missed("messages");
+    assert.equal(room.reader.isCurrent(KEY), false);
   });
 });
 
@@ -196,7 +242,7 @@ describe("messages that arrive on their own", () => {
     assert.equal(room.reader.add(KEY, message(100)), true);
     await room.answer();
     assert.equal(room.ids().at(-1), "c-100");
-    assert.equal(room.ids().length, CHAT_PAGE_SIZE + 1);
+    assert.equal(room.ids().length, CHAT_OPEN_SIZE + 1);
     room.say(message(100));
     void room.reader.refresh(ROOM, "page");
     room.reader.add(KEY, message(101));
@@ -367,7 +413,7 @@ describe("a message sent from here", () => {
     room.store.say(KEY, pending);
     assert.deepEqual(room.shown(), ["hello"]);
     await room.answer();
-    assert.equal(room.shown().length, CHAT_PAGE_SIZE + 1);
+    assert.equal(room.shown().length, CHAT_OPEN_SIZE + 1);
     assert.equal(room.shown().at(-1), "hello");
   });
 });

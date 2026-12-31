@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use helmroom_core::auth::{ActorType, Principal, Scope};
 use helmroom_core::clock::{Clock, SystemClock, Timestamp};
@@ -2941,6 +2942,46 @@ impl CaptainStore {
             Self::MAX_WORKERS_LIST,
             WORKER_LITE_SELECT_COLS,
         )
+    }
+
+    /// Fetch only the selected finished rows. Sorting just their IDs avoids
+    /// decoding long summaries, paths and telemetry for the rest of the crew.
+    pub fn list_workers_lite_limited(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        finished_limit: usize,
+    ) -> Result<Vec<Worker>, CaptainError> {
+        principal.require_scope(Scope::WorkerRead)?;
+        static SQL: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT {WORKER_LITE_SELECT_COLS} FROM workers
+                 WHERE workspace_id = ?1 AND mission_id = ?2 AND (
+                   state NOT IN ('merged','aborted','failed') OR id IN (
+                     SELECT id FROM workers WHERE workspace_id = ?1 AND mission_id = ?2
+                       AND state IN ('merged','aborted','failed')
+                     ORDER BY updated_at DESC, id ASC LIMIT ?3
+                   )
+                 )"
+            )
+        });
+        let limit = i64::try_from(finished_limit).unwrap_or(i64::MAX);
+        let mut workers = Vec::new();
+        {
+            let conn = self.read_conn();
+            let mut stmt = conn.prepare_cached(&SQL).map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(
+                    params![principal.workspace_id.as_str(), mission_id.as_str(), limit],
+                    map_worker_row,
+                )
+                .map_err(map_sql_err)?;
+            for worker in rows {
+                workers.push(worker.map_err(map_sql_err)??);
+            }
+        }
+        order_listed_workers(&mut workers, Self::MAX_WORKERS_LIST);
+        Ok(workers)
     }
 
     fn list_workers_with_limit(
@@ -6906,15 +6947,15 @@ impl CaptainStore {
         mission_id: &MissionId,
         disk_map: BTreeMap<String, (u64, i64)>,
     ) -> Result<Vec<SharedFileMeta>, CaptainError> {
+        if disk_map.is_empty() {
+            return Ok(Vec::new());
+        }
         let paths: Vec<&str> = disk_map.keys().map(String::as_str).collect();
         let mut authors: BTreeMap<String, (String, i64)> = BTreeMap::new();
         let conn = self.read_conn();
         for chunk in paths.chunks(SHARED_PATH_LOOKUP_CHUNK) {
             let mut stmt = conn
-                .prepare_cached(&format!(
-                    "SELECT path, updated_by, updated_at FROM shared_files WHERE workspace_id = ? AND mission_id = ? AND path IN ({})",
-                    sql_placeholders(chunk.len())
-                ))
+                .prepare_cached(&shared_authors_query(chunk.len()))
                 .map_err(map_sql_err)?;
             let rows = stmt
                 .query_map(shared_path_params(principal, mission_id, chunk), |r| {
@@ -6957,6 +6998,7 @@ impl CaptainStore {
         mission_id: &MissionId,
         limit: Option<usize>,
     ) -> Result<Vec<SharedFileMeta>, CaptainError> {
+        let sealed = self.sealed_vault_paths_for_principal(principal, mission_id)?;
         let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
         let conn = self.read_conn();
         let mut stmt = conn
@@ -6980,6 +7022,7 @@ impl CaptainStore {
             .map_err(map_sql_err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(map_sql_err)?;
+        files.retain(|f| !inside_sealed_vault(&sealed, &f.path));
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         let mut readers = load_shared_file_readers(&conn, principal, mission_id, &paths)?;
         for file in &mut files {
@@ -7001,8 +7044,9 @@ impl CaptainStore {
             let files = self.list_recorded_shared_files(principal, mission_id, Some(max_files))?;
             return Ok((files, Vec::new()));
         }
+        let sealed = self.sealed_vault_paths_for_principal(principal, mission_id)?;
         let (disk_map, folders, _hit_cap) =
-            scan_shared_workspace_disk_bounded(&disk_root, max_files, 64);
+            scan_shared_workspace_disk_bounded(&disk_root, max_files, 64, &sealed, None);
         let files = self.attach_shared_file_metadata(principal, mission_id, disk_map)?;
         Ok((files, folders))
     }
@@ -7077,11 +7121,57 @@ impl CaptainStore {
         Ok((files, folders.into_iter().collect()))
     }
 
+    /// Check access even when a conditional browse will not load the listing.
+    /// The shared directory name contains a mission ID but no workspace ID.
+    pub fn check_workspace_browse_access(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+    ) -> Result<(), CaptainError> {
+        principal.require_scope(Scope::WorkspaceRead)?;
+        principal.require_mission_access(mission_id)?;
+        let exists: bool = self
+            .read_conn()
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM missions WHERE workspace_id = ?1 AND id = ?2)",
+            )
+            .map_err(map_sql_err)?
+            .query_row(
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        if !exists {
+            return Err(CaptainError::new(
+                ErrorCode::NotFound,
+                "Mission not found.",
+                "Choose a mission in your workspace.",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn list_shared_workspace_adaptive(
         &self,
         principal: &Principal,
         mission_id: &MissionId,
         eager_limit: usize,
+    ) -> Result<(Vec<SharedFileMeta>, Vec<String>, usize, bool), CaptainError> {
+        // Reserve part of the switch budget for the root and author lookups.
+        self.browse_with_budget(
+            principal,
+            mission_id,
+            eager_limit,
+            Duration::from_millis(25),
+        )
+    }
+
+    fn browse_with_budget(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        eager_limit: usize,
+        budget: Duration,
     ) -> Result<(Vec<SharedFileMeta>, Vec<String>, usize, bool), CaptainError> {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
@@ -7097,9 +7187,16 @@ impl CaptainStore {
             let lazy = total > files.len();
             return Ok((files, Vec::new(), total, lazy));
         }
-        // why: return full tree instantly for small workspaces (<= eager_limit files) and switch to O(1) lazy directory browsing for massive workspaces
-        let (disk_map, folders, hit_cap) =
-            scan_shared_workspace_disk_bounded(&disk_root, eager_limit, eager_limit);
+        // Only an adaptive browse may abandon the tree for a root-only listing.
+        let sealed = self.sealed_vault_paths_for_principal(principal, mission_id)?;
+        let deadline = Instant::now() + budget;
+        let (disk_map, folders, hit_cap) = scan_shared_workspace_disk_bounded(
+            &disk_root,
+            eager_limit,
+            eager_limit,
+            &sealed,
+            Some(deadline),
+        );
         if hit_cap {
             let (root_files, root_folders) =
                 self.list_shared_dir_entries(principal, mission_id, "")?;
@@ -7245,28 +7342,21 @@ impl CaptainStore {
         principal.require_mission_access(mission_id)?;
         let sealed_vaults = self.sealed_vault_paths_for_principal(principal, mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
-        let (mut files, mut folders, truncated) = if disk_root.is_dir() {
+        let (files, folders, truncated) = if disk_root.is_dir() {
             // why: an agent's checkout can hold hundreds of thousands of files, and one listing of all of them took hundreds of megabytes that the process then kept
-            let (disk_map, folders, truncated) =
-                scan_shared_workspace_disk_bounded(&disk_root, max_files, max_folders);
+            let (disk_map, folders, truncated) = scan_shared_workspace_disk_bounded(
+                &disk_root,
+                max_files,
+                max_folders,
+                &sealed_vaults,
+                None,
+            );
             let files = self.attach_shared_file_metadata(principal, mission_id, disk_map)?;
             (files, folders, truncated)
         } else {
             let files = self.list_recorded_shared_files(principal, mission_id, None)?;
             (files, Vec::new(), false)
         };
-        if !sealed_vaults.is_empty() {
-            files.retain(|f| {
-                !sealed_vaults
-                    .iter()
-                    .any(|v| helmroom_core::progress::is_path_inside_vault(&f.path, v))
-            });
-            folders.retain(|d| {
-                !sealed_vaults
-                    .iter()
-                    .any(|v| helmroom_core::progress::is_path_inside_vault(d, v))
-            });
-        }
         let total_files = files.len();
         Ok((files, folders, total_files, truncated))
     }
@@ -9117,6 +9207,13 @@ impl CaptainStore {
         .map_err(map_sql_err)?;
         Ok(())
     }
+}
+
+fn shared_authors_query(count: usize) -> String {
+    format!(
+        "SELECT path, updated_by, updated_at FROM shared_files WHERE workspace_id = ? AND mission_id = ? AND path IN ({})",
+        sql_placeholders(count)
+    )
 }
 
 fn sql_placeholders(count: usize) -> String {
@@ -11252,24 +11349,59 @@ pub(crate) fn is_ignored_workspace_dir(name: &str) -> bool {
         || name.ends_with("_venv")
 }
 
+fn inside_sealed_vault(sealed: &[String], path: &str) -> bool {
+    sealed
+        .iter()
+        .any(|vault| helmroom_core::progress::is_path_inside_vault(path, vault))
+}
+
+fn workspace_file_stats(entry: &cap_std::fs::DirEntry) -> Option<(u64, i64)> {
+    // DirEntry::metadata does not follow a symlink swapped in after file_type.
+    let meta = entry.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.into_std().duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    Some((meta.len(), mtime))
+}
+
 fn scan_shared_workspace_disk_bounded(
     root: &Path,
     max_files: usize,
     max_folders: usize,
+    sealed: &[String],
+    deadline: Option<Instant>,
 ) -> (BTreeMap<String, (u64, i64)>, Vec<String>, bool) {
+    const MAX_BROWSE_ENTRIES: usize = 1_500;
+    let expired = || deadline.is_some_and(|end| Instant::now() >= end);
     let mut out = BTreeMap::new();
     let mut folders = BTreeSet::new();
-    let mut hit_cap = false;
-    if !root.is_dir() {
+    let Ok(root) = ScopedDir::open(root) else {
         return (out, Vec::new(), false);
-    }
-    let mut queue: std::collections::VecDeque<(PathBuf, String, usize)> =
-        std::collections::VecDeque::from([(root.to_path_buf(), String::new(), 0)]);
-    while let Some((dir, prefix, depth)) = queue.pop_front() {
-        let Ok(entries) = fs::read_dir(&dir) else {
+    };
+    let mut visited = 0;
+    let mut opened = 0;
+    let mut deferred = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(String::new(), 0)]);
+    while let Some((prefix, depth)) = queue.pop_front() {
+        if expired() {
+            return (out, Vec::new(), true);
+        }
+        let Ok(entries) = root.entries_strict(&prefix) else {
             continue;
         };
-        for entry in entries.flatten() {
+        opened += 1;
+        for entry in entries {
+            // Count hidden, ignored and unreadable entries too.
+            visited += 1;
+            if deadline.is_some() && (visited >= MAX_BROWSE_ENTRIES || expired()) {
+                return (out, Vec::new(), true);
+            }
+            let Ok(entry) = entry else { continue };
             let file_name = entry.file_name();
             let Some(name) = file_name.to_str() else {
                 continue;
@@ -11277,11 +11409,15 @@ fn scan_shared_workspace_disk_bounded(
             if name.is_empty() || name.starts_with('.') {
                 continue;
             }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+            let Ok(mut kind) = entry.file_type() else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            // A filesystem may omit d_type. Only then pay for a type lookup.
+            if kind == cap_std::fs::FileType::unknown() {
+                let Ok(meta) = entry.metadata() else { continue };
+                kind = meta.file_type();
+            }
+            if kind.is_symlink() || (kind.is_dir() && is_ignored_workspace_dir(name)) {
                 continue;
             }
             let rel = if prefix.is_empty() {
@@ -11289,37 +11425,43 @@ fn scan_shared_workspace_disk_bounded(
             } else {
                 format!("{prefix}/{name}")
             };
-            if meta.is_dir() {
-                if is_ignored_workspace_dir(name) {
-                    continue;
+            let Ok(path) = validate_shared_rel_path(&rel) else {
+                continue;
+            };
+            if inside_sealed_vault(sealed, &path) {
+                continue;
+            }
+            if kind.is_dir() {
+                if folders.len() >= max_folders {
+                    return (out, folders.into_iter().collect(), true);
                 }
-                if let Ok(clean_dir) = validate_shared_rel_path(&rel) {
-                    if folders.len() >= max_folders {
-                        hit_cap = true;
-                        return (out, folders.into_iter().collect(), hit_cap);
-                    }
-                    folders.insert(clean_dir);
-                    if depth < 64 {
-                        queue.push_back((path, rel, depth + 1));
-                    }
+                folders.insert(path);
+                if depth < 64 {
+                    queue.push_back((rel, depth + 1));
                 }
-            } else if meta.is_file()
-                && let Ok(clean_rel) = validate_shared_rel_path(&rel)
-            {
-                if out.len() >= max_files {
-                    hit_cap = true;
-                    return (out, folders.into_iter().collect(), hit_cap);
+            } else if kind.is_file() {
+                if out.len() + deferred.len() >= max_files {
+                    return (out, folders.into_iter().collect(), true);
                 }
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-                out.insert(clean_rel, (meta.len(), mtime));
+                // Most large trees hit the cap without needing any file stats.
+                // Each DirEntry keeps its parent open, so bound retained handles.
+                if deadline.is_some() && opened <= 32 {
+                    deferred.push((path, entry));
+                } else if let Some(stats) = workspace_file_stats(&entry) {
+                    out.insert(path, stats);
+                }
             }
         }
     }
-    (out, folders.into_iter().collect(), hit_cap)
+    for (path, entry) in deferred {
+        if expired() {
+            return (out, Vec::new(), true);
+        }
+        if let Some(stats) = workspace_file_stats(&entry) {
+            out.insert(path, stats);
+        }
+    }
+    (out, folders.into_iter().collect(), expired())
 }
 
 pub fn scan_shared_workspace_disk(root: &Path) -> (BTreeMap<String, (u64, i64)>, Vec<String>) {
@@ -12480,6 +12622,97 @@ mod read_path_tests {
     }
 
     #[test]
+    fn workspace_author_lookups_use_the_path_index() -> TestResult {
+        let store = CaptainStore::open(":memory:")?;
+        let conn = store.read_conn();
+        for count in [1, SHARED_PATH_LOOKUP_CHUNK] {
+            let plan = format!("EXPLAIN QUERY PLAN {}", shared_authors_query(count));
+            let mut stmt = conn.prepare(&plan)?;
+            let paths = vec!["path"; count + 2];
+            let details = stmt
+                .query_map(params_from_iter(paths), |row| row.get::<_, String>(3))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.contains("SEARCH shared_files") && d.contains("path=?")),
+                "{details:?}"
+            );
+            assert!(!details.iter().any(|d| d.contains("SCAN shared_files")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_scan_counts_skipped_entries_and_honors_the_deadline() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs::create_dir_all(root.join("target"))?;
+        fs::write(root.join("target/generated"), "ignored")?;
+        fs::create_dir_all(root.join("docs"))?;
+        fs::write(root.join("docs/visible"), "ok")?;
+        let scan = |end| scan_shared_workspace_disk_bounded(root, 600, 600, &[], end);
+        assert!(scan(Some(Instant::now())).2);
+        for n in 0..1_500 {
+            fs::write(root.join(format!(".hidden{n}")), "")?;
+        }
+        assert!(scan(Some(Instant::now() + Duration::from_secs(30))).2);
+        let (files, folders, truncated) = scan(None);
+        assert!(!truncated);
+        assert_eq!(folders, ["docs"]);
+        assert_eq!(files.into_keys().collect::<Vec<_>>(), ["docs/visible"]);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_workers_keep_open_rows_and_the_latest_finished_with_stable_ties() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let store = CaptainStore::open(tmp.path().join("test.db"))?;
+        let op = operator();
+        let mission = add_mission(&store, "Alpha")?;
+        let mut crew = Vec::new();
+        for (idx, state) in [
+            "ready_for_review",
+            "failed",
+            "aborted",
+            "merged",
+            "needs_human",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let w = store.spawn_worker(
+                &op,
+                &mission.id,
+                &format!("Job {idx}"),
+                "Prompt",
+                ProviderPlan::Claude,
+            )?;
+            store.conn.lock().execute(
+                "UPDATE workers SET state=?1, updated_at=?2 WHERE id=?3",
+                params![state, if idx == 1 { 1 } else { 2 }, w.id.as_str()],
+            )?;
+            crew.push(w.id);
+        }
+        let all = store.list_workers_lite(&op, Some(&mission.id))?;
+        for limit in [0, 1, 2, 3, usize::MAX] {
+            let got = store.list_workers_lite_limited(&op, &mission.id, limit)?;
+            let latest = std::cmp::min(&crew[2], &crew[3]);
+            let expected: Vec<_> = all
+                .iter()
+                .filter(|w| {
+                    !w.state.is_terminal()
+                        || limit >= 3
+                        || (limit == 2 && w.id != crew[1])
+                        || (limit == 1 && w.id == *latest)
+                })
+                .collect();
+            assert_eq!(got.iter().collect::<Vec<_>>(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn workspace_listings_join_disk_files_with_recorded_authors_and_readers() -> TestResult {
         let tmp = tempfile::tempdir()?;
         let store = CaptainStore::open(tmp.path().join("captain.db"))?;
@@ -12515,8 +12748,16 @@ mod read_path_tests {
         assert_eq!((all[405].path.as_str(), all[405].size_bytes), ("new.md", 5));
         assert_eq!(all[405].updated_by, "agent");
 
-        let (browse, _, _, lazy) = store.list_shared_workspace_adaptive(&op, &mission.id, 600)?;
+        // Exercise both decisions independent of load on the test machine.
+        let (browse, _, _, lazy) =
+            store.browse_with_budget(&op, &mission.id, 600, Duration::from_secs(30))?;
         assert_eq!((browse, lazy), (all.clone(), false));
+        let (root_files, root_dirs, count, lazy) =
+            store.browse_with_budget(&op, &mission.id, 600, Duration::ZERO)?;
+        assert!(lazy);
+        assert_eq!(root_files, all[405..]);
+        assert_eq!(root_dirs, ["docs"]);
+        assert_eq!(count, 1);
         let (in_dir, _) = store.list_shared_dir_entries(&op, &mission.id, "docs")?;
         assert_eq!(in_dir, all[..405]);
         let (found, _, _) = store.search_shared_workspace(&op, &mission.id, "F0404", 200)?;

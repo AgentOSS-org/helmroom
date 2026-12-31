@@ -6,8 +6,9 @@ import { installFakeDom, type FakeElement } from "./helpers/fakeDom";
 import { makeMessage, makeMission, makeWorker } from "./helpers/fixtures";
 import { installRenderCounter } from "./helpers/renderCounter";
 
-// why: opening a room used to draw it several times and to read the whole Captain again; this file runs the
-// whole console against a stand-in daemon and counts, for each click, how often the room is drawn and what is read
+// why: opening a room used to draw it several times, to read the whole Captain again and to list its folder; this
+// file runs the whole console against a stand-in daemon and counts, for each click, how often the room is drawn and
+// what is read. While live events arrive, a room that is held and has missed nothing is opened with no read at all
 
 const NOW_SECS = Math.floor(Date.now() / 1000);
 const missions: Mission[] = [makeMission("m-1"), makeMission("m-2")];
@@ -56,10 +57,12 @@ async function settle(done: () => boolean, what: string, lingerMs = 120): Promis
     }
     await act(async () => {
       await sleep(20);
+      win.runFrames();
     });
   }
   await act(async () => {
     await sleep(lingerMs);
+    win.runFrames();
   });
 }
 
@@ -120,46 +123,90 @@ describe("opening a room", () => {
     });
   });
 
-  it("draws another Captain's room once, whole, before anything has been read", async () => {
+  it("shows another Captain's room whole, without drawing it again or reading anything", async () => {
     const shown = click(captain("m-2"));
     assert.equal(shown.title, "Captain m-2");
     assert.ok(shown.text.includes("two says 12"), "its messages are there in the same draw");
     assert.ok(!shown.text.includes("one says"), "and none of the last room's");
     assert.equal(shown.loading, false);
-    assert.equal(shown.draws, 1);
-    await settle(() => daemon.chatReads().length > 0, "the read of the room");
-    assert.equal(draws.count("room"), 1, "answers that bring the same again draw nothing");
+    await settle(() => true, "any late draw", 500);
+    assert.equal(draws.count("room"), 0, "the room was kept as it was drawn when it was left");
+    assert.deepEqual(reads(), []);
   });
 
-  it("asks only for the newest messages and the folder of a Captain it knows", async () => {
+  it("asks for nothing when a Captain it knows is opened", async () => {
     click(captain("m-1"));
-    await settle(() => daemon.chatReads().length > 0, "the read of the room");
-    assert.deepEqual(reads().sort(), ["chat", "missions/m-1/workspace"]);
-    assert.equal(daemon.chatReads()[0]!.afterId, "one-90");
+    await settle(() => true, "any read", 500);
+    assert.deepEqual(reads(), []);
   });
 
-  it("reads one small page when a crewmate of the open Captain is opened, and nothing else", async () => {
-    for (const [id, said, newest] of [
-      ["w-1-1", "crew-a says 6", "crew-a-6"],
-      ["w-1-2", "crew-b says 6", "crew-b-6"],
+  it("asks for nothing when a crewmate it knows is opened", async () => {
+    for (const [id, said] of [
+      ["w-1-1", "crew-a says 6"],
+      ["w-1-2", "crew-b says 6"],
     ] as const) {
       const shown = click(crew(id));
       assert.equal(shown.title, `Crew ${id}`);
       assert.ok(shown.text.includes(said));
-      assert.equal(shown.draws, 1);
-      await settle(() => daemon.chatReads().length > 0, "the read of the room");
-      assert.deepEqual(reads(), ["chat"]);
-      assert.deepEqual(daemon.chatReads(), [
-        { missionId: "m-1", workerId: id, limit: 60, beforeId: null, afterId: newest },
-      ]);
-      assert.equal(draws.count("room"), 1);
+      await settle(() => true, "any read", 300);
+      assert.deepEqual(reads(), []);
+      assert.equal(draws.count("room"), 0);
     }
+  });
+
+  it("asks only for what is newer once it has heard that a room out of sight has news", async () => {
+    daemon.setChat("m-2", talk("two", "m-2", null, 13));
+    await act(async () => {
+      daemon.stream().emit("chat.message", { mission_id: "m-2", worker_id: null, rooms: ["m-2:captain"] });
+      await sleep(100);
+    });
+    click(captain("m-2"));
+    await settle(() => daemon.chatReads().length > 0, "the read of the room");
+    assert.deepEqual(reads(), ["chat"]);
+    assert.equal(daemon.chatReads()[0]!.afterId, "two-12");
+    assert.ok(thread().includes("two says 13"));
+    click(captain("m-1"));
+    await settle(() => true, "any read", 300);
+    assert.deepEqual(reads(), []);
+  });
+
+  it("lists the folder again only once an event says it changed, and only while its Captain is open", async () => {
+    const listings = (id: string) => daemon.readsOf(`/v1/missions/${id}/workspace`);
+    daemon.forget();
+    await act(async () => {
+      daemon.stream().emit("workspace.updated", { mission_id: "m-2", summary: "notes/m-2.md" });
+      await sleep(100);
+    });
+    await settle(() => true, "any listing", 1_400);
+    assert.equal(listings("m-2"), 0, "nobody looks at it");
+    click(captain("m-2"));
+    await settle(() => listings("m-2") > 0, "the listing");
+    assert.deepEqual(reads(), ["missions/m-2/workspace"]);
+    click(captain("m-1"));
+    await settle(() => true, "any read", 300);
+    click(captain("m-2"));
+    await settle(() => true, "any read", 300);
+    assert.deepEqual(reads(), []);
+  });
+
+  it("lists the open Captain's folder when an event says it changed", async () => {
+    await act(async () => {
+      captain("m-1").click();
+    });
+    daemon.forget();
+    await act(async () => {
+      daemon.stream().emit("workspace.updated", { mission_id: "m-1", summary: "notes/m-1.md" });
+    });
+    await settle(() => daemon.readsOf("/v1/missions/m-1/workspace") > 0, "the listing");
+    assert.equal(daemon.readsOf("/v1/missions/m-1/workspace"), 1);
   });
 
   it("does not ask an older daemon again for what it has said it does not have", async () => {
     // this daemon answers 404 to the progress and role-routing reads
+    click(captain("m-2"));
+    await settle(() => true, "any read", 300);
     click(captain("m-1"));
-    await settle(() => daemon.chatReads().length > 0, "the read of the room");
+    await settle(() => true, "any read", 300);
     assert.equal(reads().some((path) => /progress|role-routing/.test(path)), false);
   });
 
@@ -170,13 +217,13 @@ describe("opening a room", () => {
       await sleep(200);
     });
     click(captain("m-2"));
-    await settle(() => daemon.chatReads().length > 0, "the read of the room");
+    await settle(() => daemon.readsOf("/v1/missions/m-2/progress") > 0, "the read of the benchmarks");
     assert.equal(daemon.readsOf("/v1/missions/m-2/progress"), 1);
     assert.equal(daemon.readsOf("/v1/missions/m-2/role-routing"), 1);
     click(captain("m-1"));
-    await settle(() => daemon.chatReads().length > 0, "the read of the room");
+    await settle(() => true, "any read", 300);
     click(captain("m-2"));
-    await settle(() => daemon.chatReads().length > 0, "the read of the room");
+    await settle(() => true, "any read", 300);
     assert.equal(daemon.readsOf("/v1/missions/m-2/progress"), 0);
   });
 

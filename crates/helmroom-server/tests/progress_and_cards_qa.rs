@@ -408,6 +408,24 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
         .expect("worker progress set");
     assert_eq!(worker_set.status(), 403);
 
+    // Only policy will change between these two browse requests.
+    let root = state.store.shared_workspace_dir(&mission.id);
+    std::fs::create_dir_all(root.join("study/holdout_vault")).expect("vault");
+    std::fs::write(root.join("study/holdout_vault/labels.jsonl"), "test").expect("labels");
+    let browse = || {
+        client
+            .get(format!("{url}/v1/missions/{mid}/workspace?mode=browse"))
+            .bearer_auth(&worker_tok)
+    };
+    let open = browse().send().await.expect("unsealed listing");
+    let open_tag = open.headers()["etag"].clone();
+    assert!(
+        open.text()
+            .await
+            .expect("listing")
+            .contains("holdout_vault/labels.jsonl")
+    );
+
     // Captain publishes mission progress cleanly
     let cap_set = client
         .put(format!("{url}/v1/missions/{mid}/progress"))
@@ -425,6 +443,21 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
     assert!(saved_prog.payload.brief.is_some());
     assert!(saved_prog.payload.research.is_some());
     assert!(!saved_prog.paused);
+
+    let sealed = browse()
+        .header("if-none-match", &open_tag)
+        .send()
+        .await
+        .expect("sealed listing");
+    assert_eq!(sealed.status(), 200);
+    assert_ne!(sealed.headers()["etag"], open_tag);
+    assert!(
+        !sealed
+            .text()
+            .await
+            .expect("listing")
+            .contains("holdout_vault")
+    );
 
     // 2a. Server-side redaction of sealed benchmark provenance for Worker principals
     let op_prog_resp: helmroom_core::progress::MissionProgressResponse = client

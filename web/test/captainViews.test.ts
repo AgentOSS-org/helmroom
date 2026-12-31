@@ -60,6 +60,35 @@ describe("what is kept of each Captain", () => {
   });
 });
 
+describe("the shared folder of a Captain", () => {
+  it("is known for every Captain once it is known for one", () => {
+    const views = createCaptainViews();
+    const told: string[] = [];
+    views.subscribe("m-2", () => told.push("m-2"));
+    assert.equal(views.sharedDirOf("m-2"), "");
+    views.update("m-1", { sharedDir: "/home/dub/shared/m-1" });
+    assert.equal(views.sharedDirOf("m-2"), "/home/dub/shared/m-2");
+    assert.equal(views.sharedDirOf(null), "");
+    assert.deepEqual(told, ["m-2"], "whoever shows another Captain hears of it");
+    views.update("m-2", { sharedDir: "/home/dub/shared/m-2", files: files() });
+    views.update("m-3", { sharedDir: "/home/dub/shared/m-3" });
+    assert.deepEqual(told, ["m-2", "m-2"]);
+    assert.equal(views.sharedDirOf("m-2"), "/home/dub/shared/m-2");
+  });
+
+  it("is only guessed from a folder that is named after its Captain", () => {
+    const views = createCaptainViews();
+    views.update("m-1", { sharedDir: "C:\\helmroom\\shared\\m-1" });
+    assert.equal(views.sharedDirOf("m-2"), "C:\\helmroom\\shared\\m-2");
+    const odd = createCaptainViews();
+    odd.update("m-1", { sharedDir: "/data/elsewhere" });
+    assert.equal(odd.sharedDirOf("m-1"), "/data/elsewhere");
+    assert.equal(odd.sharedDirOf("m-2"), "");
+    odd.update("m-1", { sharedDir: "m-1" });
+    assert.equal(odd.sharedDirOf("m-2"), "");
+  });
+});
+
 describe("which reads can be left out", () => {
   it("are those that answered and that nothing has made stale since", () => {
     const views = createCaptainViews();
@@ -84,5 +113,65 @@ describe("which reads can be left out", () => {
     assert.equal(views.isFresh("m-1", "detail"), true);
     nowMs += 1;
     assert.equal(views.isFresh("m-1", "detail"), false);
+  });
+
+  it("are named apart, so that a change of the shared files makes nothing else stale", () => {
+    const views = createCaptainViews();
+    for (const id of ["m-1", "m-2"]) {
+      views.markRead(id, "workspace");
+      views.markRead(id, "detail");
+    }
+    views.markStale("m-1", "workspace");
+    assert.deepEqual(
+      ["m-1", "m-2"].map((id) => [views.isFresh(id, "workspace"), views.isFresh(id, "detail")]),
+      [[false, true], [true, true]],
+    );
+    views.markStale(null, "workspace");
+    assert.ok(!views.isFresh("m-2", "workspace") && views.isFresh("m-2", "detail"));
+    views.markStale(null);
+    assert.ok(!views.isFresh("m-2", "detail"));
+  });
+
+  it("do not include one that something made stale while it was under way", () => {
+    const views = createCaptainViews();
+    const first = views.startRead("m-1", "workspace", true);
+    views.markStale("m-1", "workspace");
+    first.answered();
+    assert.equal(views.isFresh("m-1", "workspace"), false, "its answer may be older than the change");
+    const again = views.startRead("m-1", "workspace", true);
+    views.markStale("m-2", "workspace");
+    views.markStale("m-1", "progress");
+    again.answered();
+    assert.equal(views.isFresh("m-1", "workspace"), true);
+    const across = views.startRead("m-1", "workspace", true);
+    views.markStale(null);
+    across.answered();
+    assert.equal(views.isFresh("m-1", "workspace"), false);
+    const blind = views.startRead("m-1", "workspace", false);
+    blind.answered();
+    assert.equal(views.isFresh("m-1", "workspace"), false, "nothing would tell of a change after it");
+  });
+
+  it("include one that is under way, so nobody asks for the same thing twice", () => {
+    const views = createCaptainViews();
+    assert.equal(views.isMissing("m-1", "detail"), true);
+    const read = views.startRead("m-1", "detail", true);
+    assert.equal(views.isMissing("m-1", "detail"), false);
+    assert.equal(views.isMissing("m-1", "progress"), true);
+    assert.equal(views.isMissing("m-2", "detail"), true);
+    views.markStale("m-1", "detail");
+    assert.equal(views.isMissing("m-1", "detail"), true, "its answer may come from before the change");
+    const next = views.startRead("m-1", "detail", true);
+    read.answered();
+    read.ended();
+    assert.equal(views.isMissing("m-1", "detail"), false, "the later one is still on its way");
+    next.ended();
+    assert.equal(views.isMissing("m-1", "detail"), true, "it failed");
+    const last = views.startRead("m-1", "detail", true);
+    last.answered();
+    last.ended();
+    assert.deepEqual([views.isMissing("m-1", "detail"), views.isFresh("m-1", "detail")], [false, true]);
+    views.startRead("m-2", "detail", false);
+    assert.equal(views.isMissing("m-2", "detail"), true);
   });
 });

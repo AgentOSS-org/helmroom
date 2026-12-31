@@ -22,6 +22,24 @@ impl Validator {
         headers: &HeaderMap,
         resource: &impl Serialize,
     ) -> Result<Self, CaptainError> {
+        Self::from_revision(
+            state,
+            principal,
+            headers,
+            &(
+                resource,
+                state.store.data_revision()?,
+                state.supervisor.run_revision(),
+            ),
+        )
+    }
+
+    pub(super) fn from_revision(
+        state: &AppState,
+        principal: &Principal,
+        headers: &HeaderMap,
+        resource: &impl Serialize,
+    ) -> Result<Self, CaptainError> {
         // Principal includes workspace, actor, token ID, mission/worker bounds
         // and scopes. Restarting the daemon resets SQLite and run counters.
         let session = if principal.token_id.is_none() {
@@ -36,8 +54,6 @@ impl Validator {
             principal,
             session,
             resource,
-            state.store.data_revision()?,
-            state.supervisor.run_revision(),
         );
         let bytes = serde_json::to_vec(&key).map_err(|err| {
             CaptainError::new(
@@ -64,25 +80,33 @@ impl Validator {
         Ok(Self { tag, matched })
     }
 
-    pub(super) fn respond(
-        self,
-        load: impl FnOnce() -> Result<Response, CaptainError>,
-    ) -> Result<Response, CaptainError> {
-        let mut response = if self.matched {
+    pub(super) fn not_modified(&self) -> Option<Response> {
+        self.matched.then(|| {
             let mut response = StatusCode::NOT_MODIFIED.into_response();
             response
                 .headers_mut()
                 .insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL_VERSION));
-            response
-        } else {
-            load()?
-        };
+            self.attach(response)
+        })
+    }
+
+    fn attach(&self, mut response: Response) -> Response {
         let headers = response.headers_mut();
-        headers.insert(header::ETAG, self.tag);
+        headers.insert(header::ETAG, self.tag.clone());
         headers.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-cache"),
         );
-        Ok(response)
+        response
+    }
+
+    pub(super) fn respond(
+        self,
+        load: impl FnOnce() -> Result<Response, CaptainError>,
+    ) -> Result<Response, CaptainError> {
+        match self.not_modified() {
+            Some(response) => Ok(response),
+            None => Ok(self.attach(load()?)),
+        }
     }
 }

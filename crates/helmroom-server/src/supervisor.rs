@@ -54,7 +54,7 @@ use crate::stdout_frame::StdoutLines;
 mod sandbox_seam;
 use sandbox_seam::{RemoteRun, launch_harness};
 
-const CURRENT_BRIEFING_VERSION: i64 = 13;
+const CURRENT_BRIEFING_VERSION: i64 = 14;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorkerReplyDestination {
@@ -2055,6 +2055,56 @@ impl Supervisor {
         self.notify_pending_reports(mission_id);
     }
 
+    /// Use the live values before the full view fills in default idle labels.
+    /// An agent can have an inbox even before its first turn starts.
+    pub(crate) fn get_lite_mission_run_states(
+        &self,
+        mission: &Mission,
+        workers: &[Worker],
+    ) -> (AgentRunStatus, BTreeMap<String, AgentRunStatus>) {
+        let (captain, _) = self.get_mission_run_states(mission, &[]);
+        let queued: HashSet<_> = self
+            .agent_inboxes
+            .lock()
+            .iter()
+            .filter(|(_, inbox)| !inbox.items.is_empty())
+            .map(|(key, _)| key.clone())
+            .collect();
+        let states = self.run_states.lock();
+        let mut live = Vec::new();
+        for worker in workers {
+            let key = run_state_key(&mission.id, Some(&worker.id));
+            let current = states
+                .get(&key)
+                .filter(|st| st.provider == worker.provider && st.model == worker.model);
+            if !current.is_some_and(has_run_detail) && !queued.contains(&key) {
+                continue;
+            }
+            let status = current.cloned().unwrap_or_else(|| {
+                AgentRunStatus::idle(
+                    worker.provider,
+                    &worker.model,
+                    worker.session_id.is_some(),
+                    worker.updated_at,
+                )
+            });
+            live.push((worker, key, status));
+        }
+        drop(states);
+        let workers = live
+            .into_iter()
+            .map(|(worker, key, mut status)| {
+                if status.is_busy() || queued.contains(&key) {
+                    status = self.enrich_run_status(&key, status, worker.cache_telemetry());
+                } else {
+                    status.set_cache_telemetry(worker.cache_telemetry());
+                }
+                (worker.id.as_str().to_owned(), status)
+            })
+            .collect();
+        (captain, workers)
+    }
+
     #[must_use]
     pub fn get_mission_run_states(
         &self,
@@ -2401,6 +2451,14 @@ impl Supervisor {
         project_name: Option<&str>,
     ) -> String {
         self.render_node_system_prompt(mission, worker, parent_name, project_name)
+    }
+
+    pub(crate) fn focus_snapshot(
+        &self,
+        principal: &Principal,
+        mission: &MissionId,
+    ) -> crate::events::FocusSnapshot {
+        self.events_tx.focus_snapshot(principal, mission)
     }
 
     pub(crate) fn subscribe_frames(&self) -> broadcast::Receiver<Arc<Frame>> {
@@ -8320,6 +8378,15 @@ pub fn compose_coalesced_batch(
     }
 }
 
+fn has_run_detail(status: &AgentRunStatus) -> bool {
+    // AgentRunStatus::idle supplies these two placeholders even without activity.
+    status.phase != "idle"
+        || status.queued_turns > 0
+        || !matches!(status.detail.as_str(), "" | "Ready" | "Active session")
+        || status.sandbox.is_some()
+        || status.waiting_on_background
+}
+
 fn run_state_key(mission_id: &MissionId, worker_id: Option<&WorkerId>) -> String {
     match worker_id {
         Some(wid) => format!("{}:{}", mission_id.as_str(), wid.as_str()),
@@ -8570,6 +8637,17 @@ fn build_captain_system_prompt(
         );
     }
     if mission.hillclimb_enabled {
+        if worker.is_none() {
+            lines.push(concat!(
+                "- Write the Brief for a person who has never read the chat. Use plain English and spell out unfamiliar terms. ",
+                "In `brief.summary` (up to 2,400 characters), explain what the system does, how its parts work together, what changed and what still fails. ",
+                "Make each `learnings[].details` self-contained. Describe the experiment, what you discovered, why it worked or failed, and what you changed or kept as a result. ",
+                "Give concrete evidence such as the before and after scores, units and sample size. Separate measured results from guesses. ",
+                "In `research.findings[].takeaway`, explain the evidence and why it matters for this system. Avoid cryptic shorthand. ",
+                "Link each learning to its `idea_id`, `benchmark_ids` and `finding_ids` when available. Credit `found_by` and `found_by_role`, and link the full report with a `file_path` relative to `$HELMROOM_SHARED_DIR`. ",
+                "Keep sealed holdout details private."
+            ).to_string());
+        }
         lines.push(
             "- Hillclimb mode is ENABLED for this room: publish benchmarks, lineage, ideas, gaps & brief via `helmroom progress show|set|clear --mission \"$HELMROOM_MISSION_ID\" ...` (with sealed holdout `vault_path` locks enforced against crewmates), inspect configured specialist models anytime via `helmroom progress roles --mission \"$HELMROOM_MISSION_ID\" --json`, post inline cards via `helmroom card post|list|update --mission \"$HELMROOM_MISSION_ID\" ...` (`decision`, `notice`, `media_compare`, `ab_pick`), and spawn specialists with `--role scout|researcher|implementer|reviewer|evaluator`."
                 .to_string(),
@@ -11282,6 +11360,35 @@ mod tests {
     }
 
     #[test]
+    fn lite_states_keep_idle_agents_with_extra_information() {
+        let mut idle =
+            AgentRunStatus::idle(ProviderPlan::Claude, "model", false, SystemClock.now());
+        assert!(!has_run_detail(&idle));
+        idle.detail.clear();
+        assert!(!has_run_detail(&idle));
+        assert!(has_run_detail(&AgentRunStatus {
+            detail: "Paused by operator".into(),
+            ..idle.clone()
+        }));
+        assert!(has_run_detail(&AgentRunStatus {
+            queued_turns: 1,
+            ..idle.clone()
+        }));
+        assert!(has_run_detail(&AgentRunStatus {
+            waiting_on_background: true,
+            ..idle.clone()
+        }));
+        assert!(has_run_detail(&AgentRunStatus {
+            sandbox: Some(SandboxRunNote {
+                stage: "running".into(),
+                provider: "local".into(),
+                detail: String::new()
+            }),
+            ..idle
+        }));
+    }
+
+    #[test]
     fn agent_state_events_carry_the_run_status_in_write_order() {
         let (_tmp, _store, sup) = setup_live_supervisor();
         let ws = WorkspaceId::default_workspace();
@@ -11958,9 +12065,8 @@ mod tests {
             .enable_mission_hillclimb(&op, &mission.id)
             .expect("enable hillclimb");
         store
-            .put_mission_role_routing(
+            .put_default_role_routing(
                 &op,
-                &mission.id,
                 &helmroom_core::RoleRoutingConfig {
                     roles: vec![
                         helmroom_core::RoleRouting {
@@ -12015,6 +12121,32 @@ mod tests {
             )
         );
         assert!(prompt.contains("any connected `:free` / zero-cost model is allowed"));
+        for field in [
+            "brief.summary",
+            "learnings[].details",
+            "research.findings[].takeaway",
+            "file_path",
+            "idea_id",
+            "benchmark_ids",
+        ] {
+            assert!(prompt.contains(field), "missing {field}");
+        }
+        store
+            .put_mission_role_routing(
+                &op,
+                &mission.id,
+                &helmroom_core::RoleRoutingConfig::default(),
+            )
+            .expect("override the inherited pools with an empty list");
+        let overridden = sup.render_node_system_prompt(&mission, None, None, None);
+        assert!(!overridden.contains("implementer: codex / gpt-5.4"));
+        store
+            .delete_mission_role_routing(&op, &mission.id)
+            .expect("restore the defaults");
+        assert_eq!(
+            sup.render_node_system_prompt(&mission, None, None, None),
+            prompt
+        );
     }
 
     fn outcome_from_lines(

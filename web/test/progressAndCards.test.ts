@@ -472,9 +472,7 @@ describe("progress benchmarks, lineage, and chat card helpers", () => {
       ],
       baselines: [{ label: "Best rival", value: 54 }],
     });
-    assert.ok(bounds.min <= 48);
-    assert.ok(bounds.max >= 61);
-    assert.equal(bounds.ticks.length, 4);
+    assert.deepEqual(bounds, { min: 45, max: 65, ticks: [45, 50, 55, 60, 65] });
 
     const pts = computeSparklinePoints([48, 52, 61], 56, 22);
     assert.equal(pts.length, 3);
@@ -584,7 +582,7 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
       tableBtn.click();
     });
     assert.ok(container.textContent?.includes("Since start"));
-    assert.ok(container.textContent?.includes("vs Best"));
+    assert.ok(container.textContent?.includes("vs best"));
     assert.ok(container.textContent?.includes("#1t"));
 
     // Switch to Group by: Origin

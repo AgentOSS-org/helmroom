@@ -23,7 +23,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::http::{
-    AppState, check_proto, err_response, ok_json, resolve_request_principal, try_acquire_permit,
+    AppState, check_proto, err_response, get_workspace, ok_json, on_blocking_pool,
+    resolve_request_principal, try_acquire_permit,
 };
 use crate::supervisor::RuntimeMode;
 
@@ -35,6 +36,11 @@ pub struct ListCardsQuery {
 
 pub fn progress_routes() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/v1/workspace", get(get_workspace))
+        .route(
+            "/v1/settings/role-routing",
+            get(get_default_role_routing).put(put_default_role_routing),
+        )
         .route(
             "/v1/missions/{id}/progress",
             get(get_mission_progress)
@@ -51,7 +57,9 @@ pub fn progress_routes() -> Router<Arc<AppState>> {
         )
         .route(
             "/v1/missions/{id}/role-routing",
-            get(get_mission_role_routing).put(put_mission_role_routing),
+            get(get_mission_role_routing)
+                .put(put_mission_role_routing)
+                .delete(delete_mission_role_routing),
         )
         .route(
             "/v1/missions/{id}/hillclimb",
@@ -71,6 +79,17 @@ pub fn progress_routes() -> Router<Arc<AppState>> {
 #[must_use]
 pub fn progress_openapi_entries() -> Vec<(&'static str, Value)> {
     vec![
+        (
+            "/v1/workspace",
+            json!({ "get": { "summary": "Read the workspace Crew and Hillclimb defaults (operator only)" } }),
+        ),
+        (
+            "/v1/settings/role-routing",
+            json!({
+                "get": { "summary": "Read the default Hillclimb specialist models (operator only)" },
+                "put": { "summary": "Set the default Hillclimb specialist models (operator only)" }
+            }),
+        ),
         (
             "/v1/missions/{id}/progress",
             json!({
@@ -94,8 +113,9 @@ pub fn progress_openapi_entries() -> Vec<(&'static str, Value)> {
         (
             "/v1/missions/{id}/role-routing",
             json!({
-                "get": { "summary": "Read operator-owned specialist role routing pools, councils, and wildcards" },
-                "put": { "summary": "Save operator-owned specialist role routing rules (Pool, Council, Cheapest, wildcards, free models)" }
+                "get": { "summary": "Read this Captain's effective Hillclimb routing and its source" },
+                "put": { "summary": "Override Hillclimb specialist models for this Captain (operator only)" },
+                "delete": { "summary": "Reset this Captain to the workspace Hillclimb defaults (operator only)" }
             }),
         ),
         (
@@ -750,33 +770,27 @@ pub async fn enable_mission_hillclimb(
     }
 }
 
+async fn get_default_role_routing(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    routing_request(state, headers, RoutingRequest::Read(None)).await
+}
+
+async fn put_default_role_routing(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RoleRoutingConfig>,
+) -> Response {
+    routing_request(state, headers, RoutingRequest::Save(None, req)).await
+}
+
 pub async fn get_mission_role_routing(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mission_id = match MissionId::parse(&id) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    match state
-        .store
-        .get_mission_role_routing(&principal, &mission_id)
-    {
-        Ok(resp) => ok_json(resp),
-        Err(err) => err_response(err),
-    }
+    routing_request(state, headers, RoutingRequest::Read(Some(id))).await
 }
 
 pub async fn put_mission_role_routing(
@@ -785,68 +799,109 @@ pub async fn put_mission_role_routing(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<RoleRoutingConfig>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
+    routing_request(state, headers, RoutingRequest::Save(Some(id), req)).await
+}
+
+async fn delete_mission_role_routing(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    routing_request(state, headers, RoutingRequest::Reset(id)).await
+}
+
+enum RoutingRequest {
+    Read(Option<String>),
+    Save(Option<String>, RoleRoutingConfig),
+    Reset(String),
+}
+
+async fn routing_request(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    request: RoutingRequest,
+) -> Response {
+    let permit = match try_acquire_permit(&state) {
         Ok(p) => p,
         Err(r) => return r,
     };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
+    on_blocking_pool(async move {
+        let _permit = permit;
+        handle_routing_request(&state, &headers, request)
+            .await
+            .unwrap_or_else(err_response)
+    })
+    .await
+}
+
+async fn handle_routing_request(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    request: RoutingRequest,
+) -> Result<Response, CaptainError> {
+    check_proto(headers)?;
+    let mutation = !matches!(request, RoutingRequest::Read(_));
+    let principal = resolve_request_principal(state, headers, mutation)?;
+    // Check authority before any potentially expensive provider lookup.
+    if mutation
+        && !matches!(
+            principal.actor_type,
+            ActorType::Operator | ActorType::System
+        )
+    {
+        return Err(CaptainError::new(
+            ErrorCode::Forbidden,
+            "Only the human operator may modify specialist role routing.",
+            "Ask the operator to adjust Hillclimb specialist models.",
+        ));
     }
-    let principal = match resolve_request_principal(&state, &headers, true) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mission_id = match MissionId::parse(&id) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    for rr in &req.roles {
-        for entry in &rr.entries {
-            if let ModelSelector::Exact { provider, model } = &entry.selector
-                && let Err(err) = crate::http::validate_provider_model_effort(
-                    &state,
-                    &principal.workspace_id,
-                    *provider,
-                    Some(model.as_str()),
-                    Some(entry.effort),
-                )
-                .await
-            {
-                return err_response(err);
+    let response = match request {
+        RoutingRequest::Read(None) => ok_json(
+            state
+                .store
+                .get_default_role_routing_for_principal(&principal)?,
+        ),
+        RoutingRequest::Read(Some(id)) => ok_json(
+            state
+                .store
+                .get_mission_role_routing(&principal, &MissionId::parse(&id)?)?,
+        ),
+        RoutingRequest::Save(id, req) => {
+            let mission = id.as_deref().map(MissionId::parse).transpose()?;
+            let config = req.validate()?;
+            for rule in &config.roles {
+                for entry in &rule.entries {
+                    if let ModelSelector::Exact { provider, model } = &entry.selector {
+                        crate::http::validate_provider_model_effort(
+                            state,
+                            &principal.workspace_id,
+                            *provider,
+                            Some(model),
+                            Some(entry.effort),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            match mission {
+                Some(mid) => ok_json(
+                    state
+                        .store
+                        .put_mission_role_routing(&principal, &mid, &config)?,
+                ),
+                None => ok_json(state.store.put_default_role_routing(&principal, &config)?),
             }
         }
+        RoutingRequest::Reset(id) => ok_json(
+            state
+                .store
+                .delete_mission_role_routing(&principal, &MissionId::parse(&id)?)?,
+        ),
+    };
+    if mutation {
+        state.supervisor.publish_latest_events(&principal, 0);
     }
-    match state
-        .store
-        .put_mission_role_routing(&principal, &mission_id, &req)
-    {
-        Ok(resp) => {
-            let summary = format!(
-                "Updated specialist role routing ({} role rule(s))",
-                resp.config.roles.len()
-            );
-            let _ = state.store.append_event(
-                &principal.workspace_id,
-                Some(&mission_id),
-                None,
-                principal.actor_type,
-                &principal.actor_id,
-                "progress.updated",
-                &summary,
-            );
-            let _ = state.store.record_audit(
-                &principal.workspace_id,
-                principal.actor_type,
-                &principal.actor_id,
-                "role_routing.update",
-                mission_id.as_str(),
-                &summary,
-            );
-            state.supervisor.publish_latest_events(&principal, 0);
-            ok_json(resp)
-        }
-        Err(err) => err_response(err),
-    }
+    Ok(response)
 }
 
 pub async fn update_mission_role_profiles(
@@ -1340,4 +1395,327 @@ pub fn progress_mcp_tool_schemas() -> Vec<Value> {
             }
         }),
     ]
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    use crate::{AppConfig, Supervisor, build_router};
+    use helmroom_core::Scope;
+    use helmroom_store::CaptainStore;
+    use reqwest::{Client, RequestBuilder};
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+
+    type Error = Box<dyn std::error::Error>;
+
+    struct Server {
+        url: String,
+        store: Arc<CaptainStore>,
+        op: Principal,
+        mission: MissionId,
+        token: String,
+        _shutdown: watch::Sender<bool>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Server {
+        async fn start() -> Result<Self, Error> {
+            let dir = tempfile::tempdir()?;
+            let store = Arc::new(CaptainStore::open(dir.path().join("routing.db"))?);
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let listen = listener.local_addr()?;
+            let url = format!("http://{listen}");
+            let supervisor = Arc::new(Supervisor::new(
+                Arc::clone(&store),
+                RuntimeMode::SimulatedDemo,
+                url.clone(),
+            ));
+            let (shutdown, rx) = watch::channel(false);
+            let state = Arc::new(AppState::new(
+                Arc::clone(&store),
+                supervisor,
+                AppConfig {
+                    listen,
+                    data_dir: dir.path().into(),
+                    assets_dir: None,
+                    secure_cookies: false,
+                    allow_unbootstrapped_loopback: true,
+                    no_terminal: true,
+                },
+                rx.clone(),
+            )?);
+            let op = Principal::operator(WorkspaceId::default_workspace(), "local");
+            let mission = store
+                .create_mission(&op, "Test", "Measure", "", "main", ProviderPlan::Claude)?
+                .id;
+            store.enable_mission_hillclimb(&op, &mission)?;
+            let (_, token) = store.mint_token(
+                &op,
+                "test-captain",
+                ActorType::Captain,
+                &format!("captain:{}", mission.as_str()),
+                Some(&mission),
+                None,
+                Scope::captain_scopes(),
+                Some(3600),
+            )?;
+            let router = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
+            tokio::spawn(async move {
+                let mut rx = rx;
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx.changed().await;
+                    })
+                    .await;
+            });
+            Ok(Self {
+                url,
+                store,
+                op,
+                mission,
+                token,
+                _shutdown: shutdown,
+                _dir: dir,
+            })
+        }
+
+        fn global(&self) -> String {
+            format!("{}/v1/settings/role-routing", self.url)
+        }
+
+        fn room(&self) -> String {
+            format!(
+                "{}/v1/missions/{}/role-routing",
+                self.url,
+                self.mission.as_str()
+            )
+        }
+
+        async fn spawn_reviewer(&self, client: &Client, name: &str) -> Result<Value, Error> {
+            response(
+                client
+                    .post(format!("{}/v1/workers", self.url))
+                    .bearer_auth(&self.token)
+                    .json(&json!({
+                        "mission_id": self.mission, "name": name, "title": "Check results",
+                        "role": "reviewer", "prompt": "Review the benchmark"
+                    })),
+            )
+            .await
+        }
+    }
+
+    async fn response(request: RequestBuilder) -> Result<Value, Error> {
+        Ok(request.send().await?.error_for_status()?.json().await?)
+    }
+
+    fn config(provider: &str, model: &str) -> Value {
+        json!({
+            "roles": [{"role": "reviewer", "entries": [{
+                "id":"review", "selector":{"kind":"exact","provider":provider,"model":model},
+                "effort":"high"
+            }]}]
+        })
+    }
+
+    #[tokio::test]
+    async fn routing_openapi_covers_workspace_and_all_settings_and_mission_methods()
+    -> Result<(), Error> {
+        let server = Server::start().await?;
+        let doc = response(Client::new().get(format!("{}/v1/openapi.json", server.url))).await?;
+        for (path, methods) in [
+            ("/v1/workspace", &["get"][..]),
+            ("/v1/settings/role-routing", &["get", "put"][..]),
+            (
+                "/v1/missions/{id}/role-routing",
+                &["get", "put", "delete"][..],
+            ),
+        ] {
+            for method in methods {
+                assert!(
+                    doc["paths"][path][*method]["summary"].is_string(),
+                    "{method} {path}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn routing_inherits_overrides_and_resets_for_reads_and_spawns() -> Result<(), Error> {
+        let server = Server::start().await?;
+        let client = Client::new();
+        let initial = response(client.get(server.global())).await?;
+        assert_eq!(initial["config"], json!(RoleRoutingConfig::default()));
+        assert!(initial["updated_at"].is_null());
+        let global = response(
+            client
+                .put(server.global())
+                .json(&config("gemini", "gemini-4-neon")),
+        )
+        .await?;
+        assert_eq!(global["updated_by"], "local");
+        assert!(global["updated_at"].is_i64());
+        assert_eq!(response(client.get(server.global())).await?, global);
+        let snapshot = response(client.get(format!("{}/v1/workspace", server.url))).await?;
+        assert_eq!(snapshot["default_role_routing"], global["config"]);
+        assert!(snapshot["worker_defaults"].is_object());
+        let inherited = response(client.get(server.room()).bearer_auth(&server.token)).await?;
+        assert_eq!(inherited["config"], global["config"]);
+        assert_eq!(inherited["updated_at"], global["updated_at"]);
+        assert_eq!(inherited["source"], "global");
+        assert_eq!(inherited["has_override"], false);
+        let first = server.spawn_reviewer(&client, "First").await?;
+        assert_eq!(first["model"], "gemini-4-neon");
+        assert_eq!(first["reasoning_effort"], "high");
+        let custom = response(client.put(server.room()).json(&config("codex", "gpt-5.4"))).await?;
+        assert_eq!(custom["source"], "captain");
+        assert_eq!(custom["has_override"], true);
+        assert_eq!(response(client.get(server.room())).await?, custom);
+        assert_eq!(
+            server.spawn_reviewer(&client, "Second").await?["model"],
+            "gpt-5.4"
+        );
+        assert_eq!(response(client.delete(server.room())).await?, inherited);
+        assert_eq!(response(client.get(server.room())).await?, inherited);
+        assert_eq!(
+            server.spawn_reviewer(&client, "Third").await?["model"],
+            "gemini-4-neon"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn routing_requires_an_operator_and_rejects_cross_site_writes() -> Result<(), Error> {
+        let server = Server::start().await?;
+        let client = Client::new();
+        let body = json!({"roles":[]});
+        for req in [
+            client.get(server.global()),
+            client.get(format!("{}/v1/workspace", server.url)),
+            client.put(server.global()).json(&body),
+            client.put(server.room()).json(&body),
+            client
+                .patch(format!(
+                    "{}/v1/missions/{}/progress/role-profiles",
+                    server.url,
+                    server.mission.as_str()
+                ))
+                .json(&json!({"role_profiles": []})),
+            client.delete(server.room()),
+        ] {
+            assert_eq!(req.bearer_auth(&server.token).send().await?.status(), 403);
+        }
+        let ws = &server.op.workspace_id;
+        let test_passphrase = format!("pw-{}", uuid::Uuid::new_v4());
+        let op = server
+            .store
+            .create_operator(ws, "owner", &test_passphrase)?;
+        let session =
+            server
+                .store
+                .complete_operator_login(ws, "local", &op.handle, Some(&op.id), true)?;
+        let cookie = format!("helmroom_session={session}");
+        assert_eq!(client.get(server.global()).send().await?.status(), 401);
+        for req in [
+            client.put(server.global()).json(&body),
+            client.delete(server.room()),
+        ] {
+            assert_eq!(
+                req.header("cookie", &cookie)
+                    .header("origin", "https://example.invalid")
+                    .send()
+                    .await?
+                    .status(),
+                403
+            );
+        }
+        let put = |value: Value| {
+            client
+                .put(server.global())
+                .header("cookie", &cookie)
+                .header("origin", &server.url)
+                .json(&value)
+        };
+        assert_eq!(
+            put(json!({"roles":[{"role":"general"}]}))
+                .send()
+                .await?
+                .status(),
+            400
+        );
+        assert!(
+            put(config("codex", "unknown-test-model"))
+                .send()
+                .await?
+                .status()
+                .is_client_error()
+        );
+        assert_eq!(server.store.get_default_role_routing(ws)?.updated_at, None);
+        assert_eq!(put(body).send().await?.status(), 200);
+        assert_eq!(
+            client
+                .delete(server.room())
+                .header("cookie", cookie)
+                .header("origin", &server.url)
+                .send()
+                .await?
+                .status(),
+            200
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn role_routing_changes_publish_scoped_sse_events_and_audit_entries() -> Result<(), Error>
+    {
+        let server = Server::start().await?;
+        let client = Client::new();
+        let mut stream = client
+            .get(format!("{}/v1/events", server.url))
+            .send()
+            .await?
+            .error_for_status()?;
+        response(
+            client
+                .put(server.global())
+                .json(&config("codex", "gpt-5.4")),
+        )
+        .await?;
+        response(client.put(server.room()).json(&json!({"roles":[]}))).await?;
+        response(client.delete(server.room())).await?;
+        let mut buffer = Vec::new();
+        let mut scopes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while scopes.len() < 3 {
+                buffer.extend_from_slice(&stream.chunk().await?.ok_or("event stream ended")?);
+                while let Some(end) = buffer.windows(2).position(|w| w == b"\n\n") {
+                    let frame: Vec<_> = buffer.drain(..end + 2).collect();
+                    let Some((_, data)) = std::str::from_utf8(&frame)?
+                        .split_once("event: role_routing.updated\ndata: ")
+                    else {
+                        continue;
+                    };
+                    let event: Value = serde_json::from_str(data)?;
+                    scopes.push(event.get("mission_id").ok_or("missing mission_id")?.clone());
+                }
+            }
+            Ok::<_, Error>(())
+        })
+        .await??;
+        assert_eq!(
+            scopes,
+            [Value::Null, json!(server.mission), json!(server.mission)]
+        );
+        let audit = server.store.list_audit(&server.op, 10)?;
+        assert_eq!(audit[0].action, "role_routing.reset");
+        assert_eq!(audit[0].target_id, server.mission.as_str());
+        assert_eq!(audit[1].action, "role_routing.update");
+        assert_eq!(audit[2].action, "role_routing.default.update");
+        assert_eq!(audit[2].target_id, server.op.workspace_id.as_str());
+        Ok(())
+    }
 }

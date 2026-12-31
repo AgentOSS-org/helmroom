@@ -124,6 +124,24 @@ describe("the live status store", () => {
     assert.equal(store.getWorkerRunState("w-1")?.phase, "idle");
   });
 
+  it("knows when an agent of the open Captain is busy with nobody knows what, and looks at no other crew", () => {
+    store.openCrewRunStates("m-1");
+    store.applyRunStateEvents([
+      report("m-1", null, thinking("")),
+      report("m-1", "w-1", thinking("")),
+      report("m-1", "w-2", thinking("Reading")),
+      report("m-1", "w-3", idle()),
+      report("m-2", null, thinking("")),
+    ]);
+    assert.deepEqual(["m-1", "m-2", "m-3"].map(store.lacksStatusDetail), [true, true, false]);
+    store.applyRunStateEvents([report("m-1", null, thinking("Writing"))]);
+    assert.equal(store.lacksStatusDetail("m-1"), true, "one of its crew is left");
+    store.applyRunStateEvents([report("m-1", "w-1", thinking("Testing"))]);
+    assert.equal(store.lacksStatusDetail("m-1"), false, "the same agents are still busy, and now it is known at what");
+    store.applyRunStateEvents([report("m-2", null, idle())]);
+    assert.equal(store.lacksStatusDetail("m-2"), false, "the open Captain's crew says nothing about another");
+  });
+
   it("says whether any agent is busy", () => {
     assert.equal(store.isAnyAgentBusy(), false);
     store.applyRunStateEvents([report("m-1", null, idle())]);

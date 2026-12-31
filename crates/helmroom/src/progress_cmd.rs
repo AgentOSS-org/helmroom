@@ -1,14 +1,15 @@
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 
 use clap::Subcommand;
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::progress::{
-    CardId, CardStatus, ChatCard, EnableHillclimbRequest, ListChatCardsResponse,
-    MAX_PROGRESS_JSON_BYTES, MissionProgress, MissionProgressResponse, MissionRoleRoutingResponse,
-    ModelSelector, PauseMissionProgressRequest, PostChatCardRequest, RespondChatCardRequest,
-    RespondChatCardResponse, UpdateChatCardRequest, UpsertMissionProgressRequest,
+    CardId, CardStatus, ChatCard, DefaultRoleRoutingResponse, EnableHillclimbRequest,
+    ListChatCardsResponse, MAX_PROGRESS_JSON_BYTES, MissionProgress, MissionProgressResponse,
+    MissionRoleRoutingResponse, ModelSelector, PauseMissionProgressRequest, PostChatCardRequest,
+    RespondChatCardRequest, RespondChatCardResponse, RoleRoutingConfig, RoleRoutingSource,
+    UpdateChatCardRequest, UpsertMissionProgressRequest,
 };
 use helmroom_core::types::{Mission, MissionId, WorkerId};
 use reqwest::Method;
@@ -64,11 +65,45 @@ pub enum ProgressCmd {
         #[arg(long, help = "Mission ID (defaults to $HELMROOM_MISSION_ID)")]
         mission: Option<String>,
     },
-    #[command(about = "List configured specialist role models available to spin up in this room")]
+    #[command(about = "Show which specialist models a Captain uses and where they were set")]
     Roles {
-        #[arg(long, help = "Mission ID (defaults to $HELMROOM_MISSION_ID)")]
+        #[arg(
+            long,
+            global = true,
+            conflicts_with = "global",
+            help = "Mission ID (defaults to $HELMROOM_MISSION_ID)"
+        )]
         mission: Option<String>,
+        #[arg(long, global = true, help = "Use workspace defaults (operator only)")]
+        global: bool,
+        #[command(subcommand)]
+        action: Option<RoleAction>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RoleAction {
+    #[command(
+        about = "Set specialist models from a JSON file, inline JSON or stdin (operator only)"
+    )]
+    Set {
+        #[arg(
+            long,
+            conflicts_with = "json_data",
+            help = "Path to a JSON role routing configuration"
+        )]
+        file: Option<PathBuf>,
+        #[arg(
+            long,
+            alias = "data",
+            help = "JSON object containing roles and optional free model settings"
+        )]
+        json_data: Option<String>,
+    },
+    #[command(
+        about = "Restore workspace defaults for a Captain, or clear them with --global (operator only)"
+    )]
+    Reset,
 }
 
 #[derive(Debug, Subcommand)]
@@ -173,6 +208,48 @@ fn resolve_mission_id(raw: Option<String>) -> Result<MissionId, CaptainError> {
         "Mission ID is required.",
         "Pass --mission <mission_id> or set HELMROOM_MISSION_ID.",
     ))
+}
+
+fn role_routing_path(mission: Option<String>, global: bool) -> Result<String, CaptainError> {
+    // Clap checks conflicts at each level, so also catch flags split across a subcommand.
+    if global && mission.is_some() {
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            "Choose one scope for specialist models.",
+            "Pass either --mission <id> or --global.",
+        ));
+    }
+    if global {
+        return Ok("/v1/settings/role-routing".to_string());
+    }
+    let mid = resolve_mission_id(mission)?;
+    Ok(format!("/v1/missions/{}/role-routing", mid.as_str()))
+}
+
+fn parse_role_config(raw: &str) -> Result<RoleRoutingConfig, CaptainError> {
+    let invalid = |err: serde_json::Error| {
+        CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("Invalid role routing JSON: {err}"),
+            "Provide a role routing configuration or the output of 'helmroom progress roles --json'.",
+        )
+    };
+    // Accept a saved CLI response as well as the PUT body. Ignoring a response
+    // wrapper would otherwise silently replace every rule with an empty list.
+    let value: Value = serde_json::from_str(raw).map_err(invalid)?;
+    let config = value.get("config").unwrap_or(&value);
+    if !["roles", "allow_any_free_models", "approved_free_models"]
+        .iter()
+        .any(|key| config.get(*key).is_some())
+    {
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            "The JSON contains no role settings.",
+            "Provide a roles array or use 'helmroom progress roles reset'.",
+        ));
+    }
+    let config: RoleRoutingConfig = serde::Deserialize::deserialize(config).map_err(invalid)?;
+    config.validate()
 }
 
 fn read_json_input(
@@ -390,54 +467,87 @@ pub async fn handle_progress_cmd(
             }
             Ok(())
         }
-        ProgressCmd::Roles { mission } => {
-            let mid = resolve_mission_id(mission)?;
-            let resp: MissionRoleRoutingResponse = api
-                .request_json::<(), _>(
-                    Method::GET,
-                    &format!("/v1/missions/{}/role-routing", mid.as_str()),
-                    None,
-                )
-                .await?;
-            if json {
-                emit_json(&resp)?;
-            } else if resp.config.roles.is_empty() {
-                print_line("No specialist role models configured; all roles use the Crew default.");
-            } else {
-                for rule in &resp.config.roles {
-                    if rule.entries.is_empty() {
-                        continue;
-                    }
-                    let items: Vec<String> = rule
-                        .entries
-                        .iter()
-                        .map(|e| match &e.selector {
-                            ModelSelector::Exact { provider, model } => {
-                                format!("{} / {} ({})", provider.id(), model, e.effort.as_str())
-                            }
-                            ModelSelector::Match {
-                                providers,
-                                max_cost,
-                            } => {
-                                let p = if providers.is_empty() {
-                                    "any plan".to_string()
-                                } else {
-                                    providers
-                                        .iter()
-                                        .map(|x| x.id())
-                                        .collect::<Vec<_>>()
-                                        .join("|")
-                                };
-                                let c = match max_cost {
-                                    Some(tier) => format!("any {}", tier.label()),
-                                    None => "any connected".to_string(),
-                                };
-                                format!("{c} [{p}] ({})", e.effort.as_str())
-                            }
-                        })
-                        .collect();
-                    print_line(&format!("{:<12} {}", rule.role.as_str(), items.join(", ")));
+        ProgressCmd::Roles {
+            mission,
+            global,
+            action,
+        } => {
+            let path = role_routing_path(mission, global)?;
+            let (method, config) = match action {
+                None => (Method::GET, None),
+                Some(RoleAction::Reset) if global => {
+                    (Method::PUT, Some(RoleRoutingConfig::default()))
                 }
+                Some(RoleAction::Reset) => (Method::DELETE, None),
+                Some(RoleAction::Set { file, json_data }) => {
+                    if file.is_none() && json_data.is_none() && io::stdin().is_terminal() {
+                        return Err(CaptainError::new(
+                            ErrorCode::InvalidInput,
+                            "A role routing configuration is required.",
+                            "Pass --file <path>, --json-data '<json>', or pipe JSON into stdin.",
+                        ));
+                    }
+                    let raw = read_json_input(file, json_data, MAX_PROGRESS_JSON_BYTES)?;
+                    (Method::PUT, Some(parse_role_config(&raw)?))
+                }
+            };
+            let (config, source) = if global {
+                let resp: DefaultRoleRoutingResponse =
+                    api.request_json(method, &path, config.as_ref()).await?;
+                if json {
+                    return emit_json(&resp);
+                }
+                (resp.config, RoleRoutingSource::Global)
+            } else {
+                let resp: MissionRoleRoutingResponse =
+                    api.request_json(method, &path, config.as_ref()).await?;
+                if json {
+                    return emit_json(&resp);
+                }
+                (resp.config, resp.source)
+            };
+            print_line(match source {
+                RoleRoutingSource::Global => "Hillclimb specialist models from global defaults",
+                RoleRoutingSource::Captain => {
+                    "Hillclimb specialist models from this Captain’s override"
+                }
+            });
+            if config.roles.iter().all(|rule| rule.entries.is_empty()) {
+                print_line("All roles use the Crew default.");
+            }
+            for rule in &config.roles {
+                if rule.entries.is_empty() {
+                    continue;
+                }
+                let items: Vec<String> = rule
+                    .entries
+                    .iter()
+                    .map(|e| match &e.selector {
+                        ModelSelector::Exact { provider, model } => {
+                            format!("{} / {} ({})", provider.id(), model, e.effort.as_str())
+                        }
+                        ModelSelector::Match {
+                            providers,
+                            max_cost,
+                        } => {
+                            let p = if providers.is_empty() {
+                                "any plan".to_string()
+                            } else {
+                                providers
+                                    .iter()
+                                    .map(|x| x.id())
+                                    .collect::<Vec<_>>()
+                                    .join("|")
+                            };
+                            let c = match max_cost {
+                                Some(tier) => format!("any {}", tier.label()),
+                                None => "any connected".to_string(),
+                            };
+                            format!("{c} [{p}] ({})", e.effort.as_str())
+                        }
+                    })
+                    .collect();
+                print_line(&format!("{:<12} {}", rule.role.as_str(), items.join(", ")));
             }
             Ok(())
         }
@@ -616,5 +726,77 @@ pub async fn handle_card_cmd(
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn role_settings_accept_saved_responses_and_reject_unrelated_json() -> Result<(), CaptainError>
+    {
+        let raw = parse_role_config(r#"{"roles":[],"allow_any_free_models":true}"#)?;
+        let saved =
+            parse_role_config(r#"{"config":{"allow_any_free_models":true},"source":"global"}"#)?;
+        assert_eq!(raw, saved);
+        assert!(saved.allow_any_free_models);
+        assert!(parse_role_config(r#"{"rules":[]}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn role_routing_scopes_and_actions_are_unambiguous() -> Result<(), clap::Error> {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["helmroom", "progress", "roles"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        for args in [&[][..], &["--mission", "m-1", "--json"]] {
+            assert!(matches!(
+                parse(args)?.command,
+                Some(Commands::Progress {
+                    action: ProgressCmd::Roles {
+                        global: false,
+                        action: None,
+                        ..
+                    }
+                })
+            ));
+        }
+        assert!(matches!(
+            parse(&["--global", "--json"])?.command,
+            Some(Commands::Progress {
+                action: ProgressCmd::Roles {
+                    global: true,
+                    mission: None,
+                    action: None
+                }
+            })
+        ));
+        parse(&["set", "--global", "--json-data", "{\"roles\":[]}", "--json"])?;
+        parse(&["--mission", "m-1", "set", "--file", "roles.json"])?;
+        parse(&["reset", "--mission", "m-1"])?;
+        parse(&["reset", "--global"])?;
+        assert!(parse(&["--mission", "m-1", "--global"]).is_err());
+        if let Ok(parsed) = parse(&["--global", "reset", "--mission", "m-1"]) {
+            let Some(Commands::Progress {
+                action:
+                    ProgressCmd::Roles {
+                        mission, global, ..
+                    },
+            }) = parsed.command
+            else {
+                panic!("expected a role routing command");
+            };
+            assert!(role_routing_path(mission, global).is_err());
+        }
+        assert!(parse(&["set", "--file", "a.json", "--data", "{}"]).is_err());
+        assert!(parse(&["typo"]).is_err());
+        Ok(())
     }
 }

@@ -19,7 +19,6 @@ import {
   saveDaemonConfig,
 } from "./api/client";
 import type {
-  AgentRunStatus,
   AuthStatus,
   ChatAttachment,
   ChatCard,
@@ -36,6 +35,7 @@ import type {
   ProviderStatus,
   RespondChatCardRequest,
   RoleRoutingConfig,
+  RoleRoutingSource,
   SandboxDetectResponse,
   SandboxInstance,
   SandboxKindInfo,
@@ -78,6 +78,7 @@ import {
   type WorkersByMission,
 } from "./lib/fleetSync";
 import { createFrameBatcher } from "./lib/frameBatcher";
+import { nextFrame } from "./lib/nextFrame";
 import { useKeyedMemo } from "./lib/keyedMemo";
 import { useStableCallback } from "./lib/stableCallback";
 import { watchLiveBeat } from "./lib/liveBeat";
@@ -89,6 +90,8 @@ import {
 } from "./lib/captainViews";
 import { prependOlder } from "./lib/chatMerge";
 import {
+  CHAT_OPEN_SIZE,
+  CHAT_WARM_SIZE,
   chatEventTouchesRoom,
   createChatReader,
   messageInRoom,
@@ -104,6 +107,7 @@ import {
   type LiveEventHandler,
 } from "./lib/eventStream";
 import { createSentEchoes, makePendingMessage } from "./lib/pendingChat";
+import { roleRoutingSourceOf } from "./lib/progress";
 import { applyMapRunEvents, seedMapRunStates, useMapAnyBusy } from "./lib/mapRunStates";
 import {
   ROOM_STORE_LIMITS,
@@ -112,15 +116,15 @@ import {
   type RoomStore,
 } from "./lib/roomStore";
 import { resetRoomUi, setRoomUi } from "./lib/roomUiState";
-import { captainsToWarm, warmInTurn, watchRoomRows } from "./lib/roomWarmup";
+import { captainsToWarm, warmInTurn, watchRoomRows, whenIdle } from "./lib/roomWarmup";
 import { createDetailRefreshScheduler, detailNeedForEvent } from "./lib/roomDetailSync";
 import {
   applyRunStateEvents,
   forgetHeldCrews,
   forgetWorkerRunState,
-  getBusyCrewRunStates,
   getCaptainRunState,
   getWorkerRunState,
+  lacksStatusDetail,
   openCrewRunStates,
   reconcileCaptainRunStates,
   reconcileWorkerRunStates,
@@ -180,7 +184,6 @@ import {
   type SandboxSettingsRequest,
 } from "./utils/sandboxes";
 import { sandboxAgentAccountNote } from "./utils/sandboxOnboarding";
-import { isRunStateBusy } from "./utils/workerActivity";
 import {
   createTurnEndWatch,
   runStateEventKey,
@@ -251,22 +254,22 @@ const PROMPT_DROP_DELAY_MS = 1_000;
 const ROW_PATCH_GAP_MS = 250;
 /** Shortest time between two whole reloads that gaps in the live events ask for. */
 const RESYNC_MIN_GAP_MS = 5_000;
+/** How long after the first of a burst of changes the open workspace is listed again. */
+const WORKSPACE_SETTLE_MS = 1_200;
+/** Shortest time between two listings of one workspace that live events ask for. */
+const WORKSPACE_MIN_GAP_MS = 2_500;
+/**
+ * How long the statuses of a crew that has just come on screen may take to arrive before they are read.
+ * why: the daemon sends them within a few milliseconds of being told who is on screen, while a read of the
+ * whole Captain can bring half a megabyte. An older daemon sends none, and its room waits this long for them.
+ */
+const FOCUS_GRACE_MS = 280;
 
 /**
  * How long after a turn ends the open room's detail is read.
  * why: the Captain's row carries its usage, context, session and cache numbers, and they change when a turn ends
  */
 const TURN_END_DETAIL_DELAY_MS = 400;
-
-/**
- * Whether an agent of the open Captain is known to be busy, but not at what.
- * why: of a Captain nobody looks at, the daemon says only who starts and who stops
- */
-function hasThinRunState(missionId: string): boolean {
-  const isThin = (status: AgentRunStatus | null | undefined) =>
-    isRunStateBusy(status) && status?.detail === "";
-  return isThin(getCaptainRunState(missionId)) || Object.values(getBusyCrewRunStates()).some(isThin);
-}
 
 type ChatRoomProps = ComponentProps<typeof ChatRoom>;
 
@@ -288,13 +291,16 @@ const LiveChatRoom = memo(function LiveChatRoom({
   | "sharedDir"
   | "missionProgress"
   | "missionRoleRouting"
+  | "missionRoleRoutingSource"
 > & {
   readonly rooms: RoomStore;
   readonly views: CaptainViews;
   readonly roomKey: string;
 }) {
   const chat = useRoomChat(rooms, roomKey);
-  const view = useCaptainView(views, props.mission?.id ?? null);
+  const missionId = props.mission?.id ?? null;
+  const view = useCaptainView(views, missionId);
+  const sharedDir = useCaptainSharedDir(views, missionId);
   return (
     <ChatRoom
       {...props}
@@ -302,9 +308,10 @@ const LiveChatRoom = memo(function LiveChatRoom({
       messagesRoomKey={chat ? roomKey : ""}
       hasMoreMessages={chat?.hasMore ?? false}
       loadingOlderMessages={chat?.loadingOlder ?? false}
-      sharedDir={view.sharedDir}
+      sharedDir={sharedDir}
       missionProgress={view.progress}
       missionRoleRouting={view.roleRouting}
+      missionRoleRoutingSource={view.roleRoutingSource}
     />
   );
 });
@@ -494,8 +501,14 @@ export function App() {
   activePeerKeyRef.current = activePeerKey;
   const sharedDir = useCaptainSharedDir(captainViews, selectedMissionId);
   const wsInFlightRef = useRef<Set<string>>(new Set());
+  /** Captains whose workspace was asked for while a listing of it was under way. */
+  const wsPendingRef = useRef<Set<string>>(new Set());
   const wsLastFetchAtRef = useRef<Map<string, number>>(new Map());
   const wsLoadedMissionRef = useRef<string | null>(null);
+  /** Reads the open Captain when the statuses of its busy agents do not come by themselves. */
+  const focusGraceTimerRef = useRef<number | undefined>(undefined);
+  /** Whether the crew panel shows the shared files now, and not the crew. */
+  const workspaceShownRef = useRef(false);
   const [openedFilePane, setOpenedFilePane] = useState<SharedFile | null>(null);
   const [filePaneLoading, setFilePaneLoading] = useState(false);
   const [workspaceNotice, setWorkspaceNotice] = useState<WorkspaceNotice | null>(null);
@@ -515,6 +528,7 @@ export function App() {
   const [providerStatuses, setProviderStatuses] = useState<readonly ProviderStatus[]>([]);
   const [planUsage, setPlanUsage] = useState<readonly PlanUsageSummary[]>([]);
   const [workerDefaults, setWorkerDefaults] = useState<WorkerDefaults>(INITIAL_WORKER_DEFAULTS);
+  const [defaultRoleRouting, setDefaultRoleRouting] = useState<RoleRoutingConfig | null>(null);
   const [liveModels, setLiveModels] = useState<readonly LiveModelInfo[]>([]);
   const [refreshingUsage, setRefreshingUsage] = useState(false);
   const [syncingModels, setSyncingModels] = useState(false);
@@ -591,6 +605,7 @@ export function App() {
   const sandboxInstancesSeqRef = useRef(0);
   const missionProgressSeqRef = useRef<Map<string, number>>(new Map());
   const missionRoleRoutingSeqRef = useRef<Map<string, number>>(new Map());
+  const defaultRoleRoutingSeqRef = useRef(0);
   const [fileModalOpen, setFileModalOpen] = useState(false);
   const [editingFile, setEditingFile] = useState<SharedFile | null>(null);
   const [leftRailCollapsed, setLeftRailCollapsed] = useState<boolean>(() => {
@@ -1409,6 +1424,7 @@ export function App() {
       missionInFlightRef.current.add(missionId);
       const readAt = performance.now();
       const wasLive = sseLiveRef.current;
+      const reading = captainViews.startRead(missionId, "detail", wasLive);
       const seq = ++missionDetailSeqCounterRef.current;
       missionDetailSeqMapRef.current.set(missionId, seq);
       missionCrewSeqMapRef.current.set(missionId, seq);
@@ -1423,8 +1439,8 @@ export function App() {
         }
         applyMissionCrewReads([{ missionId, seq, workers: detail.workers }]);
         crewReadAtRef.current.set(missionId, readAt);
-        if (wasLive && sseLiveRef.current) {
-          captainViews.markRead(missionId, "detail");
+        if (sseLiveRef.current) {
+          reading.answered();
         }
         if (detail.captain_run_state) {
           setCaptainRunState(missionId, detail.captain_run_state);
@@ -1436,6 +1452,7 @@ export function App() {
       } catch {
         return;
       } finally {
+        reading.ended();
         missionInFlightRef.current.delete(missionId);
         if (missionPendingRef.current.has(missionId)) {
           missionPendingRef.current.delete(missionId);
@@ -1448,20 +1465,21 @@ export function App() {
     [client, applyMissionCrewReads, captainViews, missionPatches],
   );
 
+  /** Lists a Captain's shared files. One listing per Captain is under way at a time; asking during one brings a second. */
   const refreshMissionWorkspace = useCallback(
-    async (missionId: string, force = false) => {
+    async (missionId: string) => {
       if (wsInFlightRef.current.has(missionId)) {
-        return;
-      }
-      const now = Date.now();
-      const lastAt = wsLastFetchAtRef.current.get(missionId) ?? 0;
-      if (!force && now - lastAt < 2500) {
+        wsPendingRef.current.add(missionId);
         return;
       }
       wsInFlightRef.current.add(missionId);
+      const reading = captainViews.startRead(missionId, "workspace", sseLiveRef.current);
       try {
         const res = await client.listWorkspace(missionId, { mode: "browse" });
         wsLastFetchAtRef.current.set(missionId, Date.now());
+        if (sseLiveRef.current) {
+          reading.answered();
+        }
         captainViews.update(missionId, {
           files: res.files,
           folders: res.folders ?? [],
@@ -1472,10 +1490,42 @@ export function App() {
       } catch {
         return;
       } finally {
+        reading.ended();
         wsInFlightRef.current.delete(missionId);
+        if (wsPendingRef.current.delete(missionId) && desiredMissionIdRef.current === missionId) {
+          void refreshMissionWorkspace(missionId);
+        }
       }
     },
     [client, captainViews],
+  );
+
+  /**
+   * Lists the shared files of a Captain that has just been opened, unless what is held still stands.
+   * why: listing a large workspace walks the disk for hundreds of milliseconds, so with the crew on screen it waits until the room has been drawn
+   */
+  const openWorkspace = useCallback(
+    (missionId: string) => {
+      const isMissing = () =>
+        !sseLiveRef.current || captainViews.isMissing(missionId, "workspace");
+      if (!isMissing()) {
+        return;
+      }
+      if (workspaceShownRef.current) {
+        void refreshMissionWorkspace(missionId);
+        return;
+      }
+      void whenIdle().then(() => {
+        if (
+          desiredMissionIdRef.current === missionId &&
+          isMissing() &&
+          !wsInFlightRef.current.has(missionId)
+        ) {
+          void refreshMissionWorkspace(missionId);
+        }
+      });
+    },
+    [captainViews, refreshMissionWorkspace],
   );
 
   const chatReader = useMemo(
@@ -1494,9 +1544,14 @@ export function App() {
   );
 
   const refreshActiveChatOnly = useCallback(
-    async (missionId: string, workerId: string | null, reach: ChatReach = "tail") => {
+    async (
+      missionId: string,
+      workerId: string | null,
+      reach: ChatReach = "tail",
+      openSize = CHAT_OPEN_SIZE,
+    ) => {
       try {
-        await chatReader.refresh({ missionId, workerId }, reach);
+        await chatReader.refresh({ missionId, workerId }, reach, openSize);
       } catch {
         return;
       }
@@ -1508,20 +1563,23 @@ export function App() {
     async (missionId: string) => {
       const seq = (missionProgressSeqRef.current.get(missionId) ?? 0) + 1;
       missionProgressSeqRef.current.set(missionId, seq);
-      const wasLive = sseLiveRef.current;
+      const reading = captainViews.startRead(missionId, "progress", sseLiveRef.current);
       try {
         const res = await client.getMissionProgress(missionId);
+        await nextFrame();
         if (seq < (missionProgressSeqRef.current.get(missionId) ?? 0)) {
           return;
         }
         captainViews.update(missionId, { progress: res.progress ?? null });
-        if (wasLive && sseLiveRef.current) {
-          captainViews.markRead(missionId, "progress");
+        if (sseLiveRef.current) {
+          reading.answered();
         }
       } catch (eObj) {
-        if (wasLive && sseLiveRef.current && isNotFound(eObj)) {
-          captainViews.markRead(missionId, "progress");
+        if (sseLiveRef.current && isNotFound(eObj)) {
+          reading.answered();
         }
+      } finally {
+        reading.ended();
       }
     },
     [client, captainViews],
@@ -1531,24 +1589,45 @@ export function App() {
     async (missionId: string) => {
       const seq = (missionRoleRoutingSeqRef.current.get(missionId) ?? 0) + 1;
       missionRoleRoutingSeqRef.current.set(missionId, seq);
-      const wasLive = sseLiveRef.current;
+      const reading = captainViews.startRead(missionId, "roleRouting", sseLiveRef.current);
       try {
         const res = await client.getMissionRoleRouting(missionId);
+        await nextFrame();
         if (seq < (missionRoleRoutingSeqRef.current.get(missionId) ?? 0)) {
           return;
         }
-        captainViews.update(missionId, { roleRouting: res.config ?? null });
-        if (wasLive && sseLiveRef.current) {
-          captainViews.markRead(missionId, "roleRouting");
+        captainViews.update(missionId, {
+          roleRouting: res.config ?? null,
+          roleRoutingSource: roleRoutingSourceOf(res),
+        });
+        if (sseLiveRef.current) {
+          reading.answered();
         }
       } catch (eObj) {
-        if (wasLive && sseLiveRef.current && isNotFound(eObj)) {
-          captainViews.markRead(missionId, "roleRouting");
+        if (sseLiveRef.current && isNotFound(eObj)) {
+          reading.answered();
         }
+      } finally {
+        reading.ended();
       }
     },
     [client, captainViews],
   );
+
+  /** Reads the global Hillclimb roles, which Settings edits and a Captain's Crew menu compares with. */
+  const refreshDefaultRoleRouting = useCallback(async () => {
+    const seq = ++defaultRoleRoutingSeqRef.current;
+    try {
+      const res = await client.getDefaultRoleRouting();
+      if (seq === defaultRoleRoutingSeqRef.current) {
+        setDefaultRoleRouting((prev) => keepIfSameJson(prev, res.config));
+      }
+    } catch (eObj) {
+      if (seq === defaultRoleRoutingSeqRef.current && isNotFound(eObj)) {
+        setDefaultRoleRouting(null);
+      }
+    }
+  }, [client]);
 
   /** Reads everything about a room again, for after something was changed in it or events may have been missed. */
   const refreshActiveRoom = useCallback(
@@ -1574,41 +1653,69 @@ export function App() {
     ],
   );
 
+  /** Reads the benchmarks and roles of a Captain, those of the two that are not held as they stand or on their way. */
+  const readHillclimb = useCallback(
+    (missionId: string) => {
+      const live = sseLiveRef.current;
+      return Promise.all([
+        !live || captainViews.isMissing(missionId, "progress")
+          ? refreshMissionProgress(missionId)
+          : undefined,
+        !live || captainViews.isMissing(missionId, "roleRouting")
+          ? refreshMissionRoleRouting(missionId)
+          : undefined,
+      ]);
+    },
+    [captainViews, refreshMissionProgress, refreshMissionRoleRouting],
+  );
+
   /**
-   * Reads what a room that has just been opened still needs: its newest messages, and those of the
-   * Captain's reads that an event has made old, or that were never made.
+   * Reads what a room that has just been opened still needs: the messages it lacks, and those of the
+   * Captain's reads that an event has made old, or that were never made. Often that is nothing.
    */
   const openRoom = useCallback(
     (missionId: string, workerId: string | null) => {
       const live = sseLiveRef.current;
-      // why: while events arrive, whatever they could not bring themselves is noted, so asking for anything newer is enough
-      void refreshActiveChatOnly(
-        missionId,
-        workerId,
-        live ? chatReader.reachOnOpen(roomKeyOf({ missionId, workerId })) : "cards",
-      );
+      const roomKey = roomKeyOf({ missionId, workerId });
+      // why: while events arrive, whatever they could not bring themselves is noted, so a room with nothing noted has nothing newer to ask for
+      if (!live || !chatReader.isCurrent(roomKey)) {
+        void refreshActiveChatOnly(
+          missionId,
+          workerId,
+          live ? chatReader.reachOnOpen(roomKey) : "cards",
+        );
+      }
       const turnEndAt = workerId ? workerTurnEndAtRef.current.get(workerId) : undefined;
       const rowIsOld =
         turnEndAt !== undefined && turnEndAt > (crewReadAtRef.current.get(missionId) ?? 0);
-      if (!live || rowIsOld || hasThinRunState(missionId) || !captainViews.isFresh(missionId, "detail")) {
+      window.clearTimeout(focusGraceTimerRef.current);
+      if (
+        !live ||
+        rowIsOld ||
+        captainViews.isMissing(missionId, "detail") ||
+        (lacksStatusDetail(missionId) && !eventFocus.active)
+      ) {
         void refreshMissionDetail(missionId);
+      } else if (lacksStatusDetail(missionId)) {
+        // why: the daemon is being told that this Captain is on screen, and answers with what its busy agents are at
+        focusGraceTimerRef.current = window.setTimeout(() => {
+          if (desiredMissionIdRef.current === missionId && lacksStatusDetail(missionId)) {
+            void refreshMissionDetail(missionId);
+          }
+        }, FOCUS_GRACE_MS);
       }
-      if (!live || !captainViews.isFresh(missionId, "progress")) {
-        void refreshMissionProgress(missionId);
-      }
-      if (!live || !captainViews.isFresh(missionId, "roleRouting")) {
-        void refreshMissionRoleRouting(missionId);
-      }
+      void readHillclimb(missionId);
     },
     [
       captainViews,
       chatReader,
+      eventFocus,
+      readHillclimb,
       refreshActiveChatOnly,
       refreshMissionDetail,
-      refreshMissionProgress,
-      refreshMissionRoleRouting,
     ],
   );
+  useEffect(() => () => window.clearTimeout(focusGraceTimerRef.current), []);
 
   const handleLoadOlderChat = useCallback(async () => {
     const missionId = desiredMissionIdRef.current;
@@ -1855,7 +1962,7 @@ export function App() {
     openRoom(selectedMissionId, activeWorkerId);
     if (missionChanged || wsLoadedMissionRef.current !== selectedMissionId) {
       wsLoadedMissionRef.current = selectedMissionId;
-      void refreshMissionWorkspace(selectedMissionId, true);
+      openWorkspace(selectedMissionId);
     }
   }, [
     auth?.authenticated,
@@ -1863,7 +1970,7 @@ export function App() {
     activeWorkerId,
     rooms,
     openRoom,
-    refreshMissionWorkspace,
+    openWorkspace,
   ]);
 
   useEffect(() => {
@@ -1947,10 +2054,13 @@ export function App() {
       void refreshWorkspace();
       void refreshSkills();
       void refreshSandboxes();
+      if (missionsRef.current.some((m) => m.hillclimb_enabled)) {
+        void refreshDefaultRoleRouting();
+      }
       const curMissionId = desiredMissionIdRef.current;
       if (curMissionId) {
         void refreshActiveRoom(curMissionId, activeWorkerIdRef.current);
-        void refreshMissionWorkspace(curMissionId, true);
+        void refreshMissionWorkspace(curMissionId);
       }
       const curPeer = activePeerConvoRef.current;
       if (curPeer) {
@@ -2271,18 +2381,25 @@ export function App() {
     };
 
     const onWorkspaceUpdated: LiveEventHandler = (ev) => {
+      captainViews.markStale(ev?.mission_id ?? null, "workspace");
       if (ev?.mission_id && ev.mission_id !== desiredMissionIdRef.current) {
         return;
       }
       refreshOpenWorkspaceSoon();
     };
-    const refreshOpenWorkspaceSoon = once(() => {
-      const curMissionId = desiredMissionIdRef.current;
-      if (curMissionId) {
-        void refreshMissionWorkspace(curMissionId, false);
-      }
-      scheduleTopologyRefresh();
-    }, 1200);
+    const refreshOpenWorkspaceSoon = once(
+      () => {
+        const curMissionId = desiredMissionIdRef.current;
+        if (curMissionId && !captainViews.isFresh(curMissionId, "workspace")) {
+          void refreshMissionWorkspace(curMissionId);
+        }
+        scheduleTopologyRefresh();
+      },
+      () => {
+        const listedAt = wsLastFetchAtRef.current.get(desiredMissionIdRef.current ?? "") ?? 0;
+        return Math.max(WORKSPACE_SETTLE_MS, listedAt + WORKSPACE_MIN_GAP_MS - Date.now());
+      },
+    );
 
     const onPinsChanged = once(() => void refreshPins(), 200);
 
@@ -2300,6 +2417,19 @@ export function App() {
         void refreshMissionRoleRouting(curMissionId);
       }
     }, 120);
+
+    const onRoleRoutingUpdated: LiveEventHandler = (ev) => {
+      // why: an event about no Captain is about the global roles, which reach every Captain without its own
+      const about = ev?.mission_id ?? null;
+      captainViews.markStale(about, "roleRouting");
+      if (!about) {
+        void refreshDefaultRoleRouting();
+      }
+      const curMissionId = desiredMissionIdRef.current;
+      if (curMissionId && (!about || about === curMissionId)) {
+        void refreshMissionRoleRouting(curMissionId);
+      }
+    };
 
     const onSchedulesChanged = once(() => void refreshSchedules(), 250);
     const onSkillsUpdated = once(() => void refreshSkills(), 300);
@@ -2364,6 +2494,10 @@ export function App() {
       onProgressChanged,
       "progress.updated",
       "progress.cleared",
+    );
+    on(
+      onRoleRoutingUpdated,
+      "role_routing.updated",
     );
     on(
       onContextEvent,
@@ -2479,6 +2613,8 @@ export function App() {
     refreshActiveChatOnly,
     refreshMissionDetail,
     refreshMissionProgress,
+    refreshMissionRoleRouting,
+    refreshDefaultRoleRouting,
     refreshMissionWorkspace,
     refreshPins,
     refreshPlanUsage,
@@ -2590,26 +2726,44 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [desiredRoomKey, rooms]);
 
-  /** Reads a room that is likely to be opened next, unless it is held and nothing is missing from it. */
+  /**
+   * Reads a room that is likely to be opened next: what is missing from its messages, and the benchmarks
+   * and roles of a Captain in Hillclimb. `isNext` says that its row is under the pointer, and then it is
+   * read whole, so the click that follows finds nothing left to ask for.
+   */
   const warmRoom = useCallback(
-    async (roomKey: string) => {
-      if (roomKey === desiredRoomKeyRef.current || chatReader.isCurrent(roomKey)) {
+    async (roomKey: string, isNext = false) => {
+      if (roomKey === desiredRoomKeyRef.current) {
         return;
       }
       const split = roomKey.indexOf(":");
+      const missionId = roomKey.slice(0, split);
       const workerId = roomKey.slice(split + 1);
-      await refreshActiveChatOnly(
-        roomKey.slice(0, split),
-        workerId === "captain" ? null : workerId,
-        chatReader.reachOnOpen(roomKey),
-      );
+      const isCaptain = workerId === "captain";
+      await Promise.all([
+        chatReader.isCurrent(roomKey)
+          ? undefined
+          : refreshActiveChatOnly(
+              missionId,
+              isCaptain ? null : workerId,
+              chatReader.reachOnOpen(roomKey),
+              CHAT_WARM_SIZE,
+            ),
+        isCaptain &&
+        (isNext || missionsRef.current.find((m) => m.id === missionId)?.hillclimb_enabled)
+          ? readHillclimb(missionId)
+          : undefined,
+        isNext && isCaptain && sseLiveRef.current && captainViews.isMissing(missionId, "detail")
+          ? refreshMissionDetail(missionId)
+          : undefined,
+      ]);
     },
-    [chatReader, refreshActiveChatOnly],
+    [captainViews, chatReader, readHillclimb, refreshActiveChatOnly, refreshMissionDetail],
   );
 
   const isAuthenticated = auth?.authenticated ?? false;
   useEffect(
-    () => (isAuthenticated ? watchRoomRows(document, (key) => void warmRoom(key)) : undefined),
+    () => (isAuthenticated ? watchRoomRows(document, (key) => void warmRoom(key, true)) : undefined),
     [isAuthenticated, warmRoom],
   );
 
@@ -2823,6 +2977,15 @@ export function App() {
   ]);
   const sandboxLoadError = sandboxProfilesError ?? sandboxInstancesError;
   const sandboxesInUse = sandboxProfiles.length > 0 || sandboxInstances.length > 0;
+  // why: only Settings and Hillclimb rooms show the global roles. They are read once for all rooms, and events keep them current, so going from room to room reads nothing
+  const settingsShowRoles = settingsOpen && settingsSection === "defaults";
+  const hasHillclimbRoom = missions.some((m) => m.hillclimb_enabled);
+  useEffect(() => {
+    if (auth?.authenticated && (settingsShowRoles || hasHillclimbRoom)) {
+      void refreshDefaultRoleRouting();
+    }
+  }, [auth?.authenticated, settingsShowRoles, hasHillclimbRoom, refreshDefaultRoleRouting]);
+
   const sandboxSettingsVisible = settingsOpen && settingsSection === "sandboxes";
 
   const openSandboxControls = useCallback(() => setSandboxControlsOpen(true), []);
@@ -3266,7 +3429,7 @@ export function App() {
         }
         if (onScreen()) {
           // why: the list on screen was behind the disk: it lacked a folder that is there, or still showed a file that is gone
-          void refreshMissionWorkspace(missionId, true);
+          void refreshMissionWorkspace(missionId);
         }
       } finally {
         if (seq === fileOpenSeqRef.current) {
@@ -3669,16 +3832,44 @@ export function App() {
     [client, refreshActiveRoom],
   );
 
-  const handleSaveRoleRouting = useCallback(
-    async (config: RoleRoutingConfig) => {
-      const mid = desiredMissionIdRef.current;
-      if (!mid) {
-        return;
-      }
-      const res = await client.putMissionRoleRouting(mid, config);
-      captainViews.update(mid, { roleRouting: res.config });
+  /** Shows the roles a save has just answered. A read that was already under way is too old to replace them. */
+  const showSavedRoles = useCallback(
+    (missionId: string, roleRouting: RoleRoutingConfig, roleRoutingSource: RoleRoutingSource) => {
+      const seqs = missionRoleRoutingSeqRef.current;
+      seqs.set(missionId, (seqs.get(missionId) ?? 0) + 1);
+      captainViews.update(missionId, { roleRouting, roleRoutingSource });
     },
-    [client, captainViews],
+    [captainViews],
+  );
+
+  const handleSaveRoleRouting = useCallback(
+    async (config: RoleRoutingConfig, missionId: string) => {
+      const res = await client.putMissionRoleRouting(missionId, config);
+      showSavedRoles(missionId, res.config, "captain");
+    },
+    [client, showSavedRoles],
+  );
+
+  const handleSaveDefaultRoleRouting = useCallback(
+    async (config: RoleRoutingConfig) => {
+      const res = await client.putDefaultRoleRouting(config);
+      defaultRoleRoutingSeqRef.current += 1;
+      setDefaultRoleRouting(res.config);
+      for (const m of missionsRef.current) {
+        if (captainViews.get(m.id).roleRoutingSource === "global") {
+          showSavedRoles(m.id, res.config, "global");
+        }
+      }
+    },
+    [client, captainViews, showSavedRoles],
+  );
+
+  const handleResetRoleRouting = useCallback(
+    async (missionId: string) => {
+      const res = await client.deleteMissionRoleRouting(missionId);
+      showSavedRoles(missionId, res.config, "global");
+    },
+    [client, showSavedRoles],
   );
 
   const handleEnableHillclimb = useCallback(async () => {
@@ -3752,7 +3943,7 @@ export function App() {
         void refreshActiveRoom(room.missionId, room.workerId);
       }
       if (payload.attachments && payload.attachments.length > 0) {
-        void refreshMissionWorkspace(payload.mission_id, true);
+        void refreshMissionWorkspace(payload.mission_id);
       }
     },
     [
@@ -3896,9 +4087,13 @@ export function App() {
   const handleRefreshCurrentWorkspace = useCallback(() => {
     const mid = desiredMissionIdRef.current;
     if (mid) {
-      void refreshMissionWorkspace(mid, true);
+      void refreshMissionWorkspace(mid);
     }
   }, [refreshMissionWorkspace]);
+
+  const handleWorkspaceShown = useCallback((shown: boolean) => {
+    workspaceShownRef.current = shown;
+  }, []);
 
   const handleReorderCaptains = useCallback(
     async (targetProjectId: string | null, orderedMissionIds: readonly string[]) => {
@@ -4310,6 +4505,8 @@ export function App() {
               setWorkerDefaults(saved);
               await refreshWorkspace();
             }}
+            defaultRoleRouting={defaultRoleRouting}
+            onSaveDefaultRoleRouting={handleSaveDefaultRoleRouting}
             onResetProjectWorkerDefaults={async (projectId) => {
               const updated = await client.resetProjectWorkerDefaults(projectId);
               setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
@@ -4505,7 +4702,10 @@ export function App() {
                     onSendChat={handleSendChat}
                     routingCrew={missionWorkers}
                     onRespondCard={handleRespondCard}
+                    defaultRoleRouting={defaultRoleRouting}
                     onSaveRoleRouting={handleSaveRoleRouting}
+                    onSaveDefaultRoleRouting={handleSaveDefaultRoleRouting}
+                    onResetRoleRouting={handleResetRoleRouting}
                     onEnableHillclimb={handleEnableHillclimb}
                   />
                 </RoomPanes>
@@ -4532,6 +4732,7 @@ export function App() {
                     onOpenFile={handleOpenWorkspaceFile}
                     onDownloadFile={handleDownloadFile}
                     onRefreshWorkspace={handleRefreshCurrentWorkspace}
+                    onWorkspaceShown={handleWorkspaceShown}
                     revealFolder={folderReveal}
                     onFolderRevealed={handleFolderRevealed}
                     onCollapseRightRail={handleCollapseRightRail}
@@ -4611,11 +4812,12 @@ export function App() {
                         return;
                       }
                       const saved = await client.writeWorkspaceFile(targetMission, path, content);
+                      captainViews.markStale(targetMission, "workspace");
                       setOpenedFilePane(saved);
                       if (selectedMissionId === targetMission) {
                         await Promise.all([
                           refreshActiveRoom(targetMission, activeWorkerId),
-                          refreshMissionWorkspace(targetMission, true),
+                          refreshMissionWorkspace(targetMission),
                         ]);
                       }
                     }}
@@ -4895,10 +5097,11 @@ export function App() {
               return;
             }
             await client.writeWorkspaceFile(targetMission, path, content);
+            captainViews.markStale(targetMission, "workspace");
             if (selectedMissionId === targetMission) {
               await Promise.all([
                 refreshActiveRoom(targetMission, activeWorkerId),
-                refreshMissionWorkspace(targetMission, true),
+                refreshMissionWorkspace(targetMission),
               ]);
             }
             if (viewMode === "map") {

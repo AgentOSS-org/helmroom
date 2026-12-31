@@ -230,6 +230,19 @@ export function getWorkerRunState(workerId: string | null | undefined): AgentRun
   return workerId ? (workerStates[workerId] ?? null) : null;
 }
 
+/**
+ * Whether an agent of the open Captain, or this Captain itself, is known to be busy, but not at what.
+ * why: of a Captain nobody looks at, the daemon says only who starts and who stops
+ */
+export function lacksStatusDetail(missionId: string): boolean {
+  const isThin = (status: AgentRunStatus | null | undefined) =>
+    isRunStateBusy(status) && status?.detail === "";
+  return (
+    isThin(captainStates[missionId]) ||
+    (missionId === openMissionId && Object.values(workerStates).some(isThin))
+  );
+}
+
 /** The live status of the room's agent: the crewmate when there is one, else the Captain. */
 export function getRoomRunState(
   missionId: string | null | undefined,

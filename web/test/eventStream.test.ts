@@ -97,6 +97,23 @@ describe("createEventFocus", () => {
     assert.deepEqual(sent, []);
   });
 
+  it("is active only while there is a stream that takes what it is told", async () => {
+    const { focus, answers } = setup();
+    focus.show("m-1");
+    assert.equal(focus.active, false);
+    focus.ready("s-1", null);
+    assert.equal(focus.active, true);
+    await answers[0]!.fail(503);
+    assert.equal(focus.active, true, "a passing failure says nothing about the next one");
+    focus.show("m-2");
+    await answers[1]!.fail(404);
+    assert.equal(focus.active, false, "an older daemon knows no such request");
+    focus.ready("s-2", "m-2");
+    assert.equal(focus.active, true);
+    focus.lost();
+    assert.equal(focus.active, false);
+  });
+
   it("tells the stream about a Captain opened while it was connecting", () => {
     const { focus, sent } = setup();
     focus.show("m-2");

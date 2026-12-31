@@ -346,13 +346,24 @@ impl ScopedDir {
         rel_dir: &str,
         with_links: bool,
     ) -> Result<Vec<ScopedEntry>, ScopedFsError> {
-        let dir = if rel_dir.is_empty() {
-            self.dir.try_clone().map_err(classify)?
+        list_entries(&self.strict_dir(rel_dir)?, Path::new("."), with_links)
+    }
+
+    /// Let a bounded scan stop before collecting or statting the entire directory.
+    pub(crate) fn entries_strict(
+        &self,
+        rel_dir: &str,
+    ) -> Result<cap_std::fs::ReadDir, ScopedFsError> {
+        self.strict_dir(rel_dir)?.entries().map_err(classify)
+    }
+
+    fn strict_dir(&self, rel_dir: &str) -> Result<Dir, ScopedFsError> {
+        if rel_dir.is_empty() {
+            self.dir.try_clone().map_err(classify)
         } else {
             let (parent, name) = self.descend_strict(rel_dir, false)?;
-            open_dir_strict(&parent, &name)?
-        };
-        list_entries(&dir, Path::new("."), with_links)
+            open_dir_strict(&parent, &name)
+        }
     }
 
     /// Makes sure a folder exists with no link anywhere on the path, creating it and the folders above it when `create` is set.

@@ -14,12 +14,17 @@ import {
   type ProgressChart,
   type ProgressGap,
   type ProgressIdea,
+  type ProgressLearning,
   type ProgressSplit,
   type ProgressTone,
   type ProviderPlan,
+  type MissionRoleRoutingResponse,
   type ReasoningEffort,
+  type ResearchFinding,
   type RoleEntry,
   type RoleRouting,
+  type RoleRoutingConfig,
+  type RoleRoutingSource,
   type RoleStrategy,
   type WorkerRole,
 } from "../api/types";
@@ -235,11 +240,11 @@ export function buildProgressSheetTabs(
 ): readonly ProgressSheetTab[] {
   const tabs: ProgressSheetTab[] = [];
   const suites = resolveBenchmarkSuites(progress);
-  if (suites.length > 0) {
+  if (suites.length > 0 || (progress.benchmark_groups?.length ?? 0) > 0) {
     tabs.push({
       id: "benchmarks",
       label: "Benchmarks",
-      count: suites.length,
+      ...(suites.length > 0 ? { count: suites.length } : {}),
     });
   }
   const ideasCount = progress.ideas?.length ?? 0;
@@ -449,30 +454,86 @@ export function benchmarkCategories(
   return Array.from(counts.entries()).map(([name, count]) => ({ name, count }));
 }
 
+/** The group a pill stands for. A Captain may file a benchmark under a group's id or under its name. */
+export function findBenchmarkGroup(
+  groups: readonly ResolvedBenchmarkGroup[],
+  key: string,
+): ResolvedBenchmarkGroup | null {
+  const wanted = key.trim().toLowerCase();
+  return (
+    groups.find((g) => g.name.toLowerCase() === wanted) ??
+    groups.find((g) => g.id.toLowerCase() === wanted) ??
+    null
+  );
+}
+
+/**
+ * The benchmarks of one group that match what was typed. With `groups` given, the group's own list
+ * decides who belongs to it: a benchmark's `category` may hold the group's id, which is not the name shown.
+ */
 export function filterBenchmarks(
   suites: readonly BenchmarkSuite[],
   category: string | null,
   query: string,
+  groups: readonly ResolvedBenchmarkGroup[] = [],
 ): readonly BenchmarkSuite[] {
   const q = query.trim().toLowerCase();
+  const wanted = category && category !== "__all__" ? category : null;
+  const group = wanted ? findBenchmarkGroup(groups, wanted) : null;
+  const members = group ? new Set(group.suites.map((s) => s.id)) : null;
+  const groupNames = new Map<string, string>();
+  for (const g of groups) {
+    for (const s of g.suites) {
+      groupNames.set(s.id, g.name.toLowerCase());
+    }
+  }
   return suites.filter((s) => {
     const cat = (s.category ?? "").trim() || "General";
-    if (category && category !== "__all__" && cat.toLowerCase() !== category.toLowerCase()) {
+    if (members ? !members.has(s.id) : wanted && cat.toLowerCase() !== wanted.toLowerCase()) {
       return false;
     }
     if (!q) {
       return true;
     }
-    if (
+    return (
       s.name.toLowerCase().includes(q) ||
       cat.toLowerCase().includes(q) ||
+      (groupNames.get(s.id) ?? "").includes(q) ||
       (s.metric ?? "").toLowerCase().includes(q) ||
-      (s.subtitle ?? "").toLowerCase().includes(q)
-    ) {
-      return true;
-    }
-    return (s.competitors ?? []).some((c) => c.name.toLowerCase().includes(q));
+      (s.subtitle ?? "").toLowerCase().includes(q) ||
+      (s.competitors ?? []).some((c) => c.name.toLowerCase().includes(q))
+    );
   });
+}
+
+export function isSealedOnly(suites: readonly BenchmarkSuite[]): boolean {
+  return suites.length > 0 && suites.every((s) => s.split === "sealed");
+}
+
+/** Whether a benchmark has a number to draw, of ours or of a rival. */
+export function benchmarkHasResults(suite: BenchmarkSuite): boolean {
+  return (
+    (suite.our_points?.length ?? 0) > 0 ||
+    (suite.competitors ?? []).some((c) => benchmarkCompetitorLatestScore(c) !== null)
+  );
+}
+
+/** The unit most of these benchmarks are measured in, as one chart has one axis. */
+export function commonBenchmarkUnit(suites: readonly BenchmarkSuite[]): string {
+  const counts = new Map<string, number>();
+  for (const s of suites) {
+    const unit = s.unit ?? "";
+    counts.set(unit, (counts.get(unit) ?? 0) + 1);
+  }
+  let best = "";
+  let most = 0;
+  for (const [unit, count] of counts) {
+    if (count > most) {
+      best = unit;
+      most = count;
+    }
+  }
+  return best;
 }
 
 export function benchmarkActualPoints(suite: BenchmarkSuite) {
@@ -669,96 +730,72 @@ export function computeMultiBenchmarkBounds(
   suites: readonly BenchmarkSuite[],
   includeRivals = false,
 ): ChartBounds {
-  const values: number[] = [];
-  let allPercent = suites.length > 0;
-  for (const suite of suites) {
-    if (suite.unit !== "%") {
-      allPercent = false;
-    }
-    for (const p of suite.our_points ?? []) {
-      if (Number.isFinite(p.value)) {
-        values.push(p.value);
-      }
-    }
-    if (includeRivals) {
-      for (const c of suite.competitors ?? []) {
-        if (c.score != null && Number.isFinite(c.score)) {
-          values.push(c.score);
-        }
-        for (const pt of c.points ?? []) {
-          if (Number.isFinite(pt.value)) {
-            values.push(pt.value);
-          }
-        }
-      }
-    }
-  }
-  let rawMin = values.length > 0 ? Math.min(...values) : 0;
-  let rawMax = values.length > 0 ? Math.max(...values) : 100;
-  if (rawMax <= rawMin) {
-    rawMin -= 5;
-    rawMax += 5;
-  }
-  const span = rawMax - rawMin;
-  const pad = Math.max(span * 0.12, 2);
-  let min = Math.max(0, Math.floor((rawMin - pad) / 5) * 5);
-  let max = Math.ceil((rawMax + pad) / 5) * 5;
-  if (allPercent && max > 100 && rawMax <= 100) {
-    max = 100;
-  }
-  if (max <= min) {
-    max = min + 10;
-  }
-  const step = (max - min) / 3;
-  const ticks = [min, min + step, min + step * 2, max].map((v) =>
-    Math.abs(v - Math.round(v)) < 0.05 ? Math.round(v) : Number(v.toFixed(1)),
+  return axisBounds(
+    suites.flatMap((suite) => suiteValues(suite, includeRivals)),
+    { percent: suites.length > 0 && suites.every((s) => s.unit === "%") },
   );
-  return { min, max, ticks };
 }
 
 export function computeBenchmarkBounds(suite: BenchmarkSuite): ChartBounds {
-  const values: number[] = [];
-  for (const p of suite.our_points ?? []) {
-    if (Number.isFinite(p.value)) {
-      values.push(p.value);
+  return axisBounds(suiteValues(suite, true), {
+    percent: suite.unit === "%",
+    fixedMin: suite.y_min,
+    fixedMax: suite.y_max,
+  });
+}
+
+function suiteValues(suite: BenchmarkSuite, includeRivals: boolean): number[] {
+  const values: (number | null | undefined)[] = (suite.our_points ?? []).map((p) => p.value);
+  if (includeRivals) {
+    for (const c of suite.competitors ?? []) {
+      values.push(c.score, ...(c.points ?? []).map((pt) => pt.value));
     }
   }
-  for (const c of suite.competitors ?? []) {
-    if (c.score != null && Number.isFinite(c.score)) {
-      values.push(c.score);
-    }
-    for (const pt of c.points ?? []) {
-      if (Number.isFinite(pt.value)) {
-        values.push(pt.value);
-      }
-    }
+  return values.filter((v): v is number => v != null && Number.isFinite(v));
+}
+
+/** The next round step (1, 2, 2.5 or 5 times a power of ten) that splits a span into about five parts. */
+function roundStep(span: number): number {
+  const raw = span / 5;
+  const power = 10 ** Math.floor(Math.log10(raw));
+  const factor = [1, 2, 2.5, 5].find((f) => f * power >= raw * 0.999) ?? 10;
+  return factor * power;
+}
+
+/** An axis with room above and below its values, and round numbers for ticks. */
+function axisBounds(
+  values: readonly number[],
+  opts: {
+    readonly percent: boolean;
+    readonly fixedMin?: number | null | undefined;
+    readonly fixedMax?: number | null | undefined;
+  },
+): ChartBounds {
+  const fixedMin = opts.fixedMin != null && Number.isFinite(opts.fixedMin) ? opts.fixedMin : null;
+  const fixedMax = opts.fixedMax != null && Number.isFinite(opts.fixedMax) ? opts.fixedMax : null;
+  let low = values.length > 0 ? Math.min(...values) : 0;
+  let high = values.length > 0 ? Math.max(...values) : 100;
+  const floor = low >= 0 ? 0 : -Infinity;
+  const ceiling = opts.percent && high <= 100 ? 100 : Infinity;
+  if (high <= low) {
+    const half = Math.abs(low) * 0.1 || 5;
+    low -= half;
+    high += half;
   }
-  let rawMin = values.length > 0 ? Math.min(...values) : 0;
-  let rawMax = values.length > 0 ? Math.max(...values) : 100;
-  if (rawMax <= rawMin) {
-    rawMin -= 5;
-    rawMax += 5;
+  const pad = (high - low) * 0.12;
+  low = fixedMin ?? Math.max(floor, low - pad);
+  high = fixedMax ?? Math.min(ceiling, high + pad);
+  if (high <= low) {
+    high = low + (Math.abs(low) * 0.1 || 10);
   }
-  const span = rawMax - rawMin;
-  const pad = Math.max(span * 0.14, 2);
-  let min =
-    suite.y_min != null && Number.isFinite(suite.y_min)
-      ? suite.y_min
-      : Math.max(0, Math.floor((rawMin - pad) / 5) * 5);
-  let max =
-    suite.y_max != null && Number.isFinite(suite.y_max)
-      ? suite.y_max
-      : Math.ceil((rawMax + pad) / 5) * 5;
-  if (suite.unit === "%" && max > 100 && rawMax <= 100) {
-    max = 100;
+  const step = roundStep(high - low);
+  const tidy = (v: number) => Number(v.toPrecision(12));
+  const min = fixedMin ?? tidy(Math.floor(low / step + 1e-9) * step);
+  const max = fixedMax ?? tidy(Math.min(ceiling, Math.ceil(high / step - 1e-9) * step));
+  const ticks: number[] = [];
+  for (let i = Math.ceil(min / step - 1e-9); i * step <= max + step * 1e-9; i += 1) {
+    ticks.push(tidy(i * step));
   }
-  if (max <= min) {
-    max = min + 10;
-  }
-  const step = (max - min) / 3;
-  const ticks = [min, min + step, min + step * 2, max].map((v) =>
-    Math.abs(v - Math.round(v)) < 0.05 ? Math.round(v) : Number(v.toFixed(1)),
-  );
   return { min, max, ticks };
 }
 
@@ -808,19 +845,34 @@ export function computeSparklinePoints(
   }));
 }
 
+const CURRENCY_SIGNS = new Set(["$", "€", "£", "¥"]);
+
+/** A number the way a person writes it: grouped thousands, one decimal, and more only for values below one. */
+function formatMagnitude(abs: number): string {
+  if (abs > 0 && abs < 1) {
+    return String(Number(abs.toPrecision(3)));
+  }
+  const rounded = Math.abs(abs - Math.round(abs)) < 0.05 ? Math.round(abs) : Number(abs.toFixed(1));
+  return rounded.toLocaleString("en-US", { minimumFractionDigits: Number.isInteger(rounded) ? 0 : 1 });
+}
+
+function withUnit(sign: string, abs: number, unit: string | null | undefined): string {
+  const number = formatMagnitude(abs);
+  const name = unit?.trim() ?? "";
+  if (CURRENCY_SIGNS.has(name)) {
+    return `${sign}${name}${number}`;
+  }
+  // why: "1,850tokens" and "96ms" read as one word; "%", "pp" and "x" belong to their number
+  const spaced = name !== "pp" && /^\p{L}{2}/u.test(name);
+  return `${sign}${number}${spaced ? " " : ""}${name}`;
+}
+
 export function formatChartValue(value: number, unit?: string | null): string {
-  const clean =
-    Math.abs(value - Math.round(value)) < 0.05
-      ? String(Math.round(value))
-      : value.toFixed(1);
-  return unit ? `${clean}${unit}` : clean;
+  return withUnit(value < 0 ? "−" : "", Math.abs(value), unit);
 }
 
 export function formatSignedDelta(delta: number, unit?: string | null): string {
-  const sign = delta > 0 ? "+" : delta < 0 ? "−" : "";
-  const abs = Math.abs(delta);
-  const clean = Math.abs(abs - Math.round(abs)) < 0.05 ? String(Math.round(abs)) : abs.toFixed(1);
-  return `${sign}${clean}${unit ?? ""}`;
+  return withUnit(delta > 0 ? "+" : delta < 0 ? "−" : "", Math.abs(delta), unit);
 }
 
 export function ideaStageLabel(stage: IdeaStage | undefined): string {
@@ -879,7 +931,7 @@ export function isIdeaClaimed(idea: ProgressIdea): boolean {
 }
 
 /** Short human-readable label for a benchmark inside tight overlay charts & mini-tables. */
-export function shortBenchmarkLabel(name: string, maxLen = 20): string {
+export function shortBenchmarkLabel(name: string, maxLen = 32): string {
   const cleaned = name
     .replace(/\s*—\s*Top-2 Retrieval\s*/i, " ")
     .replace(/\s*—\s*1,536t Retrieval Cover\s*/i, " ")
@@ -893,6 +945,251 @@ export function shortBenchmarkLabel(name: string, maxLen = 20): string {
     return cleaned;
   }
   return `${cleaned.slice(0, maxLen - 1)}…`;
+}
+
+/* -------------------------------------------------------------------------
+ * Learnings: what the Captain found out, and everything it linked to each one
+ * ------------------------------------------------------------------------- */
+
+export type LearningEntryKind = "aha" | "myth" | "testing" | "retired" | "finding";
+
+export interface LearningEntry {
+  readonly id: string;
+  readonly kind: LearningEntryKind;
+  /** The verdict in plain words, or for research the kind of source. */
+  readonly badge: string;
+  readonly title: string;
+  readonly impact: string | null;
+  readonly body: string | null;
+  readonly foundBy: string | null;
+  readonly foundByRole: WorkerRole | null;
+  readonly filePath: string | null;
+  readonly url: string | null;
+  readonly ideaId: string | null;
+  readonly findingIds: readonly string[];
+  readonly benchmarkIds: readonly string[];
+  /** The id the Captain gave a piece of research, for the learnings that rest on it. */
+  readonly findingId: string | null;
+}
+
+export interface LearningReport {
+  readonly path: string;
+  /** What the file belongs to when it is not the learning's own write-up. */
+  readonly from: string | null;
+}
+
+export interface LearningContext {
+  readonly idea: ProgressIdea | null;
+  readonly findings: readonly ResearchFinding[];
+  readonly benchmarks: readonly BenchmarkSuite[];
+  /** Learnings that rest on this research, or that came out of the same idea. */
+  readonly related: readonly LearningEntry[];
+  readonly report: LearningReport | null;
+  /** Whether anything at all is recorded beyond the headline. */
+  readonly headlineOnly: boolean;
+}
+
+const VERDICT_KIND: Record<ProgressLearning["verdict"], LearningEntryKind> = {
+  proven: "aha",
+  disproven: "myth",
+  testing: "testing",
+  retired: "retired",
+};
+
+const VERDICT_BADGE: Record<ProgressLearning["verdict"], string> = {
+  proven: "Confirmed insight",
+  disproven: "Disproven myth",
+  testing: "Testing",
+  retired: "Retired",
+};
+
+function filled(value: string | null | undefined): string | null {
+  const text = value?.trim();
+  return text ? text : null;
+}
+
+/** Everything there is to read on the Brief tab: the learnings first, then the research behind them. */
+export function resolveLearningEntries(
+  learnings: readonly ProgressLearning[],
+  findings: readonly ResearchFinding[],
+): readonly LearningEntry[] {
+  return [
+    ...learnings.map(
+      (item): LearningEntry => ({
+        id: `learn-${item.id}`,
+        kind: VERDICT_KIND[item.verdict] ?? "testing",
+        badge: VERDICT_BADGE[item.verdict] ?? "Testing",
+        title: item.title,
+        impact: filled(item.impact_label),
+        body: filled(item.details),
+        foundBy: filled(item.found_by),
+        foundByRole: item.found_by_role ?? null,
+        filePath: filled(item.file_path),
+        url: null,
+        ideaId: filled(item.idea_id),
+        findingIds: item.finding_ids ?? [],
+        benchmarkIds: item.benchmark_ids ?? [],
+        findingId: null,
+      }),
+    ),
+    ...findings.map(
+      (f): LearningEntry => ({
+        id: `find-${f.id}`,
+        kind: "finding",
+        badge: filled(f.source_kind) ?? "Research",
+        title: f.title,
+        impact: filled(f.source_origin),
+        body: filled(f.takeaway),
+        foundBy: filled(f.found_by),
+        foundByRole: f.found_by_role ?? null,
+        filePath: filled(f.file_path),
+        url: filled(f.url),
+        ideaId: null,
+        findingIds: [],
+        benchmarkIds: [],
+        findingId: f.id,
+      }),
+    ),
+  ];
+}
+
+/** Gathers what the Captain linked to a learning, so even a bare headline opens onto something to read. */
+export function resolveLearningContext(
+  entry: LearningEntry,
+  all: readonly LearningEntry[],
+  sources: {
+    readonly ideas: readonly ProgressIdea[];
+    readonly findings: readonly ResearchFinding[];
+    readonly suites: readonly BenchmarkSuite[];
+  },
+): LearningContext {
+  const idea = entry.ideaId ? (sources.ideas.find((i) => i.id === entry.ideaId) ?? null) : null;
+  const findings = entry.findingIds
+    .map((id) => sources.findings.find((f) => f.id === id))
+    .filter((f): f is ResearchFinding => f !== undefined);
+  const benchmarkIds = new Set([...entry.benchmarkIds, ...(idea?.target_benchmark_ids ?? [])]);
+  const benchmarks = Array.from(benchmarkIds)
+    .map((id) => sources.suites.find((s) => s.id === id))
+    .filter((s): s is BenchmarkSuite => s !== undefined);
+  const related = all.filter(
+    (other) =>
+      other.id !== entry.id &&
+      (entry.findingId
+        ? other.findingIds.includes(entry.findingId)
+        : entry.ideaId !== null && other.ideaId === entry.ideaId),
+  );
+
+  let report: LearningReport | null = entry.filePath ? { path: entry.filePath, from: null } : null;
+  if (!report) {
+    const finding = findings.find((f) => filled(f.file_path));
+    const suite = benchmarks.find((b) => filled(b.provenance?.file_path));
+    if (finding?.file_path) {
+      report = { path: finding.file_path, from: finding.title };
+    } else if (suite?.provenance?.file_path) {
+      report = { path: suite.provenance.file_path, from: suite.name };
+    }
+  }
+
+  return {
+    idea,
+    findings,
+    benchmarks,
+    related,
+    report,
+    headlineOnly:
+      !entry.body &&
+      !idea &&
+      !entry.url &&
+      !report &&
+      findings.length === 0 &&
+      benchmarks.length === 0 &&
+      related.length === 0,
+  };
+}
+
+/** Markdown as one run of plain text, for a preview of a few lines. It ends where the first section after the opening starts. */
+export function plainTextPreview(markdown: string, maxLen = 320): string {
+  const body = markdown.trim().replace(/^(?:\s*#{1,6}\s[^\n]*\n+)+/, "");
+  const nextHeading = body.search(/^\s{0,3}#{1,6}\s/m);
+  const opening = nextHeading > 0 ? body.slice(0, nextHeading) : body;
+  const text = opening
+    .replace(/```[\s\S]*?(?:```|$)/g, " ")
+    .replace(/^\s*\|?[\s:|-]+\|[\s:|-]*$/gm, " ")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/^\s{0,3}(?:#{1,6}|>|[-*+]|\d+\.)\s+/gm, "")
+    .replace(/[*`|]+/g, " ")
+    .replace(/(^|\s)_+(\S)/g, "$1$2")
+    .replace(/(\S)_+(?=\s|$)/g, "$1")
+    .replace(/\s+/g, " ")
+    .replace(/ ([.,;:!?])/g, "$1")
+    .trim();
+  if (text.length <= maxLen) {
+    return text;
+  }
+  const cut = text.slice(0, maxLen);
+  const lastSpace = cut.lastIndexOf(" ");
+  return `${cut.slice(0, lastSpace > maxLen * 0.6 ? lastSpace : maxLen).trimEnd()}…`;
+}
+
+/* -------------------------------------------------------------------------
+ * Where a Captain's specialist roles come from, and what the buttons say about it
+ * ------------------------------------------------------------------------- */
+
+export const EMPTY_ROLE_ROUTING: RoleRoutingConfig = Object.freeze({
+  roles: [],
+  allow_any_free_models: false,
+  approved_free_models: [],
+});
+
+export function countConfiguredRoles(config: RoleRoutingConfig | null | undefined): number {
+  return (config?.roles ?? []).filter((r) => r.entries.length > 0).length;
+}
+
+/** A daemon that knows no global default says nothing about the source; roles it names are the Captain's own. */
+export function roleRoutingSourceOf(res: MissionRoleRoutingResponse): RoleRoutingSource {
+  const own = res.has_override ?? (res.updated_at != null || countConfiguredRoles(res.config) > 0);
+  return res.source ?? (own ? "captain" : "global");
+}
+
+/** The words on a button that opens the roles. `null` means the roles have not been read yet. */
+export function rolesButtonLabel(
+  config: RoleRoutingConfig | null | undefined,
+  source: RoleRoutingSource | null | undefined,
+): string {
+  if (config === null) {
+    return "Roles";
+  }
+  const count = countConfiguredRoles(config);
+  if (count === 0) {
+    return "Configure roles";
+  }
+  return `Roles: ${count} ${source === "global" ? "default" : "custom"}`;
+}
+
+function comparableRouting(config: RoleRoutingConfig): string {
+  const roles = config.roles
+    .filter((r) => r.entries.length > 0)
+    .map((r) => ({
+      role: r.role,
+      strategy: r.strategy,
+      avoid: Boolean(r.avoid_author_provider),
+      entries: r.entries.map((e) =>
+        e.selector.kind === "exact"
+          ? ["exact", e.selector.provider, e.selector.model.toLowerCase(), e.effort]
+          : ["match", [...(e.selector.providers ?? [])].sort(), e.selector.max_cost ?? null, e.effort],
+      ),
+    }))
+    .sort((a, b) => a.role.localeCompare(b.role));
+  return JSON.stringify([
+    roles,
+    Boolean(config.allow_any_free_models),
+    config.approved_free_models.map((m) => m.toLowerCase()).sort(),
+  ]);
+}
+
+/** Whether two sets of roles mean the same, whatever ids their entries were given. */
+export function sameRoleRouting(a: RoleRoutingConfig, b: RoleRoutingConfig): boolean {
+  return comparableRouting(a) === comparableRouting(b);
 }
 
 /* -------------------------------------------------------------------------

@@ -11,7 +11,7 @@ import { installRenderCounter } from "./helpers/renderCounter";
 // this file runs the whole console and checks that a room is read before the click and is still there after the next one
 
 const NOW_SECS = Math.floor(Date.now() / 1000);
-const CAPTAINS = 14;
+const CAPTAINS = 30;
 const CREW = 90;
 const missions: Mission[] = Array.from({ length: CAPTAINS }, (_, i) =>
   makeMission(`m-${i + 1}`, { sort_order: i + 1, updated_at: 1_800_000_000 - i }),
@@ -67,12 +67,13 @@ describe("rooms that are ready before they are opened, and after they are left",
   });
   after(() => app.close());
 
-  it("reads the eight most recently active Captains once the console has settled, one at a time", async () => {
-    await app.settle(() => daemon.chatReads().length >= 9, "the rooms to be read ahead", 500);
+  it("reads the 24 most recently active Captains once the console has settled, one at a time", async () => {
+    await app.settle(() => daemon.chatReads().length >= 25, "the rooms to be read ahead", 500);
     assert.deepEqual(
       roomReads().slice(1),
-      [2, 3, 4, 5, 6, 7, 8, 9].map((n) => `m-${n}/`),
+      Array.from({ length: 24 }, (_, i) => `m-${i + 2}/`),
     );
+    assert.deepEqual([...new Set(daemon.chatReads().map((r) => r.limit))], [30, 25], "fewer than for a room that is opened");
   });
 
   it("opens such a room with its messages there from the first moment", async () => {
@@ -88,54 +89,54 @@ describe("rooms that are ready before they are opened, and after they are left",
   it("reads a room while the pointer rests on its row, once however often it is asked for", async () => {
     daemon.forget();
     const answer = daemon.hold("/v1/chat");
-    await pointer("pointerover", captain("m-12"));
+    await pointer("pointerover", captain("m-28"));
     await app.wait(90);
-    await pointer("pointerdown", captain("m-12"));
-    await pointer("pointerdown", captain("m-12"));
-    assert.deepEqual(roomReads(), ["m-12/"]);
+    await pointer("pointerdown", captain("m-28"));
+    await pointer("pointerdown", captain("m-28"));
+    assert.deepEqual(roomReads(), ["m-28/"]);
     answer();
     await app.wait(50);
-    await app.openCaptain("m-12");
-    assert.ok(!loading() && app.thread().includes("m-12 says 3;"));
+    await app.openCaptain("m-28");
+    assert.ok(!loading() && app.thread().includes("m-28 says 3;"));
     await app.wait(200);
   });
 
   it("reads a room as its row is pressed, before the click that opens it", async () => {
     daemon.forget();
-    await pointer("pointerdown", captain("m-13"));
-    assert.deepEqual(roomReads(), ["m-13/"]);
+    await pointer("pointerdown", captain("m-29"));
+    assert.deepEqual(roomReads(), ["m-29/"]);
     await app.wait(30);
-    await app.openCaptain("m-13");
-    assert.ok(!loading() && app.thread().includes("m-13 says 3;"));
+    await app.openCaptain("m-29");
+    assert.ok(!loading() && app.thread().includes("m-29 says 3;"));
     await app.wait(200);
   });
 
   it("does not read again a room it holds and has missed nothing of", async () => {
     daemon.forget();
-    await pointer("pointerdown", captain("m-12"));
+    await pointer("pointerdown", captain("m-28"));
     await pointer("pointerover", captain("m-5"));
     await app.wait(100);
     assert.deepEqual(roomReads(), []);
   });
 
-  it("keeps the last three rooms in the page, and shows only the open one", async () => {
+  it("keeps the last six rooms in the page, and shows only the open one", async () => {
     await app.openCaptain("m-2");
     await app.wait(150);
     const first = panes()[0]!;
     first.parentElement!.scrollTop = 0;
-    for (const n of [3, 4]) {
+    for (const n of [3, 4, 5, 6, 7]) {
       await app.openCaptain(`m-${n}`);
-      await app.wait(150);
+      await app.wait(60);
     }
-    assert.equal(panes().length, 3);
-    assert.ok(app.thread().includes("m-4 says 3;"), "the open room comes first");
+    assert.equal(panes().length, 6);
+    assert.ok(app.thread().includes("m-7 says 3;"), "the open room is the one shown");
     await app.openCaptain("m-2");
     assert.equal(panes()[0], first, "coming back shows the same elements");
     await app.wait(150);
-    for (const n of [5, 6, 7]) {
+    for (const n of [8, 9, 10]) {
       await app.openCaptain(`m-${n}`);
-      await app.wait(100);
-      assert.equal(panes().length, 3);
+      await app.wait(60);
+      assert.equal(panes().length, 6);
     }
   });
 
@@ -179,9 +180,9 @@ describe("rooms that are ready before they are opened, and after they are left",
   });
 
   it("lets go of a prompt once its room is gone, and reads it again the next time", async () => {
-    for (const n of [2, 3, 4]) {
+    for (const n of [2, 3, 4, 5, 6, 7]) {
       await app.openCaptain(`m-${n}`);
-      await app.wait(100);
+      await app.wait(60);
     }
     await app.wait(1_200);
     daemon.forget();
