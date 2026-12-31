@@ -297,8 +297,10 @@ export function pageProbe() {
         if (done) {
           return;
         }
-        const title = document.querySelector(".chat-title")?.textContent ?? "";
-        const rows = document.querySelectorAll(".chat-thread .msg-row").length;
+        // why: rooms left a moment ago stay in the page out of sight, and the one on screen comes first
+        const heading = document.querySelector(".chat-title");
+        const title = heading?.textContent ?? "";
+        const rows = heading?.closest(".chat-pane")?.querySelectorAll(".chat-thread .msg-row").length ?? 0;
         if (title === expectTitle && (!expectRows || rows > 0)) {
           done = true;
           observer.disconnect();
