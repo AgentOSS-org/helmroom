@@ -129,6 +129,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/031_mission_progress_and_cards.sql"),
     ),
     (32, include_str!("../migrations/032_worker_roles.sql")),
+    (33, include_str!("../migrations/033_role_routing.sql")),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
@@ -2399,6 +2400,76 @@ impl CaptainStore {
         reasoning_effort: Option<ReasoningEffort>,
         account_id: Option<&AccountId>,
     ) -> Result<Worker, CaptainError> {
+        self.spawn_worker_internal(
+            principal,
+            mission_id,
+            parent_worker_id,
+            name,
+            avatar,
+            title,
+            role,
+            prompt,
+            provider,
+            model,
+            reasoning_effort,
+            account_id,
+            false,
+        )
+    }
+
+    /// Spawn a worker using a profile already resolved once by the server's role-routing resolver.
+    /// Avoids double-resolution across HTTP/MCP and store layers while honoring operator-owned routing
+    /// even when `allow_agent_override` is false.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_worker_with_resolved_profile(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        parent_worker_id: Option<&WorkerId>,
+        name: Option<&str>,
+        avatar: Option<&str>,
+        title: &str,
+        role: WorkerRole,
+        prompt: &str,
+        provider: ProviderPlan,
+        model: &str,
+        reasoning_effort: ReasoningEffort,
+        account_id: Option<&AccountId>,
+    ) -> Result<Worker, CaptainError> {
+        self.spawn_worker_internal(
+            principal,
+            mission_id,
+            parent_worker_id,
+            name,
+            avatar,
+            title,
+            role,
+            prompt,
+            Some(provider),
+            Some(model),
+            Some(reasoning_effort),
+            account_id,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_worker_internal(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        parent_worker_id: Option<&WorkerId>,
+        name: Option<&str>,
+        avatar: Option<&str>,
+        title: &str,
+        role: WorkerRole,
+        prompt: &str,
+        provider: Option<ProviderPlan>,
+        model: Option<&str>,
+        reasoning_effort: Option<ReasoningEffort>,
+        account_id: Option<&AccountId>,
+        profile_pre_resolved: bool,
+    ) -> Result<Worker, CaptainError> {
         principal.require_scope(Scope::WorkerSpawn)?;
         principal.require_mission_access(mission_id)?;
         if parent_worker_id.is_none() {
@@ -2433,44 +2504,70 @@ impl CaptainStore {
         verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
         crate::progress::check_mission_not_paused_tx(&tx, principal, mission_id)?;
 
-        let defaults = load_mission_worker_defaults_tx(&tx, &principal.workspace_id, mission_id)?;
-        let role_override = crate::progress::resolve_role_profile_on_conn(
-            &tx,
-            &principal.workspace_id,
-            mission_id,
-            role,
-        )?;
-        let base_provider = role_override
-            .as_ref()
-            .map_or(defaults.default_provider, |o| o.provider);
-        let base_model = role_override
-            .as_ref()
-            .map_or(defaults.default_model.as_str(), |o| o.model.as_str());
-        let base_reasoning = role_override
-            .as_ref()
-            .map_or(defaults.default_reasoning, |o| o.reasoning_effort);
-        let can_choose_profile = matches!(
-            principal.actor_type,
-            ActorType::Operator | ActorType::System
-        ) || defaults.allow_agent_override;
-        let (eff_provider, eff_model, eff_reasoning) = if can_choose_profile {
-            let p = provider.unwrap_or(base_provider);
-            let m = match requested_model {
-                Some(ref chosen) => chosen.clone(),
-                None if provider.is_none() || p == base_provider => base_model.to_string(),
-                None => default_model_for(p).id.to_string(),
-            };
+        let (eff_provider, eff_model, eff_reasoning) = if profile_pre_resolved {
+            let p = provider.unwrap_or(ProviderPlan::Claude);
+            let m = requested_model.unwrap_or_else(|| default_model_for(p).id.to_string());
             let spec = lookup_model(p, &m);
-            let r = reasoning_effort.unwrap_or_else(|| {
-                if provider.is_none() && requested_model.is_none() {
-                    base_reasoning
-                } else {
-                    spec.default_effort
-                }
-            });
+            let r = reasoning_effort.unwrap_or(spec.default_effort);
             (p, m, r)
         } else {
-            (base_provider, base_model.to_string(), base_reasoning)
+            let defaults =
+                load_mission_worker_defaults_tx(&tx, &principal.workspace_id, mission_id)?;
+            let can_choose_profile = matches!(
+                principal.actor_type,
+                ActorType::Operator | ActorType::System
+            ) || defaults.allow_agent_override;
+            let catalog_candidates: Vec<helmroom_core::RoleCandidateModel> =
+                helmroom_core::provider::catalog_live_models()
+                    .into_iter()
+                    .map(|m| helmroom_core::RoleCandidateModel {
+                        provider: m.provider,
+                        model: m.id,
+                        headroom_pct: 80,
+                        supported_efforts: m.supported_efforts,
+                    })
+                    .collect();
+            let routed = if !can_choose_profile || (provider.is_none() && requested_model.is_none())
+            {
+                crate::progress::resolve_role_routing_on_conn(
+                    &tx,
+                    &principal.workspace_id,
+                    mission_id,
+                    role,
+                    parent_worker_id,
+                    &catalog_candidates,
+                )?
+            } else {
+                None
+            };
+            let base_provider = routed
+                .as_ref()
+                .map_or(defaults.default_provider, |d| d.provider);
+            let base_model = routed
+                .as_ref()
+                .map_or(defaults.default_model.as_str(), |d| d.model.as_str());
+            let base_reasoning = routed
+                .as_ref()
+                .map_or(defaults.default_reasoning, |d| d.reasoning_effort);
+            if can_choose_profile {
+                let p = provider.unwrap_or(base_provider);
+                let m = match requested_model {
+                    Some(ref chosen) => chosen.clone(),
+                    None if provider.is_none() || p == base_provider => base_model.to_string(),
+                    None => default_model_for(p).id.to_string(),
+                };
+                let spec = lookup_model(p, &m);
+                let r = reasoning_effort.unwrap_or_else(|| {
+                    if provider.is_none() && requested_model.is_none() {
+                        base_reasoning
+                    } else {
+                        spec.default_effort
+                    }
+                });
+                (p, m, r)
+            } else {
+                (base_provider, base_model.to_string(), base_reasoning)
+            }
         };
         let eff_spec = lookup_model(eff_provider, &eff_model);
 

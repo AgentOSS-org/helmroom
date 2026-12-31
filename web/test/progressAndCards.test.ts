@@ -5,19 +5,29 @@ import type {
   ChatCard,
   MissionProgress,
   RespondChatCardRequest,
+  RoleRoutingConfig,
 } from "../src/api/types";
-import { installFakeDom } from "./helpers/fakeDom";
+import { FakeEvent, installFakeDom } from "./helpers/fakeDom";
 import {
   benchmarkCategories,
+  benchmarkIsUnauditedHandcrafted,
+  benchmarkLastTestedAt,
+  benchmarkVsBestRival,
   buildProgressSheetTabs,
   buildUnifiedOverlayXAxis,
   collectCompetitorColumns,
   computeBenchmarkStandings,
   computeChartBounds,
   computeSparklinePoints,
+  countOffProfileCrew,
   filterBenchmarks,
+  formatDeltaPoints,
   isIdeaClaimed,
+  isIdeaRegressed,
+  previewNextRoleModel,
   resolveBenchmarkGroups,
+  resolveOpenGaps,
+  resolveOriginGroups,
   sameChatCard,
 } from "../src/lib/progress";
 
@@ -27,6 +37,7 @@ const { createRoot } = await import("react-dom/client");
 const { MissionProgressBanner, MissionProgressSheet } = await import(
   "../src/components/MissionProgressBanner"
 );
+const { CrewDefaultsPopover } = await import("../src/components/CrewDefaultsPopover");
 const { ChatCardBlock } = await import("../src/components/ChatCardBlock");
 
 const mounted: Array<() => Promise<void>> = [];
@@ -64,10 +75,16 @@ const SAMPLE_BENCHMARKS: readonly BenchmarkSuite[] = [
     x_axis_kind: "scale",
     pinned: true,
     our_points: [
-      { label: "10K", value: 63.0 },
-      { label: "50K", value: 61.0 },
-      { label: "100K", value: 61.0, note: "61.0% @ 100K" },
+      { label: "10K", value: 63.0, observed_at: 1_799_900_000 },
+      { label: "50K", value: 61.0, observed_at: 1_799_950_000 },
+      { label: "100K", value: 61.0, note: "61.0% @ 100K", observed_at: 1_799_990_000, run_by: "Scale Evaluator" },
     ],
+    provenance: {
+      origin: "handcrafted",
+      how_made: "100K-turn synthetic update stream with 30 forced delete-leak checks.",
+      made_by: "Remnant",
+      sample_size: "100,000 turns",
+    },
     competitors: [
       {
         id: "claude-mem",
@@ -91,9 +108,19 @@ const SAMPLE_BENCHMARKS: readonly BenchmarkSuite[] = [
     higher_is_better: true,
     split: "blind",
     our_points: [
-      { label: "Dec 28", value: 86.5 },
-      { label: "Today", value: 94.1 },
+      { label: "Dec 28", value: 86.5, observed_at: 1_799_800_000 },
+      { label: "Today", value: 94.1, observed_at: 1_799_995_000 },
     ],
+    provenance: {
+      origin: "public",
+      source_name: "QMSum (Zhong et al., 2021)",
+      source_url: "https://github.com/Yale-LILY/QMSum",
+      how_made: "Standard QMSum meeting retrieval split under 1,536-token context cap.",
+      audited_by: "AuditBot",
+      sample_size: "237 val / 52 blind train",
+      looks_used: 1,
+      looks_budget: 1,
+    },
     competitors: [
       { id: "claude-mem", name: "claude-mem", score: 94.1 },
       { id: "agentmemory", name: "AgentMemory", score: 81.0 },
@@ -166,6 +193,16 @@ const REMNANT_PROGRESS: MissionProgress = {
       from_node_id: "base",
       owner_role: "evaluator",
       owner_name: "Scale Evaluator",
+      kill_bar: "Drop if fresh set loses >4",
+      target_benchmark_ids: ["qmsum"],
+    },
+  ],
+  gaps: [
+    {
+      id: "gap-alias",
+      title: "3-hop cross-session alias drift",
+      detail: "Entities renamed across 3+ sessions miss recall.",
+      target_benchmark_ids: ["drift-100k"],
     },
   ],
   learnings: [
@@ -281,18 +318,90 @@ const LAUNCH_PROGRESS: MissionProgress = {
 };
 
 describe("progress benchmarks, lineage, and chat card helpers", () => {
-  it("builds all four high-value tabs (Benchmarks, Ideas, Brief & AHAs, Research & Crew) and never Test integrity", () => {
+  it("builds exactly 3 focused evidence tabs (Benchmarks, Ideas, Brief) and never Research or Test integrity", () => {
     const remnantTabs = buildProgressSheetTabs(REMNANT_PROGRESS);
     assert.deepEqual(
       remnantTabs.map((t) => t.id),
-      ["benchmarks", "lineage", "brief", "research"],
+      ["benchmarks", "lineage", "brief"],
     );
     assert.equal(remnantTabs.some((t) => t.label.includes("integrity")), false);
+    assert.equal(remnantTabs.some((t) => t.label.includes("Research")), false);
 
     const launchTabs = buildProgressSheetTabs(LAUNCH_PROGRESS);
     assert.deepEqual(
       launchTabs.map((t) => t.id),
       ["brief"],
+    );
+  });
+
+  it("computes provenance origin groups, unaudited flag, last-tested age, vs-best gap, pp deltas, open gaps, and regressed ideas", () => {
+    const originGroups = resolveOriginGroups(SAMPLE_BENCHMARKS);
+    assert.deepEqual(
+      originGroups.map((g) => g.name),
+      ["Public", "Hand-crafted", "Origin not recorded"],
+    );
+    assert.equal(benchmarkIsUnauditedHandcrafted(SAMPLE_BENCHMARKS[0]!), true);
+    assert.equal(benchmarkIsUnauditedHandcrafted(SAMPLE_BENCHMARKS[1]!), false);
+    assert.equal(benchmarkLastTestedAt(SAMPLE_BENCHMARKS[0]!), 1_799_990_000);
+    assert.equal(formatDeltaPoints(7.6, "%"), "+7.6pp");
+
+    const vsBest = benchmarkVsBestRival(SAMPLE_BENCHMARKS[0]!);
+    assert.ok(vsBest);
+    assert.equal(vsBest.rivalName, "claude-mem");
+    assert.equal(vsBest.gap, 7);
+    assert.equal(vsBest.isGood, true);
+
+    const gaps = resolveOpenGaps(REMNANT_PROGRESS);
+    assert.equal(gaps.length, 1);
+    assert.equal(gaps[0]!.id, "gap-alias");
+
+    assert.equal(isIdeaRegressed(REMNANT_PROGRESS.ideas![2]!), true);
+    assert.equal(isIdeaRegressed(REMNANT_PROGRESS.ideas![0]!), false);
+  });
+
+  it("resolves multi-model Council, Cheapest fail-closed, and off-profile crew preview deterministically", () => {
+    const councilRule = {
+      role: "researcher" as const,
+      strategy: "council" as const,
+      entries: [
+        { id: "c1", selector: { kind: "exact" as const, provider: "claude" as const, model: "claude-opus-4-6" }, effort: "high" as const },
+        { id: "c2", selector: { kind: "exact" as const, provider: "codex" as const, model: "gpt-5.4" }, effort: "high" as const },
+      ],
+    };
+    const first = previewNextRoleModel(councilRule, [], [], [], []);
+    assert.ok(first && first.ok);
+    assert.equal(first.provider, "claude");
+
+    // Once Claude seat is occupied by a live Researcher, Council picks the next empty seat (Codex)
+    const second = previewNextRoleModel(councilRule, [], [], [], [
+      { role: "researcher", provider: "claude", model: "claude-opus-4-6", state: "running" },
+    ]);
+    assert.ok(second && second.ok);
+    assert.equal(second.provider, "codex");
+
+    // Wildcard "any free" with empty allowlist must fail closed
+    const freeRule = {
+      role: "scout" as const,
+      strategy: "cheapest" as const,
+      entries: [
+        { id: "f1", selector: { kind: "match" as const, providers: [], max_cost: "free" as const }, effort: "low" as const },
+      ],
+    };
+    const failClosed = previewNextRoleModel(freeRule, [], [], [], []);
+    assert.ok(failClosed && !failClosed.ok);
+
+    // Once explicitly approved, "any free" resolves cleanly
+    const approved = previewNextRoleModel(freeRule, ["gemini-4-hydrogen"], [], [], []);
+    assert.ok(approved && approved.ok);
+    assert.equal(approved.model, "gemini-4-hydrogen");
+
+    // Off-profile detection counts live workers that don't match the current role entries
+    assert.equal(
+      countOffProfileCrew(councilRule, [], [
+        { role: "researcher", provider: "gemini", model: "gemini-4-neon", state: "running" },
+        { role: "researcher", provider: "claude", model: "claude-opus-4-6", state: "running" },
+      ]),
+      1,
     );
   });
 
@@ -403,8 +512,42 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
     assert.equal(container.childNodes.length, 0);
   });
 
-  it("renders Benchmarks Graph/Table and Ideas with claimed/unclaimed status and clickable crewmate", async () => {
+  it("renders Benchmarks Table (Group by Origin, expandable provenance, Graph popup + Escape precedence), Ideas (Open Gaps + Regressed), Brief (unified Learnings), and Crew popover role routing", async () => {
     const navigated: string[] = [];
+    let sheetClosed = 0;
+    const sampleRouting: RoleRoutingConfig = {
+      roles: [
+        {
+          role: "scout",
+          strategy: "cheapest",
+          entries: [
+            {
+              id: "s-cheap",
+              selector: { kind: "match", providers: [], max_cost: "cheap" },
+              effort: "low",
+            },
+          ],
+        },
+        {
+          role: "researcher",
+          strategy: "council",
+          entries: [
+            {
+              id: "r-1",
+              selector: { kind: "exact", provider: "claude", model: "claude-opus-4-6" },
+              effort: "high",
+            },
+            {
+              id: "r-2",
+              selector: { kind: "exact", provider: "codex", model: "gpt-5.4" },
+              effort: "high",
+            },
+          ],
+        },
+      ],
+      approved_free_models: [],
+    };
+
     const container = await renderInto(
       createElement(
         "div",
@@ -417,27 +560,22 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
         createElement(MissionProgressSheet, {
           progress: REMNANT_PROGRESS,
           open: true,
-          onClose: () => {},
+          onClose: () => {
+            sheetClosed += 1;
+          },
           crew: [{ id: "w-multihop", name: "Multi-Hop Memory", role: "implementer" }],
+          roleRouting: sampleRouting,
           onSelectWorker: (wid: string) => navigated.push(wid),
+          onOpenRoleRouting: () => {},
         }),
       ),
     );
     assert.ok(container.textContent?.includes("Leaderboard"));
     assert.ok(container.textContent?.includes("DriftBench-100K"));
     assert.equal(container.textContent?.includes("Test integrity"), false);
-    assert.equal(
-      container.querySelector('button[data-action="toggle-pause-fleet"]'),
-      null,
-      "Pause fleet must not appear in the top dropdown",
-    );
-    assert.equal(
-      container.querySelector('button[data-action="pop-out-progress"]'),
-      null,
-      "Pop out must not appear in the top dropdown",
-    );
+    assert.equal(container.textContent?.includes("Research & Crew"), false);
 
-    // Switch to Table view (grouped by agent categories)
+    // Switch to Table view
     const tableBtn = container.querySelector(
       'button[data-action="bench-view-table"]',
     ) as unknown as HTMLButtonElement | null;
@@ -445,10 +583,50 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
     await act(async () => {
       tableBtn.click();
     });
-    assert.ok(container.textContent?.includes("QMSum Retrieval"));
+    assert.ok(container.textContent?.includes("Since start"));
+    assert.ok(container.textContent?.includes("vs Best"));
     assert.ok(container.textContent?.includes("#1t"));
 
-    // Switch to Ideas tab
+    // Switch to Group by: Origin
+    const originBtn = container.querySelector(
+      'button[data-action="group-by-origin"]',
+    ) as unknown as HTMLButtonElement | null;
+    assert.ok(originBtn, "Group by Origin button rendered");
+    await act(async () => {
+      originBtn.click();
+    });
+    assert.ok(container.textContent?.includes("Hand-crafted"));
+    assert.ok(container.textContent?.includes("Public"));
+    assert.ok(container.textContent?.includes("Unaudited"));
+
+    // Click DriftBench row to expand inline provenance (How/Who/When)
+    const driftRow = container.querySelector(
+      'tr[data-bench-row="drift-100k"]',
+    ) as unknown as HTMLTableRowElement | null;
+    assert.ok(driftRow, "DriftBench row rendered");
+    await act(async () => {
+      driftRow.click();
+    });
+    assert.ok(container.textContent?.includes("How it was made"));
+    assert.ok(container.textContent?.includes("100K-turn synthetic update stream"));
+    assert.ok(container.textContent?.includes("Not independently audited"));
+
+    // Click [Graph] button opens popup modal; pressing Escape closes ONLY the popup, not the sheet
+    const graphBtn = container.querySelector(
+      'button[data-action="open-bench-graph-popup"][data-bench-id="qmsum"]',
+    ) as unknown as HTMLButtonElement | null;
+    assert.ok(graphBtn, "Graph popup button rendered");
+    await act(async () => {
+      graphBtn.click();
+    });
+    assert.ok(container.querySelector("[data-bench-graph-modal]"), "Graph modal opened");
+    await act(async () => {
+      win.dispatchEvent(new FakeEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    assert.equal(container.querySelector("[data-bench-graph-modal]"), null, "Graph modal closed on Escape");
+    assert.equal(sheetClosed, 0, "Sheet remained open when Escape closed the Graph popup");
+
+    // Switch to Ideas tab (Open Gaps + Regressed filter + live crewmate link)
     const tabs = Array.from(
       container.querySelectorAll('button[role="tab"]'),
     ) as unknown as HTMLButtonElement[];
@@ -457,11 +635,11 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
     await act(async () => {
       ideasTab.click();
     });
+    assert.ok(container.textContent?.includes("Open gaps (1)"));
+    assert.ok(container.textContent?.includes("1 with no owner"));
+    assert.ok(container.textContent?.includes("Regressed"));
     assert.ok(container.textContent?.includes("Multi-hop memory"));
-    assert.ok(container.textContent?.includes("Unclaimed"));
-    assert.ok(container.textContent?.includes("Multi-Hop Memory"));
 
-    // Click assigned crewmate link navigates to that worker room
     const agentBtn = container.querySelector(
       "button.idea-agent-link",
     ) as unknown as HTMLButtonElement | null;
@@ -471,25 +649,56 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
     });
     assert.deepEqual(navigated, ["w-multihop"]);
 
-    // Switch to Brief & AHAs tab
+    // Switch to Brief tab (Current Implementation + unified Learnings with AHAs, Myths & Findings, zero fake bar tracks)
     const briefTab = tabs.find((b) => b.textContent?.includes("Brief"));
-    assert.ok(briefTab, "Brief & AHAs tab rendered");
+    assert.ok(briefTab, "Brief tab rendered");
     await act(async () => {
       briefTab.click();
     });
     assert.ok(container.textContent?.includes("Current Implementation"));
-    assert.ok(container.textContent?.includes("Cycle 23 (e3252d42)"));
     assert.ok(container.textContent?.includes("Keep superseded facts ordered"));
-
-    // Switch to Research & Crew tab
-    const researchTab = tabs.find((b) => b.textContent?.includes("Research"));
-    assert.ok(researchTab, "Research & Crew tab rendered");
-    await act(async () => {
-      researchTab.click();
-    });
-    assert.ok(container.textContent?.includes("Scouts, Council & Sources"));
     assert.ok(container.textContent?.includes("Scout Trove Compendium"));
-    assert.ok(container.textContent?.includes("Role Plan Routing"));
+    assert.equal(container.querySelector(".aha-bar-track"), null, "Fake bar_pct progress bars removed");
+
+    // Verify CrewDefaultsPopover renders multi-model & wildcard Specialist Role Routing
+    const popContainer = await renderInto(
+      createElement(CrewDefaultsPopover, {
+        project: null,
+        globalDefaults: {
+          workspace_id: "ws-default",
+          default_provider: "claude",
+          default_model: "claude-opus-4-6",
+          default_reasoning: "high",
+          allow_agent_override: true,
+        },
+        effectiveDefaults: {
+          workspace_id: "ws-default",
+          default_provider: "claude",
+          default_model: "claude-opus-4-6",
+          default_reasoning: "high",
+          allow_agent_override: true,
+        },
+        liveModels: [],
+        planUsage: [],
+        onSaveDefaults: async () => {},
+        missionId: "m-remnant",
+        captainProvider: "claude",
+        crew: [],
+        roleRouting: sampleRouting,
+        onSaveRoleRouting: async () => {},
+      }),
+    );
+    const trigger = popContainer.querySelector(
+      'button[data-action="open-crew-defaults"]',
+    ) as unknown as HTMLButtonElement | null;
+    assert.ok(trigger);
+    await act(async () => {
+      trigger.click();
+    });
+    assert.ok(popContainer.querySelector("[data-role-routing-editor]"));
+    assert.ok(popContainer.textContent?.includes("Any cheap · Low"));
+    assert.ok(popContainer.textContent?.includes("Next spawn:"));
+    assert.ok(popContainer.textContent?.includes("Approved free models (0)"));
   });
 
   it("renders interactive decision and ab_pick cards and dispatches click responses", async () => {

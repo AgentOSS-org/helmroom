@@ -99,7 +99,7 @@ import {
   type ProviderPlan,
   type ReasoningEffort,
   type RespondChatCardRequest,
-  type RoleProfileOverride,
+  type RoleRoutingConfig,
   type Worker,
   type WorkerDefaults,
 } from "../api/types";
@@ -191,9 +191,9 @@ interface Props {
   readonly sandboxPillTitle?: string | undefined;
   readonly onOpenSandboxControls?: (() => void) | undefined;
   readonly missionProgress?: MissionProgress | null | undefined;
-  readonly onUpdateRoleProfiles?:
-    | ((roleProfiles: readonly RoleProfileOverride[]) => Promise<void>)
-    | undefined;
+  readonly missionRoleRouting?: RoleRoutingConfig | null | undefined;
+  readonly routingCrew?: readonly Worker[] | undefined;
+  readonly onSaveRoleRouting?: ((config: RoleRoutingConfig) => Promise<void>) | undefined;
 }
 
 const GAP_DIVIDER_SECS = 45 * 60;
@@ -1860,10 +1860,13 @@ export const ChatRoom = memo(function ChatRoom({
   sandboxPillTitle,
   onOpenSandboxControls,
   missionProgress = null,
+  missionRoleRouting = null,
+  routingCrew,
   onRespondCard,
-  onUpdateRoleProfiles,
+  onSaveRoleRouting,
 }: Props) {
   const [progressSheetOpen, setProgressSheetOpen] = useState(false);
+  const [roleRoutingOpenSignal, setRoleRoutingOpenSignal] = useState(0);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const dragDepthRef = useRef(0);
   const attachSeqRef = useRef(0);
@@ -3230,6 +3233,12 @@ export const ChatRoom = memo(function ChatRoom({
                 planUsage={planUsage}
                 onSaveDefaults={onSaveCrewDefaults}
                 onResetProjectDefaults={onResetProjectCrewDefaults}
+                missionId={activeMission.id}
+                captainProvider={activeMission.captain_provider}
+                crew={routingCrew ?? missionCrew}
+                roleRouting={missionRoleRouting}
+                onSaveRoleRouting={onSaveRoleRouting}
+                openSignal={roleRoutingOpenSignal}
               />
             )}
           {activeWorker && !isTerminalWorker && (
@@ -3368,12 +3377,14 @@ export const ChatRoom = memo(function ChatRoom({
           open={progressSheetOpen}
           onClose={() => setProgressSheetOpen(false)}
           crew={missionCrew}
-          liveModels={liveModels}
-          planUsage={planUsage}
-          workerDefaults={effectiveWorkerDefaults ?? globalWorkerDefaults}
+          roleRouting={missionRoleRouting}
           onSelectWorker={onNavigateWorker}
           onOpenWorkspaceFile={onOpenWorkspaceFile}
-          onUpdateRoleProfiles={onUpdateRoleProfiles}
+          onOpenRoleRouting={
+            onSaveRoleRouting
+              ? () => setRoleRoutingOpenSignal((n) => n + 1)
+              : undefined
+          }
         />
         <div className="chat-scroll-pane">
           <div

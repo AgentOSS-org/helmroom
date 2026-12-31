@@ -202,7 +202,37 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
                 "competitors": [
                     { "id": "claude-mem", "name": "claude-mem", "score": 54.0 },
                     { "id": "mem0", "name": "Mem0", "score": 46.0 }
-                ]
+                ],
+                "provenance": {
+                    "origin": "handcrafted",
+                    "how_made": "Synthetic 100K-turn memory update stress suite with 30 forced delete checks.",
+                    "made_by": "Remnant",
+                    "audited_by": "AuditBot",
+                    "sample_size": "100,000 turns"
+                }
+            },
+            {
+                "id": "sealed-vault-b",
+                "name": "BridgeHop-Blind-v1",
+                "category": "Multi-Hop",
+                "metric": "Exact Answer",
+                "unit": "%",
+                "higher_is_better": true,
+                "split": "sealed",
+                "x_axis_kind": "time",
+                "pinned": false,
+                "our_points": [
+                    { "label": "Locked", "value": 71.5 }
+                ],
+                "competitors": [],
+                "provenance": {
+                    "origin": "handcrafted",
+                    "how_made": "SECRET_METHOD_NEVER_LEAK_TO_WORKER",
+                    "source_url": "https://private.example.com/sealed-eval",
+                    "file_path": "study/holdout_vault/labels.jsonl",
+                    "looks_used": 0,
+                    "looks_budget": 1
+                }
             }
         ],
         "lineage": [
@@ -331,11 +361,77 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
     assert_eq!(cap_set.status(), 200);
     let saved_prog: MissionProgress = cap_set.json().await.expect("progress json");
     assert_eq!(saved_prog.payload.slots.len(), 3);
-    assert_eq!(saved_prog.payload.benchmarks.len(), 1);
+    assert_eq!(saved_prog.payload.benchmarks.len(), 2);
     assert_eq!(saved_prog.payload.lineage.len(), 3);
     assert!(saved_prog.payload.brief.is_some());
     assert!(saved_prog.payload.research.is_some());
     assert!(!saved_prog.paused);
+
+    // 2a. Server-side redaction of sealed benchmark provenance for Worker principals
+    let op_prog_resp: helmroom_core::progress::MissionProgressResponse = client
+        .get(format!("{url}/v1/missions/{mid}/progress"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .send()
+        .await
+        .expect("operator get progress")
+        .json()
+        .await
+        .expect("op progress json");
+    let op_sealed = op_prog_resp
+        .progress
+        .expect("op progress")
+        .payload
+        .benchmarks
+        .into_iter()
+        .find(|b| b.id == "sealed-vault-b")
+        .expect("op sees sealed suite");
+    assert_eq!(op_sealed.our_points.len(), 1);
+    assert_eq!(
+        op_sealed
+            .provenance
+            .as_ref()
+            .and_then(|p| p.how_made.as_deref()),
+        Some("SECRET_METHOD_NEVER_LEAK_TO_WORKER")
+    );
+
+    let worker_prog_resp: helmroom_core::progress::MissionProgressResponse = client
+        .get(format!("{url}/v1/missions/{mid}/progress"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&worker_tok)
+        .send()
+        .await
+        .expect("worker get progress")
+        .json()
+        .await
+        .expect("worker progress json");
+    let worker_sealed = worker_prog_resp
+        .progress
+        .expect("worker progress")
+        .payload
+        .benchmarks
+        .into_iter()
+        .find(|b| b.id == "sealed-vault-b")
+        .expect("worker sees sealed name only");
+    assert!(
+        worker_sealed.our_points.is_empty(),
+        "sealed points must be stripped for workers"
+    );
+    assert!(
+        worker_sealed
+            .provenance
+            .as_ref()
+            .and_then(|p| p.how_made.as_ref())
+            .is_none(),
+        "sealed how_made must be stripped for workers"
+    );
+    assert!(
+        worker_sealed
+            .provenance
+            .as_ref()
+            .and_then(|p| p.file_path.as_ref())
+            .is_none(),
+        "sealed file_path must be stripped for workers"
+    );
 
     // 2b. Operator tweaks specialist role routing (Reviewer -> Codex / gpt-5.4 / high)
     let rp_resp = client
@@ -402,6 +498,160 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
     assert_eq!(cap_reupdate.status(), 200);
     let reupdated: MissionProgress = cap_reupdate.json().await.expect("reupdated json");
     assert_eq!(reupdated.payload.role_profiles.len(), 1);
+
+    // 2c. Dedicated operator-owned /role-routing API: Council diversity, Cheapest fail-closed, Reviewer cross-provider
+    // Captain CANNOT modify operator-owned role routing
+    let cap_rr_forbidden = client
+        .put(format!("{url}/v1/missions/{mid}/role-routing"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .json(&json!({ "roles": [], "approved_free_models": [] }))
+        .send()
+        .await
+        .expect("captain role routing forbidden");
+    assert_eq!(cap_rr_forbidden.status(), 403);
+
+    // Operator configures Researcher = Council (Claude, Codex, Gemini) + Scout = Cheapest (any free, no approved free yet)
+    let rr_save = client
+        .put(format!("{url}/v1/missions/{mid}/role-routing"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({
+            "roles": [
+                {
+                    "role": "researcher",
+                    "strategy": "council",
+                    "entries": [
+                        { "id": "r-claude", "selector": { "kind": "exact", "provider": "claude", "model": "claude-opus-4-6" }, "effort": "high" },
+                        { "id": "r-codex", "selector": { "kind": "exact", "provider": "codex", "model": "gpt-5.4" }, "effort": "high" },
+                        { "id": "r-gemini", "selector": { "kind": "exact", "provider": "gemini", "model": "gemini-4-neon" }, "effort": "high" }
+                    ]
+                },
+                {
+                    "role": "scout",
+                    "strategy": "cheapest",
+                    "entries": [
+                        { "id": "s-free", "selector": { "kind": "match", "providers": [], "max_cost": "free" }, "effort": "low" }
+                    ]
+                }
+            ],
+            "approved_free_models": []
+        }))
+        .send()
+        .await
+        .expect("save role routing");
+    assert_eq!(rr_save.status(), 200);
+
+    // Spawning 3 Researchers fills 3 distinct Council seats (Claude -> Codex -> Gemini)
+    let mut council_providers = Vec::new();
+    for idx in 1..=3 {
+        let resp = client
+            .post(format!("{url}/v1/workers"))
+            .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+            .bearer_auth(&captain_tok)
+            .json(&SpawnWorkerRequest {
+                mission_id: mission.id.clone(),
+                parent_worker_id: None,
+                name: Some(format!("Researcher-{idx}")),
+                avatar: None,
+                title: format!("Council seat {idx}"),
+                role: Some(WorkerRole::Researcher),
+                prompt: "Investigate".to_string(),
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+                account_id: None,
+                sandbox_profile_id: None,
+            })
+            .send()
+            .await
+            .expect("spawn council researcher");
+        assert_eq!(resp.status(), 200);
+        let w: Worker = resp.json().await.expect("council worker");
+        council_providers.push(w.provider);
+    }
+    assert_eq!(
+        council_providers,
+        vec![
+            ProviderPlan::Claude,
+            ProviderPlan::Codex,
+            ProviderPlan::Gemini
+        ],
+        "Council strategy must fill each empty seat with a distinct provider"
+    );
+
+    // Spawning a Scout with `max_cost: free` and empty allowlist MUST fail closed (400), never silently upgrade to Opus!
+    let scout_fail_closed = client
+        .post(format!("{url}/v1/workers"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .json(&SpawnWorkerRequest {
+            mission_id: mission.id.clone(),
+            parent_worker_id: None,
+            name: Some("FreeScout".to_string()),
+            avatar: None,
+            title: "Scan papers".to_string(),
+            role: Some(WorkerRole::Scout),
+            prompt: "Find papers".to_string(),
+            provider: None,
+            model: None,
+            reasoning_effort: None,
+            account_id: None,
+            sandbox_profile_id: None,
+        })
+        .send()
+        .await
+        .expect("scout fail closed");
+    assert_eq!(
+        scout_fail_closed.status(),
+        400,
+        "any free without approved_free_models must fail closed"
+    );
+
+    // Once operator explicitly approves a free model, Scout succeeds using that model
+    let rr_approve_free = client
+        .put(format!("{url}/v1/missions/{mid}/role-routing"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({
+            "roles": [
+                {
+                    "role": "scout",
+                    "strategy": "cheapest",
+                    "entries": [
+                        { "id": "s-free", "selector": { "kind": "match", "providers": [], "max_cost": "free" }, "effort": "low" }
+                    ]
+                }
+            ],
+            "approved_free_models": ["gemini-4-hydrogen"]
+        }))
+        .send()
+        .await
+        .expect("approve free model");
+    assert_eq!(rr_approve_free.status(), 200);
+    let scout_ok = client
+        .post(format!("{url}/v1/workers"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .json(&SpawnWorkerRequest {
+            mission_id: mission.id.clone(),
+            parent_worker_id: None,
+            name: Some("ApprovedFreeScout".to_string()),
+            avatar: None,
+            title: "Scan papers".to_string(),
+            role: Some(WorkerRole::Scout),
+            prompt: "Find papers".to_string(),
+            provider: None,
+            model: None,
+            reasoning_effort: None,
+            account_id: None,
+            sandbox_profile_id: None,
+        })
+        .send()
+        .await
+        .expect("spawn approved free scout");
+    assert_eq!(scout_ok.status(), 200);
+    let scout_w: Worker = scout_ok.json().await.expect("scout worker");
+    assert_eq!(scout_w.model, "gemini-4-hydrogen");
+    assert_eq!(scout_w.provider, ProviderPlan::Gemini);
 
     // 3. Sealed holdout vault enforcement at the store/HTTP layer
     for (rel, body) in [

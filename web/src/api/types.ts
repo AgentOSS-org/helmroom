@@ -1221,7 +1221,10 @@ export interface ProgressChart {
 }
 
 export type BenchmarkSplit = "open" | "blind" | "sealed";
+export type BenchmarkOrigin = "unknown" | "public" | "adapted" | "handcrafted";
 export type IdeaStage = "queued" | "testing" | "reviewing" | "ready" | "adopted" | "retired";
+export type CostTier = "free" | "cheap" | "standard" | "premium";
+export type RoleStrategy = "pool" | "council" | "cheapest";
 
 export interface BenchmarkObservation {
   readonly label: string;
@@ -1229,6 +1232,24 @@ export interface BenchmarkObservation {
   readonly projected?: boolean;
   readonly note?: string | null;
   readonly rev?: string | null;
+  readonly observed_at?: number | null;
+  readonly run_by?: string | null;
+}
+
+export interface BenchmarkProvenance {
+  readonly origin?: BenchmarkOrigin;
+  readonly how_made?: string | null;
+  readonly source_name?: string | null;
+  readonly source_url?: string | null;
+  readonly made_by?: string | null;
+  readonly made_by_worker_id?: string | null;
+  readonly created_at?: number | null;
+  readonly sample_size?: string | null;
+  readonly audited_by?: string | null;
+  readonly looks_used?: number | null;
+  readonly looks_budget?: number | null;
+  readonly file_path?: string | null;
+  readonly checksum?: string | null;
 }
 
 export interface BenchmarkCompetitor {
@@ -1260,6 +1281,7 @@ export interface BenchmarkSuite {
   readonly y_max?: number | null;
   readonly our_points?: readonly BenchmarkObservation[];
   readonly competitors?: readonly BenchmarkCompetitor[];
+  readonly provenance?: BenchmarkProvenance | null;
   readonly pinned?: boolean;
 }
 
@@ -1287,15 +1309,29 @@ export interface ProgressIdea {
   readonly owner_worker_id?: string | null;
   readonly claimed?: boolean | null;
   readonly trail?: readonly WorkerRole[];
+  readonly kill_bar?: string | null;
+  readonly gap_ids?: readonly string[];
+  readonly target_benchmark_ids?: readonly string[];
   readonly details?: string | null;
+}
+
+export interface ProgressGap {
+  readonly id: string;
+  readonly title: string;
+  readonly detail?: string | null;
+  readonly target_benchmark_ids?: readonly string[];
+  readonly finding_ids?: readonly string[];
+  readonly idea_ids?: readonly string[];
 }
 
 export interface ProgressLearning {
   readonly id: string;
   readonly title: string;
   readonly impact_label: string;
-  readonly bar_pct: number;
+  readonly bar_pct?: number;
   readonly verdict: LearningVerdict;
+  readonly idea_id?: string | null;
+  readonly finding_ids?: readonly string[];
   readonly details?: string | null;
 }
 
@@ -1371,6 +1407,43 @@ export interface RoleProfileOverride {
   readonly reasoning_effort: ReasoningEffort;
 }
 
+export type ModelSelector =
+  | {
+      readonly kind: "exact";
+      readonly provider: ProviderPlan;
+      readonly model: string;
+    }
+  | {
+      readonly kind: "match";
+      readonly providers?: readonly ProviderPlan[];
+      readonly max_cost?: CostTier | null;
+    };
+
+export interface RoleEntry {
+  readonly id: string;
+  readonly selector: ModelSelector;
+  readonly effort: ReasoningEffort;
+}
+
+export interface RoleRouting {
+  readonly role: Exclude<WorkerRole, "general">;
+  readonly strategy: RoleStrategy;
+  readonly entries: readonly RoleEntry[];
+  readonly avoid_author_provider?: boolean;
+}
+
+export interface RoleRoutingConfig {
+  readonly roles: readonly RoleRouting[];
+  readonly approved_free_models: readonly string[];
+}
+
+export interface MissionRoleRoutingResponse {
+  readonly mission_id: string;
+  readonly config: RoleRoutingConfig;
+  readonly updated_by: string | null;
+  readonly updated_at: number | null;
+}
+
 export interface MissionProgress {
   readonly workspace_id: string;
   readonly mission_id: string;
@@ -1383,6 +1456,7 @@ export interface MissionProgress {
   readonly benchmarks?: readonly BenchmarkSuite[];
   readonly lineage?: readonly LineageNode[];
   readonly ideas?: readonly ProgressIdea[];
+  readonly gaps?: readonly ProgressGap[];
   readonly learnings?: readonly ProgressLearning[];
   readonly brief?: ProgressBrief | null;
   readonly research?: ProgressResearch | null;

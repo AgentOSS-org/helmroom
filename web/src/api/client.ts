@@ -42,6 +42,7 @@ import type {
   MissionDetail,
   MissionProgress,
   MissionProgressResponse,
+  MissionRoleRoutingResponse,
   OverlapPolicy,
   PinItem,
   PinScope,
@@ -59,6 +60,7 @@ import type {
   RespondChatCardResponse,
   RestartDaemonResponse,
   RoleProfileOverride,
+  RoleRoutingConfig,
   RunNowScheduleResponse,
   SandboxDetectResponse,
   SandboxExposedPortResponse,
@@ -1664,6 +1666,24 @@ export class CaptainClient {
       "PATCH",
       `/v1/missions/${encodeURIComponent(missionId)}/progress/role-profiles`,
       { role_profiles: roleProfiles },
+    );
+  }
+
+  getMissionRoleRouting(missionId: string): Promise<MissionRoleRoutingResponse> {
+    return this.request(
+      "GET",
+      `/v1/missions/${encodeURIComponent(missionId)}/role-routing`,
+    );
+  }
+
+  putMissionRoleRouting(
+    missionId: string,
+    config: RoleRoutingConfig,
+  ): Promise<MissionRoleRoutingResponse> {
+    return this.request(
+      "PUT",
+      `/v1/missions/${encodeURIComponent(missionId)}/role-routing`,
+      config,
     );
   }
 

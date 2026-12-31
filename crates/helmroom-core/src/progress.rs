@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::Timestamp;
 use crate::error::{CaptainError, ErrorCode};
-use crate::provider::{ProviderPlan, ReasoningEffort};
+use crate::provider::{
+    CostTier, ProviderPlan, ReasoningEffort, default_model_for, harness_allowed_efforts,
+    lookup_model, model_cost_tier, nearest_supported_effort,
+};
 use crate::security::{sanitize_user_text, validate_shared_rel_path};
 use crate::types::{ChatMessage, MissionId, WorkerId, WorkerRole, WorkspaceId};
 
@@ -18,6 +21,7 @@ pub const MAX_BENCHMARK_POINTS: usize = 48;
 pub const MAX_BENCHMARK_COMPETITORS: usize = 20;
 pub const MAX_LINEAGE_NODES: usize = 32;
 pub const MAX_PROGRESS_IDEAS: usize = 96;
+pub const MAX_PROGRESS_GAPS: usize = 32;
 pub const MAX_PROGRESS_LEARNINGS: usize = 64;
 pub const MAX_PROGRESS_SPLITS: usize = 16;
 pub const MAX_BRIEF_COMPONENTS: usize = 24;
@@ -27,6 +31,8 @@ pub const MAX_RESEARCH_STATS: usize = 8;
 pub const MAX_RESEARCH_SOURCES: usize = 16;
 pub const MAX_RESEARCH_FINDINGS: usize = 48;
 pub const MAX_ROLE_PROFILE_OVERRIDES: usize = 8;
+pub const MAX_ROLE_ROUTING_ENTRIES: usize = 8;
+pub const MAX_APPROVED_FREE_MODELS: usize = 32;
 pub const MAX_CARD_ACTIONS: usize = 6;
 pub const MAX_CARD_COMPARISON_ITEMS: usize = 4;
 pub const MAX_CARD_FRAME_SETS: usize = 8;
@@ -381,6 +387,118 @@ pub enum BenchmarkSplit {
     Sealed,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchmarkOrigin {
+    #[default]
+    Unknown,
+    Public,
+    Adapted,
+    Handcrafted,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchmarkProvenance {
+    #[serde(default)]
+    pub origin: BenchmarkOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub how_made: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_by_worker_id: Option<WorkerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audited_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looks_used: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looks_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<String>,
+}
+
+impl BenchmarkProvenance {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        let source_url = match self
+            .source_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(u) if u.starts_with("https://") || u.starts_with("http://") => Some(
+                sanitize_user_text("benchmark.provenance.source_url", u, 512)?,
+            ),
+            Some(_) => {
+                return Err(CaptainError::new(
+                    ErrorCode::InvalidInput,
+                    "benchmark.provenance.source_url must start with https:// or http://.",
+                    "Provide an HTTP(S) URL or omit source_url.",
+                ));
+            }
+            None => None,
+        };
+        let file_path = match self
+            .file_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => Some(validate_shared_rel_path(p)?),
+            None => None,
+        };
+        let made_by_worker_id = self
+            .made_by_worker_id
+            .as_ref()
+            .map(|id| WorkerId::parse(id.as_str()))
+            .transpose()?;
+        Ok(Self {
+            origin: self.origin,
+            how_made: opt_text(
+                "benchmark.provenance.how_made",
+                self.how_made.as_deref(),
+                800,
+            )?,
+            source_name: opt_text(
+                "benchmark.provenance.source_name",
+                self.source_name.as_deref(),
+                120,
+            )?,
+            source_url,
+            made_by: opt_text("benchmark.provenance.made_by", self.made_by.as_deref(), 80)?,
+            made_by_worker_id,
+            created_at: self.created_at,
+            sample_size: opt_text(
+                "benchmark.provenance.sample_size",
+                self.sample_size.as_deref(),
+                64,
+            )?,
+            audited_by: opt_text(
+                "benchmark.provenance.audited_by",
+                self.audited_by.as_deref(),
+                80,
+            )?,
+            looks_used: self.looks_used,
+            looks_budget: self.looks_budget,
+            file_path,
+            checksum: opt_text(
+                "benchmark.provenance.checksum",
+                self.checksum.as_deref(),
+                128,
+            )?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchmarkObservation {
     pub label: String,
@@ -391,6 +509,10 @@ pub struct BenchmarkObservation {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_by: Option<String>,
 }
 
 impl BenchmarkObservation {
@@ -401,6 +523,8 @@ impl BenchmarkObservation {
             projected: self.projected,
             note: opt_text("benchmark.point.note", self.note.as_deref(), 160)?,
             rev: opt_text("benchmark.point.rev", self.rev.as_deref(), 48)?,
+            observed_at: self.observed_at,
+            run_by: opt_text("benchmark.point.run_by", self.run_by.as_deref(), 64)?,
         })
     }
 }
@@ -481,6 +605,8 @@ pub struct BenchmarkSuite {
     pub our_points: Vec<BenchmarkObservation>,
     #[serde(default)]
     pub competitors: Vec<BenchmarkCompetitor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<BenchmarkProvenance>,
     #[serde(default)]
     pub pinned: bool,
 }
@@ -562,6 +688,11 @@ impl BenchmarkSuite {
                 .iter()
                 .map(BenchmarkCompetitor::validate)
                 .collect::<Result<Vec<_>, _>>()?,
+            provenance: self
+                .provenance
+                .as_ref()
+                .map(BenchmarkProvenance::validate)
+                .transpose()?,
             pinned: self.pinned,
         })
     }
@@ -632,6 +763,12 @@ pub struct ProgressIdea {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trail: Vec<WorkerRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_bar: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gap_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_benchmark_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
 }
 
@@ -656,6 +793,18 @@ impl ProgressIdea {
             .as_ref()
             .map(|id| WorkerId::parse(id.as_str()))
             .transpose()?;
+        let gap_ids = self
+            .gap_ids
+            .iter()
+            .take(8)
+            .map(|g| validate_slug_id("idea.gap_id", g, 64))
+            .collect::<Result<Vec<_>, _>>()?;
+        let target_benchmark_ids = self
+            .target_benchmark_ids
+            .iter()
+            .take(8)
+            .map(|b| validate_slug_id("idea.target_benchmark_id", b, 64))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             id: validate_slug_id("idea.id", &self.id, 64)?,
             title: sanitize_user_text("idea.title", &self.title, 120)?,
@@ -672,7 +821,47 @@ impl ProgressIdea {
             owner_worker_id,
             claimed: self.claimed,
             trail: self.trail.iter().copied().take(8).collect(),
+            kill_bar: opt_text("idea.kill_bar", self.kill_bar.as_deref(), 160)?,
+            gap_ids,
+            target_benchmark_ids,
             details: opt_text("idea.details", self.details.as_deref(), 4096)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressGap {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub benchmark_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_cases: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finding_ids: Vec<String>,
+}
+
+impl ProgressGap {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        Ok(Self {
+            id: validate_slug_id("gap.id", &self.id, 64)?,
+            title: sanitize_user_text("gap.title", &self.title, 160)?,
+            detail: opt_text("gap.detail", self.detail.as_deref(), 320)?,
+            benchmark_ids: self
+                .benchmark_ids
+                .iter()
+                .take(8)
+                .map(|b| validate_slug_id("gap.benchmark_id", b, 64))
+                .collect::<Result<Vec<_>, _>>()?,
+            failed_cases: self.failed_cases,
+            finding_ids: self
+                .finding_ids
+                .iter()
+                .take(8)
+                .map(|f| validate_slug_id("gap.finding_id", f, 64))
+                .collect::<Result<Vec<_>, _>>()?,
         })
     }
 }
@@ -692,21 +881,41 @@ pub struct ProgressLearning {
     pub id: String,
     pub title: String,
     pub impact_label: String,
+    #[serde(default)]
     pub bar_pct: u8,
     #[serde(default)]
     pub verdict: LearningVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idea_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finding_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
 }
 
 impl ProgressLearning {
     pub fn validate(&self) -> Result<Self, CaptainError> {
+        let idea_id = self
+            .idea_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| validate_slug_id("learning.idea_id", s, 64))
+            .transpose()?;
+        let finding_ids = self
+            .finding_ids
+            .iter()
+            .take(8)
+            .map(|f| validate_slug_id("learning.finding_id", f, 64))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             id: validate_slug_id("learning.id", &self.id, 64)?,
             title: sanitize_user_text("learning.title", &self.title, 160)?,
             impact_label: sanitize_user_text("learning.impact_label", &self.impact_label, 64)?,
             bar_pct: self.bar_pct.min(100),
             verdict: self.verdict,
+            idea_id,
+            finding_ids,
             details: opt_text("learning.details", self.details.as_deref(), 4096)?,
         })
     }
@@ -1005,6 +1214,380 @@ impl ProgressResearch {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleStrategy {
+    #[default]
+    Pool,
+    Council,
+    Cheapest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ModelSelector {
+    Exact {
+        provider: ProviderPlan,
+        model: String,
+    },
+    Match {
+        #[serde(default)]
+        providers: Vec<ProviderPlan>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_cost: Option<CostTier>,
+    },
+}
+
+impl ModelSelector {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        match self {
+            Self::Exact { provider, model } => Ok(Self::Exact {
+                provider: *provider,
+                model: sanitize_user_text("role_entry.model", model, 128)?,
+            }),
+            Self::Match {
+                providers,
+                max_cost,
+            } => {
+                let mut deduped = Vec::new();
+                for &p in providers {
+                    if !deduped.contains(&p) {
+                        deduped.push(p);
+                    }
+                }
+                Ok(Self::Match {
+                    providers: deduped,
+                    max_cost: *max_cost,
+                })
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleEntry {
+    pub id: String,
+    pub selector: ModelSelector,
+    pub effort: ReasoningEffort,
+}
+
+impl RoleEntry {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        Ok(Self {
+            id: validate_slug_id("role_entry.id", &self.id, 64)?,
+            selector: self.selector.validate()?,
+            effort: self.effort,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleRouting {
+    pub role: WorkerRole,
+    #[serde(default)]
+    pub strategy: RoleStrategy,
+    #[serde(default)]
+    pub entries: Vec<RoleEntry>,
+    #[serde(default)]
+    pub avoid_author_provider: bool,
+}
+
+impl RoleRouting {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        if self.role == WorkerRole::General {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "Role routing rules apply only to specialist roles (scout, researcher, implementer, reviewer, evaluator).",
+                "Use the global or project Crew Default for general crewmates.",
+            ));
+        }
+        if self.entries.len() > MAX_ROLE_ROUTING_ENTRIES {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_ROLE_ROUTING_ENTRIES} model entries per role are allowed."),
+                "Keep each specialist role pool to 8 or fewer entries.",
+            ));
+        }
+        Ok(Self {
+            role: self.role,
+            strategy: self.strategy,
+            entries: self
+                .entries
+                .iter()
+                .map(RoleEntry::validate)
+                .collect::<Result<Vec<_>, _>>()?,
+            avoid_author_provider: self.avoid_author_provider,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleRoutingConfig {
+    #[serde(default)]
+    pub roles: Vec<RoleRouting>,
+    #[serde(default)]
+    pub approved_free_models: Vec<String>,
+}
+
+impl RoleRoutingConfig {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        if self.approved_free_models.len() > MAX_APPROVED_FREE_MODELS {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_APPROVED_FREE_MODELS} approved free models are allowed."),
+                "Trim the free-model allowlist to 32 or fewer entries.",
+            ));
+        }
+        let mut seen_roles = std::collections::HashSet::new();
+        let mut clean_roles = Vec::with_capacity(self.roles.len());
+        for rr in &self.roles {
+            let valid = rr.validate()?;
+            if seen_roles.insert(valid.role) {
+                clean_roles.push(valid);
+            }
+        }
+        let mut seen_free = std::collections::HashSet::new();
+        let mut clean_free = Vec::new();
+        for m in &self.approved_free_models {
+            let cleaned = sanitize_user_text("approved_free_model", m, 128)?;
+            if seen_free.insert(cleaned.to_ascii_lowercase()) {
+                clean_free.push(cleaned);
+            }
+        }
+        Ok(Self {
+            roles: clean_roles,
+            approved_free_models: clean_free,
+        })
+    }
+
+    #[must_use]
+    pub fn from_legacy_profiles(profiles: &[RoleProfileOverride]) -> Self {
+        Self {
+            roles: profiles
+                .iter()
+                .filter(|p| p.role != WorkerRole::General)
+                .map(|p| RoleRouting {
+                    role: p.role,
+                    strategy: RoleStrategy::Pool,
+                    entries: vec![RoleEntry {
+                        id: format!("legacy-{}", p.role.as_str()),
+                        selector: ModelSelector::Exact {
+                            provider: p.provider,
+                            model: p.model.clone(),
+                        },
+                        effort: p.reasoning_effort,
+                    }],
+                    avoid_author_provider: false,
+                })
+                .collect(),
+            approved_free_models: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionRoleRoutingResponse {
+    pub mission_id: MissionId,
+    pub config: RoleRoutingConfig,
+    pub updated_by: Option<String>,
+    pub updated_at: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleCandidateModel {
+    pub provider: ProviderPlan,
+    pub model: String,
+    pub headroom_pct: u8,
+    pub supported_efforts: Vec<ReasoningEffort>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleRoutingDecision {
+    pub provider: ProviderPlan,
+    pub model: String,
+    pub reasoning_effort: ReasoningEffort,
+    pub matched_entry_id: String,
+    pub matched_label: String,
+}
+
+/// Single deterministic resolver for multi-entry & wildcard role routing (Pool, Council, Cheapest).
+/// Fails closed with `ErrorCode::InvalidInput` if a cost/wildcard rule matches zero eligible models.
+pub fn resolve_role_routing(
+    routing: &RoleRouting,
+    approved_free_models: &[String],
+    available_models: &[RoleCandidateModel],
+    live_role_workers: &[(ProviderPlan, String)],
+    author_provider: Option<ProviderPlan>,
+) -> Result<Option<RoleRoutingDecision>, CaptainError> {
+    if routing.entries.is_empty() {
+        return Ok(None);
+    }
+
+    // Expand every configured entry into concrete candidate choices
+    struct ConcreteOption {
+        entry_id: String,
+        entry_idx: usize,
+        label: String,
+        provider: ProviderPlan,
+        model: String,
+        effort: ReasoningEffort,
+        cost_rank: u8,
+        headroom: u8,
+        live_count: usize,
+        same_as_author: bool,
+    }
+
+    let mut options: Vec<ConcreteOption> = Vec::new();
+    for (entry_idx, entry) in routing.entries.iter().enumerate() {
+        match &entry.selector {
+            ModelSelector::Exact { provider, model } => {
+                let live_count = live_role_workers
+                    .iter()
+                    .filter(|(p, m)| p == provider && m.eq_ignore_ascii_case(model))
+                    .count();
+                let cand = available_models
+                    .iter()
+                    .find(|c| c.provider == *provider && c.model.eq_ignore_ascii_case(model));
+                let headroom = cand.map_or(50, |c| c.headroom_pct);
+                let supported = cand.map_or_else(
+                    || harness_allowed_efforts(*provider).to_vec(),
+                    |c| c.supported_efforts.clone(),
+                );
+                let eff = nearest_supported_effort(entry.effort, &supported);
+                let cost_rank = model_cost_tier(*provider, model, approved_free_models)
+                    .map_or(2, CostTier::rank);
+                options.push(ConcreteOption {
+                    entry_id: entry.id.clone(),
+                    entry_idx,
+                    label: format!("{} · {}", provider.display_name(), model),
+                    provider: *provider,
+                    model: model.clone(),
+                    effort: eff,
+                    cost_rank,
+                    headroom,
+                    live_count,
+                    same_as_author: routing.avoid_author_provider
+                        && author_provider == Some(*provider),
+                });
+            }
+            ModelSelector::Match {
+                providers,
+                max_cost,
+            } => {
+                let matching: Vec<&RoleCandidateModel> = available_models
+                    .iter()
+                    .filter(|c| {
+                        if !providers.is_empty() && !providers.contains(&c.provider) {
+                            return false;
+                        }
+                        if let Some(cap) = max_cost {
+                            match model_cost_tier(c.provider, &c.model, approved_free_models) {
+                                Some(tier) => tier.rank() <= cap.rank(),
+                                None => false,
+                            }
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+
+                for c in matching {
+                    let live_count = live_role_workers
+                        .iter()
+                        .filter(|(p, m)| *p == c.provider && m.eq_ignore_ascii_case(&c.model))
+                        .count();
+                    let cost_rank = model_cost_tier(c.provider, &c.model, approved_free_models)
+                        .map_or(2, CostTier::rank);
+                    let eff = nearest_supported_effort(entry.effort, &c.supported_efforts);
+                    let label = match max_cost {
+                        Some(cap) => format!("any {} → {}", cap.label(), c.model),
+                        None => format!("any connected → {}", c.model),
+                    };
+                    options.push(ConcreteOption {
+                        entry_id: entry.id.clone(),
+                        entry_idx,
+                        label,
+                        provider: c.provider,
+                        model: c.model.clone(),
+                        effort: eff,
+                        cost_rank,
+                        headroom: c.headroom_pct,
+                        live_count,
+                        same_as_author: routing.avoid_author_provider
+                            && author_provider == Some(c.provider),
+                    });
+                }
+            }
+        }
+    }
+
+    if options.is_empty() {
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "No connected or approved model matched the '{}' role routing rule.",
+                routing.role.display_label()
+            ),
+            "Connect a matching plan, approve free models in Crew role routing, or add a fallback model entry.",
+        ));
+    }
+
+    // Prefer candidates from a different provider when `avoid_author_provider` is enabled
+    let has_non_author = options.iter().any(|o| !o.same_as_author);
+    let eligible: Vec<&ConcreteOption> = options
+        .iter()
+        .filter(|o| !has_non_author || !o.same_as_author)
+        .collect();
+
+    let chosen = match routing.strategy {
+        RoleStrategy::Cheapest => eligible.into_iter().min_by(|a, b| {
+            a.cost_rank
+                .cmp(&b.cost_rank)
+                .then_with(|| b.headroom.cmp(&a.headroom))
+                .then_with(|| a.live_count.cmp(&b.live_count))
+                .then_with(|| a.entry_idx.cmp(&b.entry_idx))
+        }),
+        RoleStrategy::Council => {
+            // Fill the next empty seat first (preserving declared entry order); once all seats are
+            // occupied, pick the least-populated seat then highest headroom.
+            eligible.into_iter().min_by(|a, b| {
+                let a_occupied = usize::from(a.live_count > 0);
+                let b_occupied = usize::from(b.live_count > 0);
+                a_occupied
+                    .cmp(&b_occupied)
+                    .then_with(|| a.live_count.cmp(&b.live_count))
+                    .then_with(|| a.entry_idx.cmp(&b.entry_idx))
+                    .then_with(|| b.headroom.cmp(&a.headroom))
+            })
+        }
+        RoleStrategy::Pool => eligible.into_iter().min_by(|a, b| {
+            a.live_count
+                .cmp(&b.live_count)
+                .then_with(|| b.headroom.cmp(&a.headroom))
+                .then_with(|| a.entry_idx.cmp(&b.entry_idx))
+        }),
+    };
+
+    let Some(picked) = chosen else {
+        let def = default_model_for(ProviderPlan::Claude);
+        return Ok(Some(RoleRoutingDecision {
+            provider: def.provider,
+            model: def.id.to_string(),
+            reasoning_effort: lookup_model(def.provider, def.id).default_effort,
+            matched_entry_id: String::new(),
+            matched_label: def.display_name.to_string(),
+        }));
+    };
+
+    Ok(Some(RoleRoutingDecision {
+        provider: picked.provider,
+        model: picked.model.clone(),
+        reasoning_effort: picked.effort,
+        matched_entry_id: picked.entry_id.clone(),
+        matched_label: picked.label.clone(),
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleProfileOverride {
     pub role: WorkerRole,
@@ -1057,6 +1640,8 @@ pub struct MissionProgressPayload {
     pub lineage: Vec<LineageNode>,
     #[serde(default)]
     pub ideas: Vec<ProgressIdea>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<ProgressGap>,
     #[serde(default)]
     pub learnings: Vec<ProgressLearning>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1107,6 +1692,13 @@ impl MissionProgressPayload {
                 ErrorCode::InvalidInput,
                 format!("At most {MAX_PROGRESS_IDEAS} ideas are allowed."),
                 "Keep ideas to 96 or fewer.",
+            ));
+        }
+        if self.gaps.len() > MAX_PROGRESS_GAPS {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_PROGRESS_GAPS} open gaps are allowed."),
+                "Keep open gaps to 32 or fewer.",
             ));
         }
         if self.learnings.len() > MAX_PROGRESS_LEARNINGS {
@@ -1176,6 +1768,11 @@ impl MissionProgressPayload {
                 .iter()
                 .map(ProgressIdea::validate)
                 .collect::<Result<Vec<_>, _>>()?,
+            gaps: self
+                .gaps
+                .iter()
+                .map(ProgressGap::validate)
+                .collect::<Result<Vec<_>, _>>()?,
             learnings: self
                 .learnings
                 .iter()
@@ -1207,6 +1804,24 @@ impl MissionProgressPayload {
             ));
         }
         Ok(clean)
+    }
+
+    /// Server-side redaction applied before returning mission progress to a `Worker` principal.
+    /// Sealed holdout suites must never leak methodology, URLs, file paths, or scores to crewmates.
+    pub fn redact_for_worker(&mut self) {
+        for bench in &mut self.benchmarks {
+            if bench.split == BenchmarkSplit::Sealed {
+                bench.our_points.clear();
+                bench.competitors.clear();
+                bench.subtitle = Some("Sealed holdout — details hidden from crewmates".to_string());
+                if let Some(prov) = bench.provenance.as_mut() {
+                    prov.how_made = None;
+                    prov.source_url = None;
+                    prov.file_path = None;
+                    prov.checksum = None;
+                }
+            }
+        }
     }
 }
 
@@ -1721,6 +2336,7 @@ mod tests {
             benchmarks: Vec::new(),
             lineage: Vec::new(),
             ideas: Vec::new(),
+            gaps: Vec::new(),
             learnings: Vec::new(),
             brief: None,
             research: None,

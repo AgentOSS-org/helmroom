@@ -1,16 +1,30 @@
-import type {
-  BenchmarkCompetitor,
-  BenchmarkSuite,
-  ChatCard,
-  IdeaStage,
-  MissionProgress,
-  ProgressChart,
-  ProgressIdea,
-  ProgressSplit,
-  ProgressTone,
+import {
+  findModelSpec,
+  modelsForProvider,
+  providerLabel,
+  type BenchmarkCompetitor,
+  type BenchmarkOrigin,
+  type BenchmarkSuite,
+  type ChatCard,
+  type CostTier,
+  type IdeaStage,
+  type LiveModelInfo,
+  type MissionProgress,
+  type PlanUsageSummary,
+  type ProgressChart,
+  type ProgressGap,
+  type ProgressIdea,
+  type ProgressSplit,
+  type ProgressTone,
+  type ProviderPlan,
+  type ReasoningEffort,
+  type RoleEntry,
+  type RoleRouting,
+  type RoleStrategy,
+  type WorkerRole,
 } from "../api/types";
 
-export type ProgressTabId = "benchmarks" | "lineage" | "brief" | "research";
+export type ProgressTabId = "benchmarks" | "lineage" | "brief";
 
 export interface ProgressSheetTab {
   readonly id: ProgressTabId;
@@ -211,16 +225,13 @@ export function resolveBenchmarkGroups(
 }
 
 /**
- * Builds up to 4 high-signal utilitarian tabs:
- * 1. Benchmarks — grouped multi-benchmark overlays + table
- * 2. Ideas — compact 1:1 lineage + operational claimed/unclaimed assignment table
- * 3. Brief & AHAs — current implementation/playbook + proven AHAs & disproven myths
- * 4. Research & Crew — sources, scouts/council findings + live specialist role-to-plan routing
- * Sealed holdout vaults render as a compact header pill instead of a dedicated tab.
+ * Builds up to 3 focused evidence tabs (Role Routing lives in the header `Crew:` popover):
+ * 1. Benchmarks — grouped overlays, Skill/Origin table with expandable provenance & Graph popup
+ * 2. Ideas — open gaps, Goldilocks 1:1 lineage graph, and operational assignment table
+ * 3. Brief — current implementation + unified Learnings (AHAs, Myths & Research Findings)
  */
 export function buildProgressSheetTabs(
   progress: MissionProgress,
-  hasSpecialistsOrRouting = false,
 ): readonly ProgressSheetTab[] {
   const tabs: ProgressSheetTab[] = [];
   const suites = resolveBenchmarkSuites(progress);
@@ -233,36 +244,194 @@ export function buildProgressSheetTabs(
   }
   const ideasCount = progress.ideas?.length ?? 0;
   const lineageCount = progress.lineage?.length ?? 0;
-  if (ideasCount > 0 || lineageCount > 0) {
+  const gapsCount = resolveOpenGaps(progress).length;
+  if (ideasCount > 0 || lineageCount > 0 || gapsCount > 0) {
     tabs.push({
       id: "lineage",
       label: "Ideas",
-      count: ideasCount > 0 ? ideasCount : lineageCount,
+      count: ideasCount > 0 ? ideasCount : lineageCount > 0 ? lineageCount : gapsCount,
     });
   }
   const learningsCount = progress.learnings?.length ?? 0;
-  if (progress.brief || learningsCount > 0) {
+  const findingsCount = progress.research?.findings?.length ?? 0;
+  const totalBriefItems = learningsCount + findingsCount;
+  if (progress.brief || totalBriefItems > 0 || progress.research) {
     tabs.push({
       id: "brief",
-      label: "Brief & AHAs",
-      ...(learningsCount > 0 ? { count: learningsCount } : {}),
-    });
-  }
-  const findingsCount = progress.research?.findings?.length ?? 0;
-  const sourcesTotal = (progress.research?.sources ?? []).reduce((sum, s) => sum + s.count, 0);
-  const roleProfilesCount = progress.role_profiles?.length ?? 0;
-  if (progress.research || roleProfilesCount > 0 || hasSpecialistsOrRouting) {
-    tabs.push({
-      id: "research",
-      label: "Research & Crew",
-      ...(findingsCount > 0
-        ? { count: findingsCount }
-        : sourcesTotal > 0
-          ? { count: sourcesTotal }
-          : {}),
+      label: "Brief",
+      ...(totalBriefItems > 0 ? { count: totalBriefItems } : {}),
     });
   }
   return tabs;
+}
+
+export function benchmarkOrigin(suite: BenchmarkSuite): BenchmarkOrigin {
+  return suite.provenance?.origin ?? "unknown";
+}
+
+export function benchmarkOriginLabel(origin: BenchmarkOrigin): string {
+  switch (origin) {
+    case "public":
+      return "Public";
+    case "adapted":
+      return "Public, modified";
+    case "handcrafted":
+      return "Hand-crafted";
+    default:
+      return "Origin not recorded";
+  }
+}
+
+export function benchmarkOriginShortLabel(origin: BenchmarkOrigin): string {
+  switch (origin) {
+    case "public":
+      return "Public";
+    case "adapted":
+      return "Modified";
+    case "handcrafted":
+      return "Hand-crafted";
+    default:
+      return "Unrecorded";
+  }
+}
+
+export function benchmarkIsUnauditedHandcrafted(suite: BenchmarkSuite): boolean {
+  return (
+    benchmarkOrigin(suite) === "handcrafted" &&
+    !(suite.provenance?.audited_by && suite.provenance.audited_by.trim().length > 0)
+  );
+}
+
+/** Derives last-tested unix timestamp directly from the newest non-projected observation. */
+export function benchmarkLastTestedAt(suite: BenchmarkSuite): number | null {
+  let newest: number | null = null;
+  for (const pt of benchmarkActualPoints(suite)) {
+    if (pt.observed_at != null && Number.isFinite(pt.observed_at)) {
+      if (newest === null || pt.observed_at > newest) {
+        newest = pt.observed_at;
+      }
+    }
+  }
+  return newest;
+}
+
+export function formatRelativeAge(
+  unixSecs: number | null | undefined,
+  nowSecs = Math.floor(Date.now() / 1000),
+): string {
+  if (unixSecs == null || !Number.isFinite(unixSecs) || unixSecs <= 0) {
+    return "—";
+  }
+  const diff = Math.max(0, nowSecs - unixSecs);
+  if (diff < 120) return "just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86_400) return `${Math.floor(diff / 3600)}h ago`;
+  const days = Math.floor(diff / 86_400);
+  if (days < 30) return `${days}d ago`;
+  return `${Math.floor(days / 30)}mo ago`;
+}
+
+export function formatShortDate(unixSecs: number | null | undefined): string {
+  if (unixSecs == null || !Number.isFinite(unixSecs) || unixSecs <= 0) {
+    return "—";
+  }
+  const d = new Date(unixSecs * 1000);
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+
+/** Groups benchmarks by Origin in fixed provenance order: Public -> Public, modified -> Hand-crafted -> Unrecorded. */
+export function resolveOriginGroups(
+  suites: readonly BenchmarkSuite[],
+): readonly ResolvedBenchmarkGroup[] {
+  const order: readonly BenchmarkOrigin[] = ["public", "adapted", "handcrafted", "unknown"];
+  const notes: Record<BenchmarkOrigin, string> = {
+    public: "Unmodified published datasets with standard evaluation harnesses",
+    adapted: "Published datasets with shared pools, length caps, or custom splits",
+    handcrafted: "Purpose-built internal stress suites & blind holdouts",
+    unknown: "Benchmarks without recorded provenance metadata yet",
+  };
+  const out: ResolvedBenchmarkGroup[] = [];
+  for (const origin of order) {
+    const list = suites.filter((s) => benchmarkOrigin(s) === origin);
+    if (list.length === 0) continue;
+    out.push({
+      id: `origin-${origin}`,
+      name: benchmarkOriginLabel(origin),
+      metricNote: notes[origin],
+      overlayDefault: false,
+      suites: list,
+    });
+  }
+  return out;
+}
+
+export interface BenchmarkVsBest {
+  readonly gap: number;
+  readonly rivalName: string;
+  readonly isGood: boolean;
+}
+
+/** Signed margin between our latest score and the single best rival on this benchmark. */
+export function benchmarkVsBestRival(suite: BenchmarkSuite): BenchmarkVsBest | null {
+  const ours = benchmarkLatestOurScore(suite);
+  if (ours === null) return null;
+  const higher = suite.higher_is_better !== false;
+  let bestRival: { readonly name: string; readonly score: number } | null = null;
+  for (const c of suite.competitors ?? []) {
+    const sc = benchmarkCompetitorLatestScore(c);
+    if (sc === null) continue;
+    if (
+      !bestRival ||
+      (higher ? sc > bestRival.score : sc < bestRival.score)
+    ) {
+      bestRival = { name: c.name, score: sc };
+    }
+  }
+  if (!bestRival) return null;
+  const rawDiff = Number((ours - bestRival.score).toFixed(2));
+  const isGood = higher ? rawDiff >= -1e-6 : rawDiff <= 1e-6;
+  return {
+    gap: rawDiff,
+    rivalName: bestRival.name,
+    isGood,
+  };
+}
+
+/** Formats deltas honestly: percentage-point changes use `pp` instead of ambiguous `%`. */
+export function formatDeltaPoints(delta: number, unit?: string | null): string {
+  const u = unit === "%" ? "pp" : (unit ?? "");
+  return formatSignedDelta(delta, u);
+}
+
+/** Resolves open gaps from first-class `progress.gaps` or falls back to legacy `progress.brief.gaps`. */
+export function resolveOpenGaps(progress: MissionProgress): readonly ProgressGap[] {
+  if (progress.gaps && progress.gaps.length > 0) {
+    return progress.gaps;
+  }
+  const legacy = progress.brief?.gaps ?? [];
+  return legacy.map((title, idx) => ({
+    id: `legacy-gap-${idx + 1}`,
+    title,
+  }));
+}
+
+export function isIdeaRegressed(idea: ProgressIdea): boolean {
+  const st = normalizeIdeaStage(idea);
+  const res = (idea.result_label ?? "").toLowerCase();
+  const sum = idea.summary.toLowerCase();
+  if (
+    res.includes("regress") ||
+    res.includes("tripped") ||
+    res.includes("kill bar") ||
+    res.includes("−") ||
+    /(^|[\s(])-\d/.test(res)
+  ) {
+    return true;
+  }
+  if (st === "retired" && (sum.includes("regress") || sum.includes("kill bar") || sum.includes("lost"))) {
+    return true;
+  }
+  return false;
 }
 
 export function resolveSealedSplits(progress: MissionProgress): readonly ProgressSplit[] {
@@ -724,4 +893,358 @@ export function shortBenchmarkLabel(name: string, maxLen = 20): string {
     return cleaned;
   }
   return `${cleaned.slice(0, maxLen - 1)}…`;
+}
+
+/* -------------------------------------------------------------------------
+ * Specialist Role Routing — Cost Tier, Chip Labels & Live `Next:` Preview
+ * (Mirrors backend `resolve_role_routing` 1:1)
+ * ------------------------------------------------------------------------- */
+
+const COST_RANK: Record<CostTier, number> = {
+  free: 0,
+  cheap: 1,
+  standard: 2,
+  premium: 3,
+};
+
+const EFFORT_ORDER: readonly ReasoningEffort[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+export function costTierLabel(tier: CostTier): string {
+  switch (tier) {
+    case "free":
+      return "free";
+    case "cheap":
+      return "cheap";
+    case "standard":
+      return "standard";
+    case "premium":
+      return "premium";
+  }
+}
+
+export function roleStrategyLabel(strategy: RoleStrategy): string {
+  switch (strategy) {
+    case "council":
+      return "Council";
+    case "cheapest":
+      return "Cheapest";
+    default:
+      return "Pool";
+  }
+}
+
+export function roleStrategyHint(strategy: RoleStrategy): string {
+  switch (strategy) {
+    case "council":
+      return "Next spawn fills the next empty seat for provider diversity";
+    case "cheapest":
+      return "Picks lowest cost tier with headroom";
+    default:
+      return "Balances spawns across entries by least busy, then headroom";
+  }
+}
+
+export function modelCostTier(
+  provider: ProviderPlan,
+  modelId: string,
+  approvedFreeModels: readonly string[],
+): CostTier | null {
+  const low = modelId.trim().toLowerCase();
+  if (!low) return null;
+  if (approvedFreeModels.some((m) => m.trim().toLowerCase() === low)) {
+    return "free";
+  }
+  if (low.endsWith(":free") || low.endsWith("-free") || low.includes("free")) {
+    return null;
+  }
+  if (
+    low.includes("haiku") ||
+    low.includes("flash") ||
+    low.includes("mini") ||
+    low.includes("nano") ||
+    low.includes("carbon") ||
+    low.includes("hydrogen") ||
+    low.includes("luna") ||
+    provider === "opencode-go"
+  ) {
+    return "cheap";
+  }
+  if (low.includes("opus") || low.includes("fable")) {
+    return "premium";
+  }
+  if (
+    low.includes("sonnet") ||
+    low.includes("astra") ||
+    low.includes("neon") ||
+    low.includes("pro") ||
+    low.includes("gpt-5") ||
+    low.includes("gpt-6")
+  ) {
+    return "standard";
+  }
+  return null;
+}
+
+function nearestSupportedEffort(
+  requested: ReasoningEffort,
+  supported: readonly ReasoningEffort[],
+): ReasoningEffort {
+  if (supported.length === 0 || supported.includes(requested)) {
+    return requested;
+  }
+  const targetIdx = EFFORT_ORDER.indexOf(requested);
+  let best = supported[0]!;
+  let bestDist = 99;
+  for (const eff of supported) {
+    const dist = Math.abs(EFFORT_ORDER.indexOf(eff) - targetIdx);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = eff;
+    }
+  }
+  return best;
+}
+
+export function formatRoleEntryChip(
+  entry: RoleEntry,
+  liveModels: readonly LiveModelInfo[],
+): string {
+  const effShort: Record<ReasoningEffort, string> = {
+    off: "Off",
+    minimal: "Min",
+    low: "Low",
+    medium: "Med",
+    high: "High",
+    xhigh: "XHigh",
+    max: "Max",
+  };
+  if (entry.selector.kind === "exact") {
+    const spec = findModelSpec(entry.selector.provider, entry.selector.model, liveModels);
+    return `${spec.label} · ${effShort[entry.effort]}`;
+  }
+  const provs = entry.selector.providers ?? [];
+  const provPart =
+    provs.length === 1 ? `${providerLabel(provs[0]!)} ` : provs.length > 1 ? `${provs.length} plans ` : "Any ";
+  const costPart = entry.selector.max_cost ? costTierLabel(entry.selector.max_cost) : "connected";
+  return `${provPart}${costPart} · ${effShort[entry.effort]}`;
+}
+
+export interface LiveCrewRoutingRef {
+  readonly role?: WorkerRole | undefined;
+  readonly provider?: ProviderPlan | undefined;
+  readonly model?: string | undefined;
+  readonly state?: string | undefined;
+}
+
+export type NextRolePreview =
+  | {
+      readonly ok: true;
+      readonly provider: ProviderPlan;
+      readonly model: string;
+      readonly modelLabel: string;
+      readonly effort: ReasoningEffort;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+    };
+
+export function previewNextRoleModel(
+  routing: RoleRouting | null | undefined,
+  approvedFreeModels: readonly string[],
+  liveModels: readonly LiveModelInfo[],
+  planUsage: readonly PlanUsageSummary[],
+  crew: readonly LiveCrewRoutingRef[],
+  authorProvider?: ProviderPlan | null,
+): NextRolePreview | null {
+  if (!routing || routing.entries.length === 0) {
+    return null;
+  }
+  const connected = planUsage.filter((p) => p.account_count > 0);
+  const headroomMap = new Map<ProviderPlan, number>();
+  for (const p of planUsage) {
+    const left =
+      p.pooled_five_hour_left_pct != null && p.pooled_weekly_left_pct != null
+        ? Math.min(p.pooled_five_hour_left_pct, p.pooled_weekly_left_pct)
+        : (p.pooled_five_hour_left_pct ??
+          p.pooled_weekly_left_pct ??
+          Math.max(50, 100 - p.utilization_pct));
+    headroomMap.set(p.plan, left);
+  }
+  const activeProviders: readonly ProviderPlan[] =
+    connected.length > 0
+      ? connected.map((p) => p.plan)
+      : ["claude", "codex", "gemini", "grok", "opencode-go", "opencode", "openrouter"];
+
+  const available = activeProviders.flatMap((prov) => {
+    const specs = modelsForProvider(
+      prov,
+      liveModels,
+      connected.length === 0 || connected.some((c) => c.plan === prov),
+    );
+    return specs.map((s) => ({
+      provider: prov,
+      model: s.id,
+      label: s.label,
+      supportedEfforts: s.supportedEfforts,
+      headroom: headroomMap.get(prov) ?? 75,
+    }));
+  });
+
+  const liveOfRole = crew.filter(
+    (w) =>
+      w.role === routing.role &&
+      w.state !== "merged" &&
+      w.state !== "aborted" &&
+      w.state !== "failed",
+  );
+
+  interface Option {
+    readonly entryIdx: number;
+    readonly provider: ProviderPlan;
+    readonly model: string;
+    readonly label: string;
+    readonly effort: ReasoningEffort;
+    readonly costRank: number;
+    readonly headroom: number;
+    readonly liveCount: number;
+    readonly sameAsAuthor: boolean;
+  }
+
+  const options: Option[] = [];
+  routing.entries.forEach((entry, entryIdx) => {
+    if (entry.selector.kind === "exact") {
+      const { provider, model } = entry.selector;
+      const spec = findModelSpec(provider, model, liveModels);
+      const eff = nearestSupportedEffort(entry.effort, spec.supportedEfforts);
+      const tier = modelCostTier(provider, model, approvedFreeModels);
+      const liveCount = liveOfRole.filter(
+        (w) => w.provider === provider && (w.model ?? "").toLowerCase() === model.toLowerCase(),
+      ).length;
+      options.push({
+        entryIdx,
+        provider,
+        model,
+        label: spec.label,
+        effort: eff,
+        costRank: tier ? COST_RANK[tier] : 2,
+        headroom: headroomMap.get(provider) ?? 50,
+        liveCount,
+        sameAsAuthor: Boolean(routing.avoid_author_provider && authorProvider === provider),
+      });
+    } else {
+      const { providers = [], max_cost = null } = entry.selector;
+      for (const c of available) {
+        if (providers.length > 0 && !providers.includes(c.provider)) continue;
+        const tier = modelCostTier(c.provider, c.model, approvedFreeModels);
+        if (max_cost) {
+          if (!tier || COST_RANK[tier] > COST_RANK[max_cost]) continue;
+        }
+        const liveCount = liveOfRole.filter(
+          (w) =>
+            w.provider === c.provider && (w.model ?? "").toLowerCase() === c.model.toLowerCase(),
+        ).length;
+        options.push({
+          entryIdx,
+          provider: c.provider,
+          model: c.model,
+          label: c.label,
+          effort: nearestSupportedEffort(entry.effort, c.supportedEfforts),
+          costRank: tier ? COST_RANK[tier] : 2,
+          headroom: c.headroom,
+          liveCount,
+          sameAsAuthor: Boolean(routing.avoid_author_provider && authorProvider === c.provider),
+        });
+      }
+    }
+  });
+
+  if (options.length === 0) {
+    const needsFree = routing.entries.some(
+      (e) => e.selector.kind === "match" && e.selector.max_cost === "free",
+    );
+    return {
+      ok: false,
+      reason: needsFree
+        ? "No approved free models yet (approve below or add a fallback)"
+        : "No connected model matches this rule",
+    };
+  }
+
+  const hasNonAuthor = options.some((o) => !o.sameAsAuthor);
+  const eligible = options.filter((o) => !hasNonAuthor || !o.sameAsAuthor);
+  eligible.sort((a, b) => {
+    if (routing.strategy === "cheapest") {
+      return (
+        a.costRank - b.costRank ||
+        b.headroom - a.headroom ||
+        a.liveCount - b.liveCount ||
+        a.entryIdx - b.entryIdx
+      );
+    }
+    if (routing.strategy === "council") {
+      const aOcc = a.liveCount > 0 ? 1 : 0;
+      const bOcc = b.liveCount > 0 ? 1 : 0;
+      return (
+        aOcc - bOcc ||
+        a.liveCount - b.liveCount ||
+        a.entryIdx - b.entryIdx ||
+        b.headroom - a.headroom
+      );
+    }
+    return a.liveCount - b.liveCount || b.headroom - a.headroom || a.entryIdx - b.entryIdx;
+  });
+
+  const picked = eligible[0]!;
+  return {
+    ok: true,
+    provider: picked.provider,
+    model: picked.model,
+    modelLabel: picked.label,
+    effort: picked.effort,
+  };
+}
+
+export function countOffProfileCrew(
+  routing: RoleRouting | null | undefined,
+  approvedFreeModels: readonly string[],
+  crew: readonly LiveCrewRoutingRef[],
+): number {
+  if (!routing || routing.entries.length === 0) return 0;
+  const liveOfRole = crew.filter(
+    (w) =>
+      w.role === routing.role &&
+      w.state !== "merged" &&
+      w.state !== "aborted" &&
+      w.state !== "failed",
+  );
+  let off = 0;
+  for (const w of liveOfRole) {
+    if (!w.provider || !w.model) continue;
+    const matchesAny = routing.entries.some((e) => {
+      if (e.selector.kind === "exact") {
+        return (
+          e.selector.provider === w.provider &&
+          e.selector.model.toLowerCase() === w.model!.toLowerCase()
+        );
+      }
+      const provs = e.selector.providers ?? [];
+      if (provs.length > 0 && !provs.includes(w.provider!)) return false;
+      if (e.selector.max_cost) {
+        const tier = modelCostTier(w.provider!, w.model!, approvedFreeModels);
+        return tier !== null && COST_RANK[tier] <= COST_RANK[e.selector.max_cost];
+      }
+      return true;
+    });
+    if (!matchesAny) off += 1;
+  }
+  return off;
 }

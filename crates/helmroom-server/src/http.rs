@@ -5383,98 +5383,38 @@ async fn spawn_worker_on_pool(
         Ok(m) => m,
         Err(err) => return err_response(err),
     };
-    let defaults = match state
-        .store
-        .get_mission_worker_defaults(&principal.workspace_id, &req.mission_id)
-    {
-        Ok(d) => d,
-        Err(err) => return err_response(err),
-    };
     let req_role = req.role.unwrap_or_default();
-    let role_override = state
-        .store
-        .get_role_profile_override(&principal.workspace_id, &req.mission_id, req_role)
-        .ok()
-        .flatten();
-    let base_provider = role_override
-        .as_ref()
-        .map_or(defaults.default_provider, |o| o.provider);
-    let allow_override = matches!(
-        principal.actor_type,
-        ActorType::Operator | ActorType::System
-    ) || defaults.allow_agent_override;
-    let chosen_provider = if allow_override {
-        req.provider.unwrap_or(base_provider)
-    } else {
-        base_provider
-    };
-    let effective_provider = if req.provider.is_none()
-        && state.supervisor.mode() == RuntimeMode::Live
-        && !state
-            .store
-            .has_connected_account(&principal.workspace_id, chosen_provider)
-            .unwrap_or(false)
-    {
-        if state
-            .store
-            .has_connected_account(&principal.workspace_id, mission.captain_provider)
-            .unwrap_or(false)
+    let (effective_provider, resolved_model, resolved_effort, validate_model) =
+        match crate::progress_api::resolve_spawn_profile(
+            &state,
+            &principal,
+            &mission,
+            req_role,
+            req.parent_worker_id.as_ref(),
+            req.provider,
+            req.model.as_deref(),
+            req.reasoning_effort,
+        )
+        .await
         {
-            mission.captain_provider
-        } else {
-            ProviderPlan::ALL
-                .into_iter()
-                .find(|&p| {
-                    state
-                        .store
-                        .has_connected_account(&principal.workspace_id, p)
-                        .unwrap_or(false)
-                })
-                .unwrap_or(chosen_provider)
-        }
-    } else {
-        chosen_provider
-    };
+            Ok(resolved) => resolved,
+            Err(err) => return err_response(err),
+        };
     if let Err(err) = state
         .supervisor
         .preflight_live_chat(&principal.workspace_id, effective_provider)
     {
         return err_response(err);
     }
-    let resolved_model_str = if allow_override {
-        req.model.as_deref().or_else(|| {
-            role_override
-                .as_ref()
-                .filter(|o| o.provider == effective_provider)
-                .map(|o| o.model.as_str())
-        })
-    } else {
-        role_override
-            .as_ref()
-            .filter(|o| o.provider == effective_provider)
-            .map(|o| o.model.as_str())
-    };
-    let resolved_effort = if allow_override {
-        req.reasoning_effort.or_else(|| {
-            role_override
-                .as_ref()
-                .filter(|o| o.provider == effective_provider)
-                .map(|o| o.reasoning_effort)
-        })
-    } else {
-        role_override
-            .as_ref()
-            .filter(|o| o.provider == effective_provider)
-            .map(|o| o.reasoning_effort)
-    };
-    if let Err(err) = validate_provider_model_effort(
-        &state,
-        &principal.workspace_id,
-        effective_provider,
-        resolved_model_str,
-        resolved_effort,
-    )
-    .await
+    if validate_model
+        && let Err(err) = validate_provider_model_effort(
+            &state,
+            &principal.workspace_id,
+            effective_provider,
+            Some(resolved_model.as_str()),
+            Some(resolved_effort),
+        )
+        .await
     {
         return err_response(err);
     }
@@ -5485,8 +5425,7 @@ async fn spawn_worker_on_pool(
     {
         return err_response(err);
     }
-    let spawn_provider = req.provider.or(Some(effective_provider));
-    let worker = match state.store.spawn_worker_with_role(
+    let worker = match state.store.spawn_worker_with_resolved_profile(
         &principal,
         &req.mission_id,
         req.parent_worker_id.as_ref(),
@@ -5495,8 +5434,8 @@ async fn spawn_worker_on_pool(
         &req.title,
         req_role,
         &req.prompt,
-        spawn_provider,
-        resolved_model_str,
+        effective_provider,
+        &resolved_model,
         resolved_effort,
         req.account_id.as_ref(),
     ) {

@@ -34,21 +34,24 @@ pub use pins::{
 };
 pub use progress::{
     AbOption, BannerSlot, BenchmarkCompetitor, BenchmarkGroup, BenchmarkObservation,
-    BenchmarkSplit, BenchmarkSuite, BriefComponent, BriefSpec, CardAction, CardActionStyle,
-    CardBarItem, CardComparison, CardId, CardKind, CardResponseRecord, CardStatus, ChartBaseline,
-    ChartPoint, ChatCard, ChatCardPayload, IdeaStage, LearningVerdict, LineageNode,
-    ListChatCardsResponse, MediaFrameSet, MediaFrameSide, MissionProgress, MissionProgressPayload,
-    MissionProgressResponse, PauseMissionProgressRequest, PostChatCardRequest, ProgressBrief,
-    ProgressChart, ProgressIdea, ProgressLearning, ProgressResearch, ProgressSplit, ProgressTone,
+    BenchmarkOrigin, BenchmarkProvenance, BenchmarkSplit, BenchmarkSuite, BriefComponent,
+    BriefSpec, CardAction, CardActionStyle, CardBarItem, CardComparison, CardId, CardKind,
+    CardResponseRecord, CardStatus, ChartBaseline, ChartPoint, ChatCard, ChatCardPayload,
+    IdeaStage, LearningVerdict, LineageNode, ListChatCardsResponse, MediaFrameSet, MediaFrameSide,
+    MissionProgress, MissionProgressPayload, MissionProgressResponse, MissionRoleRoutingResponse,
+    ModelSelector, PauseMissionProgressRequest, PostChatCardRequest, ProgressBrief, ProgressChart,
+    ProgressGap, ProgressIdea, ProgressLearning, ProgressResearch, ProgressSplit, ProgressTone,
     ResearchFinding, ResearchSourceGroup, ResearchStat, RespondChatCardRequest,
-    RespondChatCardResponse, RoleProfileOverride, SparklineConfig, SparklineKind,
+    RespondChatCardResponse, RoleCandidateModel, RoleEntry, RoleProfileOverride, RoleRouting,
+    RoleRoutingConfig, RoleRoutingDecision, RoleStrategy, SparklineConfig, SparklineKind,
     UpdateChatCardRequest, UpdateRoleProfilesRequest, UpsertMissionProgressRequest,
-    is_path_inside_vault, normalize_vault_path,
+    is_path_inside_vault, normalize_vault_path, resolve_role_routing,
 };
 pub use provider::{
-    HarnessCommand, LiveModelInfo, ModelSpec, ProviderPlan, ProviderStatus, ReasoningEffort,
-    StreamEvent, catalog_live_models, catalog_models, default_model_for, estimate_cost_micros,
-    harness_allowed_efforts, lookup_model, supported_efforts_for,
+    CostTier, HarnessCommand, LiveModelInfo, ModelSpec, ProviderPlan, ProviderStatus,
+    ReasoningEffort, StreamEvent, catalog_live_models, catalog_models, default_model_for,
+    estimate_cost_micros, harness_allowed_efforts, lookup_model, model_cost_tier,
+    nearest_supported_effort, supported_efforts_for,
 };
 pub use sandbox::{
     CreateSandboxProfileRequest, DeleteSandboxProfileResponse, DestroySandboxResponse,

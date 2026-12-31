@@ -10,17 +10,22 @@ use helmroom_core::auth::{ActorType, Principal};
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::progress::{
     CardId, CardStatus, ChatCard, ListChatCardsResponse, MissionProgress, MissionProgressResponse,
-    PauseMissionProgressRequest, PostChatCardRequest, RespondChatCardRequest,
-    RespondChatCardResponse, UpdateChatCardRequest, UpdateRoleProfilesRequest,
-    UpsertMissionProgressRequest,
+    ModelSelector, PauseMissionProgressRequest, PostChatCardRequest, RespondChatCardRequest,
+    RespondChatCardResponse, RoleCandidateModel, RoleRoutingConfig, UpdateChatCardRequest,
+    UpdateRoleProfilesRequest, UpsertMissionProgressRequest,
 };
-use helmroom_core::types::{ChatMessage, MissionId, WorkerId};
+use helmroom_core::provider::{
+    LiveModelInfo, ProviderPlan, ReasoningEffort, catalog_live_models, default_model_for,
+    lookup_model,
+};
+use helmroom_core::types::{ChatMessage, Mission, MissionId, WorkerId, WorkerRole, WorkspaceId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::http::{
     AppState, check_proto, err_response, ok_json, resolve_request_principal, try_acquire_permit,
 };
+use crate::supervisor::RuntimeMode;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListCardsQuery {
@@ -43,6 +48,10 @@ pub fn progress_routes() -> Router<Arc<AppState>> {
         .route(
             "/v1/missions/{id}/progress/role-profiles",
             patch(update_mission_role_profiles),
+        )
+        .route(
+            "/v1/missions/{id}/role-routing",
+            get(get_mission_role_routing).put(put_mission_role_routing),
         )
         .route(
             "/v1/missions/{id}/cards",
@@ -75,7 +84,14 @@ pub fn progress_openapi_entries() -> Vec<(&'static str, Value)> {
         (
             "/v1/missions/{id}/progress/role-profiles",
             json!({
-                "patch": { "summary": "Configure per-specialist-role provider, model, and reasoning routing overrides for this mission" }
+                "patch": { "summary": "Configure legacy per-specialist-role provider, model, and reasoning routing overrides" }
+            }),
+        ),
+        (
+            "/v1/missions/{id}/role-routing",
+            json!({
+                "get": { "summary": "Read operator-owned specialist role routing pools, councils, and wildcards" },
+                "put": { "summary": "Save operator-owned specialist role routing rules (Pool, Council, Cheapest, wildcards, approved free models)" }
             }),
         ),
         (
@@ -478,6 +494,262 @@ pub async fn pause_mission_progress(
     };
     match pause_mission_progress_with_audit(&state, &principal, &mission_id, req.paused) {
         Ok(progress) => ok_json(progress),
+        Err(err) => err_response(err),
+    }
+}
+
+pub(crate) async fn collect_role_candidate_models(
+    state: &Arc<AppState>,
+    workspace_id: &WorkspaceId,
+) -> Vec<RoleCandidateModel> {
+    let mut headroom_by_provider = std::collections::HashMap::new();
+    let providers = state.supervisor.probe_providers();
+    if let Ok(usage) = state.store.compute_plan_usage(workspace_id, &providers) {
+        for p in usage {
+            let left = match (p.pooled_five_hour_left_pct, p.pooled_weekly_left_pct) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => 100u8.saturating_sub(p.utilization_pct).max(50),
+            };
+            headroom_by_provider.insert(p.plan, left);
+        }
+    }
+
+    let models: Vec<LiveModelInfo> = if state.supervisor.mode() == RuntimeMode::SimulatedDemo {
+        catalog_live_models()
+    } else {
+        let live_all = match state.model_cache.get_fresh() {
+            Some(cached) => cached,
+            None => state.model_cache.refresh(&state.store, workspace_id).await,
+        };
+        let mut connected_models: Vec<LiveModelInfo> = live_all
+            .into_iter()
+            .filter(|m| {
+                state
+                    .store
+                    .has_connected_account(workspace_id, m.provider)
+                    .unwrap_or(false)
+            })
+            .collect();
+        for cat in catalog_live_models() {
+            if state
+                .store
+                .has_connected_account(workspace_id, cat.provider)
+                .unwrap_or(false)
+                && !connected_models
+                    .iter()
+                    .any(|m| m.provider == cat.provider && m.id.eq_ignore_ascii_case(&cat.id))
+            {
+                connected_models.push(cat);
+            }
+        }
+        connected_models
+    };
+
+    models
+        .into_iter()
+        .map(|m| RoleCandidateModel {
+            provider: m.provider,
+            model: m.id,
+            headroom_pct: *headroom_by_provider.get(&m.provider).unwrap_or(&75),
+            supported_efforts: m.supported_efforts,
+        })
+        .collect()
+}
+
+/// Single deterministic spawn-profile resolver shared by HTTP (`POST /v1/workers`) and MCP (`worker_spawn`).
+/// Resolves operator-owned role routing (Pool, Council, Cheapest, wildcards) ONCE so HTTP/MCP and store never disagree.
+/// Returns `(provider, model, reasoning_effort, validate_model)` where `validate_model` is true only
+/// when the model came from a caller override or role routing rule (stored workspace defaults are already trusted).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_spawn_profile(
+    state: &Arc<AppState>,
+    principal: &Principal,
+    mission: &Mission,
+    role: WorkerRole,
+    parent_worker_id: Option<&WorkerId>,
+    req_provider: Option<ProviderPlan>,
+    req_model: Option<&str>,
+    req_effort: Option<ReasoningEffort>,
+) -> Result<(ProviderPlan, String, ReasoningEffort, bool), CaptainError> {
+    let defaults = state
+        .store
+        .get_mission_worker_defaults(&principal.workspace_id, &mission.id)?;
+    let allow_override = matches!(
+        principal.actor_type,
+        ActorType::Operator | ActorType::System
+    ) || defaults.allow_agent_override;
+    let clean_req_model = req_model.map(str::trim).filter(|s| !s.is_empty());
+
+    // 1. Explicit provider/model override (when permitted by policy)
+    if allow_override && (req_provider.is_some() || clean_req_model.is_some()) {
+        let provider = req_provider.unwrap_or(defaults.default_provider);
+        let model = match clean_req_model {
+            Some(m) => m.to_string(),
+            None if provider == defaults.default_provider => defaults.default_model.clone(),
+            None => default_model_for(provider).id.to_string(),
+        };
+        let spec = lookup_model(provider, &model);
+        let effort = req_effort.unwrap_or(spec.default_effort);
+        return Ok((provider, model, effort, clean_req_model.is_some()));
+    }
+
+    // 2. Operator-owned specialist role routing (Pool / Council / Cheapest / wildcards).
+    // Fails closed if a wildcard rule matches zero connected/approved models.
+    let available = collect_role_candidate_models(state, &principal.workspace_id).await;
+    if let Some(decision) = state.store.resolve_role_routing_for_spawn(
+        &principal.workspace_id,
+        &mission.id,
+        role,
+        parent_worker_id,
+        &available,
+    )? {
+        let effort = req_effort
+            .filter(|_| allow_override)
+            .unwrap_or(decision.reasoning_effort);
+        return Ok((decision.provider, decision.model, effort, true));
+    }
+
+    // 3. Fall back to project/global Crew Default (with live connected-account fallback)
+    let chosen_provider = defaults.default_provider;
+    let effective_provider = if state.supervisor.mode() == RuntimeMode::Live
+        && !state
+            .store
+            .has_connected_account(&principal.workspace_id, chosen_provider)
+            .unwrap_or(false)
+    {
+        if state
+            .store
+            .has_connected_account(&principal.workspace_id, mission.captain_provider)
+            .unwrap_or(false)
+        {
+            mission.captain_provider
+        } else {
+            ProviderPlan::ALL
+                .into_iter()
+                .find(|&p| {
+                    state
+                        .store
+                        .has_connected_account(&principal.workspace_id, p)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(chosen_provider)
+        }
+    } else {
+        chosen_provider
+    };
+    let model = if effective_provider == defaults.default_provider {
+        defaults.default_model.clone()
+    } else {
+        default_model_for(effective_provider).id.to_string()
+    };
+    let spec = lookup_model(effective_provider, &model);
+    let effort = req_effort.filter(|_| allow_override).unwrap_or_else(|| {
+        if effective_provider == defaults.default_provider {
+            defaults.default_reasoning
+        } else {
+            spec.default_effort
+        }
+    });
+    Ok((effective_provider, model, effort, false))
+}
+
+pub async fn get_mission_role_routing(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, false) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mission_id = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    match state
+        .store
+        .get_mission_role_routing(&principal, &mission_id)
+    {
+        Ok(resp) => ok_json(resp),
+        Err(err) => err_response(err),
+    }
+}
+
+pub async fn put_mission_role_routing(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<RoleRoutingConfig>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mission_id = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    for rr in &req.roles {
+        for entry in &rr.entries {
+            if let ModelSelector::Exact { provider, model } = &entry.selector
+                && let Err(err) = crate::http::validate_provider_model_effort(
+                    &state,
+                    &principal.workspace_id,
+                    *provider,
+                    Some(model.as_str()),
+                    Some(entry.effort),
+                )
+                .await
+            {
+                return err_response(err);
+            }
+        }
+    }
+    match state
+        .store
+        .put_mission_role_routing(&principal, &mission_id, &req)
+    {
+        Ok(resp) => {
+            let summary = format!(
+                "Updated specialist role routing ({} role rule(s))",
+                resp.config.roles.len()
+            );
+            let _ = state.store.append_event(
+                &principal.workspace_id,
+                Some(&mission_id),
+                None,
+                principal.actor_type,
+                &principal.actor_id,
+                "progress.updated",
+                &summary,
+            );
+            let _ = state.store.record_audit(
+                &principal.workspace_id,
+                principal.actor_type,
+                &principal.actor_id,
+                "role_routing.update",
+                mission_id.as_str(),
+                &summary,
+            );
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(resp)
+        }
         Err(err) => err_response(err),
     }
 }

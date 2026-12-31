@@ -5,10 +5,13 @@ use helmroom_core::clock::Timestamp;
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::progress::{
     BannerSlot, CardId, CardKind, CardResponseRecord, CardStatus, ChatCard, ChatCardPayload,
-    MissionProgress, MissionProgressPayload, PostChatCardRequest, ProgressTone,
-    RespondChatCardRequest, RespondChatCardResponse, RoleProfileOverride, UpdateChatCardRequest,
+    MissionProgress, MissionProgressPayload, MissionRoleRoutingResponse, PostChatCardRequest,
+    ProgressTone, RespondChatCardRequest, RespondChatCardResponse, RoleCandidateModel,
+    RoleProfileOverride, RoleRoutingConfig, RoleRoutingDecision, UpdateChatCardRequest,
     UpdateRoleProfilesRequest, UpsertMissionProgressRequest, is_path_inside_vault,
+    resolve_role_routing,
 };
+use helmroom_core::provider::ProviderPlan;
 use helmroom_core::security::sanitize_user_text;
 use helmroom_core::types::{
     ChatMessage, ChatRelation, MissionId, WorkerId, WorkerRole, WorkspaceId,
@@ -34,6 +37,21 @@ fn require_progress_read(
         principal.require_scope(Scope::WorkerRead)?;
     }
     principal.require_mission_access(mission_id)
+}
+
+fn require_role_routing_write(
+    principal: &Principal,
+    mission_id: &MissionId,
+) -> Result<(), CaptainError> {
+    principal.require_mission_access(mission_id)?;
+    match principal.actor_type {
+        ActorType::Operator | ActorType::System => Ok(()),
+        _ => Err(CaptainError::new(
+            ErrorCode::Forbidden,
+            "Only the human operator may modify specialist role routing.",
+            "Ask the human operator to adjust specialist routing in the Crew header popover.",
+        )),
+    }
 }
 
 fn require_progress_write(
@@ -274,6 +292,150 @@ pub(crate) fn sealed_vault_paths_on_conn(
         .collect())
 }
 
+pub(crate) fn load_role_routing_config_on_conn(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    mission_id: &MissionId,
+) -> Result<(RoleRoutingConfig, Option<String>, Option<Timestamp>), CaptainError> {
+    let row: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT config_json, updated_by, updated_at FROM mission_role_routing WHERE workspace_id = ?1 AND mission_id = ?2",
+            params![workspace_id.as_str(), mission_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    if let Some((raw, updated_by, updated_at)) = row {
+        let cfg: RoleRoutingConfig = serde_json::from_str(&raw).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Corrupt mission_role_routing config: {err}"),
+                "Re-save specialist role routing in the Crew popover.",
+            )
+        })?;
+        return Ok((
+            cfg,
+            Some(updated_by),
+            Some(Timestamp::from_unix_secs(updated_at)),
+        ));
+    }
+    // Backward compatibility: lift legacy mission_progress.role_profiles if no dedicated row exists yet.
+    let legacy: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT payload_json, updated_by, updated_at FROM mission_progress WHERE workspace_id = ?1 AND mission_id = ?2",
+            params![workspace_id.as_str(), mission_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    if let Some((raw, updated_by, updated_at)) = legacy
+        && let Ok(payload) = serde_json::from_str::<MissionProgressPayload>(&raw)
+        && !payload.role_profiles.is_empty()
+    {
+        return Ok((
+            RoleRoutingConfig::from_legacy_profiles(&payload.role_profiles),
+            Some(updated_by),
+            Some(Timestamp::from_unix_secs(updated_at)),
+        ));
+    }
+    Ok((RoleRoutingConfig::default(), None, None))
+}
+
+pub(crate) fn resolve_role_routing_on_conn(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    mission_id: &MissionId,
+    role: WorkerRole,
+    parent_worker_id: Option<&WorkerId>,
+    available_models: &[RoleCandidateModel],
+) -> Result<Option<RoleRoutingDecision>, CaptainError> {
+    if role == WorkerRole::General {
+        return Ok(None);
+    }
+    let (cfg, _, _) = load_role_routing_config_on_conn(conn, workspace_id, mission_id)?;
+    let Some(rule) = cfg.roles.iter().find(|r| r.role == role) else {
+        return Ok(None);
+    };
+    if rule.entries.is_empty() {
+        return Ok(None);
+    }
+
+    // Active (non-terminal) crewmates currently holding this role in this mission.
+    let mut stmt = conn
+        .prepare(
+            "SELECT provider, model FROM workers
+             WHERE workspace_id = ?1 AND mission_id = ?2 AND role = ?3
+               AND state NOT IN ('merged', 'aborted', 'failed')
+             ORDER BY created_at ASC",
+        )
+        .map_err(map_sql_err)?;
+    let live_role_workers: Vec<(ProviderPlan, String)> = stmt
+        .query_map(
+            params![workspace_id.as_str(), mission_id.as_str(), role.as_str()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .map_err(map_sql_err)?
+        .filter_map(Result::ok)
+        .filter_map(|(p_str, model)| ProviderPlan::parse(&p_str).ok().map(|p| (p, model)))
+        .collect();
+
+    // Determine author provider when avoid_author_provider is set (e.g. Reviewer avoiding Implementer/parent).
+    let author_provider: Option<ProviderPlan> = if rule.avoid_author_provider {
+        if let Some(pid) = parent_worker_id {
+            conn.query_row(
+                "SELECT provider FROM workers WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id.as_str(), pid.as_str()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .and_then(|s| ProviderPlan::parse(&s).ok())
+        } else if role == WorkerRole::Reviewer {
+            let impl_provider = conn
+                .query_row(
+                    "SELECT provider FROM workers
+                     WHERE workspace_id = ?1 AND mission_id = ?2 AND role = 'implementer'
+                     ORDER BY updated_at DESC LIMIT 1",
+                    params![workspace_id.as_str(), mission_id.as_str()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .and_then(|s| ProviderPlan::parse(&s).ok());
+            impl_provider.or_else(|| {
+                conn.query_row(
+                    "SELECT captain_provider FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                    params![workspace_id.as_str(), mission_id.as_str()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|s| ProviderPlan::parse(&s).ok())
+            })
+        } else {
+            conn.query_row(
+                "SELECT captain_provider FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id.as_str(), mission_id.as_str()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .and_then(|s| ProviderPlan::parse(&s).ok())
+        }
+    } else {
+        None
+    };
+
+    resolve_role_routing(
+        rule,
+        &cfg.approved_free_models,
+        available_models,
+        &live_role_workers,
+        author_provider,
+    )
+}
+
 pub(crate) fn resolve_role_profile_on_conn(
     conn: &Connection,
     workspace_id: &WorkspaceId,
@@ -309,6 +471,90 @@ impl CaptainStore {
     ) -> Result<Option<RoleProfileOverride>, CaptainError> {
         let conn = self.read_conn();
         resolve_role_profile_on_conn(&conn, workspace_id, mission_id, role)
+    }
+
+    pub fn get_mission_role_routing(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+    ) -> Result<MissionRoleRoutingResponse, CaptainError> {
+        require_progress_read(principal, mission_id)?;
+        let conn = self.read_conn();
+        let (config, updated_by, updated_at) =
+            load_role_routing_config_on_conn(&conn, &principal.workspace_id, mission_id)?;
+        Ok(MissionRoleRoutingResponse {
+            mission_id: mission_id.clone(),
+            config,
+            updated_by,
+            updated_at,
+        })
+    }
+
+    pub fn put_mission_role_routing(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        config: &RoleRoutingConfig,
+    ) -> Result<MissionRoleRoutingResponse, CaptainError> {
+        require_role_routing_write(principal, mission_id)?;
+        let clean = config.validate()?;
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        ensure_mission_exists_tx(&tx, &principal.workspace_id, mission_id)?;
+        let config_json = serde_json::to_string(&clean).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed serializing mission role routing: {err}"),
+                "Check role routing JSON.",
+            )
+        })?;
+        let actor_name = resolve_principal_display_name(&tx, principal, mission_id);
+        tx.execute(
+            "INSERT INTO mission_role_routing (mission_id, workspace_id, config_json, updated_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(mission_id) DO UPDATE SET
+               config_json = excluded.config_json,
+               updated_by = excluded.updated_by,
+               updated_at = excluded.updated_at",
+            params![
+                mission_id.as_str(),
+                principal.workspace_id.as_str(),
+                config_json,
+                actor_name,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(MissionRoleRoutingResponse {
+            mission_id: mission_id.clone(),
+            config: clean,
+            updated_by: Some(actor_name),
+            updated_at: Some(now),
+        })
+    }
+
+    pub fn resolve_role_routing_for_spawn(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        role: WorkerRole,
+        parent_worker_id: Option<&WorkerId>,
+        available_models: &[RoleCandidateModel],
+    ) -> Result<Option<RoleRoutingDecision>, CaptainError> {
+        let conn = self.read_conn();
+        resolve_role_routing_on_conn(
+            &conn,
+            workspace_id,
+            mission_id,
+            role,
+            parent_worker_id,
+            available_models,
+        )
     }
 
     pub(crate) fn sealed_vault_paths_for_principal(
@@ -360,7 +606,13 @@ impl CaptainStore {
             )
             .optional()
             .map_err(map_sql_err)?;
-        row.transpose()
+        let mut progress = row.transpose()?;
+        if principal.actor_type == ActorType::Worker
+            && let Some(ref mut p) = progress
+        {
+            p.payload.redact_for_worker();
+        }
+        Ok(progress)
     }
 
     pub fn upsert_mission_progress(
@@ -514,6 +766,7 @@ impl CaptainStore {
                     benchmarks: Vec::new(),
                     lineage: Vec::new(),
                     ideas: Vec::new(),
+                    gaps: Vec::new(),
                     learnings: Vec::new(),
                     brief: None,
                     research: None,
@@ -544,6 +797,31 @@ impl CaptainStore {
                 principal.workspace_id.as_str(),
                 payload_json,
                 i64::from(paused),
+                actor_name,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        // Also mirror into operator-owned mission_role_routing table so legacy PATCH stays in sync.
+        let routed_cfg = RoleRoutingConfig::from_legacy_profiles(&validated.role_profiles);
+        let routed_json = serde_json::to_string(&routed_cfg).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed serializing mirrored role routing: {err}"),
+                "Check role profile payload.",
+            )
+        })?;
+        tx.execute(
+            "INSERT INTO mission_role_routing (mission_id, workspace_id, config_json, updated_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(mission_id) DO UPDATE SET
+               config_json = excluded.config_json,
+               updated_by = excluded.updated_by,
+               updated_at = excluded.updated_at",
+            params![
+                mission_id.as_str(),
+                principal.workspace_id.as_str(),
+                routed_json,
                 actor_name,
                 now.unix_secs(),
             ],

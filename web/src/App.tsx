@@ -31,7 +31,7 @@ import type {
   Project,
   ProviderStatus,
   RespondChatCardRequest,
-  RoleProfileOverride,
+  RoleRoutingConfig,
   SandboxInstance,
   SandboxKindInfo,
   SandboxProfile,
@@ -526,6 +526,9 @@ export function App() {
   const [missionProgress, setMissionProgress] = useState<MissionProgress | null>(null);
   const missionProgressCacheRef = useRef<Map<string, MissionProgress | null>>(new Map());
   const missionProgressSeqRef = useRef<Map<string, number>>(new Map());
+  const [missionRoleRouting, setMissionRoleRouting] = useState<RoleRoutingConfig | null>(null);
+  const missionRoleRoutingCacheRef = useRef<Map<string, RoleRoutingConfig | null>>(new Map());
+  const missionRoleRoutingSeqRef = useRef<Map<string, number>>(new Map());
   const [fileModalOpen, setFileModalOpen] = useState(false);
   const [editingFile, setEditingFile] = useState<SharedFile | null>(null);
   const [leftRailCollapsed, setLeftRailCollapsed] = useState<boolean>(() => {
@@ -1442,19 +1445,47 @@ export function App() {
     [client],
   );
 
+  const refreshMissionRoleRouting = useCallback(
+    async (missionId: string) => {
+      const seq = (missionRoleRoutingSeqRef.current.get(missionId) ?? 0) + 1;
+      missionRoleRoutingSeqRef.current.set(missionId, seq);
+      try {
+        const res = await client.getMissionRoleRouting(missionId);
+        if (seq < (missionRoleRoutingSeqRef.current.get(missionId) ?? 0)) {
+          return;
+        }
+        const next = res.config ?? null;
+        missionRoleRoutingCacheRef.current.set(missionId, next);
+        if (desiredMissionIdRef.current === missionId) {
+          setMissionRoleRouting((prev) => keepIfSameJson(prev, next));
+        }
+      } catch {
+        return;
+      }
+    },
+    [client],
+  );
+
   const refreshActiveRoom = useCallback(
     async (missionId: string, workerId: string | null) => {
       const chatTask = refreshActiveChatOnly(missionId, workerId);
       const detailTask = refreshMissionDetail(missionId);
       const progressTask = refreshMissionProgress(missionId);
+      const routingTask = refreshMissionRoleRouting(missionId);
       const usageTask =
         Date.now() - lastPlanUsageFetchAtRef.current >= 2000
           ? refreshPlanUsage()
           : Promise.resolve();
 
-      await Promise.allSettled([chatTask, detailTask, progressTask, usageTask]);
+      await Promise.allSettled([chatTask, detailTask, progressTask, routingTask, usageTask]);
     },
-    [refreshActiveChatOnly, refreshMissionDetail, refreshMissionProgress, refreshPlanUsage],
+    [
+      refreshActiveChatOnly,
+      refreshMissionDetail,
+      refreshMissionProgress,
+      refreshMissionRoleRouting,
+      refreshPlanUsage,
+    ],
   );
 
   const handleLoadOlderChat = useCallback(async () => {
@@ -1703,6 +1734,11 @@ export function App() {
       clearWorkerRunStates();
       setMissionProgress(
         selectedMissionId ? (missionProgressCacheRef.current.get(selectedMissionId) ?? null) : null,
+      );
+      setMissionRoleRouting(
+        selectedMissionId
+          ? (missionRoleRoutingCacheRef.current.get(selectedMissionId) ?? null)
+          : null,
       );
     }
     const nextRoomKey = selectedMissionId
@@ -2020,6 +2056,7 @@ export function App() {
       const ev = parseSsePayload(e);
       if (ev?.mission_id && ev.mission_id !== desiredMissionIdRef.current) {
         missionProgressCacheRef.current.delete(ev.mission_id);
+        missionRoleRoutingCacheRef.current.delete(ev.mission_id);
         return;
       }
       if (progressTimer === null) {
@@ -2028,6 +2065,7 @@ export function App() {
           const curMissionId = desiredMissionIdRef.current;
           if (curMissionId) {
             void refreshMissionProgress(curMissionId);
+            void refreshMissionRoleRouting(curMissionId);
           }
         }, 120);
       }
@@ -3082,16 +3120,16 @@ export function App() {
     [client, refreshActiveRoom],
   );
 
-  const handleUpdateRoleProfiles = useCallback(
-    async (roleProfiles: readonly RoleProfileOverride[]) => {
+  const handleSaveRoleRouting = useCallback(
+    async (config: RoleRoutingConfig) => {
       const mid = desiredMissionIdRef.current;
       if (!mid) {
         return;
       }
-      const updated = await client.updateMissionRoleProfiles(mid, roleProfiles);
-      missionProgressCacheRef.current.set(mid, updated);
+      const res = await client.putMissionRoleRouting(mid, config);
+      missionRoleRoutingCacheRef.current.set(mid, res.config);
       if (desiredMissionIdRef.current === mid) {
-        setMissionProgress(updated);
+        setMissionRoleRouting(res.config);
       }
     },
     [client],
@@ -3848,8 +3886,10 @@ export function App() {
                     onCancelTurn={handleCancelTurn}
                     onSendChat={handleSendChat}
                     missionProgress={missionProgress}
+                    missionRoleRouting={missionRoleRouting}
+                    routingCrew={missionWorkers}
                     onRespondCard={handleRespondCard}
-                    onUpdateRoleProfiles={handleUpdateRoleProfiles}
+                    onSaveRoleRouting={handleSaveRoleRouting}
                   />
                 )}
 

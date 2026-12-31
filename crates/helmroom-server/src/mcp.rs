@@ -492,44 +492,38 @@ async fn dispatch_tool(
                 .transpose()?
                 .unwrap_or_default();
             let mission = state.store.get_mission(principal, &mid)?;
-            let role_override = state
-                .store
-                .get_role_profile_override(&principal.workspace_id, &mid, role)
-                .ok()
-                .flatten();
-            let eff_provider = provider
-                .or_else(|| role_override.as_ref().map(|o| o.provider))
-                .unwrap_or(mission.captain_provider);
-            let eff_model = model.or_else(|| {
-                role_override
-                    .as_ref()
-                    .filter(|o| o.provider == eff_provider)
-                    .map(|o| o.model.as_str())
-            });
-            let eff_reasoning = reasoning.or_else(|| {
-                role_override
-                    .as_ref()
-                    .filter(|o| o.provider == eff_provider)
-                    .map(|o| o.reasoning_effort)
-            });
+            let (eff_provider, eff_model, eff_reasoning, validate_model) =
+                crate::progress_api::resolve_spawn_profile(
+                    state,
+                    principal,
+                    &mission,
+                    role,
+                    parent_worker_id.as_ref(),
+                    provider,
+                    model,
+                    reasoning,
+                )
+                .await?;
             state
                 .supervisor
                 .preflight_live_chat(&principal.workspace_id, eff_provider)?;
-            crate::http::validate_provider_model_effort(
-                state,
-                &principal.workspace_id,
-                eff_provider,
-                eff_model,
-                eff_reasoning,
-            )
-            .await?;
+            if validate_model {
+                crate::http::validate_provider_model_effort(
+                    state,
+                    &principal.workspace_id,
+                    eff_provider,
+                    Some(eff_model.as_str()),
+                    Some(eff_reasoning),
+                )
+                .await?;
+            }
             let account_id = args
                 .get("account_id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(helmroom_core::types::AccountId::parse)
                 .transpose()?;
-            let worker = state.store.spawn_worker_with_role(
+            let worker = state.store.spawn_worker_with_resolved_profile(
                 principal,
                 &mid,
                 parent_worker_id.as_ref(),
@@ -538,9 +532,9 @@ async fn dispatch_tool(
                 title,
                 role,
                 prompt,
-                provider,
-                model,
-                reasoning,
+                eff_provider,
+                &eff_model,
+                eff_reasoning,
                 account_id.as_ref(),
             )?;
             let started = state

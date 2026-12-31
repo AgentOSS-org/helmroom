@@ -2,17 +2,32 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   PROVIDER_PLANS,
   REASONING_LABELS,
+  SPECIALIST_ROLES,
+  WORKER_ROLE_LABELS,
   defaultModelSpec,
   findModelSpec,
   modelsForProvider,
   providerLabel,
+  type CostTier,
   type LiveModelInfo,
   type PlanUsageSummary,
   type Project,
   type ProviderPlan,
   type ReasoningEffort,
+  type RoleEntry,
+  type RoleRouting,
+  type RoleRoutingConfig,
+  type RoleStrategy,
   type WorkerDefaults,
+  type WorkerRole,
 } from "../api/types";
+import {
+  countOffProfileCrew,
+  formatRoleEntryChip,
+  previewNextRoleModel,
+  roleStrategyHint,
+  type LiveCrewRoutingRef,
+} from "../lib/progress";
 
 interface SavePayload {
   readonly default_provider: ProviderPlan;
@@ -30,7 +45,28 @@ interface Props {
   readonly planUsage: readonly PlanUsageSummary[];
   readonly onSaveDefaults: (payload: SavePayload) => Promise<void>;
   readonly onResetProjectDefaults?: (() => Promise<void>) | undefined;
+  readonly missionId?: string | null | undefined;
+  readonly captainProvider?: ProviderPlan | undefined;
+  readonly crew?: readonly LiveCrewRoutingRef[];
+  readonly roleRouting?: RoleRoutingConfig | null | undefined;
+  readonly onSaveRoleRouting?: ((config: RoleRoutingConfig) => Promise<void>) | undefined;
+  readonly openSignal?: number | undefined;
 }
+
+type SpecialistRole = Exclude<WorkerRole, "general">;
+
+const EMPTY_ROUTING: RoleRoutingConfig = {
+  roles: [],
+  approved_free_models: [],
+};
+
+const DEFAULT_STRATEGY_FOR_ROLE: Record<SpecialistRole, RoleStrategy> = {
+  scout: "cheapest",
+  researcher: "council",
+  implementer: "pool",
+  reviewer: "pool",
+  evaluator: "pool",
+};
 
 export function CrewDefaultsPopover({
   project,
@@ -40,6 +76,12 @@ export function CrewDefaultsPopover({
   planUsage,
   onSaveDefaults,
   onResetProjectDefaults,
+  missionId,
+  captainProvider,
+  crew = [],
+  roleRouting,
+  onSaveRoleRouting,
+  openSignal,
 }: Props) {
   const [open, setOpen] = useState(false);
   const [provider, setProvider] = useState<ProviderPlan>(effectiveDefaults.default_provider);
@@ -56,13 +98,31 @@ export function CrewDefaultsPopover({
       ? effectiveDefaults.max_concurrent_workers
       : 8,
   );
+  const [draftRouting, setDraftRouting] = useState<RoleRoutingConfig>(
+    roleRouting ?? EMPTY_ROUTING,
+  );
+  const [routingDirty, setRoutingDirty] = useState(false);
+  const [addingRole, setAddingRole] = useState<SpecialistRole | null>(null);
+  const [addMode, setAddMode] = useState<"exact" | "wildcard">("exact");
+  const [addProvider, setAddProvider] = useState<ProviderPlan>(effectiveDefaults.default_provider);
+  const [addModel, setAddModel] = useState<string>(effectiveDefaults.default_model);
+  const [addTier, setAddTier] = useState<CostTier | "any">("cheap");
+  const [addWildcardProv, setAddWildcardProv] = useState<ProviderPlan | "any">("any");
+  const [addEffort, setAddEffort] = useState<ReasoningEffort>("medium");
+  const [freeExpanded, setFreeExpanded] = useState(false);
+  const [customFreeInput, setCustomFreeInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const anchorRef = useRef<HTMLDivElement | null>(null);
+  const routingSectionRef = useRef<HTMLDivElement | null>(null);
   const wasOpenRef = useRef(false);
+  const lastOpenSignalRef = useRef(openSignal ?? 0);
 
   const hasProjectOverride = Boolean(project?.worker_defaults);
+  const canEditRoleRouting = Boolean(missionId && onSaveRoleRouting);
+  const activeRoleRuleCount = (roleRouting?.roles ?? []).filter((r) => r.entries.length > 0).length;
+
   const connectedPlans = useMemo(
     () => planUsage.filter((p) => p.account_count > 0),
     [planUsage],
@@ -74,6 +134,17 @@ export function CrewDefaultsPopover({
         : PROVIDER_PLANS,
     [connectedPlans],
   );
+
+  // External open trigger (e.g. clicking "Roles: 4 custom ↗" inside the progress sheet)
+  useEffect(() => {
+    if (openSignal && openSignal !== lastOpenSignalRef.current) {
+      lastOpenSignalRef.current = openSignal;
+      setOpen(true);
+      window.setTimeout(() => {
+        routingSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }, 40);
+    }
+  }, [openSignal]);
 
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current;
@@ -90,6 +161,9 @@ export function CrewDefaultsPopover({
     if (nextMax > 0) {
       setLastFiniteConcurrent(nextMax);
     }
+    setDraftRouting(roleRouting ?? EMPTY_ROUTING);
+    setRoutingDirty(false);
+    setAddingRole(null);
     setErr(null);
   }, [
     open,
@@ -99,6 +173,7 @@ export function CrewDefaultsPopover({
     effectiveDefaults.default_reasoning,
     effectiveDefaults.allow_agent_override,
     effectiveDefaults.max_concurrent_workers,
+    roleRouting,
   ]);
 
   useEffect(() => {
@@ -133,13 +208,163 @@ export function CrewDefaultsPopover({
     [provider, model, liveModels],
   );
   const effSpec = useMemo(
-    () => findModelSpec(effectiveDefaults.default_provider, effectiveDefaults.default_model, liveModels),
+    () =>
+      findModelSpec(
+        effectiveDefaults.default_provider,
+        effectiveDefaults.default_model,
+        liveModels,
+      ),
     [effectiveDefaults.default_provider, effectiveDefaults.default_model, liveModels],
   );
   const globalSpec = useMemo(
-    () => findModelSpec(globalDefaults.default_provider, globalDefaults.default_model, liveModels),
+    () =>
+      findModelSpec(globalDefaults.default_provider, globalDefaults.default_model, liveModels),
     [globalDefaults.default_provider, globalDefaults.default_model, liveModels],
   );
+
+  const addProvModels = useMemo(
+    () =>
+      modelsForProvider(
+        addProvider,
+        liveModels,
+        connectedPlans.some((cp) => cp.plan === addProvider),
+      ),
+    [addProvider, liveModels, connectedPlans],
+  );
+  const addModelSpec = useMemo(
+    () => findModelSpec(addProvider, addModel, liveModels),
+    [addProvider, addModel, liveModels],
+  );
+
+  const authorProviderForReviewer = useMemo<ProviderPlan | null>(() => {
+    const impl = crew.find(
+      (w) =>
+        w.role === "implementer" &&
+        w.state !== "merged" &&
+        w.state !== "aborted" &&
+        w.state !== "failed" &&
+        w.provider,
+    );
+    return impl?.provider ?? captainProvider ?? null;
+  }, [crew, captainProvider]);
+
+  const suggestedFreeModels = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const m of liveModels) {
+      const low = m.id.toLowerCase();
+      if (
+        (low.includes(":free") || low.includes("flash") || low.includes("hydrogen")) &&
+        !seen.has(low)
+      ) {
+        seen.add(low);
+        out.push(m.id);
+      }
+    }
+    for (const fallback of ["gemini-4-hydrogen", "gemini-helium"]) {
+      if (!seen.has(fallback)) {
+        seen.add(fallback);
+        out.push(fallback);
+      }
+    }
+    return out.slice(0, 8);
+  }, [liveModels]);
+
+  function getRoleRule(role: SpecialistRole): RoleRouting {
+    const existing = draftRouting.roles.find((r) => r.role === role);
+    if (existing) return existing;
+    return {
+      role,
+      strategy: DEFAULT_STRATEGY_FOR_ROLE[role],
+      entries: [],
+      avoid_author_provider: role === "reviewer",
+    };
+  }
+
+  function patchRoleRule(role: SpecialistRole, updater: (prev: RoleRouting) => RoleRouting) {
+    setDraftRouting((prev) => {
+      const current =
+        prev.roles.find((r) => r.role === role) ?? {
+          role,
+          strategy: DEFAULT_STRATEGY_FOR_ROLE[role],
+          entries: [],
+          avoid_author_provider: role === "reviewer",
+        };
+      const updated = updater(current);
+      const others = prev.roles.filter((r) => r.role !== role);
+      const nextRoles = updated.entries.length > 0 ? [...others, updated] : others;
+      return { ...prev, roles: nextRoles };
+    });
+    setRoutingDirty(true);
+  }
+
+  function openAdderForRole(role: SpecialistRole) {
+    if (addingRole === role) {
+      setAddingRole(null);
+      return;
+    }
+    setAddingRole(role);
+    if (role === "scout") {
+      setAddMode("wildcard");
+      setAddTier("cheap");
+      setAddWildcardProv("any");
+      setAddEffort("low");
+    } else {
+      const defProv = selectablePlans[0]?.id ?? effectiveDefaults.default_provider;
+      const defSpec = defaultModelSpec(defProv, liveModels);
+      setAddMode("exact");
+      setAddProvider(defProv);
+      setAddModel(defSpec.id);
+      setAddEffort(role === "reviewer" ? "high" : defSpec.defaultEffort);
+    }
+  }
+
+  function commitAddEntry(role: SpecialistRole) {
+    const id = `${role}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    const entry: RoleEntry =
+      addMode === "exact"
+        ? {
+            id,
+            selector: {
+              kind: "exact",
+              provider: addProvider,
+              model: addProvModels.length > 0 ? addModelSpec.id : addModel,
+            },
+            effort: addModelSpec.supportedEfforts.includes(addEffort)
+              ? addEffort
+              : addModelSpec.defaultEffort,
+          }
+        : {
+            id,
+            selector: {
+              kind: "match",
+              providers: addWildcardProv === "any" ? [] : [addWildcardProv],
+              max_cost: addTier === "any" ? null : addTier,
+            },
+            effort: addEffort,
+          };
+
+    patchRoleRule(role, (prev) => ({
+      ...prev,
+      entries: [...prev.entries, entry],
+    }));
+    setAddingRole(null);
+  }
+
+  function toggleApprovedFree(modelId: string) {
+    const clean = modelId.trim();
+    if (!clean) return;
+    setDraftRouting((prev) => {
+      const exists = prev.approved_free_models.some(
+        (m) => m.toLowerCase() === clean.toLowerCase(),
+      );
+      const next = exists
+        ? prev.approved_free_models.filter((m) => m.toLowerCase() !== clean.toLowerCase())
+        : [...prev.approved_free_models, clean];
+      return { ...prev, approved_free_models: next };
+    });
+    setRoutingDirty(true);
+  }
 
   async function handleSave(e: FormEvent) {
     e.preventDefault();
@@ -159,9 +384,12 @@ export function CrewDefaultsPopover({
         allow_agent_override: allowOverride,
         max_concurrent_workers: maxConcurrent,
       });
+      if (canEditRoleRouting && routingDirty && onSaveRoleRouting) {
+        await onSaveRoleRouting(draftRouting);
+      }
       setOpen(false);
     } catch (eObj) {
-      setErr(eObj instanceof Error ? eObj.message : "Failed saving crewmate defaults.");
+      setErr(eObj instanceof Error ? eObj.message : "Failed saving crewmate settings.");
     } finally {
       setBusy(false);
     }
@@ -187,7 +415,7 @@ export function CrewDefaultsPopover({
     <div className="crew-def-anchor" ref={anchorRef}>
       <button
         type="button"
-        className={`crew-def-trigger ${open ? "crew-def-trigger-open" : ""} ${hasProjectOverride ? "crew-def-trigger-custom" : ""}`}
+        className={`crew-def-trigger ${open ? "crew-def-trigger-open" : ""} ${hasProjectOverride || activeRoleRuleCount > 0 ? "crew-def-trigger-custom" : ""}`}
         data-action="open-crew-defaults"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
@@ -200,17 +428,22 @@ export function CrewDefaultsPopover({
         }
       >
         <span
-          className={`crew-def-dot ${hasProjectOverride ? "crew-def-dot-custom" : ""}`}
+          className={`crew-def-dot ${hasProjectOverride || activeRoleRuleCount > 0 ? "crew-def-dot-custom" : ""}`}
           aria-hidden="true"
         />
         <span className="crew-def-trigger-label">Crew:</span>
         <span className="crew-def-trigger-val">{effSpec.label}</span>
-        <span className="crew-def-trigger-eff">{REASONING_LABELS[effectiveDefaults.default_reasoning]}</span>
+        <span className="crew-def-trigger-eff">
+          {REASONING_LABELS[effectiveDefaults.default_reasoning]}
+        </span>
+        {activeRoleRuleCount > 0 && (
+          <span className="crew-def-trigger-roles mono">· {activeRoleRuleCount}r</span>
+        )}
       </button>
 
       {open && (
         <form
-          className="crew-def-popover"
+          className={`crew-def-popover ${canEditRoleRouting ? "crew-def-popover-wide" : ""}`}
           data-crew-defaults-popover
           onSubmit={(e) => void handleSave(e)}
         >
@@ -218,7 +451,9 @@ export function CrewDefaultsPopover({
             <div className="crew-def-head-copy">
               <div className="crew-def-title-row">
                 <span className="crew-def-title">Crewmate defaults</span>
-                <span className={`crew-def-scope ${hasProjectOverride ? "crew-def-scope-custom" : ""}`}>
+                <span
+                  className={`crew-def-scope ${hasProjectOverride ? "crew-def-scope-custom" : ""}`}
+                >
                   {project ? project.name : "Global"}
                 </span>
               </div>
@@ -297,7 +532,11 @@ export function CrewDefaultsPopover({
 
             <div className="crew-def-field">
               <span className="crew-def-label">Reasoning effort</span>
-              <div className="crew-def-effort-pills" role="radiogroup" aria-label="Default reasoning effort">
+              <div
+                className="crew-def-effort-pills"
+                role="radiogroup"
+                aria-label="Default reasoning effort"
+              >
                 {activeSpec.supportedEfforts.map((eff) => {
                   const selected =
                     (activeSpec.supportedEfforts.includes(reasoning)
@@ -396,6 +635,385 @@ export function CrewDefaultsPopover({
             </label>
           </div>
 
+          {canEditRoleRouting && (
+            <div
+              className="role-routing-section"
+              ref={routingSectionRef}
+              data-role-routing-editor
+            >
+              <div className="role-routing-head">
+                <div>
+                  <div className="crew-def-title-row">
+                    <span className="crew-def-title">Specialist role routing</span>
+                    <span className="crew-def-scope">This room</span>
+                  </div>
+                  <p className="crew-def-sub">
+                    Add multiple models or wildcards per role. One spawn always creates one crewmate.
+                  </p>
+                </div>
+                {draftRouting.roles.length > 0 && (
+                  <button
+                    type="button"
+                    className="bench-link-btn"
+                    onClick={() => {
+                      setDraftRouting((prev) => ({ ...prev, roles: [] }));
+                      setRoutingDirty(true);
+                    }}
+                  >
+                    Clear all
+                  </button>
+                )}
+              </div>
+
+              <div className="role-routing-list">
+                {SPECIALIST_ROLES.map((role) => {
+                  const rule = getRoleRule(role);
+                  const liveCount = crew.filter(
+                    (w) =>
+                      w.role === role &&
+                      w.state !== "merged" &&
+                      w.state !== "aborted" &&
+                      w.state !== "failed",
+                  ).length;
+                  const offProfile = countOffProfileCrew(
+                    rule,
+                    draftRouting.approved_free_models,
+                    crew,
+                  );
+                  const preview = previewNextRoleModel(
+                    rule,
+                    draftRouting.approved_free_models,
+                    liveModels,
+                    planUsage,
+                    crew,
+                    role === "reviewer" ? authorProviderForReviewer : null,
+                  );
+                  const isAdding = addingRole === role;
+
+                  return (
+                    <div
+                      key={role}
+                      className={`rr-card ${rule.entries.length > 0 ? "rr-card-active" : ""}`}
+                      data-role-card={role}
+                    >
+                      <div className="rr-card-top">
+                        <div className="rr-role-left">
+                          <span className={`role-tag role-${role}`}>
+                            {WORKER_ROLE_LABELS[role]}
+                          </span>
+                          {liveCount > 0 && (
+                            <span className="rr-live-badge mono">{liveCount} live</span>
+                          )}
+                          {offProfile > 0 && (
+                            <span
+                              className="rr-off-profile mono"
+                              title="Existing live crewmates were spawned under an older model rule"
+                            >
+                              {offProfile} off-profile
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="rr-role-controls">
+                          {rule.entries.length > 0 && (
+                            <select
+                              className="rr-strategy-select"
+                              aria-label={`${WORKER_ROLE_LABELS[role]} strategy`}
+                              title={roleStrategyHint(rule.strategy)}
+                              value={rule.strategy}
+                              onChange={(e) =>
+                                patchRoleRule(role, (prev) => ({
+                                  ...prev,
+                                  strategy: e.target.value as RoleStrategy,
+                                }))
+                              }
+                            >
+                              <option value="pool">Pool</option>
+                              <option value="council">Council</option>
+                              <option value="cheapest">Cheapest</option>
+                            </select>
+                          )}
+                          <button
+                            type="button"
+                            className="rr-add-btn"
+                            data-action={`add-role-entry-${role}`}
+                            onClick={() => openAdderForRole(role)}
+                          >
+                            {isAdding ? "Done" : "+ Add"}
+                          </button>
+                        </div>
+                      </div>
+
+                      {rule.entries.length === 0 ? (
+                        <div className="rr-inherit-line">
+                          Uses Crew default ({effSpec.label} ·{" "}
+                          {REASONING_LABELS[effectiveDefaults.default_reasoning]})
+                        </div>
+                      ) : (
+                        <>
+                          <div className="rr-chips-row">
+                            {rule.entries.map((entry) => {
+                              const isWildcard = entry.selector.kind === "match";
+                              return (
+                                <span
+                                  key={entry.id}
+                                  className={`rr-chip ${isWildcard ? "rr-chip-wildcard" : ""}`}
+                                >
+                                  <span>{formatRoleEntryChip(entry, liveModels)}</span>
+                                  <button
+                                    type="button"
+                                    className="rr-chip-rm"
+                                    aria-label={`Remove ${formatRoleEntryChip(entry, liveModels)}`}
+                                    onClick={() =>
+                                      patchRoleRule(role, (prev) => ({
+                                        ...prev,
+                                        entries: prev.entries.filter((e) => e.id !== entry.id),
+                                      }))
+                                    }
+                                  >
+                                    ×
+                                  </button>
+                                </span>
+                              );
+                            })}
+                          </div>
+
+                          {preview && (
+                            <div
+                              className={`rr-next-line mono ${preview.ok ? "" : "is-warn"}`}
+                              data-role-next={role}
+                            >
+                              {preview.ok
+                                ? `Next spawn: ${preview.modelLabel} · ${REASONING_LABELS[preview.effort]}`
+                                : `⚠ ${preview.reason}`}
+                            </div>
+                          )}
+
+                          {role === "reviewer" && (
+                            <label className="rr-cross-prov">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(rule.avoid_author_provider)}
+                                onChange={(e) =>
+                                  patchRoleRule(role, (prev) => ({
+                                    ...prev,
+                                    avoid_author_provider: e.target.checked,
+                                  }))
+                                }
+                              />
+                              <span>Prefer a different provider than the author</span>
+                            </label>
+                          )}
+                        </>
+                      )}
+
+                      {isAdding && (
+                        <div className="rr-adder" data-role-adder={role}>
+                          <div className="rr-adder-mode">
+                            <button
+                              type="button"
+                              className={`bench-mode-btn ${addMode === "exact" ? "active" : ""}`}
+                              onClick={() => setAddMode("exact")}
+                            >
+                              Exact model
+                            </button>
+                            <button
+                              type="button"
+                              className={`bench-mode-btn ${addMode === "wildcard" ? "active" : ""}`}
+                              onClick={() => setAddMode("wildcard")}
+                            >
+                              Wildcard
+                            </button>
+                          </div>
+
+                          {addMode === "exact" ? (
+                            <div className="rr-adder-row">
+                              <select
+                                className="rt-select"
+                                aria-label="Entry provider"
+                                value={addProvider}
+                                onChange={(e) => {
+                                  const nextP = e.target.value as ProviderPlan;
+                                  const defS = defaultModelSpec(nextP, liveModels);
+                                  setAddProvider(nextP);
+                                  setAddModel(defS.id);
+                                  setAddEffort(defS.defaultEffort);
+                                }}
+                              >
+                                {selectablePlans.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.label}
+                                  </option>
+                                ))}
+                              </select>
+                              <select
+                                className="rt-select"
+                                aria-label="Entry model"
+                                value={addProvModels.length > 0 ? addModelSpec.id : ""}
+                                onChange={(e) => {
+                                  const sp = findModelSpec(addProvider, e.target.value, liveModels);
+                                  setAddModel(sp.id);
+                                  if (!sp.supportedEfforts.includes(addEffort)) {
+                                    setAddEffort(sp.defaultEffort);
+                                  }
+                                }}
+                              >
+                                {addProvModels.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.label}
+                                  </option>
+                                ))}
+                              </select>
+                              <select
+                                className="rt-select rr-eff-sel"
+                                aria-label="Entry effort"
+                                value={
+                                  addModelSpec.supportedEfforts.includes(addEffort)
+                                    ? addEffort
+                                    : addModelSpec.defaultEffort
+                                }
+                                onChange={(e) =>
+                                  setAddEffort(e.target.value as ReasoningEffort)
+                                }
+                              >
+                                {addModelSpec.supportedEfforts.map((eff) => (
+                                  <option key={eff} value={eff}>
+                                    {REASONING_LABELS[eff]}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                className="rr-commit-btn"
+                                data-action="commit-role-entry"
+                                onClick={() => commitAddEntry(role)}
+                              >
+                                Add
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="rr-adder-row">
+                              <select
+                                className="rt-select"
+                                aria-label="Wildcard cost tier"
+                                value={addTier}
+                                onChange={(e) => setAddTier(e.target.value as CostTier | "any")}
+                              >
+                                <option value="free">Any free (allowlisted)</option>
+                                <option value="cheap">Any cheap</option>
+                                <option value="standard">Any standard</option>
+                                <option value="any">Any connected</option>
+                              </select>
+                              <select
+                                className="rt-select"
+                                aria-label="Wildcard provider scope"
+                                value={addWildcardProv}
+                                onChange={(e) =>
+                                  setAddWildcardProv(e.target.value as ProviderPlan | "any")
+                                }
+                              >
+                                <option value="any">Any plan</option>
+                                {selectablePlans.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.label} only
+                                  </option>
+                                ))}
+                              </select>
+                              <select
+                                className="rt-select rr-eff-sel"
+                                aria-label="Wildcard effort"
+                                value={addEffort}
+                                onChange={(e) =>
+                                  setAddEffort(e.target.value as ReasoningEffort)
+                                }
+                              >
+                                {(["low", "medium", "high", "xhigh", "max"] as const).map(
+                                  (eff) => (
+                                    <option key={eff} value={eff}>
+                                      {REASONING_LABELS[eff]}
+                                    </option>
+                                  ),
+                                )}
+                              </select>
+                              <button
+                                type="button"
+                                className="rr-commit-btn"
+                                data-action="commit-role-entry"
+                                onClick={() => commitAddEntry(role)}
+                              >
+                                Add
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="rr-free-box">
+                <button
+                  type="button"
+                  className="rr-free-toggle"
+                  onClick={() => setFreeExpanded((v) => !v)}
+                >
+                  <span>
+                    Approved free models ({draftRouting.approved_free_models.length})
+                  </span>
+                  <span aria-hidden="true">{freeExpanded ? "▴" : "▾"}</span>
+                </button>
+                {freeExpanded && (
+                  <div className="rr-free-body">
+                    <p className="rr-free-hint">
+                      &ldquo;Any free&rdquo; matches only models you explicitly approve here so
+                      private repos never leak to unvetted endpoints.
+                    </p>
+                    <div className="rr-free-pills">
+                      {suggestedFreeModels.map((mid) => {
+                        const on = draftRouting.approved_free_models.some(
+                          (m) => m.toLowerCase() === mid.toLowerCase(),
+                        );
+                        return (
+                          <button
+                            key={mid}
+                            type="button"
+                            className={`rr-free-pill mono ${on ? "active" : ""}`}
+                            onClick={() => toggleApprovedFree(mid)}
+                          >
+                            {on ? "✓ " : "+ "}
+                            {mid}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="rr-free-custom">
+                      <input
+                        type="text"
+                        className="bench-search-input rr-free-input"
+                        value={customFreeInput}
+                        onChange={(e) => setCustomFreeInput(e.target.value)}
+                        placeholder="Add model ID (e.g. openrouter/...:free)"
+                      />
+                      <button
+                        type="button"
+                        className="rr-commit-btn"
+                        onClick={() => {
+                          if (customFreeInput.trim()) {
+                            toggleApprovedFree(customFreeInput.trim());
+                            setCustomFreeInput("");
+                          }
+                        }}
+                      >
+                        Approve
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {err && <div className="m-banner m-banner-err">{err}</div>}
 
           <div className="crew-def-foot">
@@ -414,9 +1032,11 @@ export function CrewDefaultsPopover({
             >
               {busy
                 ? "Saving..."
-                : project
-                  ? `Save for ${project.name}`
-                  : "Save global default"}
+                : routingDirty
+                  ? "Save defaults & routing"
+                  : project
+                    ? `Save for ${project.name}`
+                    : "Save global default"}
             </button>
           </div>
         </form>
