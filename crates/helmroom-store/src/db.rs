@@ -254,10 +254,19 @@ pub const MAX_LISTED_WORKSPACE_FILES: usize = 50_000;
 /// The most folders one full listing of a mission's shared workspace returns.
 pub const MAX_LISTED_WORKSPACE_FOLDERS: usize = 20_000;
 
+// Keep at most one small, repeatedly requested sidebar snapshot. A busy
+// workspace that commits between every request never pays for a second copy.
+struct MissionSnapshot {
+    workspace: WorkspaceId,
+    version: i64,
+    rows: Option<Vec<Mission>>,
+}
+
 pub struct CaptainStore {
     // why: fields drop in order, and only a writable last connection can checkpoint and remove the WAL, so readers must close before `conn`
     pub(crate) read_pool: Vec<Mutex<Connection>>,
     read_cursor: AtomicUsize,
+    mission_snapshot: Mutex<Option<MissionSnapshot>>,
     /// Opened on first use and only ever used for passive checkpoints.
     pub(crate) checkpoint_conn: Mutex<Option<Connection>>,
     /// Held by one bulk writer at a time while it waits for and uses the writer, so a request waits behind one of them, not all.
@@ -317,6 +326,7 @@ impl CaptainStore {
         let mut store = Self {
             read_pool: Vec::new(),
             read_cursor: AtomicUsize::new(0),
+            mission_snapshot: Mutex::new(None),
             checkpoint_conn: Mutex::new(None),
             bulk_lane: Mutex::new(()),
             conn: Mutex::new(conn),
@@ -1425,7 +1435,55 @@ impl CaptainStore {
 
     pub fn list_missions(&self, principal: &Principal) -> Result<Vec<Mission>, CaptainError> {
         principal.require_scope(Scope::MissionRead)?;
-        let conn = self.read_conn();
+        let workspace = &principal.workspace_id;
+        // data_version is comparable only on the same connection and advances
+        // on commits from *other* connections. Use one read-only WAL reader,
+        // and bypass the snapshot entirely when busy or in single-connection mode.
+        let Some(conn) = self.read_pool.first().and_then(Mutex::try_lock) else {
+            return Self::missions_on_conn(&self.read_conn(), workspace);
+        };
+        let version: i64 = conn
+            .prepare_cached("PRAGMA data_version")
+            .map_err(map_sql_err)?
+            .query_row([], |r| r.get(0))
+            .map_err(map_sql_err)?;
+        let mut slot = self.mission_snapshot.lock();
+        let repeated = slot
+            .as_ref()
+            .filter(|m| m.workspace == *workspace && m.version == version);
+        if let Some(rows) = repeated.and_then(|m| m.rows.as_ref()) {
+            return Ok(rows.clone());
+        }
+        let rows = Self::missions_on_conn(&conn, workspace)?;
+        // Don't retain long goals or other large free-form fields across requests.
+        let keep = repeated.is_some()
+            && rows.len() <= 64
+            && rows
+                .iter()
+                .map(|m| {
+                    m.captain_name.len()
+                        + m.captain_avatar.len()
+                        + m.title.len()
+                        + m.goal.len()
+                        + m.repo_path.len()
+                        + m.target_branch.len()
+                        + m.captain_model.len()
+                        + m.captain_session_id.as_ref().map_or(0, String::len)
+                })
+                .sum::<usize>()
+                <= 128 * 1024;
+        *slot = Some(MissionSnapshot {
+            workspace: workspace.clone(),
+            version,
+            rows: keep.then(|| rows.clone()),
+        });
+        Ok(rows)
+    }
+
+    fn missions_on_conn(
+        conn: &Connection,
+        workspace: &WorkspaceId,
+    ) -> Result<Vec<Mission>, CaptainError> {
         static SQL: LazyLock<String> = LazyLock::new(|| {
             format!(
                 "SELECT {MISSION_SELECT_COLS} FROM missions WHERE workspace_id = ?1 ORDER BY sort_order ASC, created_at ASC, rowid ASC LIMIT 200"
@@ -1433,9 +1491,9 @@ impl CaptainStore {
         });
         let mut stmt = conn.prepare_cached(&SQL).map_err(map_sql_err)?;
         let rows = stmt
-            .query_map(params![principal.workspace_id.as_str()], map_mission_row)
+            .query_map(params![workspace.as_str()], map_mission_row)
             .map_err(map_sql_err)?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(16);
         for row in rows {
             out.push(row.map_err(map_sql_err)??);
         }
@@ -11847,6 +11905,43 @@ mod read_path_tests {
             "",
             ProviderPlan::Claude,
         )
+    }
+
+    #[test]
+    fn mission_snapshot_tracks_external_commits_and_workspace_scope() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("test.db");
+        let store = CaptainStore::open(&path)?;
+        add_mission(&store, "Alpha")?;
+        let op = operator();
+        for _ in 0..3 {
+            assert_eq!(store.list_missions(&op)?[0].title, "Alpha");
+        }
+        assert!(
+            store
+                .mission_snapshot
+                .lock()
+                .as_ref()
+                .is_some_and(|m| m.rows.is_some())
+        );
+        let writer = Connection::open(&path)?;
+        writer.execute("UPDATE missions SET title='New title'", [])?;
+        assert_eq!(store.list_missions(&op)?[0].title, "New title");
+        assert_eq!(store.list_missions(&op)?[0].title, "New title");
+        let other = Principal::operator(WorkspaceId::parse("ws-other")?, "other");
+        assert!(store.list_missions(&other)?.is_empty());
+        writer.execute("UPDATE missions SET goal=?1", ["a".repeat(130 * 1024)])?;
+        for _ in 0..3 {
+            assert_eq!(store.list_missions(&op)?[0].goal.len(), 130 * 1024);
+        }
+        assert!(
+            store
+                .mission_snapshot
+                .lock()
+                .as_ref()
+                .is_some_and(|m| m.rows.is_none())
+        );
+        Ok(())
     }
 
     #[test]
