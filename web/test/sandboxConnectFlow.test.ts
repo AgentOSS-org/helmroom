@@ -6,6 +6,7 @@ import type {
   ProbeSandboxPreviewRequest,
   Project,
   ProviderAccount,
+  SandboxCliLogins,
   SandboxDetectResponse,
   SandboxKind,
   SandboxKindInfo,
@@ -200,6 +201,8 @@ interface Daemon {
   refuseCreate: Error | null;
   /** Thrown by the next update instead of saving. */
   refuseUpdate: Error | null;
+  /** What an update answers with. While null, it answers with a plain profile of that id. */
+  answerUpdate: ((id: string, body: UpdateSandboxProfileRequest) => SandboxProfile) | null;
   preview: SandboxProbePreviewResponse;
   /** Thrown by the next test of unsaved changes instead of an answer, as when the daemon cannot be reached. */
   refusePreview: Error | null;
@@ -235,6 +238,7 @@ function makeDaemon(detect: SandboxDetectResponse = READY_HOST): Daemon {
     detect,
     refuseCreate: null,
     refuseUpdate: null,
+    answerUpdate: null,
     preview: previewAnswer(true, PROBE_OK),
     refusePreview: null,
     holdCreate: null,
@@ -279,7 +283,7 @@ function clientFor(daemon: Daemon): ModalProps["client"] {
       if (daemon.refuseUpdate) {
         throw daemon.refuseUpdate;
       }
-      return makeProfile({ id });
+      return daemon.answerUpdate ? daemon.answerUpdate(id, body) : makeProfile({ id });
     },
     async probeSandboxPreview(
       body: ProbeSandboxPreviewRequest,
@@ -302,6 +306,60 @@ function clientFor(daemon: Daemon): ModalProps["client"] {
     },
   };
   return fake as unknown as ModalProps["client"];
+}
+
+// The daemon's own words about Antigravity, which keeps its sign-in in a daemon and has no login file.
+const AGY_REASON = "Antigravity (agy) uses a local daemon and cannot be synced as a standalone auth file.";
+const AGY_FIX = "Run this agent on this machine, or use a VM image where `agy` is already signed in.";
+
+/**
+ * A host where the daemon found a Codex login it can copy, for the account `acc-codex`, and where the Gemini
+ * account `acc-gemini` signs in through Antigravity. `over` replaces what it found for a provider.
+ */
+function hostWithLogins(over: SandboxCliLogins = {}): SandboxDetectResponse {
+  return {
+    ...READY_HOST,
+    cli_logins: {
+      codex: {
+        available: true,
+        syncable: true,
+        state: "syncable",
+        reason: "",
+        fix: "",
+        accounts: [{ account_id: "acc-codex", state: "syncable", reason: "", fix: "" }],
+      },
+      gemini: {
+        available: false,
+        syncable: false,
+        state: "local_daemon_only",
+        reason: AGY_REASON,
+        fix: AGY_FIX,
+        accounts: [
+          { account_id: "acc-gemini", state: "local_daemon_only", reason: AGY_REASON, fix: AGY_FIX },
+        ],
+      },
+      ...over,
+    },
+  };
+}
+
+/** A daemon that answers an update with the driver settings it was sent, as the real one does. */
+function storingDaemon(detect: SandboxDetectResponse, stored: Partial<SandboxProfile> = {}): Daemon {
+  const daemon = makeDaemon(detect);
+  daemon.answerUpdate = (id, body) =>
+    makeProfile({
+      ...stored,
+      id,
+      extra_config_json: body.extra_config_json ?? stored.extra_config_json ?? "",
+    });
+  return daemon;
+}
+
+/** Turns a switch the way a person does: the box changes, and then it says so. */
+async function flip(box: FakeElement | null, on: boolean): Promise<void> {
+  assert.ok(box instanceof FakeElement, "the switch is on screen");
+  (box as unknown as { checked: boolean }).checked = on;
+  await press(box);
 }
 
 // why: a dialog left mounted by a failed test keeps its listeners, and the page under it keeps a timer running
@@ -1583,24 +1641,28 @@ describe("connecting a provider", () => {
     assertAbsent(custom.host, "#sbx-cli-hint");
   });
 
-  it("splits More options into the VM and the connection", async () => {
+  it("splits More options into the VM, the agent logins and the connection", async () => {
     for (const kind of SANDBOX_KINDS.filter((k) => k !== "local")) {
       const run = await openModal({ initialKind: kind });
       await run.openMore();
       const groups = run.host.querySelectorAll("[data-sandbox-more-group]");
       assert.deepEqual(
         groups.map((el) => el.getAttribute("data-sandbox-more-group")),
-        ["vm", "connection"],
+        ["vm", "logins", "connection"],
         kind,
       );
       assert.deepEqual(
         groups.map((el) => el.querySelector(".sbx-more-title")?.textContent),
-        ["VM", "Connection"],
+        ["VM", "Agent logins", "Connection"],
         kind,
       );
-      const [vm, connection] = groups;
+      const [vm, logins, connection] = groups;
       assert.equal(vm?.getAttribute("role"), "group");
       assert.equal(vm?.getAttribute("aria-labelledby"), "sbx-more-vm");
+      assert.equal(logins?.getAttribute("aria-labelledby"), "sbx-more-logins");
+      // Whether this machine's logins are copied into the VM is a choice of its own, between the VM and the plumbing.
+      assert.ok(logins?.querySelector("#sbx-login-sync"), `${kind}: the CLI login switch`);
+      assert.equal(vm?.querySelector("#sbx-login-sync") ?? null, null, kind);
       assert.equal(connection?.getAttribute("aria-labelledby"), "sbx-more-connection");
       // Who shares a VM is a choice about the VM. How Helmroom and the provider reach each other is plumbing.
       assert.equal(vm?.querySelector("#sbx-topology-label")?.textContent, "Who shares a VM", kind);
@@ -1637,8 +1699,8 @@ describe("after a profile is connected", () => {
   const codexSignIn = () =>
     makeAccount({ id: "acc-codex", provider: "codex", label: "Codex", config_dir: "/home/me/.codex" });
 
-  async function connected(over: Partial<ModalProps> = {}) {
-    const run = await openModal({ initialKind: "boat", projects, missions, ...over });
+  async function connected(over: Partial<ModalProps> = {}, daemon?: Daemon) {
+    const run = await openModal({ initialKind: "boat", projects, missions, ...over }, daemon);
     await press(run.action("save-sandbox-profile"));
     assert.equal(run.step(), "connected");
     return run;
@@ -1944,6 +2006,226 @@ describe("after a profile is connected", () => {
     assert.deepEqual(buttons(), ["Open Plans & Usage", "Add a Claude setup token"]);
     await press(run.host.querySelector('[data-action="open-sandbox-accounts"][data-provider="claude"]'));
     assert.deepEqual(run.openedAccounts.providers, [undefined, "claude"]);
+  });
+
+  /** A Gemini account, which signs in through Antigravity on this machine. */
+  const geminiSignIn = () =>
+    makeAccount({ id: "acc-gemini", provider: "gemini", label: "Gemini", config_dir: "" });
+  const NOT_YET = ["✗", "Codex", "signed in on this machine only"];
+  const VIA_SYNC = ["✓", "Codex", "ready via CLI login sync"];
+  const enableButton = (run: ModalRun) => run.action("enable-sandbox-login-sync");
+
+  it("turns CLI login sync on with one press, and the provider is ready", async () => {
+    const run = await connected(
+      { accounts: [codexSignIn()] },
+      storingDaemon(hostWithLogins(), { name: "boat.dev" }),
+    );
+    assert.deepEqual(accountSays(run, "codex"), NOT_YET);
+    assert.equal(accountsNote(run)?.getAttribute("data-sandbox-accounts"), "needs_attention");
+    const enable = enableButton(run);
+    assert.equal(enable?.textContent, "Enable CLI login sync on boat.dev");
+    assert.ok(enable?.closest("[data-sandbox-accounts]"), "the button is inside the accounts card");
+    // The button says what it does before it is pressed, and whose login it copies.
+    const hint = run.host.querySelector(".sbx-login-offer-hint");
+    const hintId = hint?.getAttribute("id") ?? "";
+    assert.ok(hintId.length > 0, "the hint has a name the button can point at");
+    assert.equal(enable?.getAttribute("aria-describedby"), hintId);
+    assert.equal(
+      hint?.textContent,
+      "Copies the CLI login file of Codex from this machine into this profile's VMs (mode 0600), for every Captain and crewmate on it. It is never copied back, and it is switched off again under Edit → More options → Agent logins.",
+    );
+    assert.equal(run.daemon.updated.length, 0, "nothing is switched on before the press");
+    // why: the button is the advice, so the same thing is not said in a sentence above it
+    assertAbsent(run.host, '[data-sandbox-account-fix="codex"]');
+    // why: copying a login is a choice to make with open eyes, so the filled button stays the step's own next action
+    assert.equal(enable?.className.includes("btn-pill-accent"), false);
+
+    await pressFocused(enable);
+    assert.deepEqual(run.daemon.updated, [
+      { id: "sbx-new-1", body: { extra_config_json: '{"type":"default","sync_cli_logins":true}' } },
+    ]);
+    assert.deepEqual(accountSays(run, "codex"), VIA_SYNC);
+    assert.equal(accountLine(run, "codex")?.getAttribute("data-state"), "ready");
+    assert.equal(accountsNote(run)?.getAttribute("data-sandbox-accounts"), "ready");
+    assertAbsent(run.host, "[data-sandbox-login-offer]");
+    assertAbsent(run.host, ".sbx-account-fix");
+    const on = run.host.querySelector("[data-sandbox-login-on]");
+    assert.equal(
+      on?.querySelector('[role="status"]')?.textContent,
+      "CLI login sync is on for boat.dev: the login file is copied one way into its VMs before a turn.",
+    );
+    assert.deepEqual(
+      run.saved.profiles.map((profile) => [profile.id, profile.extra_config_json]),
+      [
+        ["sbx-new-1", '{"type":"default"}'],
+        ["sbx-new-1", '{"type":"default","sync_cli_logins":true}'],
+      ],
+      "the page is handed the profile as it is stored now",
+    );
+    // why: the button that was pressed gave way to its opposite, and the keyboard goes with it instead of being left behind the dialog
+    assertKeyboardInDialog(run.host);
+    assertFocused(run.action("disable-sandbox-login-sync"));
+    assert.equal(run.step(), "connected");
+    assert.equal(run.closed.count, 0);
+  });
+
+  it("turns it off again from the same note", async () => {
+    const run = await connected(
+      { accounts: [codexSignIn()] },
+      storingDaemon(hostWithLogins(), { name: "boat.dev" }),
+    );
+    await pressFocused(enableButton(run));
+    const off = run.action("disable-sandbox-login-sync");
+    assert.equal(off?.textContent, "Turn off");
+
+    await pressFocused(off);
+    assert.deepEqual(run.daemon.updated[1], {
+      id: "sbx-new-1",
+      body: { extra_config_json: '{"type":"default"}' },
+    });
+    assert.deepEqual(accountSays(run, "codex"), NOT_YET);
+    assertAbsent(run.host, "[data-sandbox-login-on]");
+    assert.equal(enableButton(run)?.textContent, "Enable CLI login sync on boat.dev");
+    assertKeyboardInDialog(run.host);
+    assertFocused(enableButton(run), "the keyboard is on the button that turns it back on");
+  });
+
+  it("leaves the keyboard where a person moved it while the switch was on its way", async () => {
+    const daemon = storingDaemon(hostWithLogins(), { name: "boat.dev" });
+    const run = await connected({ accounts: [codexSignIn()] }, daemon);
+    const hold = gate();
+    daemon.holdUpdate = hold.wait;
+    await pressFocused(enableButton(run));
+    const list = targetList(run);
+    assert.ok(list);
+    list.focus();
+    hold.open();
+    await settle();
+    assert.deepEqual(accountSays(run, "codex"), VIA_SYNC);
+    assertFocused(targetList(run), "the keyboard is not pulled away from the list");
+  });
+
+  it("says so when the daemon refuses the switch, and claims nothing", async () => {
+    const daemon = storingDaemon(hostWithLogins(), { name: "boat.dev" });
+    const run = await connected({ accounts: [codexSignIn()] }, daemon);
+    daemon.refuseUpdate = new CaptainApiError("E_FORBIDDEN", "Only an administrator can do that.", "", 403);
+    await pressFocused(enableButton(run));
+    const problem = run.host.querySelector("[data-sandbox-login-error]");
+    assert.equal(problem?.getAttribute("role"), "alert");
+    assert.ok(problem?.textContent.includes("Only an administrator can do that."), problem?.textContent);
+    assert.deepEqual(accountSays(run, "codex"), NOT_YET);
+    assertAbsent(run.host, "[data-sandbox-login-on]");
+    assert.equal(run.saved.count, 1, "the page is told of no change");
+    // The button is still there, with the keyboard on it, to try again.
+    assertFocused(enableButton(run));
+    assert.equal(enableButton(run)?.textContent, "Enable CLI login sync on boat.dev");
+
+    daemon.refuseUpdate = null;
+    await press(enableButton(run));
+    assertAbsent(run.host, "[data-sandbox-login-error]");
+    assert.deepEqual(accountSays(run, "codex"), VIA_SYNC);
+  });
+
+  it("takes one press while the switch is on its way to the daemon", async () => {
+    const daemon = storingDaemon(hostWithLogins(), { name: "boat.dev" });
+    const run = await connected({ accounts: [codexSignIn()] }, daemon);
+    const hold = gate();
+    daemon.holdUpdate = hold.wait;
+    await pressFocused(enableButton(run));
+    const waiting = enableButton(run);
+    assert.equal(waiting?.textContent, "Enabling…");
+    assert.equal(waiting?.getAttribute("aria-disabled"), "true");
+    // why: a button that is switched off drops the keyboard onto the page behind the dialog
+    assert.equal(waiting?.disabled, false);
+    assertFocused(waiting);
+    await press(waiting);
+    assert.equal(daemon.updated.length, 1, "a second press sends nothing");
+    assert.deepEqual(accountSays(run, "codex"), NOT_YET, "nothing is claimed before the daemon answers");
+
+    hold.open();
+    await settle();
+    assert.deepEqual(accountSays(run, "codex"), VIA_SYNC);
+    assertAbsent(run.host, '[data-action="enable-sandbox-login-sync"]');
+  });
+
+  it("shows a profile that was saved with the switch on as copying its logins", async () => {
+    const daemon = storingDaemon(hostWithLogins(), { name: "boat.dev" });
+    const run = await openModal(
+      { initialKind: "boat", projects, missions, accounts: [codexSignIn()] },
+      daemon,
+    );
+    await run.openMore();
+    await flip(run.action("toggle-sandbox-login-sync"), true);
+    await press(run.action("save-sandbox-profile"));
+    assert.equal(run.daemon.created[0]?.extra_config_json, '{"type":"default","sync_cli_logins":true}');
+    assert.equal(run.step(), "connected");
+    assert.deepEqual(accountSays(run, "codex"), VIA_SYNC);
+    assertAbsent(run.host, "[data-sandbox-login-offer]");
+    assert.ok(run.host.querySelector("[data-sandbox-login-on]"), "it says that the sync is on");
+    assert.equal(run.daemon.updated.length, 0);
+  });
+
+  it("keeps Antigravity marked as a daemon on this machine, with the sync off and on", async () => {
+    const run = await connected(
+      { accounts: [codexSignIn(), geminiSignIn()] },
+      storingDaemon(hostWithLogins(), { name: "boat.dev" }),
+    );
+    const daemonOnly = ["✗", "Gemini", "Antigravity (agy): local daemon on this machine only"];
+    assert.deepEqual(accountSays(run, "gemini"), daemonOnly);
+    assert.equal(accountLine(run, "gemini")?.getAttribute("data-state"), "local_daemon");
+    assert.equal(accountLine(run, "gemini")?.querySelector("code")?.textContent, "agy");
+    // The offer names the login that can be copied, and never the one a daemon keeps.
+    const hint = run.host.querySelector(".sbx-login-offer-hint")?.textContent ?? "";
+    assert.ok(hint.startsWith("Copies the CLI login file of Codex from this machine"), hint);
+    assert.equal(/Gemini|Antigravity/.test(hint), false, hint);
+    // What the button cannot fix is still said in words, next to it.
+    assert.deepEqual(
+      run.host.querySelectorAll("[data-sandbox-account-fix]").map((el) => el.getAttribute("data-sandbox-account-fix")),
+      ["gemini"],
+    );
+
+    await pressFocused(enableButton(run));
+    assert.deepEqual(accountSays(run, "codex"), VIA_SYNC);
+    assert.deepEqual(accountSays(run, "gemini"), daemonOnly, "the sync does nothing for a sign-in that is no file");
+    assert.equal(accountsNote(run)?.getAttribute("data-sandbox-accounts"), "needs_attention");
+    assert.equal(
+      run.host.querySelector('[data-sandbox-account-fix="gemini"]')?.textContent,
+      `${AGY_REASON} Run its agents on this machine, or use a VM image where agy is already signed in.`,
+    );
+    // why: the console has no Gemini account to add that a VM could use
+    assertAbsent(run.host, '[data-action="open-sandbox-accounts"]');
+  });
+
+  it("offers no switch for a sign-in that is not a file", async () => {
+    const run = await connected({ accounts: [geminiSignIn()] }, storingDaemon(hostWithLogins()));
+    assert.equal(accountLine(run, "gemini")?.getAttribute("data-state"), "local_daemon");
+    assertAbsent(run.host, "[data-sandbox-login-offer]");
+    assertAbsent(run.host, '[data-action="enable-sandbox-login-sync"]');
+  });
+
+  it("offers no switch while this machine has not been looked at", async () => {
+    // why: turning the sync on for a login nobody has found would read as a fix and sign no agent in
+    const run = await connected({ accounts: [codexSignIn()] });
+    assert.deepEqual(accountSays(run, "codex"), NOT_YET);
+    assertAbsent(run.host, "[data-sandbox-login-offer]");
+  });
+
+  it("offers no switch when this machine holds no login to copy", async () => {
+    const reason = "No `auth.json` was found where this Codex account keeps its login on this machine.";
+    const fix = "Sign in to Codex on this machine, or add an account with a token that can be passed into a VM.";
+    const none = hostWithLogins({
+      codex: {
+        available: false,
+        syncable: false,
+        state: "not_found",
+        reason,
+        fix,
+        accounts: [{ account_id: "acc-codex", state: "not_found", reason, fix }],
+      },
+    });
+    const run = await connected({ accounts: [codexSignIn()] }, storingDaemon(none));
+    assert.deepEqual(accountSays(run, "codex"), NOT_YET);
+    assertAbsent(run.host, "[data-sandbox-login-offer]");
   });
 
   it("says in plain words when agents in the VM cannot reach Helmroom", async () => {
@@ -2500,5 +2782,248 @@ describe("editing a profile", () => {
     assert.equal(run.daemon.updated.length, 1);
     assert.equal(run.closed.count, 1, "the change was stored, so the dialog is done");
     assertAbsent(run.host, ".sbx-foot .sbx-error", "nothing says the save failed");
+  });
+});
+
+describe("the switch that copies CLI logins, in the form of a profile", () => {
+  const HELP =
+    "Copies your local CLI login file (auth.json / .credentials.json, mode 0600) one-way into VMs on this profile so Codex, Claude, and Grok subscriptions work automatically for every Captain and crewmate — never synced back to your machine.";
+
+  const card = (run: ModalRun) => run.host.querySelector("[data-sandbox-login-sync]");
+  const box = (run: ModalRun) => run.action("toggle-sandbox-login-sync");
+  const chips = (run: ModalRun) => run.host.querySelector('[data-sandbox-pills="sbx-login-providers"]');
+  const chip = (run: ModalRun, id: string) =>
+    chips(run)?.querySelector(`[data-sandbox-choice="${id}"]`) ?? null;
+  /** The chips that are pressed in, by what they say. */
+  const pressed = (run: ModalRun) =>
+    (chips(run)?.querySelectorAll("button") ?? [])
+      .filter((button) => button.getAttribute("aria-pressed") === "true")
+      .map((button) => button.textContent);
+
+  /** A profile that already copies the logins of the providers named; none named means all of them. */
+  const copying = (providers: readonly string[] = []) =>
+    makeProfile({
+      id: "sbx-9",
+      name: "Lab",
+      has_secret: true,
+      extra_config_json: JSON.stringify({
+        type: "default",
+        note: "mine",
+        sync_cli_logins: true,
+        ...(providers.length > 0 ? { sync_cli_providers: providers } : {}),
+      }),
+    });
+
+  it("is off until someone turns it on, and says what it copies and where", async () => {
+    const run = await openModal({ initialKind: "boat" });
+    await run.openMore();
+    assert.equal(card(run)?.getAttribute("data-sandbox-login-sync"), "off");
+    assert.ok(card(run)?.closest('[data-sandbox-more-group="logins"]'), "it sits under Agent logins");
+    assert.equal(card(run)?.querySelector(".toggle-title")?.textContent, "Sync local CLI logins into VMs");
+    assert.equal(run.host.querySelector("#sbx-login-sync-help")?.textContent, HELP);
+    assert.equal(box(run)?.getAttribute("aria-describedby"), "sbx-login-sync-help");
+    assert.equal(box(run)?.getAttribute("type"), "checkbox");
+    assertAbsent(run.host, '[data-sandbox-pills="sbx-login-providers"]', "no provider is asked about while it is off");
+
+    await flip(box(run), true);
+    assert.equal(card(run)?.getAttribute("data-sandbox-login-sync"), "on");
+    assert.deepEqual(
+      (chips(run)?.querySelectorAll("button") ?? []).map((button) => button.textContent),
+      ["All supported", "Codex", "Claude", "Grok", "Gemini CLI"],
+    );
+    assert.deepEqual(pressed(run), ["All supported"]);
+    assert.equal(chips(run)?.getAttribute("role"), "group");
+    assert.equal(chips(run)?.getAttribute("aria-labelledby"), "sbx-login-providers-label");
+    assert.equal(run.host.querySelector("#sbx-login-providers-label")?.textContent, "Copy the login of");
+    assert.equal(chips(run)?.getAttribute("aria-describedby"), "sbx-login-providers-hint");
+    assert.ok(
+      run.host.querySelector("#sbx-login-providers-hint")?.textContent.startsWith("Every provider whose login is a file"),
+    );
+
+    await press(run.action("save-sandbox-profile"));
+    assert.equal(run.daemon.created[0]?.extra_config_json, '{"type":"default","sync_cli_logins":true}');
+  });
+
+  it("copies only the providers that are picked, and never widens that list by itself", async () => {
+    const run = await openModal({ initialKind: "boat" });
+    await run.openMore();
+    await flip(box(run), true);
+
+    await press(chip(run, "claude"));
+    assert.deepEqual(pressed(run), ["Claude"]);
+    await press(chip(run, "codex"));
+    assert.deepEqual(pressed(run), ["Codex", "Claude"]);
+    assert.ok(
+      run.host.querySelector("#sbx-login-providers-hint")?.textContent.startsWith("Only the providers picked here."),
+    );
+    await press(chip(run, "codex"));
+    assert.deepEqual(pressed(run), ["Claude"]);
+
+    // why: an empty list means every provider, so taking the last one out turns the copy off instead of widening it
+    await pressFocused(chip(run, "claude"));
+    assert.equal(card(run)?.getAttribute("data-sandbox-login-sync"), "off");
+    assertAbsent(run.host, '[data-sandbox-pills="sbx-login-providers"]');
+    assertFocused(box(run), "the chip that was pressed is gone, and the switch it turned off has the keyboard");
+    await press(run.action("save-sandbox-profile"));
+    assert.equal(run.daemon.created[0]?.extra_config_json, '{"type":"default"}');
+  });
+
+  it("sends the providers that were picked, in one order, and all of them again on request", async () => {
+    const run = await openModal({ initialKind: "boat" });
+    await run.openMore();
+    await flip(box(run), true);
+    await press(chip(run, "grok"));
+    await press(chip(run, "codex"));
+    await press(run.action("save-sandbox-profile"));
+    assert.equal(
+      run.daemon.created[0]?.extra_config_json,
+      '{"type":"default","sync_cli_logins":true,"sync_cli_providers":["codex","grok"]}',
+    );
+
+    const other = await openModal({ initialKind: "boat" });
+    await other.openMore();
+    await flip(box(other), true);
+    await press(chip(other, "grok"));
+    await press(chip(other, "all"));
+    assert.deepEqual(pressed(other), ["All supported"]);
+    await press(other.action("save-sandbox-profile"));
+    assert.equal(other.daemon.created[0]?.extra_config_json, '{"type":"default","sync_cli_logins":true}');
+  });
+
+  it("keeps the chip of a login that cannot be copied in reach, and says why it does nothing", async () => {
+    const run = await openModal({ initialKind: "boat" }, makeDaemon(hostWithLogins()));
+    await run.openMore();
+    await flip(box(run), true);
+    const gemini = chip(run, "gemini");
+    assert.equal(gemini?.textContent, "Gemini CLI");
+    assert.equal(gemini?.getAttribute("aria-disabled"), "true");
+    // why: a chip that is switched off is passed over by Tab, and then its reason is never heard
+    assert.equal(gemini?.disabled, false);
+    assert.equal(gemini?.getAttribute("title"), AGY_REASON);
+    assert.equal(gemini?.getAttribute("aria-describedby"), "sbx-login-note-gemini");
+    const note = run.host.querySelector("#sbx-login-note-gemini");
+    assert.equal(note?.getAttribute("data-sandbox-login-note"), "gemini");
+    assert.equal(
+      note?.textContent,
+      `Gemini CLI ${AGY_REASON} Run its agents on this machine, or use a VM image where agy is already signed in.`,
+    );
+    assert.equal(run.host.querySelectorAll("[data-sandbox-login-note]").length, 1, "only that one has a note");
+    // A login that can be copied, and one nothing is known about, are both free to pick.
+    assert.equal(chip(run, "codex")?.getAttribute("aria-disabled"), null);
+    assert.equal(chip(run, "claude")?.getAttribute("aria-disabled"), null);
+
+    await pressFocused(gemini);
+    assert.deepEqual(pressed(run), ["All supported"], "pressing it changes nothing");
+    assertFocused(chip(run, "gemini"));
+  });
+
+  it("keeps every other driver setting when the switch is turned, in both directions", async () => {
+    const plain = makeProfile({
+      id: "sbx-7",
+      name: "Staging",
+      has_secret: true,
+      extra_config_json: '{"type":"default","workspace_dir":"/work","note":"mine"}',
+    });
+    const run = await openModal({ editing: plain, profiles: [plain] });
+    await run.openMore();
+    assert.equal(card(run)?.getAttribute("data-sandbox-login-sync"), "off");
+    await flip(box(run), true);
+    await press(run.action("save-sandbox-profile"));
+    assert.deepEqual(run.daemon.updated, [
+      {
+        id: "sbx-7",
+        body: {
+          extra_config_json: '{"type":"default","workspace_dir":"/work","note":"mine","sync_cli_logins":true}',
+        },
+      },
+    ]);
+
+    const stored = copying(["codex", "claude"]);
+    const back = await openModal({ editing: stored, profiles: [stored] });
+    await back.openMore();
+    assert.equal(card(back)?.getAttribute("data-sandbox-login-sync"), "on");
+    assert.deepEqual(pressed(back), ["Codex", "Claude"]);
+    await flip(box(back), false);
+    assert.equal(card(back)?.getAttribute("data-sandbox-login-sync"), "off");
+    await press(back.action("save-sandbox-profile"));
+    assert.deepEqual(back.daemon.updated, [
+      { id: "sbx-9", body: { extra_config_json: '{"type":"default","note":"mine"}' } },
+    ]);
+  });
+
+  it("sends nothing about the switch when it was not touched", async () => {
+    const stored = copying(["grok"]);
+    const run = await openModal({ editing: stored, profiles: [stored] });
+    await press(run.host.querySelector('[data-sandbox-size="large"]'));
+    await press(run.action("save-sandbox-profile"));
+    assert.deepEqual(run.daemon.updated, [
+      {
+        id: "sbx-9",
+        body: {
+          extra_config_json:
+            '{"type":"large","note":"mine","sync_cli_logins":true,"sync_cli_providers":["grok"]}',
+        },
+      },
+    ]);
+  });
+
+  it("lets a provider be taken out of the list even when its login cannot be copied now", async () => {
+    const stored = copying(["codex", "gemini"]);
+    const run = await openModal({ editing: stored, profiles: [stored] }, makeDaemon(hostWithLogins()));
+    await run.openMore();
+    assert.deepEqual(pressed(run), ["Codex", "Gemini CLI"]);
+    assert.equal(chip(run, "gemini")?.getAttribute("aria-disabled"), null, "what is in the list can be taken out");
+
+    await pressFocused(chip(run, "gemini"));
+    assert.deepEqual(pressed(run), ["Codex"]);
+    assert.equal(chip(run, "gemini")?.getAttribute("aria-disabled"), "true");
+    assertFocused(chip(run, "gemini"), "the chip keeps the keyboard, though it now does nothing");
+    await press(chip(run, "gemini"));
+    assert.deepEqual(pressed(run), ["Codex"], "it is not put back by a second press");
+
+    await press(run.action("save-sandbox-profile"));
+    assert.deepEqual(run.daemon.updated, [
+      {
+        id: "sbx-9",
+        body: {
+          extra_config_json:
+            '{"type":"default","note":"mine","sync_cli_logins":true,"sync_cli_providers":["codex"]}',
+        },
+      },
+    ]);
+  });
+
+  it("changes nothing while the driver settings are not valid JSON, and shows them instead", async () => {
+    const plain = makeProfile({ id: "sbx-8", name: "Staging", has_secret: true });
+    const run = await openModal({ editing: plain, profiles: [plain] });
+    await run.openMore(true);
+    await type(run.host.querySelector("#sbx-extra"), '{"workspace_dir":');
+    await flip(box(run), true);
+
+    const json = run.host.querySelector("#sbx-extra");
+    assert.ok(json instanceof FakeTextControl);
+    assert.equal(json.value, '{"workspace_dir":', "the text is left as typed");
+    assert.equal(card(run)?.getAttribute("data-sandbox-login-sync"), "off");
+    assertFocused(json);
+    assert.ok(
+      json.closest(".m-field")?.querySelector(".sbx-field-error")?.textContent.includes("not valid JSON"),
+    );
+    assert.equal(run.daemon.updated.length, 0);
+  });
+
+  it("refuses a switch value the daemon would refuse, written by hand", async () => {
+    const plain = makeProfile({ id: "sbx-8", name: "Staging", has_secret: true });
+    const run = await openModal({ editing: plain, profiles: [plain] });
+    await run.openMore(true);
+    await type(run.host.querySelector("#sbx-extra"), '{"sync_cli_logins":"yes"}');
+    // why: only the JSON value true turns the copy on, so a word that looks like yes leaves it off
+    assert.equal(card(run)?.getAttribute("data-sandbox-login-sync"), "off");
+    await press(run.action("save-sandbox-profile"));
+    assert.equal(run.daemon.updated.length, 0);
+    const json = run.host.querySelector("#sbx-extra");
+    assert.equal(
+      json?.closest(".m-field")?.querySelector(".sbx-field-error")?.textContent,
+      "sync_cli_logins must be true or false.",
+    );
   });
 });

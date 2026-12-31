@@ -75,6 +75,53 @@
   gap: 4px 14px;
 }
 
+/* The offer to copy this machine's CLI logins into a profile's VMs: one button, and what it does under it. */
+.sbx-login-offer {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  max-width: 100%;
+  margin-top: 3px;
+}
+
+/* why: the button carries the profile's name, which can be long, so it grows with its words instead of cutting them off */
+.sbx-login-offer .btn-pill {
+  max-width: 100%;
+  height: auto;
+  min-height: 28px;
+  padding: 4px 11px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+/* why: while the switch is on its way the button keeps the keyboard, so it only looks and says that it is busy */
+.sbx-login-offer .btn-pill[aria-disabled="true"],
+.sbx-login-offer .btn-pill[aria-disabled="true"]:hover {
+  background: var(--surface);
+  color: var(--ink-quiet);
+  cursor: progress;
+}
+
+.sbx-login-offer-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-quiet);
+}
+
+.sbx-login-on {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 12px;
+  color: var(--ink);
+}
+
+.sbx-login-on .sbx-link-btn[aria-disabled="true"] {
+  cursor: progress;
+}
+
 /* ---------- a profile whose VMs cannot call Helmroom back ---------- */
 
 .sbx-solo {

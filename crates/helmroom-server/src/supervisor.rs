@@ -8880,6 +8880,15 @@ fn build_augmented_path(resolved: &Path) -> Option<std::ffi::OsString> {
     env::join_paths(dirs).ok()
 }
 
+/// The folders, in order, in which a provider CLI started from `resolved` finds a program it names without a path.
+// why: a wrapper script that ends in `exec codex` runs whichever `codex` comes first here, so this is the list that says which program that is
+pub(crate) fn provider_search_dirs(resolved: &Path) -> Vec<PathBuf> {
+    build_augmented_path(resolved)
+        .or_else(|| env::var_os("PATH"))
+        .map(|path| env::split_paths(&path).collect())
+        .unwrap_or_default()
+}
+
 #[cfg(unix)]
 const DETACHED_SH_WRAPPER: &str = "exec 1>\"$HELMROOM_RUN_STDOUT\" 2>\"$HELMROOM_RUN_STDERR\"; \"$@\"; ec=$?; printf \"%d\\n\" \"$ec\" > \"$HELMROOM_RUN_EXIT.tmp\" && mv \"$HELMROOM_RUN_EXIT.tmp\" \"$HELMROOM_RUN_EXIT\"; exit \"$ec\"";
 

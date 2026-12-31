@@ -10,7 +10,7 @@ use std::sync::Arc;
 use helmroom_core::CaptainError;
 use helmroom_core::auth::Principal;
 use helmroom_core::provider::ProviderPlan;
-use helmroom_core::sandbox::SandboxProfile;
+use helmroom_core::sandbox::{SANDBOX_CLI_LOGIN_PROVIDERS, SandboxInstanceId, SandboxProfile};
 use helmroom_core::security::redact_secrets;
 use helmroom_core::skills::AttachedSkillRef;
 use helmroom_core::types::{MissionId, SandboxRunNote, WorkerId};
@@ -24,9 +24,11 @@ use super::{
     run_state_key, spawn_detached_harness, spill_oversized_args, strip_benign_shim_stderr,
     with_workdir_args,
 };
+use crate::sandbox::auth_sync::{self, GUEST_CREDENTIAL_ENV, LoginIssue, LoginSeat};
 use crate::sandbox::http_util::{ProviderFailure, http_status_of, lead_line, provider_failure};
 use crate::sandbox::{
-    CancelToken, ExecEvent, ExecSpec, SandboxManager, SandboxTurn, TurnStage as PrepareStage,
+    CancelToken, ExecEvent, ExecSpec, LoginSource, LoginSyncOutcome, SandboxManager, SandboxTurn,
+    TurnStage as PrepareStage,
 };
 
 /// Exit code a sandboxed turn reports when the sandbox itself failed, as `sysexits.h` names an internal software error.
@@ -41,21 +43,24 @@ const SANDBOX_ARGV_LIMITS: ArgvLimits = ArgvLimits {
     excerpt: 10 * 1024,
 };
 
-/// The only provider credentials that may enter a guest: ones an account supplies as an explicit variable.
-// why: folders such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME` point at login state on the host, which never leaves it
-const GUEST_CREDENTIAL_ENV: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "XAI_API_KEY",
-    "OPENCODE_API_KEY",
-    "OPENCODE_WORKSPACE_ID",
-    "OPENROUTER_API_KEY",
-];
+/// What became of the account's local CLI login for one turn.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) enum LoginNote {
+    /// The turn has no VM yet, or its account passes a token instead of a login file.
+    #[default]
+    Off,
+    /// The profile the turn's VM belongs to does not copy this provider's login.
+    NotAsked {
+        /// The name of that profile. In a Captain's pool it need not be the first one.
+        profile: String,
+        /// True when the profile copies the logins of other providers.
+        others: bool,
+    },
+    /// The VM holds the login, copied in this turn or an earlier one.
+    InGuest { instance: SandboxInstanceId },
+    /// The profile asks for the login, and there was none to copy.
+    Missing(LoginIssue),
+}
 
 /// How far a sandboxed turn has come, as the room shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,11 +111,12 @@ pub(super) struct RemoteRun {
     provider_name: Mutex<&'static str>,
     /// The Captain or crewmate the turn belongs to.
     pub(super) agent_name: String,
-    /// No credential of the agent's account entered the VM, because the account is signed in on this machine only.
+    /// No credential of the agent's account entered the VM as a variable, because the account is signed in on this machine only.
     pub(super) host_only_account: bool,
     // why: the task that runs the turn cannot reach the supervisor, so it leaves its progress here and the loop that tails the turn reports it
     stage: Mutex<TurnStage>,
     failure: Mutex<Option<SandboxFailure>>,
+    login: Mutex<LoginNote>,
 }
 
 impl RemoteRun {
@@ -128,6 +134,10 @@ impl RemoteRun {
 
     pub(super) fn failure(&self) -> Option<SandboxFailure> {
         self.failure.lock().clone()
+    }
+
+    fn login_note(&self) -> LoginNote {
+        self.login.lock().clone()
     }
 }
 
@@ -263,6 +273,46 @@ fn exec_failure(provider: &str, agent: &str, err: &CaptainError) -> SandboxFailu
     }
 }
 
+/// What the room says when a profile asks for the account's CLI login in the VM and it could not be put there. The provider CLI never ran.
+fn login_failure(sandbox: &str, agent: &str, cli: &str, err: &CaptainError) -> SandboxFailure {
+    let lead = lead_line(&err.message);
+    let owner = possessive(agent);
+    let mut reply =
+        format!("{owner} {cli} login could not be copied into its {sandbox} VM: {lead}");
+    reply.push_str("\n\nSuggested fix: ");
+    let fix = err.hint.trim();
+    if !fix.is_empty() {
+        reply.push_str(fix);
+        reply.push(' ');
+    }
+    reply.push_str("Nothing ran on this machine instead.");
+    SandboxFailure {
+        reply: redact_secrets(&reply),
+        summary: redact_secrets(&format!("{cli} login not copied: {lead}")),
+        before_start: true,
+    }
+}
+
+/// How the login of an account that is signed in on this machine only could reach the VM after all. `name` is the provider's.
+// why: a Captain's pool may hold several profiles, so the one whose VM ran the turn is named; turning the copy on for another one would change nothing for this VM
+fn login_sync_hint(name: &str, note: &LoginNote) -> String {
+    match note {
+        LoginNote::NotAsked {
+            profile,
+            others: true,
+        } => format!(
+            "The sandbox profile \"{profile}\" copies CLI logins into its VMs, but not the one of {name}: select {name} under \"Sync local CLI logins into VMs\" for that profile in Settings -> Sandboxes."
+        ),
+        LoginNote::NotAsked {
+            profile,
+            others: false,
+        } => format!(
+            "To copy this machine's CLI login into the VMs of the sandbox profile \"{profile}\" instead, turn on \"Sync local CLI logins into VMs\" for it in Settings -> Sandboxes."
+        ),
+        _ => "To copy this machine's CLI login into the VMs of this agent's sandbox profile instead, turn on \"Sync local CLI logins into VMs\" for it in Settings -> Sandboxes.".to_string(),
+    }
+}
+
 /// Tells the room where a sandboxed turn is, the moment it moves on.
 // why: the VM row and its state are written by the task that runs the turn; publishing here sends them to the console now instead of when the turn ends
 pub(super) fn report_stage(
@@ -377,10 +427,35 @@ pub(super) fn settle_outcome(
         reply.push('\n');
         reply.push_str(quoted.trim());
     }
-    // why: the seat works on this machine, so "reconnect this seat" would send the user in a circle
-    reply.push_str(&format!(
-        "\n\nSuggested fix: This {name} account is signed in on this machine only, so it cannot be used inside {sandbox}. Add a transferable token account or run this agent on this machine."
-    ));
+    let fix = match remote.login_note() {
+        LoginNote::InGuest { instance } => {
+            // why: what the VM holds may no longer be what was copied, so the next turn sends the login again instead of trusting the record
+            if let Some(manager) = sup.sandboxes() {
+                manager.forget_cli_login(&instance, provider);
+            }
+            format!(
+                "The login of this {name} account was copied from this machine into the VM, and {name} did not accept it there. Sign in to {name} again on this machine, then send your message again. If it keeps failing, add a transferable token account."
+            )
+        }
+        LoginNote::Missing(issue) => format!(
+            "CLI login sync is on for this sandbox profile, but there was no {name} login to copy. {} {}",
+            issue.reason(provider),
+            issue.fix(provider)
+        ),
+        // why: the seat works on this machine, so "reconnect this seat" would send the user in a circle
+        note @ (LoginNote::Off | LoginNote::NotAsked { .. }) => {
+            let mut fix = format!(
+                "This {name} account is signed in on this machine only, so it cannot be used inside {sandbox}. Add a transferable token account or run this agent on this machine."
+            );
+            if SANDBOX_CLI_LOGIN_PROVIDERS.contains(&provider) {
+                fix.push(' ');
+                fix.push_str(&login_sync_hint(name, &note));
+            }
+            fix
+        }
+    };
+    reply.push_str("\n\nSuggested fix: ");
+    reply.push_str(&fix);
     out.failure_reason = redact_secrets(&reply);
     out.stderr_raw.clear();
     out.raw_error_json.clear();
@@ -555,6 +630,7 @@ pub(super) fn spawn_sandboxed(
         host_only_account: !carries_credential(&envs),
         stage: Mutex::new(TurnStage::StartingVm),
         failure: Mutex::new(None),
+        login: Mutex::new(LoginNote::Off),
     });
     sup.sandbox_runs
         .lock()
@@ -631,6 +707,47 @@ fn guest_envs(
         profile.kind.as_str().to_string(),
     ));
     out
+}
+
+/// The login a turn copies into its VM, if any.
+// why: a login file is copied only for a profile that opted in for this provider, and only for an account that passes no token of its own; every other turn leaves the files on this machine alone
+fn turn_login(
+    profile: &SandboxProfile,
+    provider: ProviderPlan,
+    resolved: &Path,
+    guest_envs: &[(String, String)],
+    base_envs: &[(String, String)],
+    account_envs: &[(String, String)],
+) -> Option<LoginSource> {
+    (!carries_credential(guest_envs) && profile.sync_cli_login_allowed(provider))
+        .then(|| login_source(provider, resolved, base_envs, account_envs))
+}
+
+/// Which login a turn would copy into its VM: the account it runs as, and where that account's CLI keeps its login on this machine.
+// why: the folder is the one a turn of the same account uses here, so the VM gets the login the account really has and never another account's
+fn login_source(
+    provider: ProviderPlan,
+    resolved: &Path,
+    base_envs: &[(String, String)],
+    account_envs: &[(String, String)],
+) -> LoginSource {
+    let value_of = |envs: &[(String, String)], name: &str| {
+        envs.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    LoginSource {
+        account_id: value_of(base_envs, "HELMROOM_ACCOUNT_ID").unwrap_or_default(),
+        seat: LoginSeat {
+            provider,
+            explicit_dir: auth_sync::home_variable(provider)
+                .and_then(|name| value_of(account_envs, name))
+                .map(PathBuf::from),
+            program: Some(resolved.to_path_buf()),
+            search_path: super::provider_search_dirs(resolved),
+        },
+    }
 }
 
 /// True when the guest environment holds a credential of the agent's account.
@@ -816,6 +933,65 @@ async fn run_in_sandbox(job: &PumpJob) -> i32 {
     }
     *job.remote.provider_name.lock() = turn.profile.kind.display_name();
     *job.remote.guest_skills_dir.lock() = turn.guest_skills_dir.clone();
+    let envs = guest_envs(
+        &turn.profile,
+        job.provider,
+        &job.base_envs,
+        &job.account_envs,
+    );
+    // why: in a Captain's pool the VM need not belong to the profile the turn set out with, so the profile of the VM decides what is copied, and the opt-in of another profile never does
+    let login = turn_login(
+        &turn.profile,
+        job.provider,
+        &job.resolved,
+        &envs,
+        &job.base_envs,
+        &job.account_envs,
+    );
+    match &login {
+        Some(source) => {
+            match job.manager.sync_cli_login(&turn, source, cancel).await {
+                Ok(LoginSyncOutcome::Copied { .. } | LoginSyncOutcome::AlreadyThere) => {
+                    *job.remote.login.lock() = LoginNote::InGuest {
+                        instance: turn.instance.id.clone(),
+                    };
+                }
+                Ok(LoginSyncOutcome::Skipped(issue)) => {
+                    *job.remote.login.lock() = LoginNote::Missing(issue);
+                }
+                Err(err) => {
+                    if cancel.is_cancelled() {
+                        return EXIT_CANCELLED;
+                    }
+                    tracing::warn!(
+                        profile = turn.profile.id.as_str(),
+                        provider = job.provider.id(),
+                        error = %err.message,
+                        "a CLI login could not be copied into a sandbox"
+                    );
+                    // why: the profile asks for this login in the VM, so a turn that cannot have it ends here instead of running signed out
+                    *job.remote.failure.lock() = Some(login_failure(
+                        job.remote.provider_name(),
+                        &job.remote.agent_name,
+                        job.provider.display_name(),
+                        &err,
+                    ));
+                    return EXIT_SANDBOX_FAILED;
+                }
+            }
+            if cancel.is_cancelled() {
+                return EXIT_CANCELLED;
+            }
+        }
+        None if !turn.profile.sync_cli_login_allowed(job.provider) => {
+            *job.remote.login.lock() = LoginNote::NotAsked {
+                profile: turn.profile.name.clone(),
+                others: turn.profile.sync_cli_logins_enabled(),
+            };
+        }
+        // An account that passes a token of its own needs no login file.
+        None => {}
+    }
     job.remote.set_stage(TurnStage::Running);
     for note in &turn.pushed.skipped {
         tracing::warn!(
@@ -824,12 +1000,6 @@ async fn run_in_sandbox(job: &PumpJob) -> i32 {
         );
     }
 
-    let envs = guest_envs(
-        &turn.profile,
-        job.provider,
-        &job.base_envs,
-        &job.account_envs,
-    );
     let spec = guest_exec_spec(&turn, job.provider, &job.args, &envs, &job.host_workdir);
     let (tx, mut rx) = mpsc::channel::<ExecEvent>(256);
     let stdout_path = job.stdout_path.clone();
@@ -909,6 +1079,10 @@ mod tests {
     use helmroom_core::sandbox::{SandboxCapabilities, SandboxKind};
 
     fn profile(callback_url: &str) -> SandboxProfile {
+        profile_with(callback_url, "")
+    }
+
+    fn profile_with(callback_url: &str, extra_config_json: &str) -> SandboxProfile {
         serde_json::from_value(serde_json::json!({
             "id": "sbx-0123456789ab",
             "workspace_id": "default",
@@ -927,7 +1101,7 @@ mod tests {
             "topology": "shared_captain",
             "network_isolated": false,
             "callback_url": callback_url,
-            "extra_config_json": "",
+            "extra_config_json": extra_config_json,
             "enabled": true,
             "is_default": false,
             "capabilities": SandboxCapabilities::for_kind(SandboxKind::Rackbay),
@@ -1040,5 +1214,148 @@ mod tests {
             );
         }
         assert_eq!(get(&without_callback, "HELMROOM_MISSION_ID"), Some("m-1"));
+    }
+
+    #[test]
+    fn a_turn_names_the_login_of_its_own_account_and_provider() {
+        let base = pairs(&[
+            ("HELMROOM_ACCOUNT_ID", "acc-0a1b2c3d"),
+            ("HELMROOM_ACCOUNT_CLI", "/home/op/bin/claude-acc1"),
+        ]);
+        let account = pairs(&[
+            ("CLAUDE_CONFIG_DIR", "/home/op/.claude-acc1"),
+            ("CODEX_HOME", "/home/op/.codex-work"),
+            ("GROK_HOME", "  "),
+            ("HOME", "/home/someone-else"),
+        ]);
+        let program = Path::new("/home/op/bin/claude-acc1");
+        for (provider, folder) in [
+            (ProviderPlan::Claude, Some("/home/op/.claude-acc1")),
+            (ProviderPlan::Codex, Some("/home/op/.codex-work")),
+            // A blank folder is no folder, and a variable of another provider is never read.
+            (ProviderPlan::Grok, None),
+            (ProviderPlan::Gemini, None),
+            (ProviderPlan::OpenRouter, None),
+        ] {
+            let source = login_source(provider, program, &base, &account);
+            assert_eq!(source.account_id, "acc-0a1b2c3d", "{provider:?}");
+            assert_eq!(
+                source.seat,
+                LoginSeat {
+                    provider,
+                    explicit_dir: folder.map(PathBuf::from),
+                    program: Some(program.to_path_buf()),
+                    // why: a wrapper that ends in a bare program name runs whichever one a turn on this machine would find
+                    search_path: crate::supervisor::provider_search_dirs(program),
+                },
+                "{provider:?}"
+            );
+        }
+        // A turn without a connected account has no id and no folder of its own.
+        let bare = login_source(ProviderPlan::Codex, Path::new("codex"), &[], &[]);
+        assert_eq!(bare.account_id, "");
+        assert_eq!(bare.seat.explicit_dir, None);
+    }
+
+    #[test]
+    fn a_login_is_copied_only_for_an_opted_in_profile_and_an_account_without_a_token() {
+        let base = pairs(&[("HELMROOM_ACCOUNT_ID", "acc-0a1b2c3d")]);
+        let host_only = pairs(&[("CODEX_HOME", "/home/op/.codex-work")]);
+        let program = Path::new("/usr/bin/codex");
+        let login_for = |extra: &str, provider: ProviderPlan, account: &[(String, String)]| {
+            let profile = profile_with("", extra);
+            let envs = guest_envs(&profile, provider, &base, account);
+            turn_login(&profile, provider, program, &envs, &base, account)
+        };
+
+        // Off unless the profile says so, in so many words.
+        for extra in [
+            "",
+            "{}",
+            "{\"sync_cli_logins\":false}",
+            "{\"sync_cli_logins\":\"true\"}",
+            "{\"sync_cli_logins\":1}",
+            "{\"sync_cli_providers\":[\"codex\"]}",
+            "{\"sync_cli_logins\":true,\"sync_cli_providers\":\"codex\"}",
+            "{\"sync_cli_logins\":true,\"sync_cli_providers\":[\"codex\",\"everything\"]}",
+        ] {
+            assert_eq!(
+                login_for(extra, ProviderPlan::Codex, &host_only),
+                None,
+                "{extra}"
+            );
+        }
+
+        // On for every provider whose login is a file, or for the ones the profile lists.
+        let all = "{\"sync_cli_logins\":true}";
+        for provider in [
+            ProviderPlan::Codex,
+            ProviderPlan::Claude,
+            ProviderPlan::Grok,
+            ProviderPlan::Gemini,
+        ] {
+            let login = login_for(all, provider, &host_only).expect("a login to copy");
+            assert_eq!(login.seat.provider, provider);
+            assert_eq!(login.account_id, "acc-0a1b2c3d");
+        }
+        for provider in [
+            ProviderPlan::OpenCode,
+            ProviderPlan::OpenCodeGo,
+            ProviderPlan::OpenRouter,
+        ] {
+            assert_eq!(login_for(all, provider, &host_only), None, "{provider:?}");
+        }
+        let some = "{\"sync_cli_logins\":true,\"sync_cli_providers\":[\"codex\",\"grok\"]}";
+        assert!(login_for(some, ProviderPlan::Codex, &host_only).is_some());
+        assert!(login_for(some, ProviderPlan::Grok, &host_only).is_some());
+        assert_eq!(login_for(some, ProviderPlan::Claude, &host_only), None);
+        assert_eq!(login_for(some, ProviderPlan::Gemini, &host_only), None);
+
+        // An account that passes a token into the VM needs no file, so none is read for it.
+        for (provider, variable) in [
+            (ProviderPlan::Claude, "CLAUDE_CODE_OAUTH_TOKEN"),
+            (ProviderPlan::Codex, "OPENAI_API_KEY"),
+            (ProviderPlan::Grok, "XAI_API_KEY"),
+        ] {
+            let with_token = pairs(&[
+                ("CODEX_HOME", "/home/op/.codex-work"),
+                (variable, "stand-in-token-value"),
+            ]);
+            assert_eq!(login_for(all, provider, &with_token), None, "{variable}");
+            // A token variable that is set but blank is no token.
+            let blank = pairs(&[(variable, "  ")]);
+            assert!(login_for(all, provider, &blank).is_some(), "{variable}");
+        }
+    }
+
+    #[test]
+    fn the_hint_names_the_profile_whose_vm_ran_the_turn() {
+        // A profile that copies nothing is the one to switch on, by name: a pool may hold others.
+        assert_eq!(
+            login_sync_hint(
+                "Claude",
+                &LoginNote::NotAsked {
+                    profile: "Backup rack".to_string(),
+                    others: false,
+                }
+            ),
+            "To copy this machine's CLI login into the VMs of the sandbox profile \"Backup rack\" instead, turn on \"Sync local CLI logins into VMs\" for it in Settings -> Sandboxes."
+        );
+        // A profile that copies other providers' logins is on already, so it is not said to be off.
+        assert_eq!(
+            login_sync_hint(
+                "Claude",
+                &LoginNote::NotAsked {
+                    profile: "Backup rack".to_string(),
+                    others: true,
+                }
+            ),
+            "The sandbox profile \"Backup rack\" copies CLI logins into its VMs, but not the one of Claude: select Claude under \"Sync local CLI logins into VMs\" for that profile in Settings -> Sandboxes."
+        );
+        // With no VM there is no profile to name.
+        assert_eq!(
+            login_sync_hint("Claude", &LoginNote::Off),
+            "To copy this machine's CLI login into the VMs of this agent's sandbox profile instead, turn on \"Sync local CLI logins into VMs\" for it in Settings -> Sandboxes."
+        );
     }
 }

@@ -5,6 +5,7 @@ import type {
   Project,
   ProviderAccount,
   ProviderPlan,
+  SandboxCliLogins,
   SandboxDetectResponse,
   SandboxKind,
   SandboxKindInfo,
@@ -14,15 +15,18 @@ import type {
 } from "../api/types";
 import {
   SANDBOX_CALLBACK_INPUT_ID,
+  SANDBOX_CLI_LOGIN_SYNC_OFF,
   SANDBOX_SOLO_MODE_TEXT,
   buildUpdateSandboxProfileRequest,
   describeSandboxError,
   hasSandboxFormErrors,
   isSoloSandboxProfile,
+  readSandboxCliLoginSync,
   sandboxCredentialNoun,
   sandboxFailureKind,
   sandboxProfileToForm,
   splitSandboxProviderMessage,
+  writeSandboxCliLoginSync,
   type SandboxErrorText,
   type SandboxProfileFormErrors,
   type SandboxProfileFormValues,
@@ -181,6 +185,10 @@ interface ConnectedStepProps {
   readonly projects: readonly Project[];
   readonly missions: readonly Mission[];
   readonly accounts: readonly ProviderAccount[] | undefined;
+  /** The local CLI logins the daemon found on this machine; null while that is not known. */
+  readonly logins: SandboxCliLogins | null | undefined;
+  /** Turns the profile's CLI login sync on or off, and resolves once the daemon has stored it. */
+  readonly onSetLoginSync: (enabled: boolean) => Promise<void>;
   readonly onAssignProject: (projectId: string, profileId: string | null) => Promise<void>;
   readonly onAssignCaptain: (missionId: string, profileId: string | null) => Promise<void>;
   readonly onOpenAccounts: ((provider?: ProviderPlan) => void) | undefined;
@@ -202,6 +210,8 @@ function SandboxConnectedStep({
   projects,
   missions,
   accounts,
+  logins,
+  onSetLoginSync,
   onAssignProject,
   onAssignCaptain,
   onOpenAccounts,
@@ -226,9 +236,11 @@ function SandboxConnectedStep({
   const [assigning, setAssigning] = useState(false);
   const [assignedKeys, setAssignedKeys] = useState<readonly string[]>([]);
   const [assignErr, setAssignErr] = useState<SandboxErrorText | null>(null);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncErr, setSyncErr] = useState("");
   const rootRef = useRef<HTMLDivElement | null>(null);
-  /** Where the keyboard goes after the next draw: the step just opened, or an assignment just went through. */
-  const focusNextRef = useRef<"start" | "assigned" | null>("start");
+  /** Where the keyboard goes after the next draw: the step just opened, an assignment just went through, or CLI login sync was just switched. */
+  const focusNextRef = useRef<"start" | "assigned" | "login-sync" | null>("start");
 
   const isAssigned = (target: SandboxAssignTarget) =>
     assignedKeys.includes(targetKey(target)) || target.currentProfileId === profile.id;
@@ -247,8 +259,31 @@ function SandboxConnectedStep({
   // why: an account is judged for the agents that will run in the VM, so one that works never speaks for a provider that does not
   const judged = chosen ? [chosen] : assigned;
   const needed = [...new Set(judged.flatMap((target) => sandboxTargetProviders(target, missions)))];
+  const loginSync = readSandboxCliLoginSync(profile.extra_config_json);
   // why: while the accounts have not been read, nothing is known about them, and "none connected" would be a guess
-  const readiness = accounts ? sandboxAccountReadiness(accounts, { needed }) : null;
+  const readiness = accounts
+    ? sandboxAccountReadiness(accounts, { needed, sync: loginSync, logins })
+    : null;
+
+  async function switchLoginSync(enabled: boolean) {
+    if (syncBusy) {
+      return;
+    }
+    setSyncBusy(true);
+    setSyncErr("");
+    try {
+      await onSetLoginSync(enabled);
+      focusNextRef.current = "login-sync";
+    } catch (eObj) {
+      const problem = describeSandboxError(
+        eObj,
+        enabled ? "Could not turn CLI login sync on." : "Could not turn CLI login sync off.",
+      );
+      setSyncErr(`${problem.message} ${problem.hint}`.trim());
+    } finally {
+      setSyncBusy(false);
+    }
+  }
 
   // why: the keyboard follows what just happened, and it never stays on a control that has left the step
   useEffect(() => {
@@ -262,6 +297,17 @@ function SandboxConnectedStep({
       return;
     }
     const action = (name: string) => root.querySelector<HTMLElement>(`[data-action="${name}"]`);
+    if (wanted === "login-sync") {
+      // why: the button that was pressed gave way to its opposite, and the frame of the dialog holds the keyboard for a control that went away; a keyboard that has moved on by itself stays where it is
+      if (keyboardIsStranded() || document.activeElement === root.closest('[role="dialog"]')) {
+        (
+          action("disable-sandbox-login-sync") ??
+          action("enable-sandbox-login-sync") ??
+          action("sandbox-connect-done")
+        )?.focus({ preventScroll: true });
+      }
+      return;
+    }
     const target =
       wanted === "assigned"
         ? (action("open-sandbox-room") ?? action("sandbox-connect-done"))
@@ -408,7 +454,19 @@ function SandboxConnectedStep({
 
       {/* why: what stands in the way is said as on every other surface; here the accounts that work are named too, so a fix made from this step is seen to have worked */}
       {!isLocal && readiness && (
-        <SandboxAccountNote readiness={readiness} showReady onOpenAccounts={onOpenAccounts} />
+        <SandboxAccountNote
+          readiness={readiness}
+          showReady
+          onOpenAccounts={onOpenAccounts}
+          loginSync={{
+            profileName: profile.name,
+            enabled: loginSync.enabled,
+            busy: syncBusy,
+            error: syncErr,
+            onEnable: () => void switchLoginSync(true),
+            onDisable: () => void switchLoginSync(false),
+          }}
+        />
       )}
 
       {isSoloSandboxProfile(profile) && (
@@ -834,6 +892,28 @@ export function SandboxConnectModal({
     }
   }
 
+  /** Stores the CLI login sync of the profile that was just saved. A refusal is the caller's to show. */
+  async function setCreatedLoginSync(enabled: boolean) {
+    if (!created) {
+      return;
+    }
+    // why: the list holds what the daemon said last about the profile, so a setting changed elsewhere since it was saved here is not written over
+    const current = profiles.find((p) => p.id === created.profile.id) ?? created.profile;
+    const next = writeSandboxCliLoginSync(
+      current.extra_config_json,
+      enabled
+        ? { enabled: true, providers: readSandboxCliLoginSync(current.extra_config_json).providers }
+        : SANDBOX_CLI_LOGIN_SYNC_OFF,
+    );
+    if (next === current.extra_config_json) {
+      setCreated((cur) => (cur ? { ...cur, profile: current } : cur));
+      return;
+    }
+    const saved = await client.updateSandboxProfile(current.id, { extra_config_json: next });
+    setCreated((cur) => (cur ? { ...cur, profile: saved } : cur));
+    void tellPage(() => onSaved(saved));
+  }
+
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (editing) {
@@ -1008,6 +1088,7 @@ export function SandboxConnectModal({
                 kinds={kinds}
                 profiles={profiles}
                 detection={detection}
+                cliLogins={detect?.cli_logins}
                 editing={editing}
                 moreOpen={moreOpen}
                 onToggleMore={() => setMoreOpen((cur) => !cur)}
@@ -1131,6 +1212,8 @@ export function SandboxConnectModal({
             projects={projects}
             missions={missions}
             accounts={accounts}
+            logins={detect?.cli_logins}
+            onSetLoginSync={setCreatedLoginSync}
             onAssignProject={onAssignProject}
             onAssignCaptain={onAssignCaptain}
             onOpenAccounts={onOpenAccounts}

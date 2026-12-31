@@ -1,7 +1,7 @@
 //! Looks at the Helmroom host for what each sandbox provider needs: a credential variable, the provider's own program, a custom driver.
 // why: the console offers a provider the host is already set up for with nothing left to type. This module only looks: it starts no program, opens no connection and never returns the value of a variable.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -204,7 +204,11 @@ pub fn detect_providers(env: &HostEnvLookup) -> SandboxDetectResponse {
             }
         })
         .collect();
-    SandboxDetectResponse { providers }
+    SandboxDetectResponse {
+        providers,
+        // why: which accounts are connected is the caller's to say, so the manager fills this in
+        cli_logins: BTreeMap::new(),
+    }
 }
 
 #[cfg(test)]

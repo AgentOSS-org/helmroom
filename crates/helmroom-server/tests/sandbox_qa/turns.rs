@@ -941,7 +941,7 @@ async fn a_seat_signed_in_on_this_machine_only_is_explained_inside_a_vm() {
         .await;
     assert_eq!(
         reply,
-        "Claude could not sign in inside Rackbay.\nInvalid API key · Please run /login\n\nSuggested fix: This Claude account is signed in on this machine only, so it cannot be used inside Rackbay. Add a transferable token account or run this agent on this machine."
+        "Claude could not sign in inside Rackbay.\nInvalid API key · Please run /login\n\nSuggested fix: This Claude account is signed in on this machine only, so it cannot be used inside Rackbay. Add a transferable token account or run this agent on this machine. To copy this machine's CLI login into the VMs of the sandbox profile \"Rack\" instead, turn on \"Sync local CLI logins into VMs\" for it in Settings -> Sandboxes."
     );
     // why: the seat works on this machine, so sending someone to reconnect it would send them in a circle
     for body in rig.daemon.chat_bodies(&mission_id, None).await {

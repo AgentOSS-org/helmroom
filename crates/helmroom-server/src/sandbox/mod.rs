@@ -1,6 +1,7 @@
 //! MicroVM sandboxes: the contract every provider driver implements, the built-in drivers and the manager that owns VM lifecycles.
 // why: agents run their provider CLI inside a VM through one small interface, so a new provider is one file and the supervisor never learns provider details
 
+pub mod auth_sync;
 pub mod boat;
 pub mod boxd;
 pub mod custom_cli;
@@ -25,7 +26,7 @@ use helmroom_core::{CaptainError, ErrorCode};
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
-pub use manager::{SandboxManager, SandboxTurn, TurnStage};
+pub use manager::{LoginSource, LoginSyncOutcome, SandboxManager, SandboxTurn, TurnStage};
 pub use secrets::SecretSealer;
 
 /// What every driver method returns: a boxed future, because the drivers are used as trait objects.

@@ -7,17 +7,28 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import type { SandboxKindInfo, SandboxProfile, SandboxProviderDetection } from "../api/types";
+import type {
+  SandboxCliLogins,
+  SandboxKindInfo,
+  SandboxProfile,
+  SandboxProviderDetection,
+} from "../api/types";
 import {
+  SANDBOX_CLI_LOGIN_PROVIDERS,
+  SANDBOX_CLI_LOGIN_SYNC_OFF,
   SANDBOX_CUSTOM_CLI_PREFIX,
   parseSandboxExtraConfig,
+  readSandboxCliLoginSync,
   readSandboxNativeSettings,
   sandboxCapabilitiesForKind,
   sandboxExtraConfigKeys,
   sandboxRackbayCpuClass,
   sandboxRackbayCpuSetting,
   sandboxSecretIntent,
+  toggleSandboxCliLoginProvider,
+  writeSandboxCliLoginSync,
   writeSandboxNativeSettings,
+  type SandboxCliLoginSync,
   type SandboxNativeSettings,
   type SandboxProfileFormErrors,
   type SandboxProfileFormValues,
@@ -26,11 +37,15 @@ import {
 import {
   SANDBOX_BOAT_SIZES,
   SANDBOX_BOXD_INSTALL_COMMAND,
+  SANDBOX_CLI_LOGIN_SYNC_HELP,
+  SANDBOX_CLI_LOGIN_SYNC_LABEL,
   SANDBOX_BOXD_LOGIN_COMMAND,
   SANDBOX_BOXD_SITE_URL,
   autoSandboxProfileName,
   resolveSandboxBoatSize,
   sandboxCliDisplayName,
+  sandboxCliLoginNotes,
+  sandboxCliLoginProviderLabel,
   sandboxCredentialCopy,
   sandboxCredentialEnvVar,
   sandboxCredentialNoun,
@@ -461,13 +476,13 @@ function BoxdCliMissingNotice({
   );
 }
 
-/** One headed part of More options: the VM an agent gets, or how Helmroom and the provider reach each other. */
+/** One headed part of More options: the VM an agent gets, how its agents sign in, or how Helmroom and the provider reach each other. */
 function MoreGroup({
   id,
   title,
   children,
 }: {
-  readonly id: "vm" | "connection";
+  readonly id: "vm" | "logins" | "connection";
   readonly title: string;
   readonly children: ReactNode;
 }) {
@@ -483,6 +498,124 @@ function MoreGroup({
       </h3>
       {children}
     </div>
+  );
+}
+
+/**
+ * The switch that copies this machine's CLI logins into the VMs of a profile, and the providers it covers.
+ *
+ * It is off until someone turns it on. A provider whose login cannot be copied from this machine has a chip that
+ * does nothing when pressed, and the reason is written under the chips.
+ */
+function CliLoginSyncField({
+  sync,
+  logins,
+  onChange,
+}: {
+  readonly sync: SandboxCliLoginSync;
+  /** What the daemon found on this machine; null while that is not known, and then no chip is held back. */
+  readonly logins: SandboxCliLogins | null | undefined;
+  readonly onChange: (next: SandboxCliLoginSync) => void;
+}) {
+  const every = sync.providers.length === 0;
+  const notes = sandboxCliLoginNotes(logins);
+  // why: taking the last provider out turns the copy off, and the chips go together with the one that was pressed
+  const cardRef = useKeyboardHandover<HTMLLabelElement>(sync.enabled ? "on" : "off");
+  return (
+    <>
+      <label
+        ref={cardRef}
+        className="toggle-card"
+        data-sandbox-login-sync={sync.enabled ? "on" : "off"}
+      >
+        <div className="toggle-copy">
+          <span className="toggle-title">{SANDBOX_CLI_LOGIN_SYNC_LABEL}</span>
+          <span className="toggle-sub" id="sbx-login-sync-help">
+            <SandboxInlineText text={SANDBOX_CLI_LOGIN_SYNC_HELP} />
+          </span>
+        </div>
+        <input
+          id="sbx-login-sync"
+          type="checkbox"
+          className="toggle-check"
+          checked={sync.enabled}
+          aria-describedby="sbx-login-sync-help"
+          data-action="toggle-sandbox-login-sync"
+          onChange={(e) =>
+            onChange(e.target.checked ? { enabled: true, providers: [] } : SANDBOX_CLI_LOGIN_SYNC_OFF)
+          }
+        />
+      </label>
+      {sync.enabled && (
+        <div className="m-field">
+          <span className="m-label" id="sbx-login-providers-label">
+            Copy the login of
+          </span>
+          <div
+            className="sbx-pills"
+            role="group"
+            aria-labelledby="sbx-login-providers-label"
+            aria-describedby="sbx-login-providers-hint"
+            data-sandbox-pills="sbx-login-providers"
+          >
+            <button
+              type="button"
+              className={`sbx-pill ${every ? "sbx-pill-on" : ""}`}
+              aria-pressed={every}
+              data-sandbox-choice="all"
+              onClick={() => onChange({ enabled: true, providers: [] })}
+            >
+              All supported
+            </button>
+            {SANDBOX_CLI_LOGIN_PROVIDERS.map((provider) => {
+              const chosen = !every && sync.providers.includes(provider);
+              const status = logins?.[provider];
+              // why: a provider that is in the list can always be taken out of it, whatever this machine holds for it now
+              const held = status !== undefined && !status.syncable && !chosen;
+              return (
+                <button
+                  key={provider}
+                  type="button"
+                  className={`sbx-pill ${chosen ? "sbx-pill-on" : ""} ${held ? "sbx-pill-quiet" : ""}`}
+                  aria-pressed={chosen}
+                  // why: a chip that is switched off is passed over by Tab, so its reason would never be heard, and it drops the keyboard when it is the one that was just taken out; it stays in reach and says that it cannot be pressed
+                  aria-disabled={held || undefined}
+                  aria-describedby={held ? `sbx-login-note-${provider}` : undefined}
+                  title={held ? status.reason || undefined : undefined}
+                  data-sandbox-choice={provider}
+                  onClick={() => {
+                    if (!held) {
+                      onChange(toggleSandboxCliLoginProvider(sync, provider));
+                    }
+                  }}
+                >
+                  {sandboxCliLoginProviderLabel(provider)}
+                </button>
+              );
+            })}
+          </div>
+          <span className="m-hint" id="sbx-login-providers-hint">
+            {every
+              ? "Every provider whose login is a file on this machine. Pick one to copy only some."
+              : "Only the providers picked here. A turn copies the login of its own provider and account, never another one."}
+          </span>
+          {notes.length > 0 && (
+            <ul className="sbx-login-notes" data-sandbox-login-notes>
+              {notes.map((note) => (
+                <li
+                  key={note.provider}
+                  id={`sbx-login-note-${note.provider}`}
+                  data-sandbox-login-note={note.provider}
+                >
+                  <span className="sbx-login-note-name">{note.label}</span>{" "}
+                  <SandboxInlineText text={note.text} />
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -716,6 +849,8 @@ export interface SandboxProfileFieldsProps {
   readonly profiles: readonly SandboxProfile[];
   /** What the host has for this kind; null while that is not known. */
   readonly detection: SandboxProviderDetection | null;
+  /** The local CLI logins the daemon found on this machine; left out while that is not known. */
+  readonly cliLogins?: SandboxCliLogins | null | undefined;
   /** The profile being changed; null while a new one is set up. */
   readonly editing: SandboxProfile | null;
   readonly moreOpen: boolean;
@@ -741,6 +876,7 @@ export function SandboxProfileFields({
   kinds,
   profiles,
   detection,
+  cliLogins,
   editing,
   moreOpen,
   onToggleMore,
@@ -787,6 +923,15 @@ export function SandboxProfileFields({
 
   function extraError(key: string): string | undefined {
     return sandboxExtraSettingError(errors.extraConfigJson, key);
+  }
+
+  function setLoginSync(next: SandboxCliLoginSync) {
+    // why: the switch is one more setting inside the JSON text, and text that is not valid JSON has no setting to change
+    if (parseSandboxExtraConfig(form.extraConfigJson) === null) {
+      onExtraBlocked();
+      return;
+    }
+    patch({ extraConfigJson: writeSandboxCliLoginSync(form.extraConfigJson, next) });
   }
 
   const credentialField = (autoFocus: boolean) => (
@@ -1109,13 +1254,20 @@ export function SandboxProfileFields({
     </Disclosure>
   );
 
-  /** More options, in two parts: everyday choices about the VM, then how Helmroom and the provider reach each other. */
+  /** More options, in three parts: everyday choices about the VM, how its agents sign in, then how Helmroom and the provider reach each other. */
   function more(vm: ReactNode, connection: ReactNode) {
     return (
       <Disclosure id="sbx-more" label="More options" open={moreOpen} onToggle={onToggleMore}>
         {!isEdit && nameField}
         <MoreGroup id="vm" title="VM">
           {vm}
+        </MoreGroup>
+        <MoreGroup id="logins" title="Agent logins">
+          <CliLoginSyncField
+            sync={readSandboxCliLoginSync(form.extraConfigJson)}
+            logins={cliLogins}
+            onChange={setLoginSync}
+          />
         </MoreGroup>
         <MoreGroup id="connection" title="Connection">
           {connection}
