@@ -51,7 +51,7 @@ async function mountComposer(over: Partial<ComposerProps> = {}) {
     isTerminalWorker: false,
     hasAnyConnectedPlan: true,
     isCurrentProviderConnected: true,
-    effectiveBusy: false,
+    awaitingReply: false,
     cancellingTurn: false,
     hasUploadAttachment: false,
     hasCancelTurn: false,

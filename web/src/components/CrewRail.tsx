@@ -38,6 +38,7 @@ import {
   useRunHealthTick,
   useWorkerRunState,
 } from "../lib/runStateStore";
+import { RIGHT_RAIL_LANE } from "../lib/paintLanes";
 import { useStableCallback } from "../lib/stableCallback";
 import {
   isListedWorkspaceFolder,
@@ -457,6 +458,7 @@ function terminalStateLabel(state: Worker["state"]): string {
 }
 
 const EMPTY_SHARED_FOLDERS: readonly string[] = [];
+const EMPTY_RECORD: Readonly<Record<string, never>> = Object.freeze({});
 
 /** The Captain's badge at the root of the crew tree. It alone draws when the Captain's status changes. */
 export const CrewCaptainBadge = memo(function CrewCaptainBadge({
@@ -464,7 +466,7 @@ export const CrewCaptainBadge = memo(function CrewCaptainBadge({
 }: {
   readonly missionId: string;
 }) {
-  const captainRunState = useCaptainRunState(missionId);
+  const captainRunState = useCaptainRunState(missionId, RIGHT_RAIL_LANE);
   const working =
     captainRunState !== null &&
     (captainRunState.phase === "starting" ||
@@ -474,7 +476,7 @@ export const CrewCaptainBadge = memo(function CrewCaptainBadge({
       captainRunState.phase === "streaming" ||
       captainRunState.phase === "retrying");
   // why: a stalled Captain sends no reports, so the badge looks at the clock itself while the Captain works
-  useRunHealthTick(working);
+  useRunHealthTick(working, RIGHT_RAIL_LANE);
   if (!working) {
     return <span className="tiny-tag tiny-tag-accent">Captain</span>;
   }
@@ -624,7 +626,7 @@ export const CrewLiveRow = memo(function CrewLiveRow({
   const { worker: w, indent, hasChildren, descendantCount, lineageLabel } = entry;
   const wRun = useWorkerRunState(w.id);
   // why: a stalled crewmate sends no reports, so its row looks at the clock itself while the crewmate is busy
-  useRunHealthTick(isRunStateBusy(wRun));
+  useRunHealthTick(isRunStateBusy(wRun), RIGHT_RAIL_LANE);
   const showDownStub = hasChildren && !collapsed;
   const depthBand =
     indent >= 3
@@ -764,18 +766,18 @@ export const CrewRail = memo(function CrewRail({
   const activityNowSecs = useActivityClockSecs();
   // why: which section a crewmate belongs in asks only whether it is busy, so the rail listens for that and not for every status report
   const busyCrewRunStates = useBusyCrewRunStates();
-  const [collapsedCrewNodes, setCollapsedCrewNodes] = useState<Readonly<Record<string, boolean>>>(
-    {},
-  );
-  const [collapsedFolders, setCollapsedFolders] = useState<Readonly<Record<string, boolean>>>({});
-  const [folderLimits, setFolderLimits] = useState<Readonly<Record<string, number>>>({});
+  const [collapsedCrewNodes, setCollapsedCrewNodes] =
+    useState<Readonly<Record<string, boolean>>>(EMPTY_RECORD);
+  const [collapsedFolders, setCollapsedFolders] =
+    useState<Readonly<Record<string, boolean>>>(EMPTY_RECORD);
+  const [folderLimits, setFolderLimits] = useState<Readonly<Record<string, number>>>(EMPTY_RECORD);
   const [workspaceFilter, setWorkspaceFilter] = useState("");
   const [lazyEntriesByDir, setLazyEntriesByDir] = useState<
     Readonly<
       Record<string, { readonly files: readonly SharedFileMeta[]; readonly folders: readonly string[] }>
     >
-  >({});
-  const [loadingDirs, setLoadingDirs] = useState<Readonly<Record<string, boolean>>>({});
+  >(EMPTY_RECORD);
+  const [loadingDirs, setLoadingDirs] = useState<Readonly<Record<string, boolean>>>(EMPTY_RECORD);
   const [remoteSearch, setRemoteSearch] = useState<{
     readonly query: string;
     readonly files: readonly SharedFileMeta[];
@@ -798,18 +800,21 @@ export const CrewRail = memo(function CrewRail({
   const missionIdRef = useRef(mission?.id);
   missionIdRef.current = mission?.id;
 
-  useEffect(() => {
+  const [drawnFor, setDrawnFor] = useState(mission?.id);
+  // why: set while drawing and not in an effect, so another Captain's rail is on the page once, and never with this one's folders and filters
+  if (drawnFor !== mission?.id) {
+    setDrawnFor(mission?.id);
     setRoleFilter("all");
-    setCollapsedCrewNodes({});
-    setCollapsedFolders({});
-    setFolderLimits({});
+    setCollapsedCrewNodes(EMPTY_RECORD);
+    setCollapsedFolders(EMPTY_RECORD);
+    setFolderLimits(EMPTY_RECORD);
     setWorkspaceFilter("");
-    setLazyEntriesByDir({});
-    setLoadingDirs({});
+    setLazyEntriesByDir(EMPTY_RECORD);
+    setLoadingDirs(EMPTY_RECORD);
     setRemoteSearch(null);
     setSearchingRemote(false);
     setShownFolder(null);
-  }, [mission?.id]);
+  }
 
   /** Reads one folder's own entries, once. */
   const loadWorkspaceDir = useStableCallback((dir: string) => {
@@ -871,8 +876,12 @@ export const CrewRail = memo(function CrewRail({
 
   useEffect(() => {
     if (!workspaceLazy || !onSearchWorkspace || normalizedFilter.length === 0) {
-      setRemoteSearch(null);
-      setSearchingRemote(false);
+      if (remoteSearch !== null) {
+        setRemoteSearch(null);
+      }
+      if (searchingRemote) {
+        setSearchingRemote(false);
+      }
       return;
     }
     let cancelled = false;
@@ -1291,7 +1300,11 @@ export const CrewRail = memo(function CrewRail({
             </div>
 
             {inactiveTreeEntries.length > 0 && (
-              <div className="crew-inactive-section" data-crew-inactive-section="true">
+              <div
+                key={`inactive:${mission?.id ?? ""}`}
+                className="crew-inactive-section"
+                data-crew-inactive-section="true"
+              >
                 <button
                   type="button"
                   className="crew-past-toggle crew-inactive-toggle"
@@ -1357,7 +1370,11 @@ export const CrewRail = memo(function CrewRail({
             )}
 
             {pastTreeEntries.length > 0 && (
-              <div className="crew-past-section" data-past-crew-loaded={pastCrewLoaded}>
+              <div
+                key={`past:${mission?.id ?? ""}`}
+                className="crew-past-section"
+                data-past-crew-loaded={pastCrewLoaded}
+              >
                 <button
                   type="button"
                   className="crew-past-toggle"

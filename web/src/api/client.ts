@@ -171,6 +171,11 @@ export class CaptainApiError extends Error {
   }
 }
 
+/** True for the daemon's answer that it has no such thing, which is also how an older daemon answers a newer request. */
+export function isNotFound(err: unknown): boolean {
+  return err instanceof CaptainApiError && err.status === 404;
+}
+
 function daemonUnreachableError(): CaptainApiError {
   return new CaptainApiError(
     "E_UNREACHABLE",

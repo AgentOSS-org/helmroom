@@ -8,6 +8,7 @@ import {
   LIVE_BEAT_LOW,
   watchLiveBeat,
 } from "../src/lib/liveBeat";
+import { PAINT_LANE_REGIONS, createPaintLanes } from "../src/lib/paintLanes";
 
 // why: the busy indicators used to animate each on its own, which kept the desktop app's WebKitGTK main thread
 // painting 60 frames a second; they now change look together on one clock, and these tests hold that in place
@@ -108,23 +109,51 @@ describe("the beat that busy indicators follow", () => {
   });
 });
 
-/** As much of a page as the beat touches. */
+/** As much of a page as the beat touches: one element per region, and frames that come when told to. */
 function fakePage(visibilityState = "visible") {
-  const attributes = new Map<string, string>();
   const listeners = new Set<() => void>();
+  let onFrame: (() => void) | null = null;
+  const lanes = createPaintLanes({
+    request: (run) => void (onFrame = run),
+    cancel: () => void (onFrame = null),
+    get painting() {
+      return page.visibilityState !== "hidden";
+    },
+  });
+  const looks = PAINT_LANE_REGIONS.map(() => new Map<string, string>());
   const page = {
     visibilityState,
-    documentElement: {
-      setAttribute: (name: string, value: string) => void attributes.set(name, value),
-      removeAttribute: (name: string) => void attributes.delete(name),
+    querySelectorAll: (selectors: string) => {
+      const look = looks[PAINT_LANE_REGIONS.indexOf(selectors)];
+      assert.ok(look, `the beat looked for ${selectors}, which is no region`);
+      return [
+        {
+          setAttribute: (name: string, value: string) => void look.set(name, value),
+          removeAttribute: (name: string) => void look.delete(name),
+        },
+      ];
     },
     addEventListener: (_type: "visibilitychange", listener: () => void) => void listeners.add(listener),
     removeEventListener: (_type: "visibilitychange", listener: () => void) => void listeners.delete(listener),
   };
+  const frame = () => {
+    const run = onFrame;
+    onFrame = null;
+    run?.();
+    return run !== null;
+  };
   return {
     page,
-    attributes,
+    lanes,
     listeners,
+    frame,
+    frames() {
+      while (frame()) {
+        // one region per frame
+      }
+    },
+    /** The look of every region: "low" or "full". */
+    looks: () => looks.map((look) => look.get(LIVE_BEAT_ATTRIBUTE) ?? "full"),
     show(state: string) {
       page.visibilityState = state;
       for (const listener of listeners) {
@@ -134,57 +163,70 @@ function fakePage(visibilityState = "visible") {
   };
 }
 
+const FULL = ["full", "full", "full", "full"];
+const LOW = Array.from({ length: 4 }, () => LIVE_BEAT_LOW);
+
 describe("the beat on a page", () => {
-  it("marks the low half on the page root and clears it for the full half", () => {
+  it("changes the look of each region in a frame of its own, and never of the whole page", () => {
     const timers = manualTimers();
-    const { page, attributes } = fakePage();
-    const stop = watchLiveBeat(page, { held: () => false, ...timers });
-    assert.equal(attributes.has(LIVE_BEAT_ATTRIBUTE), false);
+    const view = fakePage();
+    const stop = watchLiveBeat(view.page, { held: () => false, lanes: view.lanes, ...timers });
     timers.tick();
-    assert.equal(attributes.get(LIVE_BEAT_ATTRIBUTE), LIVE_BEAT_LOW);
+    assert.deepEqual(view.looks(), FULL, "a beat touches nothing outside a frame");
+    const lowAfter: number[] = [];
+    while (view.frame()) {
+      lowAfter.push(view.looks().filter((look) => look === LIVE_BEAT_LOW).length);
+    }
+    assert.deepEqual(lowAfter, [1, 2, 3, 4], "one more region per frame");
     timers.tick();
-    assert.equal(attributes.has(LIVE_BEAT_ATTRIBUTE), false);
+    view.frames();
+    assert.deepEqual(view.looks(), FULL);
     stop();
   });
 
   it("does not run on a page nobody can see, and picks up when the page is shown", () => {
     const timers = manualTimers();
     const view = fakePage("hidden");
-    const stop = watchLiveBeat(view.page, { held: () => false, ...timers });
+    const stop = watchLiveBeat(view.page, { held: () => false, lanes: view.lanes, ...timers });
     assert.equal(timers.count, 0);
     view.show("visible");
     assert.equal(timers.count, 1);
     timers.tick();
-    assert.equal(view.attributes.get(LIVE_BEAT_ATTRIBUTE), LIVE_BEAT_LOW);
+    view.frames();
+    assert.deepEqual(view.looks(), LOW);
     view.show("hidden");
     assert.equal(timers.count, 0);
-    assert.equal(view.attributes.has(LIVE_BEAT_ATTRIBUTE), false, "a hidden page is left in the full look");
+    assert.deepEqual(view.looks(), FULL, "a hidden page is left in the full look");
     stop();
   });
 
-  it("holds still while the user types", () => {
+  it("holds still while the user types or scrolls", () => {
     const timers = manualTimers();
-    const { page, attributes } = fakePage();
-    let typing = true;
-    const stop = watchLiveBeat(page, { held: () => typing, ...timers });
+    const view = fakePage();
+    let held = true;
+    const stop = watchLiveBeat(view.page, { held: () => held, lanes: view.lanes, ...timers });
     timers.tick();
     timers.tick();
-    assert.equal(attributes.has(LIVE_BEAT_ATTRIBUTE), false);
-    typing = false;
+    view.frames();
+    assert.deepEqual(view.looks(), FULL);
+    held = false;
     timers.tick();
-    assert.equal(attributes.get(LIVE_BEAT_ATTRIBUTE), LIVE_BEAT_LOW);
+    view.frames();
+    assert.deepEqual(view.looks(), LOW);
     stop();
   });
 
   it("leaves nothing behind when it is stopped", () => {
     const timers = manualTimers();
     const view = fakePage();
-    const stop = watchLiveBeat(view.page, { held: () => false, ...timers });
+    const stop = watchLiveBeat(view.page, { held: () => false, lanes: view.lanes, ...timers });
     timers.tick();
+    view.frame();
     stop();
     assert.equal(timers.count, 0);
     assert.equal(view.listeners.size, 0);
-    assert.equal(view.attributes.has(LIVE_BEAT_ATTRIBUTE), false);
+    assert.deepEqual(view.looks(), FULL);
+    assert.equal(view.lanes.pending, 0);
   });
 });
 
@@ -201,7 +243,7 @@ describe("the style rules for busy indicators", () => {
       body: m[2]!,
     });
   }
-  const prefix = `:root[${LIVE_BEAT_ATTRIBUTE}="${LIVE_BEAT_LOW}"] `;
+  const prefix = `[${LIVE_BEAT_ATTRIBUTE}="${LIVE_BEAT_LOW}"] `;
   const beatRules = rules.filter((r) => r.selectors.some((s) => s.startsWith(prefix)));
   const onTheBeat = new Set(beatRules.flatMap((r) => r.selectors).map((s) => s.slice(prefix.length)));
   const animated = rules.filter((r) => /animation(-name)?\s*:/.test(r.body) && !/animation\s*:\s*none\b/.test(r.body));
@@ -231,7 +273,7 @@ describe("the style rules for busy indicators", () => {
     const bases = new Set([...onTheBeat].map((s) => s.replace(/:nth-child\(\d+\)$/, "")));
     for (const rule of animated) {
       for (const selector of rule.selectors) {
-        const base = selector.replace(/^:root\[[^\]]+\] /, "").replace(/:nth-child\(\d+\)$/, "");
+        const base = selector.replace(/^(?::root)?\[[^\]]+\] /, "").replace(/:nth-child\(\d+\)$/, "");
         assert.ok(!bases.has(base), `${selector} follows the beat and also animates on its own`);
       }
     }

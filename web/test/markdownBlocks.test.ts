@@ -482,16 +482,16 @@ describe("getParsedMarkdown", () => {
 
   it("keeps its memory bounded by total size, not only by count", () => {
     const mib = 1_048_576;
-    for (let i = 0; i < 20; i += 1) {
-      getParsedMarkdown(`${i}\n\n${"x".repeat(mib)}`);
+    for (let i = 0; i < 40; i += 1) {
+      getParsedMarkdown(`${i}\n\n${"x".repeat(mib / 8)}`);
     }
     const stats = parsedMarkdownCacheStats();
-    assert.ok(stats.chars <= 12 * mib, `holds ${stats.chars} characters`);
-    assert.ok(stats.entries >= 10 && stats.entries <= 12, `holds ${stats.entries} bodies`);
+    assert.ok(stats.chars <= 2 * mib, `holds ${stats.chars} characters`);
+    assert.ok(stats.entries >= 14 && stats.entries <= 16, `holds ${stats.entries} bodies`);
   });
 
   it("does not remember a body larger than its whole budget", () => {
-    const huge = `# huge\n\n${"x".repeat(13 * 1_048_576)}`;
+    const huge = `# huge\n\n${"x".repeat(3 * 1_048_576)}`;
     const a = getParsedMarkdown(huge);
     assert.equal(a.blocks.length, 2);
     assert.deepEqual(parsedMarkdownCacheStats(), { entries: 0, chars: 0 });

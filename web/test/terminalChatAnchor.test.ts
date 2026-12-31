@@ -14,7 +14,9 @@ const { act, createElement, useRef } = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { ChatComposer, ChatRoom } = await import("../src/components/ChatRoom");
 const { getRoomDraft, setRoomDraft } = await import("../src/lib/chatComposerStore");
-const { keepAtNewest, settleViewportResize, useViewportResizeAnchor } = await import("../src/lib/scrollAnchor");
+const { AT_NEWEST_PX, isAtNewest, keepAtNewest, settleViewportResize, useViewportResizeAnchor } = await import(
+  "../src/lib/scrollAnchor"
+);
 const { useRoomPeople } = await import("../src/lib/useRoomPeople");
 const { RoomStage } = await import("../src/terminal/RoomStage");
 const { writeDrawerHeight } = await import("../src/terminal/terminalLayout");
@@ -97,6 +99,13 @@ describe("putting a reader back at the newest message", () => {
     }
     const oneShort = { scrollTop: 1399, scrollHeight: 2000, clientHeight: 600 };
     assert.equal(keepAtNewest(oneShort), true);
+  });
+
+  it("counts a reader a few pixels short of the end as being at the newest message", () => {
+    const at = (left: number) => ({ scrollTop: 1000 - 400 - left, scrollHeight: 1000, clientHeight: 400 });
+    assert.equal(isAtNewest(at(0)), true);
+    assert.equal(isAtNewest(at(AT_NEWEST_PX)), true);
+    assert.equal(isAtNewest(at(AT_NEWEST_PX + 1)), false);
   });
 
   it("leaves a list alone that grew, which the browser itself keeps at its end", () => {
@@ -343,7 +352,6 @@ async function mountRoom() {
         breadcrumbs: people.breadcrumbs,
         messages,
         messagesRoomKey: ROOM_KEY,
-        runStatus: null,
       }),
     });
   }

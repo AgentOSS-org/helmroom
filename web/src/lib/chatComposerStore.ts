@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import { revokePendingPreview, type PendingAttachment } from "./pendingAttachment";
 
 export const CHAT_DRAFTS_STORAGE_KEY = "helmroom.chatDrafts.v1";
@@ -204,12 +204,16 @@ export function subscribeRoomComposer(roomKey: string, listener: () => void): ()
   };
 }
 
+const readEmptySnapshot = () => EMPTY_SNAPSHOT;
+
 export function useRoomComposerState(roomKey: string): RoomComposerSnapshot {
-  return useSyncExternalStore(
-    (onStoreChange) => subscribeRoomComposer(roomKey, onStoreChange),
-    () => getRoomComposerSnapshot(roomKey),
-    () => EMPTY_SNAPSHOT,
+  // why: a new function on every draw would drop the subscription and take it out again with every letter typed
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => subscribeRoomComposer(roomKey, onStoreChange),
+    [roomKey],
   );
+  const read = useCallback(() => getRoomComposerSnapshot(roomKey), [roomKey]);
+  return useSyncExternalStore(subscribe, read, readEmptySnapshot);
 }
 
 export function getRoomDraft(roomKey: string): string {

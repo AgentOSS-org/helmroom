@@ -943,6 +943,13 @@ export class FakeWindow {
     return due.length;
   }
 
+  /** Runs frames, one after another, until nobody waits for the next one. */
+  runFrames(max = 20): void {
+    for (let i = 0; i < max && this.runFrame() > 0; i += 1) {
+      // each frame draws one part of the page
+    }
+  }
+
   matchMedia = (media: string): Readonly<Record<string, unknown>> => ({
     media,
     matches: false,

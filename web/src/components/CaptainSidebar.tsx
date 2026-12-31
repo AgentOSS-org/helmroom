@@ -32,6 +32,7 @@ import {
   useCaptainRunState,
   useRunHealthTick,
 } from "../lib/runStateStore";
+import { LEFT_RAIL_LANE } from "../lib/paintLanes";
 import { useStableCallback } from "../lib/stableCallback";
 
 interface Props {
@@ -307,7 +308,7 @@ export const CaptainRow = memo(function CaptainRow({
 }: CaptainRowProps) {
   const runState = useCaptainRunState(m.id);
   // why: crew statuses are held only for the Captain whose room is open, so only that Captain's row listens for them
-  const crewRunStates = useBusyCrewRunStates(active);
+  const crewRunStates = useBusyCrewRunStates(active, LEFT_RAIL_LANE);
   // why: a Captain that has stalled sends no reports, so its row looks at the clock itself while it is busy
   useRunHealthTick(isRunStateBusy(runState));
   const liveCount = crew.filter(
@@ -514,7 +515,7 @@ export const CaptainSidebar = memo(function CaptainSidebar({
     [planUsage],
   );
   // why: crew statuses are only needed for the crew counts in the dialog, so nothing is listened for until it opens
-  const dialogCrewRunStates = useBusyCrewRunStates(pendingDeleteCaptain !== null);
+  const dialogCrewRunStates = useBusyCrewRunStates(pendingDeleteCaptain !== null, LEFT_RAIL_LANE);
   const projectMap = new Map(projects.map((p) => [p.id, p]));
   const projectIds = new Set(projectMap.keys());
   const childrenByParent = new Map<string | null, Project[]>();
