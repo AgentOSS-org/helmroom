@@ -2862,7 +2862,7 @@ impl RefreshSlot {
 #[derive(Debug)]
 pub struct LiveUsageRefresher {
     store: Arc<CaptainStore>,
-    events_tx: broadcast::Sender<Event>,
+    events_tx: crate::events::EventBus,
     endpoints: Mutex<LiveProbeEndpoints>,
     timing: Mutex<LiveUsageTiming>,
     automatic: AtomicBool,
@@ -2872,6 +2872,10 @@ pub struct LiveUsageRefresher {
 impl LiveUsageRefresher {
     #[must_use]
     pub fn new(store: Arc<CaptainStore>, events_tx: broadcast::Sender<Event>) -> Self {
+        Self::with_bus(store, crate::events::EventBus::new(events_tx))
+    }
+
+    pub(crate) fn with_bus(store: Arc<CaptainStore>, events_tx: crate::events::EventBus) -> Self {
         Self {
             store,
             events_tx,
@@ -2924,18 +2928,21 @@ impl LiveUsageRefresher {
             return false;
         }
         // why: this notice is never persisted, so seq 0 keeps it from advancing any consumer's event cursor
-        let _ = self.events_tx.send(Event {
-            seq: 0,
-            workspace_id: workspace_id.clone(),
-            mission_id: None,
-            worker_id: None,
-            actor_type: "system".to_string(),
-            actor_id: "system:live-usage".to_string(),
-            kind: "usage.updated".to_string(),
-            summary: provider.display_name().to_string(),
-            created_at: SystemClock.now(),
-            run_status: None,
-        });
+        self.events_tx.send(
+            Event {
+                seq: 0,
+                workspace_id: workspace_id.clone(),
+                mission_id: None,
+                worker_id: None,
+                actor_type: "system".to_string(),
+                actor_id: "system:live-usage".to_string(),
+                kind: "usage.updated".to_string(),
+                summary: provider.display_name().to_string(),
+                created_at: SystemClock.now(),
+                run_status: None,
+            },
+            false,
+        );
         true
     }
 

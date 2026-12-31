@@ -1958,19 +1958,22 @@ printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"result\":\"Spawned $w1_
         .expect("send to george");
     assert_eq!(send.status(), 200);
 
-    let george_chat = wait_for_captain_reply(&client, &url, &mid, 1)
+    let greeting_count = 1;
+    let george_chat = wait_for_captain_reply(&client, &url, &mid, greeting_count)
         .await
         .expect("george reply");
-    let last_body = &george_chat
+    // A fast Scout can trigger a follow-up digest within the same poll.
+    // Check George's original reply to the human before that digest.
+    let first_body = &george_chat
         .messages
         .iter()
-        .rev()
+        .skip(greeting_count)
         .find(|m| m.sender_role == "captain" && m.relation == ChatRelation::AgentReply)
         .expect("george agent_reply")
         .body;
     assert!(
-        last_body.contains("Spawned") && last_body.contains("messaged Scout"),
-        "expected George to run captain CLI from augmented PATH, got: {last_body}"
+        first_body.contains("Spawned") && first_body.contains("messaged Scout"),
+        "expected George to run captain CLI from augmented PATH, got: {first_body}"
     );
 
     let detail: MissionDetailResponse = client

@@ -20,7 +20,7 @@ pub use auth::{
 pub use db::{
     AccountProbeUpdate, CaptainStore, MAX_LISTED_WORKSPACE_FILES, MAX_LISTED_WORKSPACE_FOLDERS,
     MetricsSnapshot, NewAgentRun, OpenSharedFileDownload, OperatorRecord, PersistentAgentRun,
-    SharedFileRangeChunk, TokenMetadata, extract_workspace_ref,
+    SharedFileRangeChunk, SharedImageSource, TokenMetadata, extract_workspace_ref,
     maybe_migrate_legacy_captain_data_dir, open_disk_file_for_stream, parse_http_byte_range,
     read_disk_file_range, scan_shared_workspace_disk,
 };

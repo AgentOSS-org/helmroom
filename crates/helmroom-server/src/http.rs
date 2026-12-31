@@ -17,7 +17,6 @@ use axum::http::request::Parts;
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use helmroom_core::auth::{ActorType, Principal, Scope};
@@ -57,8 +56,6 @@ use helmroom_store::{
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Semaphore, watch};
-use tokio::task::JoinHandle;
-use tokio::time::{MissedTickBehavior, interval};
 
 use crate::auth_flows::{AuthFlowManager, extract_claude_setup_token};
 use crate::live_probe::{LiveModelCache, LiveUsageRefresher};
@@ -66,6 +63,11 @@ use crate::mcp::handle_mcp;
 use crate::sandbox::SandboxManager;
 use crate::supervisor::{CrewReportKind, RuntimeMode, Supervisor, WorkerReplyDestination};
 use crate::updater::UpdaterConfig;
+
+mod stream;
+mod thumbnail;
+
+use stream::events_stream;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
 
@@ -107,6 +109,7 @@ pub struct AppState {
     pub mcp_hmac_key: [u8; 32],
     pub inflight: Arc<Semaphore>,
     pub auth_semaphore: Arc<Semaphore>,
+    uploads: Arc<Semaphore>,
     pub shutdown_rx: watch::Receiver<bool>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
     pub restart_requested: Arc<AtomicBool>,
@@ -163,6 +166,7 @@ impl AppState {
             mcp_hmac_key: key,
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS)),
             auth_semaphore: Arc::new(Semaphore::new(MAX_AUTH_INFLIGHT)),
+            uploads: Arc::new(Semaphore::new(3)),
             shutdown_rx,
             shutdown_tx: None,
             restart_requested: Arc::new(AtomicBool::new(false)),
@@ -286,6 +290,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(preview_workspace_file),
         )
         .route("/v1/missions/{id}/workspace/raw", get(raw_workspace_file))
+        .route(
+            "/v1/missions/{id}/workspace/thumb",
+            get(thumbnail::thumbnail),
+        )
         .route(
             "/v1/missions/{id}/workspace/pdf-info",
             get(pdf_workspace_info),
@@ -536,7 +544,7 @@ async fn tauri_cors_layer(req: Request, next: Next) -> Response {
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
             HeaderValue::from_static(
-                "Authorization, Content-Type, Range, X-Helmroom-Protocol, X-Captain-Protocol, Mcp-Session-Id",
+                "Authorization, Content-Type, Range, Last-Event-ID, X-Helmroom-Protocol, X-Captain-Protocol, Mcp-Session-Id",
             ),
         );
         headers.insert(
@@ -574,24 +582,58 @@ pub(crate) fn try_acquire_permit(
     state: &Arc<AppState>,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
-    Arc::clone(&state.inflight)
-        .try_acquire_owned()
-        .map_err(|_| {
-            let err = CaptainError::new(
-                ErrorCode::Overloaded,
-                "Daemon concurrency limit reached.",
-                "Retry after a short delay.",
-            );
-            let mut headers = HeaderMap::new();
-            headers.insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL_VERSION));
-            headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                headers,
-                Json(err.envelope()),
-            )
-                .into_response()
+    try_slot(&state.inflight)
+}
+
+fn try_slot(pool: &Arc<Semaphore>) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
+    Arc::clone(pool).try_acquire_owned().map_err(|_| {
+        let err = CaptainError::new(
+            ErrorCode::Overloaded,
+            "Daemon concurrency limit reached.",
+            "Retry after a short delay.",
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL_VERSION));
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            headers,
+            Json(err.envelope()),
+        )
+            .into_response()
+    })
+}
+
+// Axum extracts parts ahead of Json/Bytes. Admission thus bounds body buffers
+// as well as blocking jobs, including work still running after a disconnect.
+struct RequestPermit(tokio::sync::OwnedSemaphorePermit);
+
+impl FromRequestParts<Arc<AppState>> for RequestPermit {
+    type Rejection = Response;
+
+    async fn from_request_parts(_: &mut Parts, state: &Arc<AppState>) -> Result<Self, Response> {
+        try_acquire_permit(state).map(Self)
+    }
+}
+
+impl RequestPermit {
+    async fn run(self, work: impl Future<Output = Response> + Send + 'static) -> Response {
+        on_blocking_pool(async move {
+            let _slot = self.0;
+            work.await
         })
+        .await
+    }
+}
+
+struct UploadPermit(tokio::sync::OwnedSemaphorePermit);
+
+impl FromRequestParts<Arc<AppState>> for UploadPermit {
+    type Rejection = Response;
+
+    async fn from_request_parts(_: &mut Parts, state: &Arc<AppState>) -> Result<Self, Response> {
+        try_slot(&state.uploads).map(Self)
+    }
 }
 
 pub(crate) fn ok_json<T: serde::Serialize>(payload: T) -> Response {
@@ -816,30 +858,40 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
     })
 }
 
-async fn readyz(State(state): State<Arc<AppState>>) -> Response {
-    match state.store.integrity_check() {
-        Ok(res) if res == "ok" => ok_json(json!({ "ready": true, "db_integrity": res })),
-        Ok(res) => err_response(CaptainError::new(
-            ErrorCode::Internal,
-            format!("Database integrity check returned: {res}"),
-            "Restore a healthy backup with `helmroomd restore <path>`.",
-        )),
-        Err(err) => err_response(err),
-    }
+async fn readyz(permit: RequestPermit, State(state): State<Arc<AppState>>) -> Response {
+    permit
+        .run(async move {
+            match state.store.integrity_check() {
+                Ok(res) if res == "ok" => ok_json(json!({ "ready": true, "db_integrity": res })),
+                Ok(res) => err_response(CaptainError::new(
+                    ErrorCode::Internal,
+                    format!("Database integrity check returned: {res}"),
+                    "Restore a healthy backup with `helmroomd restore <path>`.",
+                )),
+                Err(err) => err_response(err),
+            }
+        })
+        .await
 }
 
-async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !state.config.listen.ip().is_loopback()
-        && let Err(err) = resolve_request_principal(&state, &headers, false)
-    {
-        return err_response(err);
-    }
-    let ws = WorkspaceId::default_workspace();
-    let snap = state.store.metrics_snapshot(&ws);
-    let reqs = state.requests_total.load(Ordering::Relaxed);
-    let body = match snap {
-        Ok(s) => format!(
-            "# TYPE captain_requests_total counter\n\
+async fn metrics(
+    permit: RequestPermit,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    permit
+        .run(async move {
+            if !state.config.listen.ip().is_loopback()
+                && let Err(err) = resolve_request_principal(&state, &headers, false)
+            {
+                return err_response(err);
+            }
+            let ws = WorkspaceId::default_workspace();
+            let snap = state.store.metrics_snapshot(&ws);
+            let reqs = state.requests_total.load(Ordering::Relaxed);
+            let body = match snap {
+                Ok(s) => format!(
+                    "# TYPE captain_requests_total counter\n\
              captain_requests_total{{workspace=\"default\"}} {reqs}\n\
              # TYPE captain_missions_active gauge\n\
              captain_missions_active{{workspace=\"default\"}} {}\n\
@@ -851,16 +903,18 @@ async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Resp
              captain_audit_entries_total{{workspace=\"default\"}} {}\n\
              # TYPE captain_db_bytes gauge\n\
              captain_db_bytes{{workspace=\"default\"}} {}\n",
-            s.missions_active, s.workers_active, s.inbox_open, s.audit_entries, s.db_bytes
-        ),
-        Err(_) => format!("captain_requests_total {reqs}\n"),
-    };
-    let mut out_headers = HeaderMap::new();
-    out_headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-    );
-    (StatusCode::OK, out_headers, body).into_response()
+                    s.missions_active, s.workers_active, s.inbox_open, s.audit_entries, s.db_bytes
+                ),
+                Err(_) => format!("captain_requests_total {reqs}\n"),
+            };
+            let mut out_headers = HeaderMap::new();
+            out_headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            );
+            (StatusCode::OK, out_headers, body).into_response()
+        })
+        .await
 }
 
 async fn openapi_json() -> Response {
@@ -1022,6 +1076,23 @@ async fn openapi_json() -> Response {
             json!({ "post": { "summary": "Upload a binary picture or file attachment into the mission shared workspace" } }),
         ),
         (
+            "/v1/missions/{id}/workspace/thumb",
+            json!({ "get": { "summary": "Preview a workspace image as PNG", "parameters":[
+                {"name":"path","in":"query","required":true,"schema":{"type":"string"}},
+                {"name":"w","in":"query","schema":{"type":"integer","default":480,"minimum":64,"maximum":1024}}
+            ] } }),
+        ),
+        (
+            "/v1/chat",
+            json!({ "get": { "summary": "Read chat in chronological order using either before_id or after_id", "parameters":[
+                {"name":"mission_id","in":"query","required":true,"schema":{"type":"string"}},
+                {"name":"worker_id","in":"query","schema":{"type":"string"}},
+                {"name":"before_id","in":"query","schema":{"type":"string"}},
+                {"name":"after_id","in":"query","schema":{"type":"string"}},
+                {"name":"limit","in":"query","schema":{"type":"integer","default":120,"minimum":1,"maximum":300}}
+            ] }, "post":{"summary":"Send a chat message"} }),
+        ),
+        (
             "/v1/missions/{id}/workspace/pdf-info",
             json!({ "get": { "summary": "Inspect a workspace PDF for page count, title, and server-side renderer availability" } }),
         ),
@@ -1094,7 +1165,9 @@ async fn openapi_json() -> Response {
         ),
         (
             "/v1/events",
-            json!({ "get": { "summary": "Server-Sent Events live stream" } }),
+            json!({ "get": { "summary": "Live events with replay and resync on lost history", "parameters":[
+                {"name":"Last-Event-ID","in":"header","schema":{"type":"integer"}}
+            ] } }),
         ),
         (
             "/v1/audit",
@@ -1448,32 +1521,33 @@ struct AccountFilterQuery {
 }
 
 async fn list_accounts(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     Query(q): Query<AccountFilterQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let provider = match q.provider.as_deref().map(ProviderPlan::parse).transpose() {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    match state
-        .store
-        .list_provider_accounts(&principal.workspace_id, provider)
-    {
-        Ok(accounts) => ok_json(ListAccountsResponse { accounts }),
-        Err(err) => err_response(err),
-    }
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, false) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            let provider = match q.provider.as_deref().map(ProviderPlan::parse).transpose() {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            match state
+                .store
+                .list_provider_accounts(&principal.workspace_id, provider)
+            {
+                Ok(accounts) => ok_json(ListAccountsResponse { accounts }),
+                Err(err) => err_response(err),
+            }
+        })
+        .await
 }
 
 /// Forgets the model list after the connected plans changed. A live daemon starts fetching the new list at once, so the next reader finds it instead of waiting for it.
@@ -1764,32 +1838,38 @@ async fn create_account(
     }
 }
 
-async fn detect_local_accounts(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    if principal.actor_type != ActorType::System
-        && let Err(err) = principal.require_scope(Scope::AdminTokens)
-    {
-        return err_response(err);
-    }
-    let mut candidates = Vec::new();
-    if state.supervisor.mode() == RuntimeMode::Live
-        && let Some(grok_cand) =
-            crate::live_probe::detect_local_grok_candidate(&state.store, &principal.workspace_id)
+async fn detect_local_accounts(
+    permit: RequestPermit,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, false) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            if principal.actor_type != ActorType::System
+                && let Err(err) = principal.require_scope(Scope::AdminTokens)
+            {
+                return err_response(err);
+            }
+            let mut candidates = Vec::new();
+            if state.supervisor.mode() == RuntimeMode::Live
+                && let Some(grok_cand) = crate::live_probe::detect_local_grok_candidate(
+                    &state.store,
+                    &principal.workspace_id,
+                )
                 .await
-    {
-        candidates.push(grok_cand);
-    }
-    ok_json(DetectLocalProfilesResponse { candidates })
+            {
+                candidates.push(grok_cand);
+            }
+            ok_json(DetectLocalProfilesResponse { candidates })
+        })
+        .await
 }
 
 async fn start_account_auth(
@@ -2118,111 +2198,128 @@ async fn delete_account(
     }
 }
 
-async fn get_worker_defaults(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    match state.store.get_worker_defaults(&principal.workspace_id) {
-        Ok(defaults) => ok_json(defaults),
-        Err(err) => err_response(err),
-    }
+async fn get_worker_defaults(
+    permit: RequestPermit,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, false) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            match state.store.get_worker_defaults(&principal.workspace_id) {
+                Ok(defaults) => ok_json(defaults),
+                Err(err) => err_response(err),
+            }
+        })
+        .await
 }
 
 async fn set_worker_defaults(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<UpdateWorkerDefaultsRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, true) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    match state.store.set_worker_defaults(&principal, &req) {
-        Ok(defaults) => {
-            state.supervisor.notify_worker_slot_available();
-            state.supervisor.publish_latest_events(&principal, 0);
-            ok_json(defaults)
-        }
-        Err(err) => err_response(err),
-    }
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, true) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            match state.store.set_worker_defaults(&principal, &req) {
+                Ok(defaults) => {
+                    state.supervisor.notify_worker_slot_available();
+                    state.supervisor.publish_latest_events(&principal, 0);
+                    ok_json(defaults)
+                }
+                Err(err) => err_response(err),
+            }
+        })
+        .await
 }
 
-async fn doctor(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    if let Err(err) = resolve_request_principal(&state, &headers, false) {
-        return err_response(err);
-    }
-    let db_integrity = state.store.integrity_check().unwrap_or_else(|e| e.message);
-    state.supervisor.invalidate_provider_probe_cache();
-    let providers = state.supervisor.probe_providers();
-    let ready = providers.iter().filter(|p| p.available).count();
-    let checks = vec![
-        DoctorCheck {
-            name: "sqlite_integrity".to_string(),
-            ok: db_integrity == "ok",
-            detail: db_integrity.clone(),
-        },
-        DoctorCheck {
-            name: "providers".to_string(),
-            ok: ready > 0,
-            detail: format!("{ready}/{} provider harnesses ready", providers.len()),
-        },
-        DoctorCheck {
-            name: "telemetry".to_string(),
-            ok: true,
-            detail: "zero unsolicited outbound network calls".to_string(),
-        },
-    ];
-    ok_json(DoctorReport {
-        ok: db_integrity == "ok",
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        protocol: PROTOCOL_VERSION,
-        mode: state.supervisor.mode().as_str().to_string(),
-        listen: state.config.listen.to_string(),
-        data_dir: helmroom_core::security::redact_secrets(
-            &state.config.data_dir.display().to_string(),
-        ),
-        db_integrity,
-        providers_ready: ready,
-        providers_total: providers.len(),
-        checks,
-    })
+async fn doctor(
+    permit: RequestPermit,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            if let Err(err) = resolve_request_principal(&state, &headers, false) {
+                return err_response(err);
+            }
+            let db_integrity = state.store.integrity_check().unwrap_or_else(|e| e.message);
+            state.supervisor.invalidate_provider_probe_cache();
+            let providers = state.supervisor.probe_providers();
+            let ready = providers.iter().filter(|p| p.available).count();
+            let checks = vec![
+                DoctorCheck {
+                    name: "sqlite_integrity".to_string(),
+                    ok: db_integrity == "ok",
+                    detail: db_integrity.clone(),
+                },
+                DoctorCheck {
+                    name: "providers".to_string(),
+                    ok: ready > 0,
+                    detail: format!("{ready}/{} provider harnesses ready", providers.len()),
+                },
+                DoctorCheck {
+                    name: "telemetry".to_string(),
+                    ok: true,
+                    detail: "zero unsolicited outbound network calls".to_string(),
+                },
+            ];
+            ok_json(DoctorReport {
+                ok: db_integrity == "ok",
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                protocol: PROTOCOL_VERSION,
+                mode: state.supervisor.mode().as_str().to_string(),
+                listen: state.config.listen.to_string(),
+                data_dir: helmroom_core::security::redact_secrets(
+                    &state.config.data_dir.display().to_string(),
+                ),
+                db_integrity,
+                providers_ready: ready,
+                providers_total: providers.len(),
+                checks,
+            })
+        })
+        .await
 }
 
-async fn auth_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let ws = WorkspaceId::default_workspace();
-    let has_operator = state.store.has_any_operator(&ws).unwrap_or(false);
-    let current = resolve_request_principal(&state, &headers, false).ok();
-    ok_json(json!({
-        "terminal_enabled": crate::terminal_api::enabled(&state),
-        "bootstrapped": has_operator,
-        "authenticated": current.is_some(),
-        "actor_type": current.as_ref().map(|p| p.actor_type.as_str()),
-        "actor_id": current.as_ref().map(|p| p.actor_id.as_str()),
-        "mode": state.supervisor.mode().as_str(),
-        "listen": state.config.listen.to_string(),
-    }))
+async fn auth_status(
+    permit: RequestPermit,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    permit
+        .run(async move {
+            let ws = WorkspaceId::default_workspace();
+            let has_operator = state.store.has_any_operator(&ws).unwrap_or(false);
+            let current = resolve_request_principal(&state, &headers, false).ok();
+            ok_json(json!({
+                "terminal_enabled": crate::terminal_api::enabled(&state),
+                "bootstrapped": has_operator,
+                "authenticated": current.is_some(),
+                "actor_type": current.as_ref().map(|p| p.actor_type.as_str()),
+                "actor_id": current.as_ref().map(|p| p.actor_id.as_str()),
+                "mode": state.supervisor.mode().as_str(),
+                "listen": state.config.listen.to_string(),
+            }))
+        })
+        .await
 }
 
 async fn auth_bootstrap(
@@ -2263,8 +2360,11 @@ async fn auth_bootstrap(
     let store = Arc::clone(&state.store);
     let handle = req.handle;
     let password = req.password;
-    let res =
-        tokio::task::spawn_blocking(move || store.create_operator(&ws, &handle, &password)).await;
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = (_auth_permit, _permit);
+        store.create_operator(&ws, &handle, &password)
+    })
+    .await;
     match res {
         Ok(Ok(op)) => {
             state.terminals.bootstrapped();
@@ -2336,6 +2436,7 @@ async fn auth_login(
     let password = req.password;
     let handle_clone = handle.clone();
     let verified = tokio::task::spawn_blocking(move || {
+        let _guard = (_auth_permit, _permit);
         let found = store.lookup_operator_hash(&ws, &handle_clone)?;
         let (op_id, ok) = match found {
             Some((id, hash)) => {
@@ -2536,11 +2637,14 @@ async fn list_missions(State(state): State<Arc<AppState>>, headers: HeaderMap) -
 }
 
 async fn create_mission(
+    permit: RequestPermit,
     state: State<Arc<AppState>>,
     headers: HeaderMap,
     req: Json<CreateMissionRequest>,
 ) -> Response {
-    on_blocking_pool(create_mission_on_pool(state, headers, req)).await
+    permit
+        .run(create_mission_on_pool(state, headers, req))
+        .await
 }
 
 async fn create_mission_on_pool(
@@ -2548,10 +2652,6 @@ async fn create_mission_on_pool(
     headers: HeaderMap,
     Json(req): Json<CreateMissionRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
     if let Err(err) = check_proto(&headers) {
         return err_response(err);
     }
@@ -2659,37 +2759,41 @@ fn captain_intro(captain_name: &str, title: &str, solo_sandbox: Option<&str>) ->
 }
 
 async fn reorder_missions(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<ReorderMissionsRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, true) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    match state.store.reorder_missions(&principal, &req) {
-        Ok(missions) => {
-            state.supervisor.publish_latest_events(&principal, 0);
-            ok_json(ReorderMissionsResponse { missions })
-        }
-        Err(err) => err_response(err),
-    }
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, true) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            match state.store.reorder_missions(&principal, &req) {
+                Ok(missions) => {
+                    state.supervisor.publish_latest_events(&principal, 0);
+                    ok_json(ReorderMissionsResponse { missions })
+                }
+                Err(err) => err_response(err),
+            }
+        })
+        .await
 }
 
 async fn update_mission(
+    permit: RequestPermit,
     state: State<Arc<AppState>>,
     id: AxumPath<String>,
     headers: HeaderMap,
     req: Json<UpdateMissionRequest>,
 ) -> Response {
-    on_blocking_pool(update_mission_on_pool(state, id, headers, req)).await
+    permit
+        .run(update_mission_on_pool(state, id, headers, req))
+        .await
 }
 
 async fn update_mission_on_pool(
@@ -2698,10 +2802,6 @@ async fn update_mission_on_pool(
     headers: HeaderMap,
     Json(req): Json<UpdateMissionRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
     if let Err(err) = check_proto(&headers) {
         return err_response(err);
     }
@@ -2748,12 +2848,15 @@ async fn update_mission_on_pool(
 }
 
 async fn update_mission_profile(
+    permit: RequestPermit,
     state: State<Arc<AppState>>,
     id: AxumPath<String>,
     headers: HeaderMap,
     req: Json<UpdateNodeProfileRequest>,
 ) -> Response {
-    on_blocking_pool(update_mission_profile_on_pool(state, id, headers, req)).await
+    permit
+        .run(update_mission_profile_on_pool(state, id, headers, req))
+        .await
 }
 
 async fn update_mission_profile_on_pool(
@@ -2762,10 +2865,6 @@ async fn update_mission_profile_on_pool(
     headers: HeaderMap,
     Json(req): Json<UpdateNodeProfileRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
     if let Err(err) = check_proto(&headers) {
         return err_response(err);
     }
@@ -2813,7 +2912,6 @@ async fn get_mission(
         let store = &state.store;
         let mid = MissionId::parse(&id)?;
         let mission = store.get_mission(principal, &mid)?;
-        let workers = store.list_workers(principal, Some(&mid))?;
         let inbox = store.list_inbox(principal, Some(&mid), false)?;
         let messages = store.list_mission_messages(principal, &mid)?;
         let shared_dir = store.shared_workspace_dir(&mid).display().to_string();
@@ -2822,6 +2920,11 @@ async fn get_mission(
             q.lite.as_deref().map(str::trim),
             Some("1" | "true" | "TRUE" | "yes")
         );
+        let workers = if is_lite {
+            store.list_workers_lite(principal, Some(&mid))?
+        } else {
+            store.list_workers(principal, Some(&mid))?
+        };
         let (chat_messages, shared_files, shared_folders, shared_files_truncated) = if is_lite {
             (Vec::new(), Vec::new(), Vec::new(), false)
         } else {
@@ -2918,12 +3021,15 @@ fn require_worker_control(
 }
 
 async fn cancel_mission_turn(
+    permit: RequestPermit,
     state: State<Arc<AppState>>,
     id: AxumPath<String>,
     headers: HeaderMap,
     body: Result<Json<CancelTurnRequest>, JsonRejection>,
 ) -> Response {
-    on_blocking_pool(cancel_mission_turn_on_pool(state, id, headers, body)).await
+    permit
+        .run(cancel_mission_turn_on_pool(state, id, headers, body))
+        .await
 }
 
 async fn cancel_mission_turn_on_pool(
@@ -2932,10 +3038,6 @@ async fn cancel_mission_turn_on_pool(
     headers: HeaderMap,
     body: Result<Json<CancelTurnRequest>, JsonRejection>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
     if let Err(err) = check_proto(&headers) {
         return err_response(err);
     }
@@ -2974,12 +3076,15 @@ async fn cancel_mission_turn_on_pool(
 }
 
 async fn cancel_worker_turn(
+    permit: RequestPermit,
     state: State<Arc<AppState>>,
     id: AxumPath<String>,
     headers: HeaderMap,
     body: Result<Json<CancelTurnRequest>, JsonRejection>,
 ) -> Response {
-    on_blocking_pool(cancel_worker_turn_on_pool(state, id, headers, body)).await
+    permit
+        .run(cancel_worker_turn_on_pool(state, id, headers, body))
+        .await
 }
 
 async fn cancel_worker_turn_on_pool(
@@ -2988,10 +3093,6 @@ async fn cancel_worker_turn_on_pool(
     headers: HeaderMap,
     body: Result<Json<CancelTurnRequest>, JsonRejection>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
     if let Err(err) = check_proto(&headers) {
         return err_response(err);
     }
@@ -3034,41 +3135,42 @@ async fn cancel_worker_turn_on_pool(
 }
 
 async fn send_mission_message(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
     Json(req): Json<SendMissionMessageRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, true) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mid = match MissionId::parse(&id) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    match state.store.send_mission_message(
-        &principal,
-        &mid,
-        req.from_mission_id.as_ref(),
-        req.correlation_id.as_deref(),
-        req.hop_depth.unwrap_or(0),
-        &req.body,
-    ) {
-        Ok(msg) => {
-            state.supervisor.wake_captain_for_mission_message(&msg);
-            state.supervisor.publish_latest_events(&principal, 0);
-            ok_json(msg)
-        }
-        Err(err) => err_response(err),
-    }
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, true) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            let mid = match MissionId::parse(&id) {
+                Ok(m) => m,
+                Err(err) => return err_response(err),
+            };
+            match state.store.send_mission_message(
+                &principal,
+                &mid,
+                req.from_mission_id.as_ref(),
+                req.correlation_id.as_deref(),
+                req.hop_depth.unwrap_or(0),
+                &req.body,
+            ) {
+                Ok(msg) => {
+                    state.supervisor.wake_captain_for_mission_message(&msg);
+                    state.supervisor.publish_latest_events(&principal, 0);
+                    ok_json(msg)
+                }
+                Err(err) => err_response(err),
+            }
+        })
+        .await
 }
 
 async fn archive_mission(
@@ -3102,42 +3204,43 @@ async fn archive_mission(
 }
 
 async fn delete_mission(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, true) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mid = match MissionId::parse(&id) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    let mission = match state.store.get_mission(&principal, &mid) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    match state
-        .supervisor
-        .delete_mission_execution(&principal, &mission)
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, true) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            let mid = match MissionId::parse(&id) {
+                Ok(m) => m,
+                Err(err) => return err_response(err),
+            };
+            let mission = match state.store.get_mission(&principal, &mid) {
+                Ok(m) => m,
+                Err(err) => return err_response(err),
+            };
+            match state
+                .supervisor
+                .delete_mission_execution(&principal, &mission)
+                .await
+            {
+                Ok((captain_name, deleted_crewmates)) => ok_json(json!({
+                    "deleted": true,
+                    "id": id,
+                    "captain_name": captain_name,
+                    "deleted_crewmates": deleted_crewmates,
+                })),
+                Err(err) => err_response(err),
+            }
+        })
         .await
-    {
-        Ok((captain_name, deleted_crewmates)) => ok_json(json!({
-            "deleted": true,
-            "id": id,
-            "captain_name": captain_name,
-            "deleted_crewmates": deleted_crewmates,
-        })),
-        Err(err) => err_response(err),
-    }
 }
 
 async fn compact_mission_context(
@@ -3357,6 +3460,7 @@ struct ChatQuery {
     worker_id: Option<String>,
     limit: Option<usize>,
     before_id: Option<String>,
+    after_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3390,24 +3494,41 @@ async fn list_chat(
     blocking_read(state, headers, move |state, principal| {
         let mid = MissionId::parse(&q.mission_id)?;
         let wid = q.worker_id.as_deref().map(WorkerId::parse).transpose()?;
-        let (messages, has_more) = state.store.list_chat_messages_page(
-            principal,
-            &mid,
-            wid.as_ref(),
-            q.limit,
-            q.before_id.as_deref(),
-        )?;
+        let (messages, has_more) = match (q.before_id.as_deref(), q.after_id.as_deref()) {
+            (Some(_), Some(_)) => {
+                return Err(CaptainError::new(
+                    ErrorCode::InvalidInput,
+                    "Conflicting chat cursors.",
+                    "Use either before_id or after_id.",
+                ));
+            }
+            (None, Some(after)) => state.store.list_chat_messages_after(
+                principal,
+                &mid,
+                wid.as_ref(),
+                q.limit,
+                after,
+            )?,
+            (before, None) => state.store.list_chat_messages_page(
+                principal,
+                &mid,
+                wid.as_ref(),
+                q.limit,
+                before,
+            )?,
+        };
         Ok(ok_json(ListChatResponse { messages, has_more }))
     })
     .await
 }
 
 async fn send_chat(
+    permit: RequestPermit,
     state: State<Arc<AppState>>,
     headers: HeaderMap,
     req: Json<SendChatRequest>,
 ) -> Response {
-    on_blocking_pool(send_chat_on_pool(state, headers, req)).await
+    permit.run(send_chat_on_pool(state, headers, req)).await
 }
 
 async fn send_chat_on_pool(
@@ -3415,10 +3536,6 @@ async fn send_chat_on_pool(
     headers: HeaderMap,
     Json(req): Json<SendChatRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
     if let Err(err) = check_proto(&headers) {
         return err_response(err);
     }
@@ -3578,11 +3695,14 @@ enum BroadcastTarget {
 }
 
 async fn broadcast_chat(
+    permit: RequestPermit,
     state: State<Arc<AppState>>,
     headers: HeaderMap,
     req: Json<BroadcastChatRequest>,
 ) -> Response {
-    on_blocking_pool(broadcast_chat_on_pool(state, headers, req)).await
+    permit
+        .run(broadcast_chat_on_pool(state, headers, req))
+        .await
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3591,10 +3711,6 @@ async fn broadcast_chat_on_pool(
     headers: HeaderMap,
     Json(req): Json<BroadcastChatRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
     if let Err(err) = check_proto(&headers) {
         return err_response(err);
     }
@@ -3992,25 +4108,26 @@ async fn list_pair_chat(
 }
 
 async fn interject_pair_chat(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<AdminInterjectRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, true) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    match state.supervisor.interject_pair_chat(&principal, &req).await {
-        Ok(resp) => ok_json(resp),
-        Err(err) => err_response(err),
-    }
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, true) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            match state.supervisor.interject_pair_chat(&principal, &req).await {
+                Ok(resp) => ok_json(resp),
+                Err(err) => err_response(err),
+            }
+        })
+        .await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -4029,55 +4146,33 @@ async fn list_workspace_files(
     Query(q): Query<WorkspaceListQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mid = match MissionId::parse(&id) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    let shared_dir = state.store.shared_workspace_dir(&mid).display().to_string();
-    let store_ws = Arc::clone(&state.store);
-    let principal_ws = principal.clone();
-    let mid_ws = mid.clone();
-    let dir_opt = q.dir.clone();
-    let search_opt = q.q.clone();
-    let mode_opt = q.mode.clone();
-    match tokio::task::spawn_blocking(move || {
-        if let Some(dir_rel) = dir_opt {
-            let (files, folders) =
-                store_ws.list_shared_dir_entries(&principal_ws, &mid_ws, &dir_rel)?;
+    blocking_read(state, headers, move |state, principal| {
+        let mid = MissionId::parse(&id)?;
+        let shared_dir = state.store.shared_workspace_dir(&mid).display().to_string();
+        let (files, folders, total_files, truncated, lazy) = if let Some(dir) = q.dir {
+            let (files, folders) = state.store.list_shared_dir_entries(principal, &mid, &dir)?;
             let total = files.len();
-            return Ok((files, folders, total, false, true));
-        }
-        if let Some(term) = search_opt
+            (files, folders, total, false, true)
+        } else if let Some(term) = q.q
             && !term.trim().is_empty()
         {
-            let (files, folders, truncated) =
-                store_ws.search_shared_workspace(&principal_ws, &mid_ws, &term, 200)?;
+            let (files, folders, truncated) = state
+                .store
+                .search_shared_workspace(principal, &mid, &term, 200)?;
             let total = files.len();
-            return Ok((files, folders, total, truncated, false));
-        }
-        if mode_opt.as_deref() == Some("browse") {
-            let (files, folders, total, lazy) =
-                store_ws.list_shared_workspace_adaptive(&principal_ws, &mid_ws, 600)?;
-            return Ok((files, folders, total, false, lazy));
-        }
-        let (files, folders, total_files, truncated) =
-            store_ws.list_shared_workspace_with_stats(&principal_ws, &mid_ws)?;
-        Ok((files, folders, total_files, truncated, false))
-    })
-    .await
-    {
-        Ok(Ok((files, folders, total_files, truncated, lazy))) => ok_json(ListWorkspaceResponse {
+            (files, folders, total, truncated, false)
+        } else if q.mode.as_deref() == Some("browse") {
+            let (files, folders, total, lazy) = state
+                .store
+                .list_shared_workspace_adaptive(principal, &mid, 600)?;
+            (files, folders, total, false, lazy)
+        } else {
+            let (files, folders, total, truncated) = state
+                .store
+                .list_shared_workspace_with_stats(principal, &mid)?;
+            (files, folders, total, truncated, false)
+        };
+        Ok(ok_json(ListWorkspaceResponse {
             mission_id: mid,
             shared_dir: helmroom_core::security::redact_secrets(&shared_dir),
             files,
@@ -4085,66 +4180,56 @@ async fn list_workspace_files(
             total_files,
             truncated,
             lazy,
-        }),
-        Ok(Err(err)) => err_response(err),
-        Err(err) => err_response(CaptainError::new(
-            ErrorCode::Internal,
-            format!("Workspace scan task failed: {err}"),
-            "Retry the request.",
-        )),
-    }
+        }))
+    })
+    .await
 }
 
 async fn create_workspace_folder(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
     Json(req): Json<CreateWorkspaceFolderRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, true) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mid = match MissionId::parse(&id) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    match state
-        .store
-        .create_shared_folder(&principal, &mid, &req.path)
-    {
-        Ok(_folders) => {
-            state.supervisor.publish_latest_events(&principal, 0);
-            let store_ws = Arc::clone(&state.store);
-            let principal_ws = principal.clone();
-            let mid_ws = mid.clone();
-            let (files, folders, total_files, lazy) = tokio::task::spawn_blocking(move || {
-                store_ws
-                    .list_shared_workspace_adaptive(&principal_ws, &mid_ws, 600)
-                    .unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
-            let shared_dir = state.store.shared_workspace_dir(&mid).display().to_string();
-            ok_json(ListWorkspaceResponse {
-                mission_id: mid,
-                shared_dir: helmroom_core::security::redact_secrets(&shared_dir),
-                files,
-                folders,
-                total_files,
-                truncated: false,
-                lazy,
-            })
-        }
-        Err(err) => err_response(err),
-    }
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, true) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            let mid = match MissionId::parse(&id) {
+                Ok(m) => m,
+                Err(err) => return err_response(err),
+            };
+            match state
+                .store
+                .create_shared_folder(&principal, &mid, &req.path)
+            {
+                Ok(_folders) => {
+                    state.supervisor.publish_latest_events(&principal, 0);
+                    let (files, folders, total_files, lazy) = state
+                        .store
+                        .list_shared_workspace_adaptive(&principal, &mid, 600)
+                        .unwrap_or_default();
+                    let shared_dir = state.store.shared_workspace_dir(&mid).display().to_string();
+                    ok_json(ListWorkspaceResponse {
+                        mission_id: mid,
+                        shared_dir: helmroom_core::security::redact_secrets(&shared_dir),
+                        files,
+                        folders,
+                        total_files,
+                        truncated: false,
+                        lazy,
+                    })
+                }
+                Err(err) => err_response(err),
+            }
+        })
+        .await
 }
 
 async fn get_topology(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -4224,71 +4309,60 @@ async fn read_workspace_file(
     Query(q): Query<WorkspaceFileQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mid = match MissionId::parse(&id) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    match state.store.read_shared_file(&principal, &mid, &q.path) {
-        Ok(file) => ok_json(file),
-        Err(err) => err_response(err),
-    }
+    blocking_read(state, headers, move |state, principal| {
+        let mid = MissionId::parse(&id)?;
+        Ok(ok_json(
+            state.store.read_shared_file(principal, &mid, &q.path)?,
+        ))
+    })
+    .await
 }
 
 async fn preview_workspace_file(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceFileQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mid = match MissionId::parse(&id) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    match state
-        .store
-        .read_shared_file_bytes(&principal, &mid, &q.path)
-    {
-        Ok((bytes, _mime)) => {
-            let mut resp_headers = HeaderMap::new();
-            resp_headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/html; charset=utf-8"),
-            );
-            resp_headers.insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(HTML_PREVIEW_CSP),
-            );
-            resp_headers.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-store, no-cache, must-revalidate"),
-            );
-            resp_headers.insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            );
-            (StatusCode::OK, resp_headers, bytes).into_response()
-        }
-        Err(err) => err_response(err),
-    }
+    permit
+        .run(async move {
+            let principal = match resolve_request_principal(&state, &headers, false) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            let mid = match MissionId::parse(&id) {
+                Ok(m) => m,
+                Err(err) => return err_response(err),
+            };
+            match state
+                .store
+                .read_shared_file_bytes(&principal, &mid, &q.path)
+            {
+                Ok((bytes, _mime)) => {
+                    let mut resp_headers = HeaderMap::new();
+                    resp_headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/html; charset=utf-8"),
+                    );
+                    resp_headers.insert(
+                        header::CONTENT_SECURITY_POLICY,
+                        HeaderValue::from_static(HTML_PREVIEW_CSP),
+                    );
+                    resp_headers.insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+                    );
+                    resp_headers.insert(
+                        header::X_CONTENT_TYPE_OPTIONS,
+                        HeaderValue::from_static("nosniff"),
+                    );
+                    (StatusCode::OK, resp_headers, bytes).into_response()
+                }
+                Err(err) => err_response(err),
+            }
+        })
+        .await
 }
 
 fn normalize_svg_xmlns(bytes: Vec<u8>) -> Vec<u8> {
@@ -4755,59 +4829,60 @@ async fn ensure_transcoded_media_cache(
 }
 
 async fn raw_workspace_file(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceFileQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mid = match MissionId::parse(&id) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    let is_download = is_truthy_query_flag(q.download.as_deref());
-    if !is_download
-        && let Some(target) = q
-            .transcode
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        let (src_path, rel, size_bytes, mtime_nanos) = match state
-            .store
-            .resolve_shared_disk_file(&principal, &mid, &q.path)
-        {
-            Ok(v) => v,
-            Err(err) => return err_response(err),
-        };
-        let (cached_path, mime_type) = match ensure_transcoded_media_cache(
-            &state,
-            &src_path,
-            &mid,
-            &rel,
-            size_bytes,
-            mtime_nanos,
-            target,
-        )
+    permit
+        .run(async move {
+            let principal = match resolve_request_principal(&state, &headers, false) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            let mid = match MissionId::parse(&id) {
+                Ok(m) => m,
+                Err(err) => return err_response(err),
+            };
+            let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+            let is_download = is_truthy_query_flag(q.download.as_deref());
+            if !is_download
+                && let Some(target) = q
+                    .transcode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let (src_path, rel, size_bytes, mtime_nanos) = match state
+                    .store
+                    .resolve_shared_disk_file(&principal, &mid, &q.path)
+                {
+                    Ok(v) => v,
+                    Err(err) => return err_response(err),
+                };
+                let (cached_path, mime_type) = match ensure_transcoded_media_cache(
+                    &state,
+                    &src_path,
+                    &mid,
+                    &rel,
+                    size_bytes,
+                    mtime_nanos,
+                    target,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(err) => return err_response(err),
+                };
+                return match open_disk_file_for_stream(&cached_path, &rel, mime_type) {
+                    Ok(opened) => build_streaming_file_response(opened, range_hdr, false, &rel),
+                    Err(err) => err_response(err),
+                };
+            }
+            serve_workspace_asset_bytes(&state, &principal, &mid, &q.path, range_hdr, is_download)
+        })
         .await
-        {
-            Ok(v) => v,
-            Err(err) => return err_response(err),
-        };
-        return match open_disk_file_for_stream(&cached_path, &rel, mime_type) {
-            Ok(opened) => build_streaming_file_response(opened, range_hdr, false, &rel),
-            Err(err) => err_response(err),
-        };
-    }
-    serve_workspace_asset_bytes(&state, &principal, &mid, &q.path, range_hdr, is_download)
 }
 
 const PDF_MAX_RENDER_PAGES: u32 = 50;
@@ -5280,58 +5355,60 @@ async fn pdf_workspace_page(
 }
 
 async fn asset_workspace_file(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     AxumPath((id, path)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mid = match MissionId::parse(&id) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    let clean_path = path.trim_start_matches('/');
-    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    serve_workspace_asset_bytes(&state, &principal, &mid, clean_path, range_hdr, false)
+    permit
+        .run(async move {
+            let principal = match resolve_request_principal(&state, &headers, false) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            let mid = match MissionId::parse(&id) {
+                Ok(m) => m,
+                Err(err) => return err_response(err),
+            };
+            let clean_path = path.trim_start_matches('/');
+            let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+            serve_workspace_asset_bytes(&state, &principal, &mid, clean_path, range_hdr, false)
+        })
+        .await
 }
 
 async fn write_workspace_file(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
     Json(req): Json<WriteWorkspaceFileRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, true) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let mid = match MissionId::parse(&id) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    match state
-        .store
-        .write_shared_file(&principal, &mid, &req.path, &req.content)
-    {
-        Ok(file) => {
-            state.supervisor.publish_latest_events(&principal, 0);
-            ok_json(file)
-        }
-        Err(err) => err_response(err),
-    }
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, true) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            let mid = match MissionId::parse(&id) {
+                Ok(m) => m,
+                Err(err) => return err_response(err),
+            };
+            match state
+                .store
+                .write_shared_file(&principal, &mid, &req.path, &req.content)
+            {
+                Ok(file) => {
+                    state.supervisor.publish_latest_events(&principal, 0);
+                    ok_json(file)
+                }
+                Err(err) => err_response(err),
+            }
+        })
+        .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -5347,16 +5424,28 @@ fn err_response_with_status(status: StatusCode, err: CaptainError) -> Response {
 }
 
 async fn upload_workspace_file(
+    permit: RequestPermit,
+    upload: UploadPermit,
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceUploadQuery>,
     headers: HeaderMap,
     body_res: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
+    permit
+        .run(upload_on_pool(upload, state, id, q, headers, body_res))
+        .await
+}
+
+async fn upload_on_pool(
+    upload: UploadPermit,
+    state: Arc<AppState>,
+    id: String,
+    q: WorkspaceUploadQuery,
+    headers: HeaderMap,
+    body_res: Result<Bytes, BytesRejection>,
+) -> Response {
+    let _hold = upload.0;
     if let Err(err) = check_proto(&headers) {
         return err_response(err);
     }
@@ -5415,11 +5504,12 @@ async fn upload_workspace_file(
 }
 
 async fn spawn_worker(
+    permit: RequestPermit,
     state: State<Arc<AppState>>,
     headers: HeaderMap,
     req: Json<SpawnWorkerRequest>,
 ) -> Response {
-    on_blocking_pool(spawn_worker_on_pool(state, headers, req)).await
+    permit.run(spawn_worker_on_pool(state, headers, req)).await
 }
 
 async fn spawn_worker_on_pool(
@@ -5427,10 +5517,6 @@ async fn spawn_worker_on_pool(
     headers: HeaderMap,
     Json(req): Json<SpawnWorkerRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
     if let Err(err) = check_proto(&headers) {
         return err_response(err);
     }
@@ -5702,12 +5788,15 @@ pub(crate) async fn validate_provider_model_effort(
 }
 
 async fn update_worker_profile(
+    permit: RequestPermit,
     state: State<Arc<AppState>>,
     id: AxumPath<String>,
     headers: HeaderMap,
     req: Json<UpdateNodeProfileRequest>,
 ) -> Response {
-    on_blocking_pool(update_worker_profile_on_pool(state, id, headers, req)).await
+    permit
+        .run(update_worker_profile_on_pool(state, id, headers, req))
+        .await
 }
 
 async fn update_worker_profile_on_pool(
@@ -5716,10 +5805,6 @@ async fn update_worker_profile_on_pool(
     headers: HeaderMap,
     Json(req): Json<UpdateNodeProfileRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
     if let Err(err) = check_proto(&headers) {
         return err_response(err);
     }
@@ -5758,48 +5843,52 @@ async fn update_worker_profile_on_pool(
 }
 
 async fn worker_diff(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let wid = match WorkerId::parse(&id) {
-        Ok(w) => w,
-        Err(err) => return err_response(err),
-    };
-    match state.store.get_worker_diff_and_logs(&principal, &wid) {
-        Ok((worker, diff, logs)) => ok_json(WorkerDiffResponse {
-            worker_id: worker.id,
-            branch: worker.branch,
-            files_changed: worker.files_changed,
-            lines_added: worker.lines_added,
-            lines_removed: worker.lines_removed,
-            touched_files: worker.touched_files,
-            overlap_with: worker.overlap_with,
-            diff,
-            logs,
-        }),
-        Err(err) => err_response(err),
-    }
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, false) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            let wid = match WorkerId::parse(&id) {
+                Ok(w) => w,
+                Err(err) => return err_response(err),
+            };
+            match state.store.get_worker_diff_and_logs(&principal, &wid) {
+                Ok((worker, diff, logs)) => ok_json(WorkerDiffResponse {
+                    worker_id: worker.id,
+                    branch: worker.branch,
+                    files_changed: worker.files_changed,
+                    lines_added: worker.lines_added,
+                    lines_removed: worker.lines_removed,
+                    touched_files: worker.touched_files,
+                    overlap_with: worker.overlap_with,
+                    diff,
+                    logs,
+                }),
+                Err(err) => err_response(err),
+            }
+        })
+        .await
 }
 
 async fn steer_worker(
+    permit: RequestPermit,
     state: State<Arc<AppState>>,
     id: AxumPath<String>,
     headers: HeaderMap,
     req: Json<SteerWorkerRequest>,
 ) -> Response {
-    on_blocking_pool(steer_worker_on_pool(state, id, headers, req)).await
+    permit
+        .run(steer_worker_on_pool(state, id, headers, req))
+        .await
 }
 
 async fn steer_worker_on_pool(
@@ -5808,10 +5897,6 @@ async fn steer_worker_on_pool(
     headers: HeaderMap,
     Json(req): Json<SteerWorkerRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
     if let Err(err) = check_proto(&headers) {
         return err_response(err);
     }
@@ -5838,34 +5923,35 @@ async fn steer_worker_on_pool(
 }
 
 async fn assign_worker(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
     Json(req): Json<ReassignWorkerRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, true) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let wid = match WorkerId::parse(&id) {
-        Ok(w) => w,
-        Err(err) => return err_response(err),
-    };
-    match state
-        .supervisor
-        .reassign_worker_execution(&principal, &wid, req.parent_worker_id.as_ref())
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, true) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            let wid = match WorkerId::parse(&id) {
+                Ok(w) => w,
+                Err(err) => return err_response(err),
+            };
+            match state
+                .supervisor
+                .reassign_worker_execution(&principal, &wid, req.parent_worker_id.as_ref())
+                .await
+            {
+                Ok(resp) => ok_json(resp),
+                Err(err) => err_response(err),
+            }
+        })
         .await
-    {
-        Ok(resp) => ok_json(resp),
-        Err(err) => err_response(err),
-    }
 }
 
 async fn spindown_worker(
@@ -5909,11 +5995,12 @@ async fn spindown_worker(
 }
 
 async fn stop_worker(
+    permit: RequestPermit,
     state: State<Arc<AppState>>,
     id: AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
-    on_blocking_pool(stop_worker_on_pool(state, id, headers)).await
+    permit.run(stop_worker_on_pool(state, id, headers)).await
 }
 
 async fn stop_worker_on_pool(
@@ -5921,10 +6008,6 @@ async fn stop_worker_on_pool(
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
     if let Err(err) = check_proto(&headers) {
         return err_response(err);
     }
@@ -5955,75 +6038,77 @@ async fn stop_worker_on_pool(
 }
 
 async fn destroy_worker(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, true) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let wid = match WorkerId::parse(&id) {
-        Ok(w) => w,
-        Err(err) => return err_response(err),
-    };
-    let worker = match state.store.get_worker(&principal, &wid) {
-        Ok(w) => w,
-        Err(err) => return err_response(err),
-    };
-    match state
-        .supervisor
-        .destroy_worker_execution(&principal, &worker)
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, true) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            let wid = match WorkerId::parse(&id) {
+                Ok(w) => w,
+                Err(err) => return err_response(err),
+            };
+            let worker = match state.store.get_worker(&principal, &wid) {
+                Ok(w) => w,
+                Err(err) => return err_response(err),
+            };
+            match state
+                .supervisor
+                .destroy_worker_execution(&principal, &worker)
+                .await
+            {
+                Ok(resp) => ok_json(resp),
+                Err(err) => err_response(err),
+            }
+        })
         .await
-    {
-        Ok(resp) => ok_json(resp),
-        Err(err) => err_response(err),
-    }
 }
 
 async fn merge_worker(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, true) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let wid = match WorkerId::parse(&id) {
-        Ok(w) => w,
-        Err(err) => return err_response(err),
-    };
-    let worker = match state.store.get_worker(&principal, &wid) {
-        Ok(w) => w,
-        Err(err) => return err_response(err),
-    };
-    let mission = match state.store.get_mission(&principal, &worker.mission_id) {
-        Ok(m) => m,
-        Err(err) => return err_response(err),
-    };
-    match state
-        .supervisor
-        .merge_worker_execution(&principal, &mission, &worker)
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, true) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            let wid = match WorkerId::parse(&id) {
+                Ok(w) => w,
+                Err(err) => return err_response(err),
+            };
+            let worker = match state.store.get_worker(&principal, &wid) {
+                Ok(w) => w,
+                Err(err) => return err_response(err),
+            };
+            let mission = match state.store.get_mission(&principal, &worker.mission_id) {
+                Ok(m) => m,
+                Err(err) => return err_response(err),
+            };
+            match state
+                .supervisor
+                .merge_worker_execution(&principal, &mission, &worker)
+                .await
+            {
+                Ok(merged) => ok_json(merged),
+                Err(err) => err_response(err),
+            }
+        })
         .await
-    {
-        Ok(merged) => ok_json(merged),
-        Err(err) => err_response(err),
-    }
 }
 
 async fn list_inbox(
@@ -6041,77 +6126,79 @@ async fn list_inbox(
 }
 
 async fn ask_inbox(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<AskInboxRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, true) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let kind = req.kind.unwrap_or(InboxKind::Question);
-    match state.store.ask_inbox(
-        &principal,
-        &req.mission_id,
-        req.worker_id.as_ref(),
-        kind,
-        &req.question,
-    ) {
-        Ok(item) => {
-            state.supervisor.publish_latest_events(&principal, 0);
-            ok_json(item)
-        }
-        Err(err) => err_response(err),
-    }
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
+            }
+            let principal = match resolve_request_principal(&state, &headers, true) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            let kind = req.kind.unwrap_or(InboxKind::Question);
+            match state.store.ask_inbox(
+                &principal,
+                &req.mission_id,
+                req.worker_id.as_ref(),
+                kind,
+                &req.question,
+            ) {
+                Ok(item) => {
+                    state.supervisor.publish_latest_events(&principal, 0);
+                    ok_json(item)
+                }
+                Err(err) => err_response(err),
+            }
+        })
+        .await
 }
 
 async fn reply_inbox(
+    permit: RequestPermit,
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
     Json(req): Json<ReplyInboxRequest>,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, true) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let iid = match InboxId::parse(&id) {
-        Ok(i) => i,
-        Err(err) => return err_response(err),
-    };
-    match state.store.reply_inbox(&principal, &iid, &req.reply) {
-        Ok((item, resumed_worker)) => {
-            if let Some(wid) = &resumed_worker
-                && let Ok(w) = state.store.get_worker(&principal, wid)
-            {
-                let _ = state
-                    .supervisor
-                    .steer_worker_execution(&principal, &w, &req.reply)
-                    .await;
+    permit
+        .run(async move {
+            if let Err(err) = check_proto(&headers) {
+                return err_response(err);
             }
-            state.supervisor.publish_latest_events(&principal, 0);
-            ok_json(InboxReplyResponse {
-                inbox_id: item.id.clone(),
-                item,
-                resumed_worker,
-            })
-        }
-        Err(err) => err_response(err),
-    }
+            let principal = match resolve_request_principal(&state, &headers, true) {
+                Ok(p) => p,
+                Err(err) => return err_response(err),
+            };
+            let iid = match InboxId::parse(&id) {
+                Ok(i) => i,
+                Err(err) => return err_response(err),
+            };
+            match state.store.reply_inbox(&principal, &iid, &req.reply) {
+                Ok((item, resumed_worker)) => {
+                    if let Some(wid) = &resumed_worker
+                        && let Ok(w) = state.store.get_worker(&principal, wid)
+                    {
+                        let _ = state
+                            .supervisor
+                            .steer_worker_execution(&principal, &w, &req.reply)
+                            .await;
+                    }
+                    state.supervisor.publish_latest_events(&principal, 0);
+                    ok_json(InboxReplyResponse {
+                        inbox_id: item.id.clone(),
+                        item,
+                        resumed_worker,
+                    })
+                }
+                Err(err) => err_response(err),
+            }
+        })
+        .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -6124,24 +6211,13 @@ async fn events_recent(
     Query(q): Query<EventsQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    match state
-        .store
-        .list_events_since(&principal, q.since.unwrap_or(0), 200)
-    {
-        Ok(events) => ok_json(ListEventsResponse { events }),
-        Err(err) => err_response(err),
-    }
+    blocking_read(state, headers, move |state, principal| {
+        let events = state
+            .store
+            .list_events_since(principal, q.since.unwrap_or(0), 200)?;
+        Ok(ok_json(ListEventsResponse { events }))
+    })
+    .await
 }
 
 fn is_stream_session_alive(
@@ -6157,115 +6233,12 @@ fn is_stream_session_alive(
         })
 }
 
-/// Waits for the running session check, treating a crashed check as a dead session.
-async fn session_check_result(check: &mut Option<JoinHandle<bool>>) -> bool {
-    match check {
-        Some(handle) => handle.await.unwrap_or(false),
-        None => std::future::pending().await,
-    }
-}
-
-async fn events_stream(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    let token_id = principal.token_id.clone();
-    // why: a bearer caller may also carry an old cookie, which must not end its stream
-    let raw_cookie = if token_id.is_none() {
-        extract_session_cookie(&headers)
-    } else {
-        None
-    };
-    let rx = state.supervisor.subscribe_events();
-    let shutdown = state.shutdown_rx.clone();
-    let store = Arc::clone(&state.store);
-    let ws_id = principal.workspace_id;
-
-    let mut tick = interval(SSE_SESSION_CHECK_INTERVAL);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let needs_check = token_id.is_some() || raw_cookie.is_some();
-
-    let stream = futures_util::stream::unfold(
-        (rx, shutdown, tick, None),
-        move |(mut rx, mut shutdown, mut tick, mut check)| {
-            let store = Arc::clone(&store);
-            let token_id = token_id.clone();
-            let raw_cookie = raw_cookie.clone();
-            let ws_id = ws_id.clone();
-            async move {
-                loop {
-                    tokio::select! {
-                        changed = shutdown.changed() => {
-                            let _ = changed;
-                            if *shutdown.borrow() {
-                                return None;
-                            }
-                        }
-                        _ = tick.tick(), if needs_check && check.is_none() => {
-                            let store = Arc::clone(&store);
-                            let token_id = token_id.clone();
-                            let raw_cookie = raw_cookie.clone();
-                            check = Some(tokio::task::spawn_blocking(move || {
-                                is_stream_session_alive(
-                                    &store,
-                                    token_id.as_deref(),
-                                    raw_cookie.as_deref(),
-                                )
-                            }));
-                        }
-                        alive = session_check_result(&mut check), if check.is_some() => {
-                            check = None;
-                            if !alive {
-                                return None;
-                            }
-                        }
-                        recv = rx.recv() => {
-                            match recv {
-                                Ok(ev) if ev.workspace_id == ws_id => {
-                                    let data = serde_json::to_string(&ev).unwrap_or_default();
-                                    let frame = SseEvent::default().event(ev.kind).data(data);
-                                    return Some((Ok::<SseEvent, Infallible>(frame), (rx, shutdown, tick, check)));
-                                }
-                                Ok(_) => continue,
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-                            }
-                        }
-                    }
-                }
-            }
-        },
-    );
-
-    Sse::new(stream)
-        .keep_alive(
-            KeepAlive::new()
-                .interval(Duration::from_secs(15))
-                .text("ping"),
-        )
-        .into_response()
-}
-
 async fn list_audit(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let _permit = match try_acquire_permit(&state) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if let Err(err) = check_proto(&headers) {
-        return err_response(err);
-    }
-    let principal = match resolve_request_principal(&state, &headers, false) {
-        Ok(p) => p,
-        Err(err) => return err_response(err),
-    };
-    match state.store.list_audit(&principal, 200) {
-        Ok(entries) => ok_json(ListAuditResponse { entries }),
-        Err(err) => err_response(err),
-    }
+    blocking_read(state, headers, |state, principal| {
+        let entries = state.store.list_audit(principal, 200)?;
+        Ok(ok_json(ListAuditResponse { entries }))
+    })
+    .await
 }
 
 fn resolve_web_dist(state: &AppState) -> Option<PathBuf> {

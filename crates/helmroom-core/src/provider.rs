@@ -1,7 +1,19 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CaptainError, ErrorCode};
 use crate::security::MAX_MESSAGE_BODY_BYTES;
+
+// Stored provider and effort names are already canonical on the hot read path.
+fn normalized_name(raw: &str) -> Cow<'_, str> {
+    let name = raw.trim();
+    if name.as_bytes().iter().any(u8::is_ascii_uppercase) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ProviderPlan {
@@ -96,7 +108,7 @@ impl ProviderPlan {
     }
 
     pub fn parse(raw: &str) -> Result<Self, CaptainError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        match normalized_name(raw).as_ref() {
             "claude" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
             "gemini" => Ok(Self::Gemini),
@@ -153,7 +165,7 @@ impl ReasoningEffort {
     }
 
     pub fn parse(raw: &str) -> Result<Self, CaptainError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        match normalized_name(raw).as_ref() {
             "off" | "none" => Ok(Self::Off),
             "minimal" | "min" => Ok(Self::Minimal),
             "low" => Ok(Self::Low),

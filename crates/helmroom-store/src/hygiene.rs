@@ -560,12 +560,7 @@ impl CaptainStore {
             ))
             .map_err(map_sql_err)?;
         }
-        for reader in &self.read_pool {
-            // why: a connection keeps the statistics it loaded when it opened, and a read-only one cannot be told to load them again
-            let fresh = self.open_reader()?;
-            *reader.lock() = fresh;
-        }
-        Ok(())
+        self.reopen_readers()
     }
 
     /// Returns the paths that are really gone from the mission's shared folder, checking at most a fixed number.
