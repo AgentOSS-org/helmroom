@@ -36,7 +36,7 @@ use helmroom_core::contract::{
     SendMissionMessageRequest, SpawnWorkerRequest, SpindownWorkerRequest, StartProviderAuthRequest,
     SteerWorkerRequest, TopologyMissionWorkspace, TopologyResponse, TopologySignal,
     UpdateAccountRequest, UpdateMissionRequest, UpdateNodeProfileRequest, UpdateProjectRequest,
-    UpdateWorkerDefaultsRequest, WorkerDiffResponse, WriteWorkspaceFileRequest,
+    UpdateWorkerDefaultsRequest, WorkerDiffResponse, WorkspaceResponse, WriteWorkspaceFileRequest,
     validate_protocol_header,
 };
 use helmroom_core::error::{CaptainError, ErrorCode};
@@ -1286,6 +1286,22 @@ async fn list_models(
             .await
     };
     ok_json(ModelsResponse { models })
+}
+
+pub(crate) async fn get_workspace(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    blocking_read(state, headers, |state, principal| {
+        let routing = state
+            .store
+            .get_default_role_routing_for_principal(principal)?;
+        Ok(ok_json(WorkspaceResponse {
+            worker_defaults: state.store.get_worker_defaults(&principal.workspace_id)?,
+            default_role_routing: routing.config,
+        }))
+    })
+    .await
 }
 
 async fn plan_usage(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {

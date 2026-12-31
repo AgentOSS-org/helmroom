@@ -484,6 +484,13 @@ pub struct UpdateWorkerDefaultsRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceResponse {
+    pub worker_defaults: WorkerDefaults,
+    #[serde(default)]
+    pub default_role_routing: crate::progress::RoleRoutingConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanUsageResponse {
     pub plans: Vec<PlanUsageSummary>,
     pub worker_defaults: WorkerDefaults,

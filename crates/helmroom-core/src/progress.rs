@@ -84,6 +84,17 @@ fn opt_text(
     }
 }
 
+fn text_with_char_limit(label: &str, raw: &str, max_chars: usize) -> Result<String, CaptainError> {
+    if raw.trim().chars().count() > max_chars {
+        return Err(CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("{label} exceeds {max_chars} characters."),
+            format!("Shorten {label} to {max_chars} characters or fewer."),
+        ));
+    }
+    sanitize_user_text(label, raw, max_chars * 4)
+}
+
 fn validate_finite(label: &str, value: f64) -> Result<f64, CaptainError> {
     if !value.is_finite() {
         return Err(CaptainError::new(
@@ -891,10 +902,44 @@ pub struct ProgressLearning {
     pub finding_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub benchmark_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_by_role: Option<WorkerRole>,
 }
 
 impl ProgressLearning {
     pub fn validate(&self) -> Result<Self, CaptainError> {
+        if self.benchmark_ids.len() > 8 {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "A learning can link to at most 8 benchmarks.",
+                "Keep the benchmark IDs that best explain the result.",
+            ));
+        }
+        let file_path = opt_text("learning.file_path", self.file_path.as_deref(), 240)?
+            .map(|path| {
+                // Report references allow 240 characters. Shared file operations cap paths at 200.
+                let path = path.trim_start_matches("./");
+                if path.split('/').any(|part| {
+                    matches!(part, "" | "." | "..")
+                        || !part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                }) {
+                    return Err(CaptainError::new(
+                        ErrorCode::WorktreeEscape,
+                        "Invalid relative path in learning.file_path.",
+                        "Use a path inside the shared workspace such as reports/results.md.",
+                    ));
+                }
+                Ok(path.to_string())
+            })
+            .transpose()?;
         let idea_id = self
             .idea_id
             .as_deref()
@@ -917,6 +962,20 @@ impl ProgressLearning {
             idea_id,
             finding_ids,
             details: opt_text("learning.details", self.details.as_deref(), 4096)?,
+            file_path,
+            benchmark_ids: self
+                .benchmark_ids
+                .iter()
+                .map(|id| validate_slug_id("learning.benchmark_id", id, 64))
+                .collect::<Result<_, _>>()?,
+            found_by: self
+                .found_by
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| text_with_char_limit("learning.found_by", name, 120))
+                .transpose()?,
+            found_by_role: self.found_by_role,
         })
     }
 }
@@ -1039,7 +1098,7 @@ impl ProgressBrief {
         }
         Ok(Self {
             version: sanitize_user_text("brief.version", &self.version, 80)?,
-            summary: sanitize_user_text("brief.summary", &self.summary, 640)?,
+            summary: text_with_char_limit("brief.summary", &self.summary, 2400)?,
             specs: self
                 .specs
                 .iter()
@@ -1453,10 +1512,29 @@ pub struct EnableHillclimbRequest {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleRoutingSource {
+    #[default]
+    Global,
+    Captain,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultRoleRoutingResponse {
+    pub config: RoleRoutingConfig,
+    pub updated_by: Option<String>,
+    pub updated_at: Option<Timestamp>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MissionRoleRoutingResponse {
     pub mission_id: MissionId,
     pub config: RoleRoutingConfig,
+    #[serde(default)]
+    pub source: RoleRoutingSource,
+    #[serde(default)]
+    pub has_override: bool,
     pub updated_by: Option<String>,
     pub updated_at: Option<Timestamp>,
 }
@@ -1893,6 +1971,19 @@ impl MissionProgressPayload {
     /// Server-side redaction applied before returning mission progress to a `Worker` principal.
     /// Sealed holdout suites must never leak methodology, URLs, file paths, or scores to crewmates.
     pub fn redact_for_worker(&mut self) {
+        for learning in &mut self.learnings {
+            if let Some(path) = &learning.file_path
+                && self.splits.iter().any(|split| {
+                    split.sealed
+                        && split
+                            .vault_path
+                            .as_deref()
+                            .is_some_and(|vault| is_path_inside_vault(path, vault))
+                })
+            {
+                learning.file_path = None;
+            }
+        }
         for bench in &mut self.benchmarks {
             if bench.split == BenchmarkSplit::Sealed {
                 bench.our_points.clear();
@@ -2377,6 +2468,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_learnings_and_routing_responses_still_deserialize() -> Result<(), serde_json::Error> {
+        let old = serde_json::json!({
+            "id": "cache", "title": "Cache results", "impact_label": "-50 ms",
+            "bar_pct": 50, "verdict": "proven", "details": "Repeated requests were faster."
+        });
+        let learning: ProgressLearning = serde_json::from_value(old.clone())?;
+        assert_eq!(serde_json::to_value(learning)?, old);
+        let routing: MissionRoleRoutingResponse = serde_json::from_value(serde_json::json!({
+            "mission_id": "m-old", "config": {}, "updated_at": null, "updated_by": null
+        }))?;
+        assert_eq!(routing.source, RoleRoutingSource::Global);
+        assert!(!routing.has_override);
+        Ok(())
+    }
+
+    #[test]
+    fn learnings_validate_attribution_reports_and_benchmark_links()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut learning: ProgressLearning = serde_json::from_value(serde_json::json!({
+            "id": "cache", "title": "Cache results", "impact_label": "-50 ms",
+            "idea_id": "memoize", "finding_ids": ["repeat"], "found_by": " Erin ",
+            "found_by_role": "researcher", "file_path": "./reports/run-1.md",
+            "benchmark_ids": ["latency.p95", "latency_p99"]
+        }))?;
+        let clean = learning.validate()?;
+        assert_eq!(clean.file_path.as_deref(), Some("reports/run-1.md"));
+        assert_eq!(clean.found_by.as_deref(), Some("Erin"));
+        assert_eq!(clean.found_by_role, Some(WorkerRole::Researcher));
+        assert_eq!(clean.benchmark_ids, ["latency.p95", "latency_p99"]);
+        assert_eq!(clean.idea_id.as_deref(), Some("memoize"));
+        assert_eq!(clean.finding_ids, ["repeat"]);
+        for path in [
+            "/absolute",
+            "file/../other",
+            "C:/drive",
+            "file\\other",
+            "dir//file",
+        ] {
+            learning.file_path = Some(path.to_string());
+            assert!(learning.validate().is_err(), "{path}");
+        }
+        learning.file_path = Some("a".repeat(241));
+        assert!(learning.validate().is_err());
+        learning.file_path = Some("a".repeat(240));
+        learning.found_by = Some("É".repeat(121));
+        assert!(learning.validate().is_err());
+        learning.found_by = Some("É".repeat(120));
+        learning.benchmark_ids = (0..8).map(|i| format!("test-{i}")).collect();
+        assert!(learning.validate().is_ok());
+        learning.benchmark_ids.push("ninth".into());
+        assert!(learning.validate().is_err());
+        learning.benchmark_ids = vec!["invalid id".into()];
+        assert!(learning.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn brief_accepts_2400_characters() -> Result<(), serde_json::Error> {
+        let mut brief: ProgressBrief = serde_json::from_value(serde_json::json!({
+            "version": "v1", "summary": "é".repeat(2400)
+        }))?;
+        assert_eq!(brief.validate().as_ref(), Ok(&brief));
+        brief.summary.push('x');
+        assert!(brief.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn vault_path_containment_blocks_sibling_prefix() {
         assert!(is_path_inside_vault("holdout_vault", "holdout_vault"));
         assert!(is_path_inside_vault(
@@ -2437,10 +2596,24 @@ mod tests {
                 checksum: None,
             }],
         };
-        let clean = valid.validate().expect("valid payload");
+        let mut clean = valid.validate().expect("valid payload");
         assert_eq!(
             clean.splits[0].vault_path.as_deref(),
             Some("study/holdout_vault")
+        );
+        for path in ["study/holdout_vault/report.md", "study/public.md"] {
+            clean.learnings.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "study", "title": "Review", "impact_label": "tbd", "file_path": path
+                }))
+                .expect("learning"),
+            );
+        }
+        clean.redact_for_worker();
+        assert!(clean.learnings[0].file_path.is_none());
+        assert_eq!(
+            clean.learnings[1].file_path.as_deref(),
+            Some("study/public.md")
         );
 
         let mut bad = valid;
