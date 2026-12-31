@@ -251,7 +251,7 @@ pub fn post_chat_card_with_audit(
     req: &PostChatCardRequest,
 ) -> Result<(ChatCard, ChatMessage), CaptainError> {
     let (card, msg) = state.store.post_chat_card(principal, mission_id, req)?;
-    let _ = state.store.append_event(
+    let _ = state.store.append_linked_event(
         &principal.workspace_id,
         Some(mission_id),
         card.room_worker_id.as_ref(),
@@ -263,8 +263,9 @@ pub fn post_chat_card_with_audit(
             card.kind.as_str(),
             card.payload.title
         ),
+        Some(&msg.id),
     );
-    let _ = state.store.append_event(
+    let _ = state.store.append_linked_event(
         &principal.workspace_id,
         Some(mission_id),
         card.room_worker_id.as_ref(),
@@ -272,6 +273,7 @@ pub fn post_chat_card_with_audit(
         &principal.actor_id,
         "chat.message",
         &msg.body,
+        Some(&msg.id),
     );
     let _ = state.store.record_audit(
         &principal.workspace_id,
@@ -299,7 +301,7 @@ pub fn update_chat_card_with_audit(
     let card = state
         .store
         .update_chat_card(principal, mission_id, card_id, req)?;
-    let _ = state.store.append_event(
+    let _ = state.store.append_linked_event(
         &principal.workspace_id,
         Some(mission_id),
         card.room_worker_id.as_ref(),
@@ -311,6 +313,7 @@ pub fn update_chat_card_with_audit(
             card.payload.title,
             card.status.as_str()
         ),
+        Some(&card.message_id),
     );
     let _ = state.store.record_audit(
         &principal.workspace_id,
@@ -343,7 +346,7 @@ pub async fn respond_chat_card_with_audit(
         .response
         .as_ref()
         .map_or("responded", |r| r.label.as_str());
-    let _ = state.store.append_event(
+    let _ = state.store.append_linked_event(
         &principal.workspace_id,
         Some(mission_id),
         resp.card.room_worker_id.as_ref(),
@@ -351,9 +354,10 @@ pub async fn respond_chat_card_with_audit(
         &principal.actor_id,
         "card.updated",
         &format!("Card '{}' resolved: {chosen}", resp.card.payload.title),
+        Some(&resp.card.message_id),
     );
     if let Some(ref reply) = resp.reply_message {
-        let _ = state.store.append_event(
+        let _ = state.store.append_linked_event(
             &principal.workspace_id,
             Some(mission_id),
             resp.card.room_worker_id.as_ref(),
@@ -361,6 +365,7 @@ pub async fn respond_chat_card_with_audit(
             &principal.actor_id,
             "chat.message",
             &reply.body,
+            Some(&reply.id),
         );
     }
     let _ = state.store.record_audit(
