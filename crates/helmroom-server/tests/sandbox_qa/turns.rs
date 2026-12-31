@@ -1097,3 +1097,294 @@ async fn a_copy_keeps_its_name_and_a_port_never_replaces_the_vm_address() {
         .expect("the VM is listed");
     assert_eq!(own["preview_url"], primary);
 }
+
+#[tokio::test]
+async fn policy_failover_reuses_the_successful_vm_then_allows_explicit_host_fallback() {
+    let rig = rig().await;
+    let down = fake_rackbay::start().await;
+    down.state.lock().create_reply = Some((
+        502,
+        "text/html".into(),
+        BAD_GATEWAY_PAGE.as_bytes().to_vec(),
+    ));
+    let first = rig
+        .daemon
+        .create_profile(&json!({
+            "name": "Unavailable",
+            "kind": "rackbay",
+            "endpoint_url": down.url(),
+            "secret_value": FAKE_TOKEN
+        }))
+        .await;
+    let second = rig.profile("Ready rack", "shared_captain").await;
+    let mission = rig.daemon.create_mission("Pool", None).await;
+    let Some(mid) = mission["id"].as_str() else {
+        panic!("missing mission")
+    };
+    let path = format!("/v1/missions/{mid}/sandbox-policy");
+    let (status, saved) = rig
+        .daemon
+        .patch(
+            &path,
+            &json!({"mode":"on","profile_ids":[first["id"],second]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    rig.daemon.send_chat(mid, None, "try second").await;
+    rig.wait_for_reply(mid, None, "REPLY_FROM_INSIDE_THE_VM")
+        .await;
+    rig.wait_for_captain_idle(mid).await;
+    assert_eq!(rig.daemon.instances(mid).await[0]["profile_id"], second);
+    assert!(!rig.host_log.exists());
+    down.state.lock().create_reply = None;
+    rig.daemon
+        .send_chat(mid, None, "reuse the existing VM")
+        .await;
+    wait_for("second call on the same VM", TURN_TIMEOUT, || async {
+        (rig.guest_calls().len() == 2).then_some(())
+    })
+    .await;
+    rig.wait_for_captain_idle(mid).await;
+    assert!(down.vm_ids().is_empty());
+    let (status, _) = rig
+        .daemon
+        .patch(
+            &path,
+            &json!({"profile_ids":[first["id"]],"fallback":"local","max_parallel":1}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    rig.daemon.send_chat(mid, None, "host fallback").await;
+    rig.wait_for_reply(mid, None, "Ran on this machine because the only VM slot")
+        .await;
+    rig.wait_for_reply(mid, None, "REPLY_FROM_THE_HOST").await;
+}
+
+#[tokio::test]
+async fn policy_balance_caps_reuse_queue_and_cancel() -> Result<(), Box<dyn std::error::Error>> {
+    use helmroom_core::{MissionId, Principal, ProviderPlan, WorkerId, WorkspaceId};
+    use helmroom_server::sandbox::{CancelToken, TurnStage, manager::TurnPlacement};
+    let rig = rig().await;
+    let d = &rig.daemon;
+    let a = rig.profile("One", "isolated_per_agent").await;
+    let b = rig.profile("Two", "isolated_per_agent").await;
+    let mission = d.create_mission("Balanced", None).await;
+    let Some(id) = mission["id"].as_str() else {
+        panic!("missing mission")
+    };
+    let mid = MissionId::parse(id)?;
+    let path = format!("/v1/missions/{id}/sandbox-policy");
+    let (status, body) = d
+        .patch(
+            &path,
+            &json!({"mode":"on","profile_ids":[a,b],"routing":"balance_load","max_parallel":1}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ws = WorkspaceId::default_workspace();
+    let op = Principal::operator(ws.clone(), "test");
+    let worker = |name: &str| {
+        d.state
+            .store
+            .spawn_worker(&op, &mid, name, "Work", ProviderPlan::Claude)
+            .map(|w| w.id)
+    };
+    let one = worker("Atlas")?;
+    let two = worker("Nova")?;
+    let manager = &d.state.sandboxes;
+    let started = std::sync::atomic::AtomicBool::new(false);
+    let stage = |s| {
+        if matches!(s, TurnStage::Waiting(1, 1)) {
+            started.store(true, std::sync::atomic::Ordering::Release);
+        }
+    };
+    let Some(profile) = manager.resolve_for_turn(&ws, &mid, Some(&one))? else {
+        panic!("missing profile")
+    };
+    let start = |worker: WorkerId, token: CancelToken| {
+        let profile = profile.clone();
+        let mid = &mid;
+        let stage = &stage;
+        async move {
+            manager
+                .begin_turn(profile, mid, Some(&worker), None, &[], &token, stage)
+                .await
+        }
+    };
+    let (first, second) = tokio::join!(
+        start(one.clone(), CancelToken::new()),
+        start(two.clone(), CancelToken::new())
+    );
+    let TurnPlacement::Remote(first) = first? else {
+        panic!("unexpected local")
+    };
+    assert_eq!(first.profile.id.as_str(), a);
+    assert!(matches!(second, Err(err) if err.message.contains("1 of 1")));
+    assert!(
+        manager
+            .fork_instance(&op, &first.instance.id, None)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        start(one.clone(), CancelToken::new()).await?,
+        TurnPlacement::Remote(_)
+    ));
+    assert_eq!(
+        d.patch(&path, &json!({"fallback":"queue"})).await.0,
+        StatusCode::OK
+    );
+    let token = CancelToken::new();
+    let mut waiting = Box::pin(start(two.clone(), token.clone()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+            .await
+            .is_err()
+    );
+    assert!(started.load(std::sync::atomic::Ordering::Acquire));
+    token.cancel();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await?
+            .is_err()
+    );
+    let mut waiting = Box::pin(start(two.clone(), CancelToken::new()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+            .await
+            .is_err()
+    );
+    manager.pause_instance(&op, &first.instance.id).await?;
+    let TurnPlacement::Remote(second) =
+        tokio::time::timeout(Duration::from_secs(5), waiting).await??
+    else {
+        panic!("unexpected local")
+    };
+    assert_eq!(second.profile.id.as_str(), a);
+    assert!(
+        manager
+            .resume_instance(&op, &first.instance.id)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        d.patch(&path, &json!({"max_parallel":2})).await.0,
+        StatusCode::OK
+    );
+    let TurnPlacement::Remote(next) = start(one, CancelToken::new()).await? else {
+        panic!("unexpected local")
+    };
+    assert_eq!(next.profile.id.as_str(), b);
+    Ok(())
+}
+
+#[tokio::test]
+async fn policy_never_falls_back_for_credentials_or_disabled_profiles()
+-> Result<(), Box<dyn std::error::Error>> {
+    use helmroom_core::{MissionId, WorkspaceId};
+    use helmroom_server::sandbox::{CancelToken, manager::TurnPlacement};
+    let rig = rig().await;
+    let d = &rig.daemon;
+    let a = rig.profile("Primary", "shared_captain").await;
+    let b = rig.profile("Backup", "shared_captain").await;
+    let mission = d.create_mission("Guarded", None).await;
+    let Some(id) = mission["id"].as_str() else {
+        panic!("missing mission")
+    };
+    let mid = MissionId::parse(id)?;
+    let path = format!("/v1/missions/{id}/sandbox-policy");
+    let (status, body) = d
+        .patch(&path, &json!({"mode":"on","profile_ids":[a,b]}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ws = WorkspaceId::default_workspace();
+    let manager = &d.state.sandboxes;
+    let Some(profile) = manager.resolve_for_turn(&ws, &mid, None)? else {
+        panic!("missing profile")
+    };
+    let cancel = CancelToken::new();
+    let start = || manager.begin_turn(profile.clone(), &mid, None, None, &[], &cancel, &|_| {});
+    rig.rack.state.lock().create_reply = Some((
+        502,
+        "text/html".into(),
+        BAD_GATEWAY_PAGE.as_bytes().to_vec(),
+    ));
+    assert!(matches!(start().await,Err(err) if err.message.contains("Primary, Backup")));
+    assert_eq!(
+        d.patch(&path, &json!({"fallback":"local"})).await.0,
+        StatusCode::OK
+    );
+    assert!(
+        matches!(start().await?,TurnPlacement::Local(reason) if reason.contains("Primary, Backup"))
+    );
+    rig.rack.state.lock().create_reply =
+        Some((401, "text/plain".into(), b"bad credential".to_vec()));
+    assert!(start().await.is_err());
+    for profile in [a, b] {
+        assert_eq!(
+            d.patch(
+                &format!("/v1/sandboxes/profiles/{profile}"),
+                &json!({"enabled":false})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    assert!(manager.resolve_for_turn(&ws, &mid, None).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn policy_live_room_reports_occupancy_and_wakes_after_pause() {
+    let rig = rig().await;
+    let d = &rig.daemon;
+    let first = rig.profile("Original", "shared_captain").await;
+    let second = rig.profile("Replacement", "shared_captain").await;
+    let mission = d.create_mission("Queue", Some(&first)).await;
+    let Some(id) = mission["id"].as_str() else {
+        panic!("missing mission")
+    };
+    d.send_chat(id, None, "warm up").await;
+    rig.wait_for_reply(id, None, "REPLY_FROM_INSIDE_THE_VM")
+        .await;
+    rig.wait_for_captain_idle(id).await;
+    let rows = d.instances(id).await;
+    let Some(vm) = rows[0]["id"].as_str() else {
+        panic!("missing VM")
+    };
+    let path = format!("/v1/missions/{id}/sandbox-policy");
+    assert_eq!(
+        d.patch(
+            &path,
+            &json!({"mode":"on","profile_ids":[second],"max_parallel":1})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    d.send_chat(id, None, "test limit").await;
+    rig.wait_for_reply(id, None, "1 of 1 slots in use").await;
+    assert_eq!(
+        d.patch(&path, &json!({"fallback":"queue"})).await.0,
+        StatusCode::OK
+    );
+    d.send_chat(id, None, "queued turn").await;
+    wait_for("slot occupancy in the live room", TURN_TIMEOUT, || async {
+        let state = rig.captain_run_state(id).await;
+        (state["detail"] == "Waiting for a VM slot (1/1 in use)…").then_some(())
+    })
+    .await;
+    assert_eq!(
+        d.post(&format!("/v1/sandboxes/instances/{vm}/pause"), &json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    wait_for("queued turn to run", TURN_TIMEOUT, || async {
+        (rig.guest_calls().len() == 2).then_some(())
+    })
+    .await;
+    rig.wait_for_captain_idle(id).await;
+    assert_eq!(rig.host_calls(), 0);
+}

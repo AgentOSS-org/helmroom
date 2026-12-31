@@ -1126,3 +1126,41 @@ fn the_cli_does_not_depend_on_the_size_of_the_main_threads_stack() {
         assert!(!output.stdout.is_empty(), "{case:?}");
     }
 }
+
+#[test]
+fn policy_show_and_set_use_mission_routes_and_preserve_order() {
+    let home = TempHome::new();
+    let daemon = MockDaemon::start(|_| stand_in_refusal());
+    let mid = "m-0b188170bb";
+    let show = run(cli(&home.path, &daemon.url()).args(["sandbox", "policy", "show", mid]));
+    assert_eq!(show.status.code(), Some(5), "{}", stderr(&show));
+    assert_eq!(daemon.take()[0].line(), format!("GET /v1/missions/{mid}"));
+    let set = run(cli(&home.path, &daemon.url()).args([
+        "sandbox",
+        "policy",
+        "set",
+        mid,
+        "--mode",
+        "on",
+        "--profiles",
+        &format!("{OTHER_PROFILE},{PROFILE}"),
+        "--routing",
+        "balance",
+        "--scope",
+        "crew-only",
+        "--max-parallel",
+        "4",
+        "--fallback",
+        "queue",
+    ]));
+    assert_eq!(set.status.code(), Some(5), "{}", stderr(&set));
+    let seen = daemon.take();
+    assert_eq!(
+        seen[0].line(),
+        format!("PATCH /v1/missions/{mid}/sandbox-policy")
+    );
+    assert_eq!(
+        seen[0].json(),
+        json!({"mode":"on","profile_ids":[OTHER_PROFILE,PROFILE],"routing":"balance_load","scope":"crew_only","max_parallel":4,"fallback":"queue"})
+    );
+}

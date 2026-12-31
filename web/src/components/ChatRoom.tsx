@@ -3135,6 +3135,7 @@ export const ChatRoom = memo(function ChatRoom({
                         type="button"
                         className={`chat-meta-pill sbx-meta-pill sbx-meta-pill-${sandboxPillTone}`}
                         data-meta-pill="sandbox"
+                        aria-label={`Sandbox controls for ${activeName} · ${sandboxPillLabel}`}
                         data-sandbox-tone={sandboxPillTone}
                         onClick={onOpenSandboxControls}
                         title={sandboxPillTitle || `Sandbox of ${activeName}`}

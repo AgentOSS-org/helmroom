@@ -33,6 +33,7 @@ import type {
   SandboxInstance,
   SandboxKindInfo,
   SandboxProfile,
+  MissionSandboxPolicy,
   ScheduledPrompt,
   SharedFile,
   SharedFileMeta,
@@ -124,6 +125,7 @@ import {
   type RoomSandboxStatus,
   type SandboxErrorText,
   type SandboxRoomNote,
+  movePoolProfile,
   type SandboxSettingsRequest,
 } from "./utils/sandboxes";
 import { sandboxAgentAccountNote } from "./utils/sandboxOnboarding";
@@ -323,7 +325,7 @@ const LiveChatRoom = memo(function LiveChatRoom({
     <ChatRoom
       {...props}
       runStatus={runStatus}
-      sandboxPillLabel={sandbox.visible ? sandbox.label : ""}
+      sandboxPillLabel={sandbox.visible ? sandbox.label : "Sandbox"}
       sandboxPillTone={sandbox.tone}
       sandboxPillTitle={sandbox.title}
     />
@@ -2541,12 +2543,25 @@ export function App() {
     refreshSandboxInstances,
   ]);
 
-  const handleAssignCaptainSandbox = useCallback(
-    async (missionId: string, profileId: string | null) => {
-      const updated = await client.updateMission(missionId, { sandbox_profile_id: profileId });
+  const saveSandboxPolicy = useCallback(
+    async (missionId: string, policy: MissionSandboxPolicy) => {
+      const updated = await client.updateSandboxPolicy(missionId, policy);
       setMissions((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
     },
     [client],
+  );
+
+  const handleAssignCaptainSandbox = useCallback(
+    async (missionId: string, profileId: string | null, from?: string) => {
+      const policy = missions.find((m) => m.id === missionId)?.sandbox_policy;
+      if (from && policy?.mode === "on") {
+        const target = sandboxProfiles.find((p) => p.id === profileId) ?? null;
+        return saveSandboxPolicy(missionId, movePoolProfile(policy, from, target));
+      }
+      const updated = await client.updateMission(missionId, { sandbox_profile_id: profileId });
+      setMissions((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+    },
+    [client, missions, sandboxProfiles, saveSandboxPolicy],
   );
 
   const handleAssignWorkerSandbox = useCallback(
@@ -2735,7 +2750,6 @@ export function App() {
         ? { profileId: asked.profileId, focusInputId: asked.focusInputId }
         : null,
     );
-    setSandboxControlsOpen(false);
     setNewCaptainOpen(false);
     setEditingCaptain(null);
     setNewProjectOpen(false);
@@ -3023,7 +3037,6 @@ export function App() {
       setAccountConnectRequest(
         PROVIDER_PLANS.find((plan) => plan.id === provider)?.id ?? null,
       );
-      setSandboxControlsOpen(false);
       openSettings("usage");
     },
     [openSettings],
@@ -4456,7 +4469,8 @@ export function App() {
             accounts={sandboxAccounts}
             onClose={closeSandboxControls}
             onInstancesChanged={refreshSandboxInstances}
-            onAssignCaptain={handleAssignCaptainSandbox}
+            suspended={settingsOpen}
+            onSavePolicy={saveSandboxPolicy}
             onAssignWorker={handleAssignWorkerSandbox}
             onOpenSandboxSettings={openSandboxSettings}
             onProfileSaved={handleSandboxProfileSaved}

@@ -1,11 +1,11 @@
 //! Runs a turn's provider CLI inside a sandbox VM instead of on this machine.
 // why: a sandboxed turn writes the same three run files a local one does, so everything that reads a turn (the stream parser, usage, cancel, replies) works unchanged; a turn with no sandbox profile takes the first branch and never touches anything here
 
+use crate::sandbox::manager::TurnPlacement;
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use helmroom_core::CaptainError;
 use helmroom_core::auth::Principal;
@@ -60,6 +60,8 @@ const GUEST_CREDENTIAL_ENV: &[&str] = &[
 /// How far a sandboxed turn has come, as the room shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TurnStage {
+    Waiting(usize, u32),
+    Host,
     /// The VM is being found, woken or created.
     StartingVm,
     /// The VM runs; the workspace and the attached skills are being copied into it.
@@ -69,17 +71,10 @@ pub(super) enum TurnStage {
 }
 
 impl TurnStage {
-    const fn from_u8(raw: u8) -> Self {
-        match raw {
-            0 => Self::StartingVm,
-            1 => Self::Copying,
-            _ => Self::Running,
-        }
-    }
-
     const fn note_stage(self) -> &'static str {
         match self {
-            Self::StartingVm => SandboxRunNote::STARTING_VM,
+            Self::Waiting(..) | Self::StartingVm => SandboxRunNote::STARTING_VM,
+            Self::Host => SandboxRunNote::RUNNING,
             Self::Copying => SandboxRunNote::COPYING,
             Self::Running => SandboxRunNote::RUNNING,
         }
@@ -106,25 +101,29 @@ pub(super) struct RemoteRun {
     pub(super) done: CancelToken,
     pub(super) state_key: String,
     /// Where attached skills live in the guest, so reads of them are recognized in the stream.
-    pub(super) guest_skills_dir: String,
+    pub(super) guest_skills_dir: Mutex<String>,
     /// The provider's display name, for the lines the room shows.
-    pub(super) provider_name: &'static str,
+    provider_name: Mutex<&'static str>,
     /// The Captain or crewmate the turn belongs to.
     pub(super) agent_name: String,
     /// No credential of the agent's account entered the VM, because the account is signed in on this machine only.
     pub(super) host_only_account: bool,
     // why: the task that runs the turn cannot reach the supervisor, so it leaves its progress here and the loop that tails the turn reports it
-    stage: AtomicU8,
+    stage: Mutex<TurnStage>,
     failure: Mutex<Option<SandboxFailure>>,
 }
 
 impl RemoteRun {
     pub(super) fn stage(&self) -> TurnStage {
-        TurnStage::from_u8(self.stage.load(Ordering::Acquire))
+        *self.stage.lock()
     }
 
     fn set_stage(&self, stage: TurnStage) {
-        self.stage.store(stage as u8, Ordering::Release);
+        *self.stage.lock() = stage;
+    }
+
+    fn provider_name(&self) -> &'static str {
+        *self.provider_name.lock()
     }
 
     pub(super) fn failure(&self) -> Option<SandboxFailure> {
@@ -272,25 +271,40 @@ pub(super) fn report_stage(
     stage: TurnStage,
 ) {
     let sup = state_target.sup;
+    if stage == TurnStage::Host {
+        sup.clear_sandbox_note(&remote.state_key);
+        state_target.set(
+            "thinking",
+            "Running on this machine because a sandbox was unavailable.",
+        );
+        return;
+    }
+    let waiting = if let TurnStage::Waiting(used, limit) = stage {
+        format!("Waiting for a VM slot ({used}/{limit} in use)…")
+    } else {
+        String::new()
+    };
     sup.set_sandbox_note(
         &remote.state_key,
         SandboxRunNote {
             stage: stage.note_stage().to_string(),
-            provider: remote.provider_name.to_string(),
-            detail: String::new(),
+            provider: remote.provider_name().to_string(),
+            detail: waiting.clone(),
         },
     );
     let (phase, detail) = match stage {
+        TurnStage::Waiting(..) | TurnStage::Host => ("starting", waiting),
         TurnStage::StartingVm => (
             "starting",
-            format!("Starting VM in {}...", remote.provider_name),
+            format!("Starting VM in {}...", remote.provider_name()),
         ),
         TurnStage::Copying => ("starting", "Copying workspace...".to_string()),
         TurnStage::Running => (
             "thinking",
             format!(
                 "Running {} in {}...",
-                remote.agent_name, remote.provider_name
+                remote.agent_name,
+                remote.provider_name()
             ),
         ),
     };
@@ -313,7 +327,7 @@ pub(super) fn settle_outcome(
                 &remote.state_key,
                 SandboxRunNote {
                     stage: SandboxRunNote::FAILED.to_string(),
-                    provider: remote.provider_name.to_string(),
+                    provider: remote.provider_name().to_string(),
                     detail: failure.summary,
                 },
             );
@@ -328,7 +342,7 @@ pub(super) fn settle_outcome(
         return;
     }
     sup.clear_sandbox_note(&remote.state_key);
-    if !remote.host_only_account || out.succeeded_cleanly() {
+    if remote.stage() == TurnStage::Host || !remote.host_only_account || out.succeeded_cleanly() {
         return;
     }
     let stderr = strip_benign_shim_stderr(&out.stderr_raw);
@@ -350,7 +364,7 @@ pub(super) fn settle_outcome(
         return;
     }
     let name = provider.display_name();
-    let sandbox = remote.provider_name;
+    let sandbox = remote.provider_name();
     let quoted: String = said
         .lines()
         .next()
@@ -381,7 +395,9 @@ struct PumpJob {
     skills: Vec<AttachedSkillRef>,
     provider: ProviderPlan,
     args: Vec<String>,
-    envs: Vec<(String, String)>,
+    resolved: PathBuf,
+    base_envs: Vec<(String, String)>,
+    account_envs: Vec<(String, String)>,
     host_workdir: PathBuf,
     stdout_path: PathBuf,
     stderr_path: PathBuf,
@@ -449,6 +465,7 @@ pub(super) fn launch_harness(
         state_target,
         Arc::clone(manager),
         profile,
+        resolved,
         runs_dir,
         run_id,
         attempt,
@@ -491,6 +508,7 @@ pub(super) fn spawn_sandboxed(
     state_target: &RunStateTarget<'_>,
     manager: Arc<SandboxManager>,
     profile: SandboxProfile,
+    resolved: &Path,
     runs_dir: &Path,
     run_id: &str,
     attempt: u32,
@@ -531,11 +549,11 @@ pub(super) fn spawn_sandboxed(
         cancel: CancelToken::new(),
         done: CancelToken::new(),
         state_key: run_state_key(state_target.mission_id, state_target.worker_id),
-        guest_skills_dir: format!("{}/skills", profile.guest_state_dir()),
-        provider_name: profile.kind.display_name(),
+        guest_skills_dir: Mutex::new(format!("{}/skills", profile.guest_state_dir())),
+        provider_name: Mutex::new(profile.kind.display_name()),
         agent_name: resolve_run_actor_name(state_target),
         host_only_account: !carries_credential(&envs),
-        stage: AtomicU8::new(TurnStage::StartingVm as u8),
+        stage: Mutex::new(TurnStage::StartingVm),
         failure: Mutex::new(None),
     });
     sup.sandbox_runs
@@ -543,7 +561,9 @@ pub(super) fn spawn_sandboxed(
         .insert(run_id.to_string(), Arc::clone(&remote));
     report_stage(state_target, &remote, TurnStage::StartingVm);
     let job = PumpJob {
-        envs,
+        resolved: resolved.to_owned(),
+        base_envs: base_envs.to_vec(),
+        account_envs: account_envs.to_vec(),
         manager,
         profile,
         mission_id: state_target.mission_id.clone(),
@@ -676,13 +696,74 @@ async fn pump(job: PumpJob) {
     write_exit_code(&job.exit_path, code);
 }
 
+/// Keep the same run files and cancellation handle while using only the
+/// operator-approved host environment. No guest credentials or paths are reused.
+async fn run_locally(job: &PumpJob, notice: &str) -> std::io::Result<i32> {
+    let mut cmd = super::provider_command(&job.resolved);
+    super::strip_host_provider_envs(&mut cmd);
+    if let Some(bin) = super::resolve_helmroom_cli_binary() {
+        cmd.env("HELMROOM_BIN", &bin).env("CAPTAIN_BIN", bin);
+    }
+    cmd.args(&job.args)
+        .current_dir(&job.host_workdir)
+        .stdin(std::process::Stdio::null())
+        .stdout(create_private_run_file(&job.stdout_path)?)
+        .stderr(create_private_run_file(&job.stderr_path)?)
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    for (key, value) in job.base_envs.iter().chain(&job.account_envs) {
+        cmd.env(key, value);
+    }
+    if job.remote.cancel.is_cancelled() {
+        return Ok(EXIT_CANCELLED);
+    }
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let mut guard = super::KillOnDrop(pid);
+    if let Some((_, path)) = job
+        .base_envs
+        .iter()
+        .find(|(key, _)| key == "HELMROOM_SKILLS_DIR")
+    {
+        *job.remote.guest_skills_dir.lock() = path.clone();
+    }
+    job.remote.set_stage(TurnStage::Host);
+    if let Err(err) = job.manager.record_host_fallback(
+        &job.profile,
+        &job.mission_id,
+        job.worker_id.as_ref(),
+        notice,
+    ) {
+        tracing::error!(reason=%err,"could not record local fallback");
+        append_stderr(&job.stderr_path, notice);
+    }
+    let status = tokio::select! {
+        ()=job.remote.cancel.cancelled()=>{
+            if let Some(pid)=pid{super::kill_process_tree(pid,true).await;}
+            let _=child.kill().await;
+            EXIT_CANCELLED
+        }
+        result=child.wait()=>result?.code().unwrap_or(EXIT_SANDBOX_FAILED)
+    };
+    guard.0 = None;
+    if let Some(pid) = pid {
+        super::kill_process_tree(pid, false).await;
+    }
+    Ok(status)
+}
+
 /// Prepares the VM, runs the provider CLI in it with its output going to the run files, and copies the agent's files back.
 async fn run_in_sandbox(job: &PumpJob) -> i32 {
     let cancel = &job.remote.cancel;
     let remote = Arc::clone(&job.remote);
     let on_stage = move |stage: PrepareStage| {
         remote.set_stage(match stage {
-            PrepareStage::StartingVm => TurnStage::StartingVm,
+            PrepareStage::Waiting(used, limit) => TurnStage::Waiting(used, limit),
+            PrepareStage::StartingVm(kind) => {
+                *remote.provider_name.lock() = kind.display_name();
+                TurnStage::StartingVm
+            }
             PrepareStage::CopyingWorkspace => TurnStage::Copying,
         });
     };
@@ -699,7 +780,19 @@ async fn run_in_sandbox(job: &PumpJob) -> i32 {
         )
         .await
     {
-        Ok(turn) => turn,
+        Ok(TurnPlacement::Remote(turn)) => turn,
+        Ok(TurnPlacement::Local(notice)) => {
+            if cancel.is_cancelled() {
+                return EXIT_CANCELLED;
+            }
+            return match run_locally(job, &notice).await {
+                Ok(code) => code,
+                Err(err) => {
+                    append_stderr(&job.stderr_path, &format!("Local fallback failed: {err}"));
+                    EXIT_SANDBOX_FAILED
+                }
+            };
+        }
         Err(err) => {
             if cancel.is_cancelled() {
                 return EXIT_CANCELLED;
@@ -711,7 +804,7 @@ async fn run_in_sandbox(job: &PumpJob) -> i32 {
             );
             // why: the provider CLI never ran, so the failure is kept apart from its error output and the room does not blame it
             *job.remote.failure.lock() = Some(start_failure(
-                job.remote.provider_name,
+                job.remote.provider_name(),
                 &job.remote.agent_name,
                 &err,
             ));
@@ -721,6 +814,8 @@ async fn run_in_sandbox(job: &PumpJob) -> i32 {
     if cancel.is_cancelled() {
         return EXIT_CANCELLED;
     }
+    *job.remote.provider_name.lock() = turn.profile.kind.display_name();
+    *job.remote.guest_skills_dir.lock() = turn.guest_skills_dir.clone();
     job.remote.set_stage(TurnStage::Running);
     for note in &turn.pushed.skipped {
         tracing::warn!(
@@ -729,7 +824,13 @@ async fn run_in_sandbox(job: &PumpJob) -> i32 {
         );
     }
 
-    let spec = guest_exec_spec(&turn, job.provider, &job.args, &job.envs, &job.host_workdir);
+    let envs = guest_envs(
+        &turn.profile,
+        job.provider,
+        &job.base_envs,
+        &job.account_envs,
+    );
+    let spec = guest_exec_spec(&turn, job.provider, &job.args, &envs, &job.host_workdir);
     let (tx, mut rx) = mpsc::channel::<ExecEvent>(256);
     let stdout_path = job.stdout_path.clone();
     let stderr_path = job.stderr_path.clone();
@@ -793,7 +894,7 @@ async fn run_in_sandbox(job: &PumpJob) -> i32 {
                 "a command could not be run in a sandbox"
             );
             *job.remote.failure.lock() = Some(exec_failure(
-                job.remote.provider_name,
+                job.remote.provider_name(),
                 &job.remote.agent_name,
                 &err,
             ));

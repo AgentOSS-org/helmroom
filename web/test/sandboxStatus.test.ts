@@ -21,6 +21,7 @@ import {
   sandboxCapabilitiesForKind,
   sandboxFailureKind,
   sandboxMoveTargets,
+  movePoolProfile,
   sandboxProfileLabel,
   sandboxProfileNamedAfterProvider,
   sandboxProfileReadiness,
@@ -510,4 +511,39 @@ describe("addresses a VM hands out", () => {
       ],
     );
   });
+});
+
+
+it("shows role scope, counts secondary profiles and keeps a pool ordered on move", () => {
+  const profiles = [profile(), profile({ id: "sbx-box", name: "boxd.sh", kind: "boxd" })];
+  const policy = {
+    mode: "on",
+    profile_ids: ["sbx-boat", "sbx-box"],
+    scope: "crew_only",
+    max_parallel: 4,
+    routing: "failover_order",
+    fallback: "queue",
+  } as const;
+  const mission = {
+    id: "m-a",
+    captain_name: "Atlas",
+    sandbox_profile_id: "sbx-boat",
+    sandbox_policy: policy,
+  };
+  const args = { mission, worker: null, project: null, profiles, instances: [] };
+  assert.equal(describeRoomSandbox(args).label, "Crew: boat.dev + boxd.sh");
+  assert.equal(sandboxProfileUsers("sbx-box", [], [mission], [], []).length, 1);
+  assert.deepEqual(movePoolProfile(policy, "sbx-boat", profiles[1]!), {
+    ...policy,
+    profile_ids: ["sbx-box"],
+  });
+  assert.deepEqual(movePoolProfile(policy, "sbx-box", null), { ...policy, profile_ids: ["sbx-boat"] });
+  assert.equal(
+    describeRoomSandbox({
+      ...args,
+      mission: { ...mission, sandbox_policy: { ...policy, mode: "off" } },
+      project: { sandbox_profile_id: "sbx-box" },
+    }).placement,
+    "host",
+  );
 });

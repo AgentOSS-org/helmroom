@@ -73,7 +73,7 @@ interface ProfileCardProps {
   /** Called once the profile is gone, so the keyboard is not left on a card that no longer exists. */
   readonly onDeleted: () => void;
   readonly onAssignProject: (projectId: string, profileId: string | null) => Promise<void>;
-  readonly onAssignCaptain: (missionId: string, profileId: string | null) => Promise<void>;
+  readonly onAssignCaptain: (missionId: string, profileId: string | null, from?: string) => Promise<void>;
   readonly onAssignWorker?: ((workerId: string, profileId: string | null) => Promise<void>) | undefined;
   readonly onOpenAccounts?: ((provider?: ProviderPlan) => void) | undefined;
 }
@@ -255,7 +255,7 @@ function SandboxProfileCard({
           if (user.type === "project") {
             await onAssignProject(user.id, target);
           } else if (user.type === "captain") {
-            await onAssignCaptain(user.id, target);
+            await onAssignCaptain(user.id, target, profile.id);
           } else if (onAssignWorker) {
             await onAssignWorker(user.id, target);
           }

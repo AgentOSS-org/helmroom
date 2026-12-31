@@ -39,12 +39,14 @@ pub use provider::{
 pub use sandbox::{
     CreateSandboxProfileRequest, DeleteSandboxProfileResponse, DestroySandboxResponse,
     ExposeSandboxPortRequest, ForkSandboxRequest, ListSandboxInstancesResponse,
-    ListSandboxKindsResponse, ListSandboxProfilesResponse, ProbeSandboxPreviewRequest,
-    RestoreSandboxRequest, SandboxCapabilities, SandboxDetectResponse, SandboxExposedPortResponse,
-    SandboxInstance, SandboxInstanceId, SandboxKind, SandboxKindInfo, SandboxProbePreviewResponse,
-    SandboxProbeResponse, SandboxProfile, SandboxProfileId, SandboxProviderDetection,
-    SandboxSnapshotResponse, SandboxState, SandboxTopology, SnapshotSandboxRequest,
-    UpdateSandboxProfileRequest, UpdateWorkerSandboxRequest, resolve_sandbox_profile_id,
+    ListSandboxKindsResponse, ListSandboxProfilesResponse, MissionSandboxPolicy,
+    ProbeSandboxPreviewRequest, RestoreSandboxRequest, SandboxCapabilities, SandboxDetectResponse,
+    SandboxExposedPortResponse, SandboxInstance, SandboxInstanceId, SandboxKind, SandboxKindInfo,
+    SandboxPolicyFallback, SandboxPolicyMode, SandboxPolicyScope, SandboxPoolRouting,
+    SandboxProbePreviewResponse, SandboxProbeResponse, SandboxProfile, SandboxProfileId,
+    SandboxProviderDetection, SandboxSnapshotResponse, SandboxState, SandboxTopology,
+    SnapshotSandboxRequest, UpdateSandboxProfileRequest, UpdateWorkerSandboxRequest,
+    resolve_sandbox_profile_id,
 };
 pub use schedules::{
     CronSchedule, MAX_ACTIVE_SCHEDULES_PER_MISSION, MIN_INTERVAL_SECS, OverlapPolicy, ScheduleId,
