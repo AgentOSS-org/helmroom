@@ -3081,21 +3081,6 @@ export function App() {
     [client, refreshActiveRoom],
   );
 
-  const handleTogglePauseFleet = useCallback(
-    async (paused: boolean) => {
-      const mid = desiredMissionIdRef.current;
-      if (!mid) {
-        return;
-      }
-      const updated = await client.pauseMissionProgress(mid, paused);
-      missionProgressCacheRef.current.set(mid, updated);
-      if (desiredMissionIdRef.current === mid) {
-        setMissionProgress(updated);
-      }
-    },
-    [client],
-  );
-
   const handleRespondCard = useCallback(
     async (card: ChatCard, payload: RespondChatCardRequest) => {
       const res = await client.respondChatCard(card.mission_id, card.id, payload);
@@ -3847,7 +3832,6 @@ export function App() {
                     onCancelTurn={handleCancelTurn}
                     onSendChat={handleSendChat}
                     missionProgress={missionProgress}
-                    onTogglePauseFleet={handleTogglePauseFleet}
                     onRespondCard={handleRespondCard}
                   />
                 )}

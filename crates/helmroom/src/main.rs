@@ -40,7 +40,7 @@ use helmroom_core::security::{
 };
 use helmroom_core::types::{
     AccountId, ChatMessage, InboxItem, InboxKind, Mission, MissionId, MissionMessage, Project,
-    ProjectId, SharedFile, Worker, WorkerId,
+    ProjectId, SharedFile, Worker, WorkerId, WorkerRole,
 };
 use reqwest::Method;
 use serde_json::json;
@@ -576,6 +576,11 @@ struct SpawnArgs {
     avatar: Option<String>,
     #[arg(long, help = "Short task title")]
     title: String,
+    #[arg(
+        long,
+        help = "Optional specialist role (general|scout|researcher|implementer|reviewer|evaluator)"
+    )]
+    role: Option<String>,
     #[arg(long, help = "Instructions for the crewmate")]
     prompt: String,
     #[arg(
@@ -1921,6 +1926,7 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                     name,
                     avatar,
                     title,
+                    role,
                     prompt,
                     provider,
                     model,
@@ -1930,6 +1936,7 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                 } = *args;
                 let mid = MissionId::parse(&mission)?;
                 let parent_wid = parent_worker.as_deref().map(WorkerId::parse).transpose()?;
+                let parsed_role = role.as_deref().map(WorkerRole::parse).transpose()?;
                 let prov = provider.as_deref().map(ProviderPlan::parse).transpose()?;
                 let eff_reasoning = reasoning
                     .as_deref()
@@ -1942,6 +1949,7 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                     name,
                     avatar,
                     title,
+                    role: parsed_role,
                     prompt,
                     provider: prov,
                     model,
@@ -1988,14 +1996,20 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                         } else {
                             w.state.as_str().to_string()
                         };
+                        let role_tag = if w.role != WorkerRole::General {
+                            format!(" [{}]", w.role.as_str())
+                        } else {
+                            String::new()
+                        };
                         print_out(&format!(
-                            "{:<12} d{:<2} {:<10} {:<16} {:<11} {}",
+                            "{:<12} d{:<2} {:<10} {:<16} {:<11} {}{}",
                             w.id.as_str(),
                             w.depth,
                             w.name,
                             state_label,
                             w.provider.display_name(),
-                            w.title
+                            w.title,
+                            role_tag
                         ));
                     }
                 }

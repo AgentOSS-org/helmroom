@@ -171,6 +171,7 @@ async fn reorder_captains_intra_project_cross_project_cli_and_fail_closed() -> T
             name: Some("Scout".to_string()),
             avatar: Some("compass".to_string()),
             title: "Stay attached across reorder".to_string(),
+            role: None,
             prompt: "Keep running".to_string(),
             provider: Some(ProviderPlan::Codex),
             model: None,

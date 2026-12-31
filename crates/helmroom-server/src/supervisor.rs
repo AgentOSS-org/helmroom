@@ -8258,16 +8258,25 @@ fn build_captain_system_prompt(
         } else {
             format!("Captain \"{parent}\"")
         };
+        let role_tag = if w.role != helmroom_core::types::WorkerRole::General {
+            format!(", role: {}", w.role.as_str())
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "Your identity: Crewmate \"{}\" (id: {}, depth: {}, parent: {}, title: \"{}\") under Captain \"{}\" (mission: {}).",
+            "Your identity: Crewmate \"{}\" (id: {}, depth: {}, parent: {}, title: \"{}\"{}) under Captain \"{}\" (mission: {}).",
             w.name,
             w.id.as_str(),
             w.depth,
             parent_desc,
             w.title,
+            role_tag,
             mission.captain_name,
             mission.id.as_str()
         ));
+        if let Some(guidance) = w.role.briefing_guidance() {
+            lines.push(guidance.to_string());
+        }
     } else {
         let mut head = format!(
             "Your identity: Captain \"{}\" (mission: {}).",
@@ -8391,7 +8400,7 @@ fn build_captain_system_prompt(
         );
     }
     lines.push(
-        "- Progress banner & interactive chat cards (optional; use for hillclimbing, benchmarks, A/B reviews, or visual checks so the human sees plain-English status and clicks decisions directly in chat): `helmroom progress show|set|clear --mission \"$HELMROOM_MISSION_ID\" ...` (supports sealed holdout `vault_path` locks enforced against crewmates) and `helmroom card post|list|update --mission \"$HELMROOM_MISSION_ID\" ...` (`decision`, `notice`, `media_compare`, `ab_pick`)"
+        "- Progress banner, benchmarks, lineage & interactive chat cards (optional; use for hillclimbing, benchmarks, idea convergence, or A/B reviews): `helmroom progress show|set|clear --mission \"$HELMROOM_MISSION_ID\" ...` (supports `benchmarks` X×Y×Z matrices, `lineage` + idea lifecycle stages, and sealed holdout `vault_path` locks enforced against crewmates) and `helmroom card post|list|update --mission \"$HELMROOM_MISSION_ID\" ...` (`decision`, `notice`, `media_compare`, `ab_pick`). Specialist roles on `helmroom crewmate spawn`: `--role scout|researcher|implementer|reviewer|evaluator`."
             .to_string(),
     );
     lines.push(

@@ -148,6 +148,7 @@ async fn move_captain_between_projects_and_update_emoji_icons() -> TestResult {
             name: Some("Scout".to_string()),
             avatar: Some("emoji:🦊".to_string()),
             title: "Pre-move worker".to_string(),
+            role: None,
             prompt: "Keep running across move".to_string(),
             provider: Some(ProviderPlan::Codex),
             model: None,

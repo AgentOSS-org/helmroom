@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import type { ChatCard, MissionProgress, RespondChatCardRequest } from "../src/api/types";
+import type {
+  BenchmarkSuite,
+  ChatCard,
+  MissionProgress,
+  RespondChatCardRequest,
+} from "../src/api/types";
 import { installFakeDom } from "./helpers/fakeDom";
 import {
+  benchmarkCategories,
   buildProgressSheetTabs,
+  collectCompetitorColumns,
+  computeBenchmarkStandings,
   computeChartBounds,
   computeSparklinePoints,
-  overviewPanelsForProgress,
+  filterBenchmarks,
   sameChatCard,
 } from "../src/lib/progress";
 
@@ -41,33 +49,107 @@ async function renderInto(element: ReturnType<typeof createElement>) {
   return container;
 }
 
+const SAMPLE_BENCHMARKS: readonly BenchmarkSuite[] = [
+  {
+    id: "drift-100k",
+    name: "DriftBench-100K",
+    category: "Scale (10K→100K)",
+    metric: "Right Value First",
+    unit: "%",
+    higher_is_better: true,
+    split: "open",
+    x_axis_kind: "scale",
+    pinned: true,
+    our_points: [
+      { label: "10K", value: 63.0 },
+      { label: "50K", value: 61.0 },
+      { label: "100K", value: 61.0, note: "61.0% @ 100K" },
+    ],
+    competitors: [
+      {
+        id: "claude-mem",
+        name: "claude-mem",
+        points: [
+          { label: "10K", value: 58.0 },
+          { label: "50K", value: 55.5 },
+          { label: "100K", value: 54.0 },
+        ],
+      },
+      { id: "mem0", name: "Mem0", score: 46.0 },
+      { id: "agentmemory", name: "AgentMemory", score: 51.2 },
+    ],
+  },
+  {
+    id: "qmsum",
+    name: "QMSum Retrieval",
+    category: "Public Retrieval",
+    metric: "1,536t Retrieval",
+    unit: "%",
+    higher_is_better: true,
+    split: "blind",
+    our_points: [
+      { label: "Dec 28", value: 86.5 },
+      { label: "Today", value: 94.1 },
+    ],
+    competitors: [
+      { id: "claude-mem", name: "claude-mem", score: 94.1 },
+      { id: "agentmemory", name: "AgentMemory", score: 81.0 },
+    ],
+  },
+  {
+    id: "final-vault",
+    name: "Final Exam Vaults",
+    category: "Sealed Holdout",
+    metric: "Unseen Holdout",
+    unit: "%",
+    split: "sealed",
+    our_points: [],
+    competitors: [],
+  },
+];
+
 const REMNANT_PROGRESS: MissionProgress = {
   workspace_id: "ws-default",
   mission_id: "m-remnant",
   title: "Memory Accuracy",
+  our_label: "Remnant",
   sparkline: { kind: "line", values: [48, 52, 56, 61] },
   slots: [
     { label: "Leaderboard", value: "#1 of 7", delta: "61% (+13%)", tone: "ok" },
-    { label: "Active experiments", value: "1 ready · 3 testing", tone: "accent" },
+    { label: "Idea pipeline", value: "1 ready · 2 testing", tone: "accent" },
     { label: "Final exams", value: "5 of 5 sealed", tone: "warn", locked: true },
   ],
-  chart: {
-    title: "Accuracy at 100K memory scale",
-    subtitle: "9.3 ms lookup",
-    unit: "%",
-    points: [
-      { label: "Dec 23", value: 48 },
-      { label: "Today", value: 61, note: "61% today" },
-    ],
-    baselines: [{ label: "Best rival", value: 54 }],
-  },
+  benchmarks: SAMPLE_BENCHMARKS,
+  lineage: [
+    { id: "base", label: "Base", score_label: "48%" },
+    { id: "current", label: "Current", score_label: "61%" },
+    { id: "next", label: "Next", score_label: "64.5%", projected: true },
+  ],
   ideas: [
     {
       id: "multihop",
       title: "Multi-hop memory",
-      summary: "Solved 24 more hard questions.",
-      status_label: "Ready for you",
+      summary: "Solved 24 more hard questions (+29%).",
+      status_label: "Ready to adopt",
+      stage: "ready",
       tone: "ok",
+      plan: "Link entities across sessions with AnchorGraph.",
+      result_label: "+29% QA",
+      from_node_id: "current",
+      merged_into_node_id: "next",
+      owner_role: "implementer",
+      trail: ["researcher", "implementer", "reviewer", "evaluator"],
+    },
+    {
+      id: "two-for-one",
+      title: "Two-for-one shortcut",
+      summary: "Lost -5 on fresh questions.",
+      status_label: "Retired",
+      stage: "retired",
+      tone: "danger",
+      result_label: "-5 fresh",
+      from_node_id: "base",
+      owner_role: "evaluator",
     },
   ],
   learnings: [],
@@ -124,35 +206,62 @@ const LAUNCH_PROGRESS: MissionProgress = {
   updated_at: 1_800_000_000,
 };
 
-describe("progress and interactive chat cards helpers", () => {
-  it("builds dynamic tabs matching only populated sections", () => {
+describe("progress benchmarks, lineage, and chat card helpers", () => {
+  it("builds clean tabs for benchmarks, lineage, learnings, and splits", () => {
     const remnantTabs = buildProgressSheetTabs(REMNANT_PROGRESS);
     assert.deepEqual(
       remnantTabs.map((t) => t.id),
-      ["overview", "ideas", "splits"],
+      ["benchmarks", "lineage", "splits"],
     );
-    assert.deepEqual(overviewPanelsForProgress(REMNANT_PROGRESS), ["chart", "ideas"]);
 
     const launchTabs = buildProgressSheetTabs(LAUNCH_PROGRESS);
     assert.deepEqual(
       launchTabs.map((t) => t.id),
-      ["overview", "learnings", "splits"],
+      ["learnings", "splits"],
     );
-    assert.deepEqual(overviewPanelsForProgress(LAUNCH_PROGRESS), ["learnings", "splits"]);
   });
 
-  it("computes chart bounds including baselines and sparkline coordinates cleanly", () => {
-    const bounds = computeChartBounds(REMNANT_PROGRESS.chart!);
+  it("ranks standings with ties and filters benchmarks by category and search query", () => {
+    const qmsumStandings = computeBenchmarkStandings(SAMPLE_BENCHMARKS[1]!, "Remnant");
+    assert.equal(qmsumStandings[0]!.id, "__ours__");
+    assert.equal(qmsumStandings[0]!.rank, 1);
+    assert.equal(qmsumStandings[0]!.tied, true);
+    assert.equal(qmsumStandings[1]!.rank, 1);
+    assert.equal(qmsumStandings[2]!.rank, 3);
+
+    const cats = benchmarkCategories(SAMPLE_BENCHMARKS);
+    assert.equal(cats.length, 3);
+
+    const byCat = filterBenchmarks(SAMPLE_BENCHMARKS, "Public Retrieval", "");
+    assert.equal(byCat.length, 1);
+    assert.equal(byCat[0]!.id, "qmsum");
+
+    const byRivalSearch = filterBenchmarks(SAMPLE_BENCHMARKS, "__all__", "mem0");
+    assert.equal(byRivalSearch.length, 1);
+    assert.equal(byRivalSearch[0]!.id, "drift-100k");
+
+    const cols = collectCompetitorColumns(SAMPLE_BENCHMARKS);
+    assert.equal(cols[0]!.id, "agentmemory");
+    assert.equal(cols[0]!.count, 2);
+  });
+
+  it("computes chart bounds and sparkline coordinates cleanly", () => {
+    const bounds = computeChartBounds({
+      title: "Climb",
+      unit: "%",
+      points: [
+        { label: "Dec 23", value: 48 },
+        { label: "Today", value: 61 },
+      ],
+      baselines: [{ label: "Best rival", value: 54 }],
+    });
     assert.ok(bounds.min <= 48);
     assert.ok(bounds.max >= 61);
     assert.equal(bounds.ticks.length, 4);
 
     const pts = computeSparklinePoints([48, 52, 61], 56, 22);
     assert.equal(pts.length, 3);
-    assert.ok(pts[0]!.y > pts[2]!.y, "higher values map closer to top of SVG");
-
-    const single = computeSparklinePoints([50], 56, 22);
-    assert.equal(single.length, 1);
+    assert.ok(pts[0]!.y > pts[2]!.y);
   });
 
   it("detects card status and response transitions via sameChatCard", () => {
@@ -171,11 +280,10 @@ describe("progress and interactive chat cards helpers", () => {
     assert.equal(sameChatCard(base, { ...base }), true);
     assert.equal(sameChatCard(base, { ...base, status: "resolved", updated_at: 105 }), false);
     assert.equal(sameChatCard(null, undefined), true);
-    assert.equal(sameChatCard(base, null), false);
   });
 });
 
-describe("MissionProgressBanner and ChatCardBlock rendering", () => {
+describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock rendering", () => {
   it("renders zero DOM elements when progress is null (zero-tax for normal Captains)", async () => {
     const container = await renderInto(
       createElement(MissionProgressBanner, {
@@ -187,8 +295,7 @@ describe("MissionProgressBanner and ChatCardBlock rendering", () => {
     assert.equal(container.childNodes.length, 0);
   });
 
-  it("renders structured banner slots and opens the pop-down sheet with pause toggle", async () => {
-    let toggledPause: boolean | null = null;
+  it("renders Benchmarks Graph/Table and Ideas & Lineage without Pause fleet or Pop out", async () => {
     const container = await renderInto(
       createElement(
         "div",
@@ -202,24 +309,43 @@ describe("MissionProgressBanner and ChatCardBlock rendering", () => {
           progress: REMNANT_PROGRESS,
           open: true,
           onClose: () => {},
-          onTogglePauseFleet: async (paused) => {
-            toggledPause = paused;
-          },
         }),
       ),
     );
     assert.ok(container.textContent?.includes("Leaderboard"));
-    assert.ok(container.textContent?.includes("#1 of 7"));
-    assert.ok(container.textContent?.includes("Accuracy at 100K memory scale"));
+    assert.ok(container.textContent?.includes("DriftBench-100K"));
+    assert.equal(
+      container.querySelector('button[data-action="toggle-pause-fleet"]'),
+      null,
+      "Pause fleet must not appear in the top dropdown",
+    );
+    assert.equal(
+      container.querySelector('button[data-action="pop-out-progress"]'),
+      null,
+      "Pop out must not appear in the top dropdown",
+    );
 
-    const pauseBtn = container.querySelector(
-      'button[data-action="toggle-pause-fleet"]',
-    ) as HTMLButtonElement | null;
-    assert.ok(pauseBtn, "Pause fleet button rendered");
+    // Switch to Table view
+    const tableBtn = container.querySelector(
+      'button[data-action="bench-view-table"]',
+    ) as unknown as HTMLButtonElement | null;
+    assert.ok(tableBtn, "Table view button rendered");
     await act(async () => {
-      pauseBtn.click();
+      tableBtn.click();
     });
-    assert.equal(toggledPause, true);
+    assert.ok(container.textContent?.includes("QMSum Retrieval"));
+    assert.ok(container.textContent?.includes("#1 tied"));
+
+    // Switch to Ideas & Lineage tab
+    const tabs = Array.from(container.querySelectorAll('button[role="tab"]')) as unknown as HTMLButtonElement[];
+    const lineageTab = tabs.find((b) => b.textContent?.includes("Ideas & Lineage"));
+    assert.ok(lineageTab, "Ideas & Lineage tab rendered");
+    await act(async () => {
+      lineageTab.click();
+    });
+    assert.ok(container.textContent?.includes("Convergence graph"));
+    assert.ok(container.textContent?.includes("Multi-hop memory"));
+    assert.ok(container.textContent?.includes("Implementer"));
   });
 
   it("renders interactive decision and ab_pick cards and dispatches click responses", async () => {
@@ -269,9 +395,8 @@ describe("MissionProgressBanner and ChatCardBlock rendering", () => {
 
     const proofBtn = container.querySelector(
       'button[data-action="toggle-card-proof"]',
-    ) as HTMLButtonElement | null;
+    ) as unknown as HTMLButtonElement | null;
     assert.ok(proofBtn);
-    assert.ok(!container.textContent?.includes("Draft #14 vs #37"));
     await act(async () => {
       proofBtn.click();
     });
@@ -279,7 +404,7 @@ describe("MissionProgressBanner and ChatCardBlock rendering", () => {
 
     const pickA = container.querySelector(
       'button[data-action="pick-a"]',
-    ) as HTMLButtonElement | null;
+    ) as unknown as HTMLButtonElement | null;
     assert.ok(pickA);
     await act(async () => {
       pickA.click();

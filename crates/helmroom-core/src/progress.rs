@@ -5,13 +5,17 @@ use serde::{Deserialize, Serialize};
 use crate::clock::Timestamp;
 use crate::error::{CaptainError, ErrorCode};
 use crate::security::{sanitize_user_text, validate_shared_rel_path};
-use crate::types::{ChatMessage, MissionId, WorkerId, WorkspaceId};
+use crate::types::{ChatMessage, MissionId, WorkerId, WorkerRole, WorkspaceId};
 
 pub const MAX_BANNER_SLOTS: usize = 4;
 pub const MAX_SPARKLINE_POINTS: usize = 32;
 pub const MAX_CHART_POINTS: usize = 48;
 pub const MAX_CHART_BASELINES: usize = 6;
-pub const MAX_PROGRESS_IDEAS: usize = 48;
+pub const MAX_BENCHMARKS: usize = 64;
+pub const MAX_BENCHMARK_POINTS: usize = 48;
+pub const MAX_BENCHMARK_COMPETITORS: usize = 20;
+pub const MAX_LINEAGE_NODES: usize = 32;
+pub const MAX_PROGRESS_IDEAS: usize = 96;
 pub const MAX_PROGRESS_LEARNINGS: usize = 64;
 pub const MAX_PROGRESS_SPLITS: usize = 16;
 pub const MAX_CARD_ACTIONS: usize = 6;
@@ -19,7 +23,11 @@ pub const MAX_CARD_COMPARISON_ITEMS: usize = 4;
 pub const MAX_CARD_FRAME_SETS: usize = 8;
 pub const MAX_CARD_AB_OPTIONS: usize = 4;
 pub const MAX_CARD_DETAILS_BYTES: usize = 16 * 1024;
-pub const MAX_PROGRESS_JSON_BYTES: usize = 256 * 1024;
+pub const MAX_PROGRESS_JSON_BYTES: usize = 512 * 1024;
+
+const fn default_true() -> bool {
+    true
+}
 
 fn validate_slug_id(label: &str, raw: &str, max_len: usize) -> Result<String, CaptainError> {
     let trimmed = raw.trim();
@@ -330,6 +338,237 @@ impl ProgressChart {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchmarkSplit {
+    #[default]
+    Open,
+    Blind,
+    Sealed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchmarkObservation {
+    pub label: String,
+    pub value: f64,
+    #[serde(default)]
+    pub projected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+}
+
+impl BenchmarkObservation {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        Ok(Self {
+            label: sanitize_user_text("benchmark.point.label", &self.label, 48)?,
+            value: validate_finite("benchmark.point.value", self.value)?,
+            projected: self.projected,
+            note: opt_text("benchmark.point.note", self.note.as_deref(), 160)?,
+            rev: opt_text("benchmark.point.rev", self.rev.as_deref(), 48)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchmarkCompetitor {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<BenchmarkObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl BenchmarkCompetitor {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        if self.points.len() > MAX_BENCHMARK_POINTS {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_BENCHMARK_POINTS} competitor points are allowed."),
+                "Keep competitor time/scale observations to 48 or fewer.",
+            ));
+        }
+        let score = self
+            .score
+            .map(|v| validate_finite("benchmark.competitor.score", v))
+            .transpose()?;
+        let points = self
+            .points
+            .iter()
+            .map(BenchmarkObservation::validate)
+            .collect::<Result<Vec<_>, _>>()?;
+        if score.is_none() && points.is_empty() {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "Competitor '{}' requires either a score or at least one observation point.",
+                    self.name
+                ),
+                "Provide score or points on each benchmark competitor.",
+            ));
+        }
+        Ok(Self {
+            id: validate_slug_id("benchmark.competitor.id", &self.id, 64)?,
+            name: sanitize_user_text("benchmark.competitor.name", &self.name, 80)?,
+            score,
+            points,
+            note: opt_text("benchmark.competitor.note", self.note.as_deref(), 160)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchmarkSuite {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub metric: String,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default = "default_true")]
+    pub higher_is_better: bool,
+    #[serde(default)]
+    pub split: BenchmarkSplit,
+    #[serde(default)]
+    pub x_axis_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_max: Option<f64>,
+    #[serde(default)]
+    pub our_points: Vec<BenchmarkObservation>,
+    #[serde(default)]
+    pub competitors: Vec<BenchmarkCompetitor>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+impl BenchmarkSuite {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        if self.our_points.len() > MAX_BENCHMARK_POINTS {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_BENCHMARK_POINTS} benchmark points are allowed."),
+                "Keep benchmark checkpoints to 48 or fewer.",
+            ));
+        }
+        if self.competitors.len() > MAX_BENCHMARK_COMPETITORS {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "At most {MAX_BENCHMARK_COMPETITORS} competitors per benchmark are allowed."
+                ),
+                "Trim competitors per benchmark to 20 or fewer.",
+            ));
+        }
+        let y_min = self
+            .y_min
+            .map(|v| validate_finite("benchmark.y_min", v))
+            .transpose()?;
+        let y_max = self
+            .y_max
+            .map(|v| validate_finite("benchmark.y_max", v))
+            .transpose()?;
+        if let (Some(lo), Some(hi)) = (y_min, y_max)
+            && lo >= hi
+        {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "benchmark.y_min must be strictly less than benchmark.y_max.",
+                "Set y_min < y_max or omit both to auto-scale.",
+            ));
+        }
+        let category = if self.category.trim().is_empty() {
+            "General".to_string()
+        } else {
+            sanitize_user_text("benchmark.category", &self.category, 64)?
+        };
+        let metric = if self.metric.trim().is_empty() {
+            String::new()
+        } else {
+            sanitize_user_text("benchmark.metric", &self.metric, 80)?
+        };
+        let unit = if self.unit.trim().is_empty() {
+            String::new()
+        } else {
+            sanitize_user_text("benchmark.unit", &self.unit, 16)?
+        };
+        let x_axis_kind = if self.x_axis_kind.trim().is_empty() {
+            "time".to_string()
+        } else {
+            sanitize_user_text("benchmark.x_axis_kind", &self.x_axis_kind, 24)?
+        };
+        Ok(Self {
+            id: validate_slug_id("benchmark.id", &self.id, 64)?,
+            name: sanitize_user_text("benchmark.name", &self.name, 120)?,
+            category,
+            metric,
+            unit,
+            higher_is_better: self.higher_is_better,
+            split: self.split,
+            x_axis_kind,
+            subtitle: opt_text("benchmark.subtitle", self.subtitle.as_deref(), 200)?,
+            y_min,
+            y_max,
+            our_points: self
+                .our_points
+                .iter()
+                .map(BenchmarkObservation::validate)
+                .collect::<Result<Vec<_>, _>>()?,
+            competitors: self
+                .competitors
+                .iter()
+                .map(BenchmarkCompetitor::validate)
+                .collect::<Result<Vec<_>, _>>()?,
+            pinned: self.pinned,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineageNode {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_label: Option<String>,
+    #[serde(default)]
+    pub projected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+impl LineageNode {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        Ok(Self {
+            id: validate_slug_id("lineage.id", &self.id, 64)?,
+            label: sanitize_user_text("lineage.label", &self.label, 48)?,
+            score_label: opt_text("lineage.score_label", self.score_label.as_deref(), 32)?,
+            projected: self.projected,
+            summary: opt_text("lineage.summary", self.summary.as_deref(), 240)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdeaStage {
+    Queued,
+    #[default]
+    Testing,
+    Reviewing,
+    Ready,
+    Adopted,
+    Retired,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressIdea {
     pub id: String,
@@ -337,19 +576,57 @@ pub struct ProgressIdea {
     pub summary: String,
     pub status_label: String,
     #[serde(default)]
+    pub stage: IdeaStage,
+    #[serde(default)]
     pub tone: ProgressTone,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_role: Option<WorkerRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trail: Vec<WorkerRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
 }
 
 impl ProgressIdea {
     pub fn validate(&self) -> Result<Self, CaptainError> {
+        let from_node_id = self
+            .from_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| validate_slug_id("idea.from_node_id", s, 64))
+            .transpose()?;
+        let merged_into_node_id = self
+            .merged_into_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| validate_slug_id("idea.merged_into_node_id", s, 64))
+            .transpose()?;
         Ok(Self {
             id: validate_slug_id("idea.id", &self.id, 64)?,
             title: sanitize_user_text("idea.title", &self.title, 120)?,
             summary: sanitize_user_text("idea.summary", &self.summary, 320)?,
             status_label: sanitize_user_text("idea.status_label", &self.status_label, 48)?,
+            stage: self.stage,
             tone: self.tone,
+            plan: opt_text("idea.plan", self.plan.as_deref(), 512)?,
+            result_label: opt_text("idea.result_label", self.result_label.as_deref(), 64)?,
+            from_node_id,
+            merged_into_node_id,
+            owner_role: self.owner_role,
+            owner_name: opt_text("idea.owner_name", self.owner_name.as_deref(), 64)?,
+            trail: self.trail.iter().copied().take(8).collect(),
             details: opt_text("idea.details", self.details.as_deref(), 4096)?,
         })
     }
@@ -437,11 +714,17 @@ pub struct MissionProgressPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub our_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sparkline: Option<SparklineConfig>,
     #[serde(default)]
     pub slots: Vec<BannerSlot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chart: Option<ProgressChart>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub benchmarks: Vec<BenchmarkSuite>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lineage: Vec<LineageNode>,
     #[serde(default)]
     pub ideas: Vec<ProgressIdea>,
     #[serde(default)]
@@ -462,11 +745,25 @@ impl MissionProgressPayload {
                 "Provide 1 to 4 concise banner slots (3 is recommended).",
             ));
         }
+        if self.benchmarks.len() > MAX_BENCHMARKS {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_BENCHMARKS} benchmark suites are allowed."),
+                "Keep benchmarks to 64 or fewer.",
+            ));
+        }
+        if self.lineage.len() > MAX_LINEAGE_NODES {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_LINEAGE_NODES} lineage checkpoints are allowed."),
+                "Keep mainline checkpoints to 32 or fewer.",
+            ));
+        }
         if self.ideas.len() > MAX_PROGRESS_IDEAS {
             return Err(CaptainError::new(
                 ErrorCode::InvalidInput,
-                format!("At most {MAX_PROGRESS_IDEAS} active ideas are allowed."),
-                "Keep active ideas to 48 or fewer.",
+                format!("At most {MAX_PROGRESS_IDEAS} ideas are allowed."),
+                "Keep ideas to 96 or fewer.",
             ));
         }
         if self.learnings.len() > MAX_PROGRESS_LEARNINGS {
@@ -485,6 +782,7 @@ impl MissionProgressPayload {
         }
         let clean = Self {
             title: opt_text("progress.title", self.title.as_deref(), 120)?,
+            our_label: opt_text("progress.our_label", self.our_label.as_deref(), 48)?,
             sparkline: self
                 .sparkline
                 .as_ref()
@@ -500,6 +798,16 @@ impl MissionProgressPayload {
                 .as_ref()
                 .map(ProgressChart::validate)
                 .transpose()?,
+            benchmarks: self
+                .benchmarks
+                .iter()
+                .map(BenchmarkSuite::validate)
+                .collect::<Result<Vec<_>, _>>()?,
+            lineage: self
+                .lineage
+                .iter()
+                .map(LineageNode::validate)
+                .collect::<Result<Vec<_>, _>>()?,
             ideas: self
                 .ideas
                 .iter()
@@ -1020,6 +1328,7 @@ mod tests {
     fn progress_payload_validates_slots_and_vault_paths() {
         let valid = MissionProgressPayload {
             title: Some("Memory Layer".into()),
+            our_label: Some("Remnant".into()),
             sparkline: Some(SparklineConfig {
                 kind: SparklineKind::Line,
                 values: vec![48.0, 54.0, 61.0],
@@ -1034,6 +1343,8 @@ mod tests {
                 locked: false,
             }],
             chart: None,
+            benchmarks: Vec::new(),
+            lineage: Vec::new(),
             ideas: Vec::new(),
             learnings: Vec::new(),
             splits: vec![ProgressSplit {

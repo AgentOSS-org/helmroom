@@ -10,7 +10,7 @@ use crate::security::sanitize_user_text;
 use crate::types::{
     AccountId, AgentRunStatus, AuditEntry, ChatMessage, ChatRelation, Event, InboxId, InboxItem,
     InboxKind, Mission, MissionId, MissionMessage, PlanUsageSummary, Project, ProjectId,
-    ProviderAccount, SharedFileMeta, Worker, WorkerDefaults, WorkerId,
+    ProviderAccount, SharedFileMeta, Worker, WorkerDefaults, WorkerId, WorkerRole,
 };
 
 pub use crate::schedules::{
@@ -417,6 +417,8 @@ pub struct SpawnWorkerRequest {
     pub name: Option<String>,
     pub avatar: Option<String>,
     pub title: String,
+    #[serde(default)]
+    pub role: Option<WorkerRole>,
     pub prompt: String,
     pub provider: Option<ProviderPlan>,
     pub model: Option<String>,

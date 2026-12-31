@@ -33,10 +33,11 @@ pub use pins::{
     validate_source_message_id,
 };
 pub use progress::{
-    AbOption, BannerSlot, CardAction, CardActionStyle, CardBarItem, CardComparison, CardId,
-    CardKind, CardResponseRecord, CardStatus, ChartBaseline, ChartPoint, ChatCard, ChatCardPayload,
-    LearningVerdict, ListChatCardsResponse, MediaFrameSet, MediaFrameSide, MissionProgress,
-    MissionProgressPayload, MissionProgressResponse, PauseMissionProgressRequest,
+    AbOption, BannerSlot, BenchmarkCompetitor, BenchmarkObservation, BenchmarkSplit,
+    BenchmarkSuite, CardAction, CardActionStyle, CardBarItem, CardComparison, CardId, CardKind,
+    CardResponseRecord, CardStatus, ChartBaseline, ChartPoint, ChatCard, ChatCardPayload,
+    IdeaStage, LearningVerdict, LineageNode, ListChatCardsResponse, MediaFrameSet, MediaFrameSide,
+    MissionProgress, MissionProgressPayload, MissionProgressResponse, PauseMissionProgressRequest,
     PostChatCardRequest, ProgressChart, ProgressIdea, ProgressLearning, ProgressSplit,
     ProgressTone, RespondChatCardRequest, RespondChatCardResponse, SparklineConfig, SparklineKind,
     UpdateChatCardRequest, UpsertMissionProgressRequest, is_path_inside_vault,
@@ -87,7 +88,7 @@ pub use types::{
     AccountId, AuditEntry, ChatMessage, ChatRelation, Event, InboxId, InboxItem, InboxKind,
     InboxStatus, MAX_PROJECT_NESTING_DEPTH, Mission, MissionId, MissionMessage, MissionStatus,
     PlanUsageSummary, Project, ProjectId, ProviderAccount, SharedFile, SharedFileMeta, TokenUsage,
-    Worker, WorkerDefaults, WorkerId, WorkspaceId,
+    Worker, WorkerDefaults, WorkerId, WorkerRole, WorkspaceId,
 };
 pub use update::{
     ApplySystemUpdateRequest, ApplySystemUpdateResponse, DEFAULT_UPDATE_BASE_URL,

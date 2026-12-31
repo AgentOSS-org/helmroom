@@ -8,7 +8,7 @@ use helmroom_core::contract::{
 };
 use helmroom_core::progress::{ChatCard, MissionProgress, RespondChatCardResponse};
 use helmroom_core::provider::ProviderPlan;
-use helmroom_core::types::{Mission, Worker, WorkspaceId};
+use helmroom_core::types::{Mission, Worker, WorkerRole, WorkspaceId};
 use helmroom_server::{AppConfig, AppState, RuntimeMode, Supervisor, build_router};
 use helmroom_store::CaptainStore;
 use serde_json::{Value, json};
@@ -137,6 +137,7 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
             name: Some("Scout".to_string()),
             avatar: None,
             title: "Explore training split".to_string(),
+            role: Some(WorkerRole::Scout),
             prompt: "Analyze discovery patterns".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-opus-4-6".to_string()),
@@ -149,6 +150,7 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
         .expect("spawn worker");
     assert_eq!(worker_resp.status(), 200);
     let worker: Worker = worker_resp.json().await.expect("worker json");
+    assert_eq!(worker.role, WorkerRole::Scout);
 
     let (_, worker_tok) = state
         .store
@@ -167,11 +169,38 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
     // 2. Captain publishes structured MissionProgress with a sealed holdout vault
     let progress_payload = json!({
         "title": "Memory Accuracy",
+        "our_label": "Remnant",
         "sparkline": { "kind": "line", "values": [48, 52, 56, 61] },
         "slots": [
             { "label": "Leaderboard", "value": "#1 of 7", "delta": "61% (+13%)", "tone": "ok" },
             { "label": "Active experiments", "value": "1 ready · 3 testing", "tone": "accent" },
             { "label": "Final exams", "value": "5 of 5 sealed", "tone": "warn", "locked": true }
+        ],
+        "benchmarks": [
+            {
+                "id": "drift-100k",
+                "name": "DriftBench-100K",
+                "category": "Scale (10K->100K)",
+                "metric": "Right Value First",
+                "unit": "%",
+                "higher_is_better": true,
+                "split": "open",
+                "x_axis_kind": "time",
+                "pinned": true,
+                "our_points": [
+                    { "label": "Dec 23", "value": 48.0 },
+                    { "label": "Today", "value": 61.0, "note": "61.0% today" }
+                ],
+                "competitors": [
+                    { "id": "claude-mem", "name": "claude-mem", "score": 54.0 },
+                    { "id": "mem0", "name": "Mem0", "score": 46.0 }
+                ]
+            }
+        ],
+        "lineage": [
+            { "id": "base", "label": "Base", "score_label": "48%" },
+            { "id": "current", "label": "Current", "score_label": "61%" },
+            { "id": "next", "label": "Next", "score_label": "64.5%", "projected": true }
         ],
         "chart": {
             "title": "Accuracy at 100K memory scale",
@@ -193,7 +222,15 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
                 "title": "Multi-hop memory",
                 "summary": "Solved 24 more hard questions (+29%) with zero regressions.",
                 "status_label": "Ready for you",
-                "tone": "ok"
+                "stage": "ready",
+                "tone": "ok",
+                "plan": "Connect facts across separate sessions via anchor graph.",
+                "result_label": "+29% QA",
+                "from_node_id": "current",
+                "merged_into_node_id": "next",
+                "owner_role": "implementer",
+                "owner_name": "Multi-Hop Engine",
+                "trail": ["researcher", "implementer", "reviewer", "evaluator"]
             }
         ],
         "learnings": [
@@ -251,6 +288,8 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
     assert_eq!(cap_set.status(), 200);
     let saved_prog: MissionProgress = cap_set.json().await.expect("progress json");
     assert_eq!(saved_prog.payload.slots.len(), 3);
+    assert_eq!(saved_prog.payload.benchmarks.len(), 1);
+    assert_eq!(saved_prog.payload.lineage.len(), 3);
     assert!(!saved_prog.paused);
 
     // 3. Sealed holdout vault enforcement at the store/HTTP layer
@@ -415,6 +454,7 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
             name: Some("BlockedScout".to_string()),
             avatar: None,
             title: "Should fail while paused".to_string(),
+            role: None,
             prompt: "Do not start".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-opus-4-6".to_string()),
@@ -458,6 +498,7 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
             name: Some("ResumedScout".to_string()),
             avatar: None,
             title: "Runs after resume".to_string(),
+            role: None,
             prompt: "Continue hillclimbing".to_string(),
             provider: Some(ProviderPlan::Claude),
             model: Some("claude-opus-4-6".to_string()),

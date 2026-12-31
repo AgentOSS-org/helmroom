@@ -1,14 +1,18 @@
 import type {
+  BenchmarkCompetitor,
+  BenchmarkSuite,
   ChatCard,
+  IdeaStage,
   MissionProgress,
   ProgressChart,
+  ProgressIdea,
   ProgressTone,
 } from "../api/types";
 
-export type ProgressSectionKey = "chart" | "ideas" | "learnings" | "splits";
+export type ProgressTabId = "benchmarks" | "lineage" | "learnings" | "splits";
 
 export interface ProgressSheetTab {
-  readonly id: "overview" | ProgressSectionKey;
+  readonly id: ProgressTabId;
   readonly label: string;
   readonly count?: number;
 }
@@ -22,6 +26,24 @@ export interface ChartBounds {
 export interface SparklinePoint {
   readonly x: number;
   readonly y: number;
+}
+
+export interface BenchmarkStandingRow {
+  readonly id: string;
+  readonly name: string;
+  readonly isOurs: boolean;
+  readonly score: number;
+  readonly rank: number;
+  readonly tied: boolean;
+  readonly deltaVsStart?: number | null;
+  readonly gapToBest: number;
+  readonly note?: string | null;
+}
+
+export interface CompetitorColumn {
+  readonly id: string;
+  readonly name: string;
+  readonly count: number;
 }
 
 export function sameChatCard(
@@ -57,75 +79,256 @@ export function toneClassSuffix(tone: ProgressTone | undefined): ProgressTone {
   }
 }
 
-export function populatedProgressSections(
-  progress: MissionProgress,
-): readonly ProgressSectionKey[] {
-  const out: ProgressSectionKey[] = [];
-  if (progress.chart && progress.chart.points.length > 0) {
-    out.push("chart");
+/** Synthesizes a BenchmarkSuite from legacy `progress.chart` when `benchmarks` is empty. */
+export function resolveBenchmarkSuites(progress: MissionProgress): readonly BenchmarkSuite[] {
+  const explicit = progress.benchmarks ?? [];
+  if (explicit.length > 0) {
+    return explicit;
   }
-  if ((progress.ideas?.length ?? 0) > 0) {
-    out.push("ideas");
+  if (!progress.chart || progress.chart.points.length === 0) {
+    return [];
   }
-  if ((progress.learnings?.length ?? 0) > 0) {
-    out.push("learnings");
-  }
-  if ((progress.splits?.length ?? 0) > 0) {
-    out.push("splits");
-  }
-  return out;
+  const c = progress.chart;
+  return [
+    {
+      id: "primary",
+      name: c.title,
+      category: "Primary",
+      metric: c.subtitle ?? "",
+      unit: c.unit ?? "",
+      higher_is_better: true,
+      split: "open",
+      x_axis_kind: "time",
+      subtitle: c.subtitle ?? null,
+      y_min: c.y_min ?? null,
+      y_max: c.y_max ?? null,
+      our_points: c.points.map((p) => ({
+        label: p.label,
+        value: p.value,
+        projected: Boolean(p.projected),
+        note: p.note ?? null,
+      })),
+      competitors: (c.baselines ?? []).map((b, idx) => ({
+        id: `base-${idx}`,
+        name: b.label,
+        score: b.value,
+      })),
+      pinned: true,
+    },
+  ];
 }
 
 export function buildProgressSheetTabs(
   progress: MissionProgress,
 ): readonly ProgressSheetTab[] {
-  const populated = populatedProgressSections(progress);
-  if (populated.length === 0) {
-    return [];
-  }
   const tabs: ProgressSheetTab[] = [];
-  const hasChart = populated.includes("chart");
-  if (populated.length >= 2) {
+  const suites = resolveBenchmarkSuites(progress);
+  if (suites.length > 0) {
     tabs.push({
-      id: "overview",
-      label: hasChart ? "Progress" : "Overview",
+      id: "benchmarks",
+      label: "Benchmarks",
+      count: suites.length,
     });
-  } else if (hasChart) {
-    tabs.push({ id: "chart", label: "Progress" });
   }
-
   const ideasCount = progress.ideas?.length ?? 0;
-  if (ideasCount > 0) {
-    tabs.push({ id: "ideas", label: "Active ideas", count: ideasCount });
+  const lineageCount = progress.lineage?.length ?? 0;
+  if (ideasCount > 0 || lineageCount > 0) {
+    tabs.push({
+      id: "lineage",
+      label: "Ideas & Lineage",
+      count: ideasCount > 0 ? ideasCount : lineageCount,
+    });
   }
   const learningsCount = progress.learnings?.length ?? 0;
   if (learningsCount > 0) {
-    tabs.push({ id: "learnings", label: "What we learned", count: learningsCount });
+    tabs.push({
+      id: "learnings",
+      label: "What we learned",
+      count: learningsCount,
+    });
   }
   const splitsCount = progress.splits?.length ?? 0;
   if (splitsCount > 0) {
-    tabs.push({ id: "splits", label: "Test integrity", count: splitsCount });
+    tabs.push({
+      id: "splits",
+      label: "Test integrity",
+      count: splitsCount,
+    });
   }
   return tabs;
 }
 
-export function overviewPanelsForProgress(
-  progress: MissionProgress,
-): readonly ProgressSectionKey[] {
-  const populated = populatedProgressSections(progress);
-  return populated.slice(0, 2);
+export function benchmarkCategories(
+  suites: readonly BenchmarkSuite[],
+): readonly { readonly name: string; readonly count: number }[] {
+  const counts = new Map<string, number>();
+  for (const s of suites) {
+    const cat = (s.category ?? "").trim() || "General";
+    counts.set(cat, (counts.get(cat) ?? 0) + 1);
+  }
+  return Array.from(counts.entries()).map(([name, count]) => ({ name, count }));
 }
 
-export function computeChartBounds(chart: ProgressChart): ChartBounds {
+export function filterBenchmarks(
+  suites: readonly BenchmarkSuite[],
+  category: string | null,
+  query: string,
+): readonly BenchmarkSuite[] {
+  const q = query.trim().toLowerCase();
+  return suites.filter((s) => {
+    const cat = (s.category ?? "").trim() || "General";
+    if (category && category !== "__all__" && cat !== category) {
+      return false;
+    }
+    if (!q) {
+      return true;
+    }
+    if (
+      s.name.toLowerCase().includes(q) ||
+      cat.toLowerCase().includes(q) ||
+      (s.metric ?? "").toLowerCase().includes(q) ||
+      (s.subtitle ?? "").toLowerCase().includes(q)
+    ) {
+      return true;
+    }
+    return (s.competitors ?? []).some((c) => c.name.toLowerCase().includes(q));
+  });
+}
+
+export function benchmarkActualPoints(suite: BenchmarkSuite) {
+  return (suite.our_points ?? []).filter((p) => !p.projected);
+}
+
+export function benchmarkLatestOurScore(suite: BenchmarkSuite): number | null {
+  const actual = benchmarkActualPoints(suite);
+  if (actual.length === 0) {
+    return null;
+  }
+  return actual[actual.length - 1]!.value;
+}
+
+export function benchmarkOurDelta(suite: BenchmarkSuite): number | null {
+  const actual = benchmarkActualPoints(suite);
+  if (actual.length < 2) {
+    return null;
+  }
+  return Number((actual[actual.length - 1]!.value - actual[0]!.value).toFixed(2));
+}
+
+export function benchmarkCompetitorLatestScore(comp: BenchmarkCompetitor): number | null {
+  if (comp.points && comp.points.length > 0) {
+    return comp.points[comp.points.length - 1]!.value;
+  }
+  if (comp.score != null && Number.isFinite(comp.score)) {
+    return comp.score;
+  }
+  return null;
+}
+
+export function computeBenchmarkStandings(
+  suite: BenchmarkSuite,
+  ourLabel = "Ours",
+): readonly BenchmarkStandingRow[] {
+  const higher = suite.higher_is_better !== false;
+  const entries: Array<{
+    readonly id: string;
+    readonly name: string;
+    readonly isOurs: boolean;
+    readonly score: number;
+    readonly deltaVsStart?: number | null;
+    readonly note?: string | null;
+  }> = [];
+
+  const ourLatest = benchmarkLatestOurScore(suite);
+  if (ourLatest !== null) {
+    entries.push({
+      id: "__ours__",
+      name: ourLabel,
+      isOurs: true,
+      score: ourLatest,
+      deltaVsStart: benchmarkOurDelta(suite),
+      note: benchmarkActualPoints(suite).at(-1)?.note ?? null,
+    });
+  }
+  for (const c of suite.competitors ?? []) {
+    const sc = benchmarkCompetitorLatestScore(c);
+    if (sc !== null) {
+      entries.push({
+        id: c.id,
+        name: c.name,
+        isOurs: false,
+        score: sc,
+        note: c.note ?? c.points?.at(-1)?.note ?? null,
+      });
+    }
+  }
+  entries.sort((a, b) => {
+    const diff = higher ? b.score - a.score : a.score - b.score;
+    if (Math.abs(diff) > 1e-6) {
+      return diff;
+    }
+    if (a.isOurs !== b.isOurs) {
+      return a.isOurs ? -1 : 1;
+    }
+    return a.name.localeCompare(b.name);
+  });
+
+  const bestScore = entries[0]?.score ?? 0;
+  return entries.map((e, idx) => {
+    let rank = 1;
+    for (let j = 0; j < idx; j += 1) {
+      if (Math.abs(entries[j]!.score - e.score) > 1e-6) {
+        rank = j + 2;
+      }
+    }
+    const tied = entries.filter((other) => Math.abs(other.score - e.score) <= 1e-6).length > 1;
+    const gapToBest = Number((e.score - bestScore).toFixed(2));
+    return {
+      ...e,
+      rank,
+      tied,
+      gapToBest,
+    };
+  });
+}
+
+export function collectCompetitorColumns(
+  suites: readonly BenchmarkSuite[],
+): readonly CompetitorColumn[] {
+  const byId = new Map<string, { name: string; count: number }>();
+  for (const s of suites) {
+    if (s.split === "sealed") {
+      continue;
+    }
+    for (const c of s.competitors ?? []) {
+      const existing = byId.get(c.id);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        byId.set(c.id, { name: c.name, count: 1 });
+      }
+    }
+  }
+  return Array.from(byId.entries())
+    .map(([id, info]) => ({ id, name: info.name, count: info.count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+}
+
+export function computeBenchmarkBounds(suite: BenchmarkSuite): ChartBounds {
   const values: number[] = [];
-  for (const p of chart.points) {
+  for (const p of suite.our_points ?? []) {
     if (Number.isFinite(p.value)) {
       values.push(p.value);
     }
   }
-  for (const b of chart.baselines ?? []) {
-    if (Number.isFinite(b.value)) {
-      values.push(b.value);
+  for (const c of suite.competitors ?? []) {
+    if (c.score != null && Number.isFinite(c.score)) {
+      values.push(c.score);
+    }
+    for (const pt of c.points ?? []) {
+      if (Number.isFinite(pt.value)) {
+        values.push(pt.value);
+      }
     }
   }
   let rawMin = values.length > 0 ? Math.min(...values) : 0;
@@ -136,8 +339,17 @@ export function computeChartBounds(chart: ProgressChart): ChartBounds {
   }
   const span = rawMax - rawMin;
   const pad = Math.max(span * 0.14, 2);
-  let min = chart.y_min != null && Number.isFinite(chart.y_min) ? chart.y_min : Math.floor((rawMin - pad) / 5) * 5;
-  let max = chart.y_max != null && Number.isFinite(chart.y_max) ? chart.y_max : Math.ceil((rawMax + pad) / 5) * 5;
+  let min =
+    suite.y_min != null && Number.isFinite(suite.y_min)
+      ? suite.y_min
+      : Math.max(0, Math.floor((rawMin - pad) / 5) * 5);
+  let max =
+    suite.y_max != null && Number.isFinite(suite.y_max)
+      ? suite.y_max
+      : Math.ceil((rawMax + pad) / 5) * 5;
+  if (suite.unit === "%" && max > 100 && rawMax <= 100) {
+    max = 100;
+  }
   if (max <= min) {
     max = min + 10;
   }
@@ -146,6 +358,27 @@ export function computeChartBounds(chart: ProgressChart): ChartBounds {
     Math.abs(v - Math.round(v)) < 0.05 ? Math.round(v) : Number(v.toFixed(1)),
   );
   return { min, max, ticks };
+}
+
+export function computeChartBounds(chart: ProgressChart): ChartBounds {
+  return computeBenchmarkBounds({
+    id: "chart",
+    name: chart.title,
+    unit: chart.unit ?? "",
+    y_min: chart.y_min ?? null,
+    y_max: chart.y_max ?? null,
+    our_points: chart.points.map((p) => ({
+      label: p.label,
+      value: p.value,
+      projected: Boolean(p.projected),
+      note: p.note ?? null,
+    })),
+    competitors: (chart.baselines ?? []).map((b, i) => ({
+      id: `b-${i}`,
+      name: b.label,
+      score: b.value,
+    })),
+  });
 }
 
 export function computeSparklinePoints(
@@ -174,8 +407,39 @@ export function computeSparklinePoints(
 }
 
 export function formatChartValue(value: number, unit?: string | null): string {
-  const clean = Math.abs(value - Math.round(value)) < 0.05
-    ? String(Math.round(value))
-    : value.toFixed(1);
+  const clean =
+    Math.abs(value - Math.round(value)) < 0.05
+      ? String(Math.round(value))
+      : value.toFixed(1);
   return unit ? `${clean}${unit}` : clean;
+}
+
+export function formatSignedDelta(delta: number, unit?: string | null): string {
+  const sign = delta > 0 ? "+" : delta < 0 ? "−" : "";
+  const abs = Math.abs(delta);
+  const clean = Math.abs(abs - Math.round(abs)) < 0.05 ? String(Math.round(abs)) : abs.toFixed(1);
+  return unit ? `${sign}${clean}${unit}` : `${sign}${clean}`;
+}
+
+export function ideaStageLabel(stage: IdeaStage | undefined): string {
+  switch (stage) {
+    case "queued":
+      return "To test";
+    case "testing":
+      return "Testing";
+    case "reviewing":
+      return "Reviewing";
+    case "ready":
+      return "Ready";
+    case "adopted":
+      return "Adopted";
+    case "retired":
+      return "Retired";
+    default:
+      return "Testing";
+  }
+}
+
+export function normalizeIdeaStage(idea: ProgressIdea): IdeaStage {
+  return idea.stage ?? "testing";
 }

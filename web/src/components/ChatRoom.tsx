@@ -190,7 +190,6 @@ interface Props {
   readonly sandboxPillTitle?: string | undefined;
   readonly onOpenSandboxControls?: (() => void) | undefined;
   readonly missionProgress?: MissionProgress | null | undefined;
-  readonly onTogglePauseFleet?: ((paused: boolean) => Promise<void>) | undefined;
 }
 
 const GAP_DIVIDER_SECS = 45 * 60;
@@ -1857,7 +1856,6 @@ export const ChatRoom = memo(function ChatRoom({
   sandboxPillTitle,
   onOpenSandboxControls,
   missionProgress = null,
-  onTogglePauseFleet,
   onRespondCard,
 }: Props) {
   const [progressSheetOpen, setProgressSheetOpen] = useState(false);
@@ -3364,7 +3362,6 @@ export const ChatRoom = memo(function ChatRoom({
           progress={activeMissionProgress}
           open={progressSheetOpen}
           onClose={() => setProgressSheetOpen(false)}
-          onTogglePauseFleet={onTogglePauseFleet}
         />
         <div className="chat-scroll-pane">
           <div

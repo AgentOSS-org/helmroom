@@ -785,9 +785,12 @@ pub fn progress_mcp_tool_schemas() -> Vec<Value> {
                 "properties": {
                     "mission_id": { "type": "string" },
                     "title": { "type": "string" },
+                    "our_label": { "type": "string" },
                     "sparkline": { "type": "object" },
                     "slots": { "type": "array", "items": { "type": "object" } },
                     "chart": { "type": "object" },
+                    "benchmarks": { "type": "array", "items": { "type": "object" } },
+                    "lineage": { "type": "array", "items": { "type": "object" } },
                     "ideas": { "type": "array", "items": { "type": "object" } },
                     "learnings": { "type": "array", "items": { "type": "object" } },
                     "splits": { "type": "array", "items": { "type": "object" } },

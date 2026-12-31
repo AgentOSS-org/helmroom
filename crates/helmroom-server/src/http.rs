@@ -5461,13 +5461,14 @@ async fn spawn_worker_on_pool(
         return err_response(err);
     }
     let spawn_provider = req.provider.or(Some(effective_provider));
-    let worker = match state.store.spawn_worker_with_profile(
+    let worker = match state.store.spawn_worker_with_role(
         &principal,
         &req.mission_id,
         req.parent_worker_id.as_ref(),
         req.name.as_deref(),
         req.avatar.as_deref(),
         &req.title,
+        req.role.unwrap_or_default(),
         &req.prompt,
         spawn_provider,
         req.model.as_deref(),

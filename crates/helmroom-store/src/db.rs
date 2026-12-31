@@ -31,7 +31,7 @@ use helmroom_core::types::{
     InboxKind, InboxStatus, MAX_PROJECT_NESTING_DEPTH, Mission, MissionId, MissionMessage,
     MissionStatus, PlanUsageSummary, Project, ProjectId, PromptCacheTelemetry, ProviderAccount,
     SharedFile, SharedFileMeta, TokenUsage, UsageBucket, Worker, WorkerDefaults, WorkerId,
-    WorkspaceId,
+    WorkerRole, WorkspaceId,
 };
 use parking_lot::Mutex;
 use rusqlite::{
@@ -128,16 +128,17 @@ const MIGRATIONS: &[(i64, &str)] = &[
         31,
         include_str!("../migrations/031_mission_progress_and_cards.sql"),
     ),
+    (32, include_str!("../migrations/032_worker_roles.sql")),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
 
 const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id";
 
-const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id";
+const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, role";
 
 // why: list views never render full prompts, summaries, or touched files, which are nearly all of the bytes in a large fleet
-const WORKER_LITE_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, '' AS prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, '[]' AS touched_files_json, overlap_with_json, substr(last_summary, 1, 240) AS last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id";
+const WORKER_LITE_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, '' AS prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, '[]' AS touched_files_json, overlap_with_json, substr(last_summary, 1, 240) AS last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, role";
 
 const ACCOUNT_SELECT_COLS: &str = "id, workspace_id, provider, label, config_dir, env_var_name, secret_value, enabled, is_default, five_hour_left_pct, five_hour_resets_at, weekly_left_pct, weekly_resets_at, credit_balance_micros, local_tokens_5h, local_tokens_7d, cache_hit_pct, estimated_cost_micros, status_note, last_probed_at, created_at, updated_at, auth_method, workspace_ref, usage_buckets_json, cli_command";
 
@@ -476,6 +477,7 @@ impl CaptainStore {
                     29 => table_has_column(&tx, "missions", "sandbox_profile_id")?,
                     // why: the rebuild copies only the pre-v30 columns, so running it twice would blank the recorded base revisions
                     30 => table_has_column(&tx, "skill_proposals", "base_fingerprint")?,
+                    32 => table_has_column(&tx, "workers", "role")?,
                     _ => false,
                 };
                 if !skip_sql {
@@ -2365,6 +2367,38 @@ impl CaptainStore {
         reasoning_effort: Option<ReasoningEffort>,
         account_id: Option<&AccountId>,
     ) -> Result<Worker, CaptainError> {
+        self.spawn_worker_with_role(
+            principal,
+            mission_id,
+            parent_worker_id,
+            name,
+            avatar,
+            title,
+            WorkerRole::General,
+            prompt,
+            provider,
+            model,
+            reasoning_effort,
+            account_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_worker_with_role(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        parent_worker_id: Option<&WorkerId>,
+        name: Option<&str>,
+        avatar: Option<&str>,
+        title: &str,
+        role: WorkerRole,
+        prompt: &str,
+        provider: Option<ProviderPlan>,
+        model: Option<&str>,
+        reasoning_effort: Option<ReasoningEffort>,
+        account_id: Option<&AccountId>,
+    ) -> Result<Worker, CaptainError> {
         principal.require_scope(Scope::WorkerSpawn)?;
         principal.require_mission_access(mission_id)?;
         if parent_worker_id.is_none() {
@@ -2522,7 +2556,7 @@ impl CaptainStore {
 
         tx.execute(
             // why: a crewmate starts in the sandbox its parent crewmate was put into, so one that was moved into a VM cannot spawn its way back out
-            "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, last_summary, created_at, updated_at, sandbox_profile_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'queued', 'ready in chatroom', ?16, ?16, (SELECT sandbox_profile_id FROM workers WHERE workspace_id = ?2 AND id = ?4))",
+            "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, role, prompt, provider, model, reasoning_effort, branch, worktree_path, state, last_summary, created_at, updated_at, sandbox_profile_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'queued', 'ready in chatroom', ?17, ?17, (SELECT sandbox_profile_id FROM workers WHERE workspace_id = ?2 AND id = ?4))",
             params![
                 worker_id.as_str(),
                 principal.workspace_id.as_str(),
@@ -2533,6 +2567,7 @@ impl CaptainStore {
                 clean_name,
                 clean_avatar,
                 clean_title,
+                role.as_str(),
                 clean_prompt,
                 eff_provider.id(),
                 eff_model,
@@ -2606,6 +2641,7 @@ impl CaptainStore {
             name: clean_name,
             avatar: clean_avatar,
             title: clean_title,
+            role,
             prompt: clean_prompt,
             provider: eff_provider,
             model: eff_model,
@@ -9842,6 +9878,7 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Capt
     let context_tokens: i64 = r.get(32).unwrap_or(0);
     let cache = read_cache_telemetry(r, 33)?;
     let sandbox_s: Option<String> = r.get(38).unwrap_or(None);
+    let role_s: String = r.get(39).unwrap_or_else(|_| "general".to_string());
     Ok((|| {
         let touched_files: Vec<String> = serde_json::from_str(&touched_json).unwrap_or_default();
         let overlap_with: Vec<WorkerId> = serde_json::from_str(&overlap_json).unwrap_or_default();
@@ -9869,6 +9906,7 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Capt
             name,
             avatar,
             title,
+            role: WorkerRole::parse(&role_s).unwrap_or_default(),
             prompt,
             provider,
             model,

@@ -1053,6 +1053,40 @@ export interface ReorderMissionsResponse {
   readonly missions: readonly Mission[];
 }
 
+export type WorkerRole =
+  | "general"
+  | "scout"
+  | "researcher"
+  | "implementer"
+  | "reviewer"
+  | "evaluator";
+
+export const SPECIALIST_ROLES: readonly Exclude<WorkerRole, "general">[] = [
+  "scout",
+  "researcher",
+  "implementer",
+  "reviewer",
+  "evaluator",
+];
+
+export const WORKER_ROLE_LABELS: Readonly<Record<WorkerRole, string>> = {
+  general: "General",
+  scout: "Scout",
+  researcher: "Researcher",
+  implementer: "Implementer",
+  reviewer: "Reviewer",
+  evaluator: "Evaluator",
+};
+
+export const WORKER_ROLE_SHORT_LABELS: Readonly<Record<WorkerRole, string>> = {
+  general: "General",
+  scout: "Scout",
+  researcher: "Res",
+  implementer: "Impl",
+  reviewer: "Rev",
+  evaluator: "Eval",
+};
+
 export interface Worker extends PromptCacheTelemetry {
   readonly id: string;
   readonly workspace_id: string;
@@ -1063,6 +1097,7 @@ export interface Worker extends PromptCacheTelemetry {
   readonly name: string;
   readonly avatar: string;
   readonly title: string;
+  readonly role?: WorkerRole;
   readonly prompt: string;
   readonly provider: ProviderPlan;
   readonly model: string;
@@ -1085,6 +1120,7 @@ export interface SpawnWorkerRequest {
   readonly name: string;
   readonly avatar: string;
   readonly title: string;
+  readonly role?: WorkerRole;
   readonly prompt: string;
   readonly provider?: ProviderPlan;
   readonly model?: string;
@@ -1184,12 +1220,64 @@ export interface ProgressChart {
   readonly baselines?: readonly ChartBaseline[];
 }
 
+export type BenchmarkSplit = "open" | "blind" | "sealed";
+export type IdeaStage = "queued" | "testing" | "reviewing" | "ready" | "adopted" | "retired";
+
+export interface BenchmarkObservation {
+  readonly label: string;
+  readonly value: number;
+  readonly projected?: boolean;
+  readonly note?: string | null;
+  readonly rev?: string | null;
+}
+
+export interface BenchmarkCompetitor {
+  readonly id: string;
+  readonly name: string;
+  readonly score?: number | null;
+  readonly points?: readonly BenchmarkObservation[];
+  readonly note?: string | null;
+}
+
+export interface BenchmarkSuite {
+  readonly id: string;
+  readonly name: string;
+  readonly category?: string;
+  readonly metric?: string;
+  readonly unit?: string;
+  readonly higher_is_better?: boolean;
+  readonly split?: BenchmarkSplit;
+  readonly x_axis_kind?: string;
+  readonly subtitle?: string | null;
+  readonly y_min?: number | null;
+  readonly y_max?: number | null;
+  readonly our_points?: readonly BenchmarkObservation[];
+  readonly competitors?: readonly BenchmarkCompetitor[];
+  readonly pinned?: boolean;
+}
+
+export interface LineageNode {
+  readonly id: string;
+  readonly label: string;
+  readonly score_label?: string | null;
+  readonly projected?: boolean;
+  readonly summary?: string | null;
+}
+
 export interface ProgressIdea {
   readonly id: string;
   readonly title: string;
   readonly summary: string;
   readonly status_label: string;
+  readonly stage?: IdeaStage;
   readonly tone?: ProgressTone;
+  readonly plan?: string | null;
+  readonly result_label?: string | null;
+  readonly from_node_id?: string | null;
+  readonly merged_into_node_id?: string | null;
+  readonly owner_role?: WorkerRole | null;
+  readonly owner_name?: string | null;
+  readonly trail?: readonly WorkerRole[];
   readonly details?: string | null;
 }
 
@@ -1218,9 +1306,12 @@ export interface MissionProgress {
   readonly workspace_id: string;
   readonly mission_id: string;
   readonly title?: string | null;
+  readonly our_label?: string | null;
   readonly sparkline?: SparklineConfig | null;
   readonly slots: readonly BannerSlot[];
   readonly chart?: ProgressChart | null;
+  readonly benchmarks?: readonly BenchmarkSuite[];
+  readonly lineage?: readonly LineageNode[];
   readonly ideas?: readonly ProgressIdea[];
   readonly learnings?: readonly ProgressLearning[];
   readonly splits?: readonly ProgressSplit[];

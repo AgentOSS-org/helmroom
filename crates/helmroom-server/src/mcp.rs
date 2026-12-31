@@ -485,6 +485,12 @@ async fn dispatch_tool(
                 .transpose()?;
             let name = args.get("name").and_then(Value::as_str);
             let avatar = args.get("avatar").and_then(Value::as_str);
+            let role = args
+                .get("role")
+                .and_then(Value::as_str)
+                .map(helmroom_core::types::WorkerRole::parse)
+                .transpose()?
+                .unwrap_or_default();
             let mission = state.store.get_mission(principal, &mid)?;
             let eff_provider = provider.unwrap_or(mission.captain_provider);
             state
@@ -504,13 +510,14 @@ async fn dispatch_tool(
                 .filter(|s| !s.trim().is_empty())
                 .map(helmroom_core::types::AccountId::parse)
                 .transpose()?;
-            let worker = state.store.spawn_worker_with_profile(
+            let worker = state.store.spawn_worker_with_role(
                 principal,
                 &mid,
                 parent_worker_id.as_ref(),
                 name,
                 avatar,
                 title,
+                role,
                 prompt,
                 provider,
                 model,
@@ -930,6 +937,7 @@ pub fn mcp_tool_schemas() -> Vec<Value> {
                     "name": { "type": "string" },
                     "avatar": { "type": "string" },
                     "title": { "type": "string" },
+                    "role": { "type": "string", "enum": ["general", "scout", "researcher", "implementer", "reviewer", "evaluator"] },
                     "prompt": { "type": "string" },
                     "provider": { "type": "string", "enum": ["claude", "codex", "gemini", "grok", "opencode", "opencode-go", "openrouter"] },
                     "model": { "type": "string" },
