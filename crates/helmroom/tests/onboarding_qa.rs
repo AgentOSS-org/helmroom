@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! The first minute with Helmroom, run as the real program without a terminal: the grouped help, the card as text and as a picture, and the guided setup as a plain guide.
+//! The first minute with Helmroom, run as the real program without a terminal: the help on one screen and the page of every command, the card as text and as a picture, and the guided setup as a plain guide and with its answer given as an option.
 //!
 //! Every test gets a home folder of its own and names the daemon to look at, so none of them reads this computer's tools or asks a Helmroom that is running on it.
 
@@ -78,6 +78,9 @@ impl Home {
             .env("HELMROOMD_BIN", self.path.join("helmroomd-stand-in"))
             .stdin(Stdio::null());
         for name in [
+            // why: without a screen to open a window on, and with no browser among its programs, `helmroom open` shows nothing on the computer that runs the tests
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
             "HELMROOM_URL",
             "CAPTAIN_URL",
             "CAPTAIND_BIN",
@@ -198,13 +201,62 @@ fn in_order(page: &str, parts: &[&str]) {
 }
 
 #[test]
-fn help_lists_the_commands_in_groups_and_the_pruned_ones_still_run() -> TestResult {
+fn help_fits_on_one_screen_and_help_all_lists_every_command() -> TestResult {
     let home = Home::new("help")?;
-    let help = home.helmroom().arg("--help").output()?;
+    let page_of = |args: &[&str]| home.helmroom().args(args).output();
+    let help = page_of(&["--help"])?;
     assert!(help.status.success(), "{}", err(&help));
     let page = out(&help);
     in_order(
         &page,
+        &[
+            "Usage: helmroom [OPTIONS] [COMMAND]\n",
+            "Get Started:\n",
+            "  open ",
+            "  setup ",
+            "  hello ",
+            "  demo ",
+            "  doctor ",
+            "  update ",
+            "Command Room:\n",
+            "  captain ",
+            "  crewmate ",
+            "  chat ",
+            "  workspace ",
+            "Knowledge, Timers & Sandboxes:\n",
+            "  pin ",
+            "  skill ",
+            "  schedule ",
+            "  sandbox ",
+            "Plans & Models:\n",
+            "  providers ",
+            "  models ",
+            "  usage ",
+            "More: project, progress, card, restart, config, mcp, uninstall\n",
+            "Run 'helmroom <cmd> --help' for details, 'helmroom help --all' for everything.\n",
+        ],
+    );
+    // why: one screen is at most 30 rows of 80 columns, with a row left for the next prompt
+    assert!(page.lines().count() < 30, "{page}");
+    for line in page.lines() {
+        assert!(line.chars().count() <= 80, "wider than 80: `{line}`");
+    }
+    assert!(
+        !page.contains('\x1b'),
+        "piped help has no control codes: {page:?}"
+    );
+    for left_out in ["Commands:", "System:", "Options:", "Examples:"] {
+        assert!(!page.contains(left_out), "`{left_out}` in:\n{page}");
+    }
+    for same in [&["-h"][..], &["help"]] {
+        assert_eq!(out(&page_of(same)?), page, "{same:?}");
+    }
+
+    let all = page_of(&["help", "--all"])?;
+    assert!(all.status.success(), "{}", err(&all));
+    let every = out(&all);
+    in_order(
+        &every,
         &[
             "Usage: helmroom [OPTIONS] [COMMAND]",
             "Get Started:",
@@ -220,6 +272,8 @@ fn help_lists_the_commands_in_groups_and_the_pruned_ones_still_run() -> TestResu
             "  chat ",
             "  workspace ",
             "  project (projects) ",
+            "  progress ",
+            "  card (cards) ",
             "Knowledge, Timers & Sandboxes:",
             "  pin (pins) ",
             "  skill (skills) ",
@@ -234,48 +288,96 @@ fn help_lists_the_commands_in_groups_and_the_pruned_ones_still_run() -> TestResu
             "  config ",
             "  mcp ",
             "  uninstall ",
+            "Rarely Needed:",
+            "  inbox ",
+            "  feedback ",
+            "  completions ",
+            "  help ",
             "Options:",
+            "--json",
             "Run 'helmroom <cmd> --help' for details.",
             "Examples:",
         ],
     );
     assert!(
-        !page.contains('\x1b'),
-        "piped help has no control codes: {page:?}"
+        !every.contains('\x1b'),
+        "piped help has no control codes: {every:?}"
     );
-    assert!(!page.contains("Commands:"), "{page}");
-    for pruned in ["  inbox ", "  feedback ", "  completions "] {
-        assert!(!page.contains(pruned), "`{pruned}` in:\n{page}");
+    for same in [&["--help", "--all"][..], &["-h", "--all"], &["--all", "-h"]] {
+        assert_eq!(out(&page_of(same)?), every, "{same:?}");
     }
-    assert_eq!(out(&home.helmroom().arg("-h").output()?), page);
 
-    for still_runs in [
-        &["inbox", "--help"][..],
-        &["feedback", "--help"],
-        &["completions", "bash"],
+    // why: a command that the first page only names, or leaves to `help --all`, is still a command. Scripts and agents call it by its name, and by every other name it ever had
+    for name in [
+        "project",
+        "projects",
+        "progress",
+        "card",
+        "cards",
+        "restart",
+        "config",
+        "mcp",
+        "uninstall",
+        "inbox",
+        "feedback",
+        "completions",
+        "up",
+        "mission",
+        "crew",
+        "worker",
+        "pins",
+        "skills",
+        "schedules",
+        "timer",
+        "timers",
+        "sandboxes",
     ] {
-        let ran = home.helmroom().args(still_runs).output()?;
-        assert!(ran.status.success(), "{still_runs:?}: {}", err(&ran));
-        assert!(!ran.stdout.is_empty(), "{still_runs:?}");
+        let ran = page_of(&[name, "--help"])?;
+        assert!(ran.status.success(), "{name}: {}", err(&ran));
+        assert!(out(&ran).contains("Usage: helmroom "), "{name}");
     }
     // why: completions are for the commands people type, and a hidden one that showed up there would not be hidden
-    let completions = out(&home.helmroom().args(["completions", "bash"]).output()?);
+    let completions = out(&page_of(&["completions", "bash"])?);
     for name in ["setup", "hello", "captain", "mission", "crewmate"] {
         assert!(completions.contains(name), "bash completes `{name}`");
     }
+
+    // why: `help` before a command, after it, and `--help` are three ways people ask for the same page
+    let of_captain = out(&page_of(&["captain", "--help"])?);
+    assert!(
+        of_captain.contains("Usage: helmroom captain"),
+        "{of_captain}"
+    );
+    assert_eq!(out(&page_of(&["help", "captain"])?), of_captain);
+    assert_eq!(out(&page_of(&["captain", "help"])?), of_captain);
+    let of_create = out(&page_of(&["captain", "create", "--help"])?);
+    assert_eq!(out(&page_of(&["help", "captain", "create"])?), of_create);
+    assert_eq!(out(&page_of(&["captain", "help", "create"])?), of_create);
+    let unknown = page_of(&["help", "no-such-command"])?;
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(
+        err(&unknown).contains("no-such-command"),
+        "{}",
+        err(&unknown)
+    );
     Ok(())
 }
 
 #[test]
-fn a_bare_helmroom_without_a_terminal_prints_the_grouped_help_and_asks_for_a_command() -> TestResult
-{
+fn a_bare_helmroom_without_a_terminal_prints_the_help_and_asks_for_a_command() -> TestResult {
     let home = Home::new("bare")?;
     let bare = home.helmroom().output()?;
     assert_eq!(bare.status.code(), Some(2));
     assert!(bare.stdout.is_empty(), "{}", out(&bare));
     in_order(
         &err(&bare),
-        &["Usage: helmroom", "Get Started:", "  open (up) ", "System:"],
+        &[
+            "Usage: helmroom",
+            "Get Started:",
+            "  open ",
+            "More: project, ",
+            "'helmroom help --all' for everything.",
+        ],
     );
     Ok(())
 }
@@ -355,11 +457,25 @@ fn setup_without_a_terminal_is_a_plain_guide_to_what_is_on_this_computer() -> Te
             "  helmroom workspace list ",
             "  helmroom sandbox list ",
             "  helmroom update ",
+            "\nTomorrow\n",
+            " open    your command room, in the app or the browser\n",
+            " setup   this check again, after a sign-in or a new tool\n",
+            " update  the newest signed release, and what is new\n",
         ],
     );
     assert!(
         guide.ends_with("open' anytime to launch your command room.\n"),
         "{guide}"
+    );
+    // why: nobody can answer a question here, so the guide names the option that answers it
+    in_order(
+        &guide,
+        &[
+            "  4  Show the CLI cheat sheet\n",
+            "Nothing is asked and nothing is started here. To start one, name it:\n",
+            " setup --run open     (or --run demo, --run doctor)\n",
+            "Everyday commands\n",
+        ],
     );
 
     // why: a terminal that asks for no colour, or a CI job, gets the same guide, and an installer that hands over gets one more line
@@ -469,6 +585,139 @@ fn setup_sees_a_running_daemon_and_answers_scripts_in_json() -> TestResult {
         remote.status.code(),
         Some(2),
         "plain http off this computer is refused"
+    );
+    Ok(())
+}
+
+#[test]
+fn setup_takes_its_answer_as_an_option_and_names_what_to_do_when_it_cannot_go_on() -> TestResult {
+    let home = Home::new("run")?;
+    let page = out(&home.helmroom().args(["setup", "--help"]).output()?);
+    in_order(
+        &page,
+        &[
+            "Usage: helmroom setup [OPTIONS]",
+            // why: the values stand in the name of the option, and the line ends with what the option does
+            "--run <open|demo|doctor>  ",
+            "Ask nothing and start this (for scripts and agents)\n",
+            "Enter takes the first choice, Esc goes back, q leaves.",
+        ],
+    );
+    assert!(!page.contains("--from-install"), "{page}");
+    assert!(!page.contains("[possible values: open"), "{page}");
+
+    // why: nothing runs at this address, so a health check has nothing to ask. The setup says so and names what to run first
+    let refused = home
+        .helmroom()
+        .args(["--url", NOBODY, "setup", "--run", "doctor"])
+        .output()?;
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty(), "{}", out(&refused));
+    let said = err(&refused);
+    assert!(
+        said.starts_with(
+            "error [E_PROVIDER_UNAVAILABLE]: helmroomd is not running at http://127.0.0.1:1, so nothing can be checked yet.\nhint: Open Helmroom first with `"
+        ),
+        "{said}"
+    );
+    assert!(said.ends_with(" doctor`.\n"), "{said}");
+    let as_json = home
+        .helmroom()
+        .args(["--url", NOBODY, "--json", "setup", "--run", "doctor"])
+        .output()?;
+    assert_eq!(as_json.status.code(), Some(1));
+    let envelope: Value = serde_json::from_slice(&as_json.stderr)?;
+    assert_eq!(envelope["error"]["code"], "E_PROVIDER_UNAVAILABLE");
+    assert!(envelope["error"]["hint"].is_string(), "{envelope}");
+
+    let unknown = home
+        .helmroom()
+        .args(["--url", NOBODY, "setup", "--run", "everything"])
+        .output()?;
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(
+        err(&unknown).contains("[possible values: open, demo, doctor]"),
+        "{}",
+        err(&unknown)
+    );
+    Ok(())
+}
+
+/// With `--run open` the setup shows the ready check, opens Helmroom and says what is running then, and nobody presses a key.
+// why: on Windows `helmroom open` finds the program that opens a browser in the system folder, whatever PATH says, so there this would open a window on the computer that runs the tests
+#[cfg(unix)]
+#[test]
+fn setup_with_run_open_goes_through_without_a_question_and_ends_on_a_real_result() -> TestResult {
+    let home = Home::new("run-open")?;
+    home.install("claude")?;
+    home.install("codex")?;
+    home.write(".claude/.credentials.json", "{}")?;
+    let daemon = Daemon::start(r#"{"ok":true,"version":"1.0.99"}"#)?;
+
+    let opened = home
+        .helmroom()
+        .args(["--url", &daemon.url, "setup", "--run", "open"])
+        .output()?;
+    assert!(opened.status.success(), "{}", err(&opened));
+    assert!(opened.stderr.is_empty(), "{}", err(&opened));
+    let said = out(&opened);
+    in_order(
+        &said,
+        &[
+            "helmroom setup ",
+            "AI coding tools on this computer\n",
+            "  ✓ Claude       ready\n",
+            &format!("  ✓ helmroomd    running, 1.0.99 at {}\n", daemon.url),
+            " open\n",
+            &format!("Helmroom v1.0.99 is running at {}\n", daemon.url),
+            &format!("\n✓ helmroomd 1.0.99 is running at {}\n", daemon.url),
+            "✓ Claude is ready to join a crew\n",
+            "○ Codex joins after `codex login`\n",
+            "\nTomorrow\n",
+            " open    your command room, in the app or the browser\n",
+            " setup   this check again, after a sign-in or a new tool\n",
+            " update  the newest signed release, and what is new\n",
+        ],
+    );
+    assert!(
+        said.ends_with("open' anytime to launch your command room.\n"),
+        "{said}"
+    );
+    assert!(!said.contains('\x1b'), "no control codes: {said:?}");
+    assert!(!said.contains("What next?"), "nothing is asked: {said}");
+    assert_eq!(
+        daemon.asked(),
+        ["GET /healthz", "GET /healthz", "GET /healthz"],
+        "the ready check, `helmroom open` and the result each ask once, and nothing is changed"
+    );
+
+    let as_json = home
+        .helmroom()
+        .args(["--url", &daemon.url, "--json", "setup", "--run", "open"])
+        .output()?;
+    assert!(as_json.status.success(), "{}", err(&as_json));
+    let json: Value = serde_json::from_slice(&as_json.stdout)?;
+    assert_eq!(json["ran"]["command"], "helmroom open");
+    assert_eq!(json["ran"]["exit_code"], 0);
+    assert_eq!(json["ran"]["output"]["url"], daemon.url.as_str());
+    assert_eq!(json["ran"]["output"]["launched"], "none");
+    assert_eq!(json["helmroomd"]["status"], "running");
+    assert_eq!(json["tools"][0]["status"], "ready");
+
+    // why: where nothing can be started, the setup ends with what `helmroom open` ended with, and still says what is true on this computer
+    let failed = home
+        .helmroom()
+        .args(["--url", NOBODY, "setup", "--run", "open"])
+        .output()?;
+    assert_eq!(failed.status.code(), Some(1), "{}", err(&failed));
+    assert!(err(&failed).starts_with("error ["), "{}", err(&failed));
+    in_order(
+        &out(&failed),
+        &[
+            " open\n",
+            "○ helmroomd is installed, not running — `",
+            "\nTomorrow\n",
+        ],
     );
     Ok(())
 }

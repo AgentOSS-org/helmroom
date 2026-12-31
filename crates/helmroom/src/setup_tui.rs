@@ -1,4 +1,4 @@
-//! The views of `helmroom setup` for a person at a Unix terminal: single keys, and a frame that is redrawn in place.
+//! The views of `helmroom setup` for a person at a Unix terminal: single keys, and a frame that is redrawn in place. Enter goes on with the first choice, Esc goes one view back, and `q` leaves.
 //!
 //! The terminal is asked for single keys through `rustix`, which needs no unsafe code. Windows has no such call without it, so there `setup_cmd` asks a numbered question instead.
 
@@ -77,7 +77,10 @@ impl Screen {
     pub fn press(&mut self, key: Key) -> Step {
         let last = ENTRIES.len() - 1;
         match key {
-            Key::Stop | Key::Esc | Key::Char('q' | 'Q') => return Step::Quit,
+            Key::Stop | Key::Char('q' | 'Q') => return Step::Quit,
+            // why: Esc goes one view back. The first view has none before it, so there Esc leaves, and pressing it again and again always ends the setup
+            Key::Esc if self.view == View::Ready => return Step::Quit,
+            Key::Esc => self.view = self.view.moved(-1),
             Key::Right | Key::Char('l') => self.view = self.view.moved(1),
             Key::Left | Key::Char('h') => self.view = self.view.moved(-1),
             // why: Tab goes round, so one key reaches every view from anywhere
@@ -186,9 +189,15 @@ fn keys(view: View) -> Line {
             ("↵", "run"),
             ("1–4", "run directly"),
             ("←/→", "views"),
+            ("esc", "back"),
             ("q", "quit"),
         ],
-        View::Sheet => &[("↵", "back to launch"), ("←/→", "views"), ("q", "quit")],
+        View::Sheet => &[
+            ("↵", "to launch"),
+            ("←/→", "views"),
+            ("esc", "back"),
+            ("q", "quit"),
+        ],
     };
     let mut line = Line::new();
     for (i, (key, does)) in hints.iter().enumerate() {
@@ -200,28 +209,19 @@ fn keys(view: View) -> Line {
     line
 }
 
-/// Every row of the screen, top to bottom. `is_live` is false for the last picture, which stays in the terminal and names no keys.
-pub(crate) fn frame(
-    screen: Screen,
-    report: &Report,
-    is_from_install: bool,
-    is_live: bool,
-) -> Vec<Line> {
+/// Every row of the screen, top to bottom.
+pub(crate) fn frame(screen: Screen, report: &Report, is_from_install: bool) -> Vec<Line> {
     let rule = || Line::of(Ink::Dim, "─".repeat(WIDE));
     let mut body = match screen.view {
         View::Ready => ready_lines(report, is_from_install),
-        View::Launch => launch_lines(is_live.then_some(screen.chosen)),
+        View::Launch => launch_lines(Some(screen.chosen)),
         View::Sheet => sheet_lines(),
     };
     body.resize(BODY, Line::new());
     let mut rows = vec![heading(screen.view), rule()];
     rows.append(&mut body);
     rows.push(rule());
-    rows.push(if is_live {
-        keys(screen.view)
-    } else {
-        Line::new()
-    });
+    rows.push(keys(screen.view));
     rows
 }
 
@@ -336,7 +336,7 @@ pub(crate) fn watch(
     let mut shown = None;
     let step = loop {
         if shown != Some(*screen) {
-            out.write_all(paint(&frame(*screen, report, is_from_install, true)).as_bytes())?;
+            out.write_all(paint(&frame(*screen, report, is_from_install)).as_bytes())?;
             out.flush()?;
             shown = Some(*screen);
         }
@@ -356,18 +356,13 @@ pub(crate) fn watch(
             None => {}
         }
     };
-    let leave = match step {
-        // why: what a command prints replaces the launcher, and the launcher comes back below it
-        Step::Run(_) => format!("\x1b[{HIGH}A\r\x1b[J"),
-        // why: the last view stays in the terminal, so its sign-in commands and cheat sheet can still be read and copied
-        _ => paint(&frame(*screen, report, is_from_install, false)),
-    };
-    out.write_all(leave.as_bytes())?;
+    // why: the views make room for what comes next. That is what a command prints, with the launcher back below it, or the few lines the setup ends on, which say what a view said and stay readable in a small window
+    out.write_all(format!("\x1b[{HIGH}A\r\x1b[J").as_bytes())?;
     out.flush()?;
     Ok(step)
 }
 
-/// Waits for one key after a command has printed what it had to say. `false` if the person wants to leave.
+/// Waits for one key after a command has printed what it had to say. `false` if the person wants to leave. Esc goes back to the views, like any other key.
 pub(crate) fn wait_for_key() -> io::Result<bool> {
     let ask = Line::of(
         Ink::Dim,
@@ -384,7 +379,7 @@ pub(crate) fn wait_for_key() -> io::Result<bool> {
     };
     out.write_all(b"\r\x1b[2K")?;
     out.flush()?;
-    Ok(!matches!(key, Key::Stop | Key::Esc | Key::Char('q' | 'Q')))
+    Ok(!matches!(key, Key::Stop | Key::Char('q' | 'Q')))
 }
 
 #[cfg(test)]
@@ -479,11 +474,39 @@ mod tests {
 
     #[test]
     fn every_way_out_leaves_from_every_view() {
-        for way in [Key::Char('q'), Key::Char('Q'), Key::Esc, Key::Stop] {
+        for way in [Key::Char('q'), Key::Char('Q'), Key::Stop] {
             for before in [&[][..], &[Key::Enter], &[Key::Tab, Key::Tab]] {
                 assert_eq!(after(&[before, &[way]].concat()).1, Step::Quit, "{way:?}");
             }
         }
+    }
+
+    #[test]
+    fn esc_goes_one_view_back_and_leaves_from_the_first() {
+        assert_eq!(after(&[Key::Esc]).1, Step::Quit);
+        let (screen, step) = after(&[Key::Enter, Key::Esc]);
+        assert_eq!((screen.view, step), (View::Ready, Step::Stay));
+        let (screen, step) = after(&[Key::Enter, Key::Char('4'), Key::Esc]);
+        assert_eq!(
+            (screen.view, screen.chosen, step),
+            (View::Launch, 3, Step::Stay),
+            "back from the cheat sheet to the entry that opened it"
+        );
+        // why: Esc must never start anything, and pressing it at every step must end the setup
+        let mut screen = Screen {
+            view: View::Sheet,
+            chosen: 0,
+        };
+        let steps = [Key::Esc; 3].map(|key| screen.press(key));
+        assert_eq!(steps, [Step::Stay, Step::Stay, Step::Quit]);
+        assert_eq!(screen.view, View::Ready);
+    }
+
+    #[test]
+    fn enter_alone_goes_from_the_first_view_to_an_open_helmroom() {
+        let mut screen = Screen::default();
+        let steps = [Key::Enter; 2].map(|key| screen.press(key));
+        assert_eq!(steps, [Step::Stay, Step::Run(Action::Open)]);
     }
 
     #[test]
@@ -522,27 +545,32 @@ mod tests {
         ];
         for report in &reports {
             for view in View::ALL {
-                for is_live in [true, false] {
-                    let screen = Screen { view, chosen: 3 };
-                    let rows = frame(screen, report, true, is_live);
-                    assert_eq!(rows.len(), HIGH, "{view:?}");
-                    for row in &rows {
-                        assert!(row.wide() <= WIDE, "{view:?}: {row:?}");
-                    }
+                let screen = Screen { view, chosen: 3 };
+                let rows = frame(screen, report, true);
+                assert_eq!(rows.len(), HIGH, "{view:?}");
+                for row in &rows {
+                    assert!(row.wide() <= WIDE, "{view:?}: {row:?}");
                 }
             }
         }
-        let live = frame(Screen::default(), &reports[0], false, true);
+        let keys = |view| {
+            let screen = Screen { view, chosen: 0 };
+            frame(screen, &reports[0], false)[HIGH - 1].render(false, WIDE)
+        };
+        let first = frame(Screen::default(), &reports[0], false);
         assert_eq!(
-            live[0].render(false, WIDE),
+            first[0].render(false, WIDE),
             "☸ helmroom setup                    Ready check  ·  Launch  ·  Cheat sheet"
         );
+        assert_eq!(keys(View::Ready), "↵ next   ←/→ views   q quit");
         assert_eq!(
-            live[HIGH - 1].render(false, WIDE),
-            "↵ next   ←/→ views   q quit"
+            keys(View::Launch),
+            "↑/↓ choose   ↵ run   1–4 run directly   ←/→ views   esc back   q quit"
         );
-        let last = frame(Screen::default(), &reports[0], false, false);
-        assert_eq!(last[HIGH - 1], Line::new());
+        assert_eq!(
+            keys(View::Sheet),
+            "↵ to launch   ←/→ views   esc back   q quit"
+        );
     }
 
     #[test]

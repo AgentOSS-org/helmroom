@@ -11,7 +11,8 @@ with a key made for this run, and a copy of install.sh trusts only that key. Eve
 temporary folder. The cases run side by side, each with a link of its own.
 
 With --bins it also walks through the guided setup that Enter on the card opens, and through
-`helmroom setup` by hand: with single keys, in a window too small for the views, and without colour.
+`helmroom setup` by hand: with only Enter, with Esc at every step, with single keys, in a window too
+small for the views, without colour, and without a terminal.
 """
 import argparse
 import concurrent.futures
@@ -46,6 +47,8 @@ BUDGET = 12_000_000
 CARD_ASKS = {"helmroom": ("Name your Captain", b"Ada\r")}
 INSTALLER_ASKS = {}
 FAREWELL = "anytime to launch your command room."
+# why: the setup ends on the commands for the day after, whichever way a person leaves it
+TOMORROW = ("Tomorrow", " open ", " setup ", " update ")
 # why: the setup asks the daemon at this address whether it runs, and no test may ask a Helmroom that is in use on this computer
 NOBODY = "http://127.0.0.1:1"
 MACHINES = {
@@ -109,6 +112,30 @@ class Answer(http.server.BaseHTTPRequestHandler):
             while part := source.read(16384):
                 self.server.wait_for(len(part))
                 self.wfile.write(part)
+
+    def log_message(self, *args):
+        pass
+
+
+class Daemon(http.server.ThreadingHTTPServer):
+    """Stands in for a running daemon on a free port of this computer: it answers every question as healthy."""
+
+    daemon_threads = True
+
+    def __init__(self, version):
+        self.body = json.dumps({"ok": True, "version": version}).encode()
+        super().__init__(("127.0.0.1", 0), Healthy)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.server_port
+
+
+class Healthy(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(self.server.body)))
+        self.end_headers()
+        self.wfile.write(self.server.body)
 
     def log_message(self, *args):
         pass
@@ -382,11 +409,14 @@ def main():
             return "%-34s terminal is whole" % "Ctrl+C on the card"
 
         def whole(screen, name):
-            """The setup is over: it said goodbye, ended well and gave the terminal back."""
+            """The setup is over: it named the commands for tomorrow, said goodbye, ended well and gave the terminal back."""
             screen.until(FAREWELL)
             code, is_echoing = screen.end()
             check(code == 0, "%s: the setup ended with %d" % (name, code), seen(screen.got))
             check(is_echoing, name + ": the terminal was left without echo")
+            ending = seen(screen.got).rsplit(TOMORROW[0], 1)[-1]
+            check(TOMORROW[0] in seen(screen.got) and all(word in ending for word in TOMORROW[1:]),
+                  name + ": the setup did not end on the commands for tomorrow", seen(screen.got))
             if b"\x1b[?25l" in screen.got:
                 check(b"\x1b[?25h" in screen.got.rsplit(b"\x1b[?25l", 1)[1], name + ": the cursor stayed hidden")
 
@@ -418,11 +448,11 @@ def main():
                   "the farewell names a command that runs before PATH is set", seen(screen.got[begin:]))
             return "%-34s ready check, launcher, cheat sheet" % "Enter on the card"
 
-        def setup_by_hand(name, keys, size=(24, 80), **more):
+        def setup_by_hand(name, keys, size=(24, 80), url=NOBODY, path=None, **more):
             """`setup` typed by hand. `keys` are pairs of what to wait for and what to press then."""
-            home, env = new_home(work)
+            home, env = new_home(work, path)
             env.update(more)
-            screen = Terminal([str(Path(args.bins).resolve() / slug), "--url", NOBODY, "setup"], env, size)
+            screen = Terminal([str(Path(args.bins).resolve() / slug), "--url", url, "setup"], env, size)
             begin = 0
             for shown, pressed in keys:
                 screen.until_new(shown, begin)
@@ -438,8 +468,41 @@ def main():
                 ("AI coding tools on this computer", b"\x1b[C"), ("What next?", b"\x1b[B\x1b[B"),
                 ("\u25b8 3  Run a health check", b"\r"),
                 ("helmroomd is not running at " + NOBODY, b""), ("Press a key", b" "),
-                ("\u25b8 3  Run a health check", b"\t"), ("Everyday commands", b"\x1b")])
-            return "%-34s arrows, Enter, Tab and Esc" % "setup by hand"
+                ("\u25b8 3  Run a health check", b"\t"), ("Everyday commands", b"q")])
+            return "%-34s arrows, Enter, Tab and q" % "setup by hand"
+
+        def setup_enter_only():
+            """Enter alone takes the first choice at every step: the ready check, then Helmroom is opened, then the result."""
+            daemon = Daemon(version[1:])
+            running = "%s is running at %s" % (version, daemon.url)
+            # why: with no screen to open a window on, and no program in PATH that opens one, `open` shows nothing on the computer that runs the tests
+            nothing = tempfile.mkdtemp(prefix="path-", dir=work)
+            views = setup_by_hand("setup with only Enter", [
+                ("AI coding tools on this computer", b"\r"), ("What next?", b"\r"),
+                (" open\r\n", b""), ("Helmroom " + running, b""), ("helmroomd " + running[1:], b"")],
+                url=daemon.url, path=nothing)
+            check("Press a key" not in seen(views.got), "Enter alone was asked for more than Enter", seen(views.got))
+            lines = setup_by_hand("setup with only Enter, in a small window", [
+                ("Enter alone is 1", b"\n"), ("Helmroom " + running, b""), ("helmroomd " + running[1:], b"")],
+                size=(18, 60), url=daemon.url, path=nothing)
+            check(b"\x1b" not in lines.got, "a window too small for the views gets no control codes", seen(lines.got))
+            daemon.shutdown()
+            return "%-34s ready check, Helmroom open, result" % "setup with only Enter"
+
+        def setup_esc():
+            """Esc goes one step back from wherever it is pressed, starts nothing, and from the first view it leaves."""
+            screen = setup_by_hand("setup with Esc at every step", [
+                ("AI coding tools on this computer", b"\r"), ("What next?", b"4"),
+                ("Everyday commands", b"\x1b"), ("\u25b8 4  Show the CLI cheat sheet", b"3"),
+                ("helmroomd is not running at " + NOBODY, b""), ("Press a key", b"\x1b"),
+                ("\u25b8 3  Run a health check", b"\x1b"), ("AI coding tools on this computer", b"\x1b")])
+            check("$ " not in seen(screen.got), "Esc started a command", seen(screen.got))
+            # why: where whole lines are read, Esc arrives with the Enter after it, and it goes back to the list
+            lines = setup_by_hand("setup with Esc in a small window", [
+                ("Type 1, 2, 3 or 4 and Enter", b"\x1b\n"), ("What next?", b"\x1b\n"), ("What next?", b"q\n")],
+                size=(18, 60))
+            check("$ " not in seen(lines.got), "Esc started a command", seen(lines.got))
+            return "%-34s back a view each time, then out" % "setup with Esc at every step"
 
         def setup_small():
             screen = setup_by_hand("setup in a small window", [
@@ -456,10 +519,36 @@ def main():
                       "%s: the guide is whole" % more, seen(screen.got))
             return "%-34s plain text, nothing asked" % "setup with NO_COLOR, dumb, CI"
 
+        def setup_without_terminal():
+            """A script or an agent: nothing to press keys in. The guide names the option, and the option goes all the way."""
+            daemon = Daemon(version[1:])
+            program = str(Path(args.bins).resolve() / slug)
+
+            def unasked(url, *more):
+                home, env = new_home(work, tempfile.mkdtemp(prefix="path-", dir=work))
+                run = subprocess.run([program, "--url", url, "setup", *more], env=env, stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, timeout=60)
+                check("\x1b" not in run.stdout + run.stderr, "setup %s: control codes" % (more,), run.stdout)
+                return run
+
+            guide = unasked(NOBODY)
+            check(guide.returncode == 0 and guide.stdout.rstrip().endswith(FAREWELL), "the guide without a terminal", guide.stdout)
+            check("setup --run open" in guide.stdout, "the guide names no option to start with", guide.stdout)
+            opened = unasked(daemon.url, "--run", "open")
+            check(opened.returncode == 0 and "is running at " + daemon.url in opened.stdout, "setup --run open", opened.stdout + opened.stderr)
+            check(all(word in opened.stdout for word in TOMORROW) and opened.stdout.rstrip().endswith(FAREWELL),
+                  "setup --run open did not end on the commands for tomorrow", opened.stdout)
+            check("What next?" not in opened.stdout, "setup --run open asked a question", opened.stdout)
+            refused = unasked(NOBODY, "--run", "doctor")
+            check(refused.returncode == 1 and "hint: " in refused.stderr, "setup --run doctor with no daemon", refused.stdout + refused.stderr)
+            daemon.shutdown()
+            return "%-34s the guide, --run open, --run doctor" % "setup without a terminal"
+
         cases = [lambda: plain(both, "xz, %d KB" % (size["xz"] / 1000)),
                  lambda: plain(old, "gz only, %d KB" % (size["gz"] / 1000)), forged]
         if args.bins:
-            cases += [card, interrupted, setup_after_card, setup_keys, setup_small, setup_plain]
+            cases += [card, interrupted, setup_after_card, setup_keys, setup_enter_only, setup_esc, setup_small,
+                      setup_plain, setup_without_terminal]
         print("%s over %g Mbit/s with %g ms delay" % (slug, args.mbit, args.rtt))
         with concurrent.futures.ThreadPoolExecutor() as pool:
             for line in [pool.submit(case) for case in cases]:

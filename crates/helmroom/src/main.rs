@@ -151,11 +151,23 @@ enum Commands {
         )]
         data_dir: Option<PathBuf>,
     },
-    #[command(about = "Interactive guided setup, provider check, and quickstart TUI")]
+    #[command(
+        about = "Interactive guided setup, provider check, and quickstart TUI",
+        after_help = "In a terminal: Enter takes the first choice, Esc goes back, q leaves.\nElsewhere it prints what it found and starts nothing unless --run says what."
+    )]
     Setup {
         // why: the installer starts the setup right after the card, and the first view then says that the install worked
         #[arg(long, default_value_t = false, hide = true)]
         from_install: bool,
+        // why: a script or an agent has no terminal to press keys in, so the one answer the setup asks for can be given here. The values stand in the name, because clap's own list of them after the help text makes the line 122 columns wide
+        #[arg(
+            long,
+            value_enum,
+            value_name = "open|demo|doctor",
+            hide_possible_values = true,
+            help = "Ask nothing and start this (for scripts and agents)"
+        )]
+        run: Option<setup_cmd::Action>,
     },
     #[command(about = "Interactive first-install crew card (saveable PNG)")]
     Hello {
@@ -1019,9 +1031,9 @@ fn could_not_start(err: &io::Error) -> ExitCode {
     ExitCode::from(ErrorCode::Internal.cli_exit_code())
 }
 
-/// The command line of `helmroom`, with a help page that lists the commands in groups.
+/// The command line of `helmroom`, with a help page that fits on one screen.
 fn command() -> clap::Command {
-    help::grouped(Cli::command(), help::GROUPS)
+    help::short(Cli::command())
 }
 
 /// Shows the first-install card, or says as text what it would show. The number is what the program ends with: the installer reads it to know what the person asked for.
@@ -1068,7 +1080,34 @@ fn failed(err: &CaptainError, is_json: bool) -> ExitCode {
     ExitCode::from(err.code.cli_exit_code())
 }
 
+/// `helmroom setup`, which looks at the daemon that `--url` or `HELMROOM_URL` names. Returns what the program ends with.
+// why: the saved config is left out, so the setup also opens while config.toml is broken
+async fn set_up(
+    cli: &Cli,
+    is_from_install: bool,
+    run: Option<setup_cmd::Action>,
+) -> Result<u8, CaptainError> {
+    let env_url = std::env::var("HELMROOM_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("CAPTAIN_URL").ok());
+    let url = resolve_active_url(cli.url.as_deref(), env_url.as_deref(), "");
+    handle_setup(&SetupOptions {
+        url: Some(url).filter(|url| !url.is_empty()),
+        token_file: cli.token_file.clone(),
+        is_from_install,
+        is_json: cli.json,
+        run,
+    })
+    .await
+}
+
 async fn cli_main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if help::asks_for_everything(&args) {
+        let _ = help::full(Cli::command()).print_help();
+        return ExitCode::SUCCESS;
+    }
     let mut cli = match Cli::from_arg_matches(&command().get_matches()) {
         Ok(cli) => cli,
         Err(err) => err.exit(),
@@ -1081,6 +1120,7 @@ async fn cli_main() -> ExitCode {
             Ok(hello::SETUP) if installed_at.is_none() => {
                 cli.command = Some(Commands::Setup {
                     from_install: false,
+                    run: None,
                 });
             }
             Ok(code) => return ExitCode::from(code),
@@ -1119,6 +1159,13 @@ async fn cli_main() -> ExitCode {
             let _ = writeln!(io::stderr());
             return ExitCode::from(2);
         }
+    }
+    if let Some(Commands::Setup { from_install, run }) = &cli.command {
+        // why: the setup ends with what the command named by `--run` ended with, which is a number and not always an error of its own
+        return match set_up(&cli, *from_install, *run).await {
+            Ok(code) => ExitCode::from(code),
+            Err(err) => failed(&err, json_mode),
+        };
     }
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -1174,21 +1221,6 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
 
     // why: these must work while config.toml is broken, or a user could never repair or remove Helmroom
     match &command {
-        Commands::Setup { from_install } => {
-            // why: `--url` and HELMROOM_URL name the daemon for every command, so the setup looks at that one too. The saved config is left out, so the setup also opens while config.toml is broken
-            let env_url = std::env::var("HELMROOM_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| std::env::var("CAPTAIN_URL").ok());
-            let url = resolve_active_url(cli.url.as_deref(), env_url.as_deref(), "");
-            return handle_setup(&SetupOptions {
-                url: Some(url).filter(|url| !url.is_empty()),
-                token_file: cli.token_file,
-                is_from_install: *from_install,
-                is_json: cli.json,
-            })
-            .await;
-        }
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
             generate(*shell, &mut cmd, "helmroom", &mut io::stdout());

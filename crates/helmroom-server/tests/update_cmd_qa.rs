@@ -183,6 +183,17 @@ fn help_groups_the_commands_and_update_lists_the_flags_of_the_cli() -> TestResul
         !page.contains('\x1b'),
         "piped help has no control codes: {page:?}"
     );
+    // why: the page is one screen: fewer rows than a window of 24, and no line that a window of 80 columns breaks in two
+    assert!(page.lines().count() < 24, "{page}");
+    for line in page.lines() {
+        assert!(line.chars().count() <= 80, "wider than 80: `{line}`");
+    }
+    // why: somebody who learned `helmroom help --all` types it here too, and this page already lists every command
+    for words in [&["help", "--all"][..], &["--help", "--all"]] {
+        let all = Command::new(here.daemon()).args(words).output()?;
+        assert!(all.status.success(), "{}", text(&all.stderr));
+        assert_eq!(text(&all.stdout), page, "{words:?}");
+    }
 
     let update = here.update(&["--help"])?;
     assert!(update.status.success(), "{}", text(&update.stderr));

@@ -1,11 +1,11 @@
-//! `helmroom setup`: a guided first minute. It shows what is ready on this computer, starts the product with one key, and ends on the commands for every day.
+//! `helmroom setup`: a guided first minute. It shows what is ready on this computer, starts the product with one key, and ends on what is true here now and the commands for tomorrow.
 //!
-//! A person at a terminal moves between three views (`setup_tui`). Where single keys cannot be read, a numbered question takes their place. Everybody else (a pipe, a CI job, `NO_COLOR`, `TERM=dumb`) gets the same facts as plain text, and nothing waits for a key.
+//! A person at a terminal moves between three views (`setup_tui`). Enter alone takes the first choice at every step, Esc goes one step back, and leaving early changes nothing. Where single keys cannot be read, a numbered question takes their place. Everybody else (a pipe, a CI job, `NO_COLOR`, `TERM=dumb`) gets the same facts as plain text, and nothing waits for a key. A script or an agent names what to start with `--run`.
 
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
 
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::provider::ProviderPlan;
@@ -33,6 +33,8 @@ pub(crate) struct SetupOptions {
     pub token_file: Option<PathBuf>,
     pub is_from_install: bool,
     pub is_json: bool,
+    /// What to start without asking: the answer to the one question of the setup, given as an option.
+    pub run: Option<Action>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,11 +236,14 @@ impl Line {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the launcher starts. The first three are also the values of `--run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Action {
     Open,
     Demo,
     Doctor,
+    // why: without a terminal the guide prints the cheat sheet anyway, so there is nothing to ask for
+    #[value(skip)]
     Sheet,
 }
 
@@ -441,12 +446,132 @@ pub(crate) fn sheet_lines() -> Vec<Line> {
     lines
 }
 
-fn text_of(lines: &[Line]) -> String {
+/// The lines as text, one below the other, with colour codes only if `is_colored`.
+fn rendered(lines: &[Line], is_colored: bool) -> String {
     let mut text = String::new();
     for line in lines {
-        let _ = writeln!(text, "{}", line.render(false, usize::MAX).trim_end());
+        let line = line.render(is_colored, usize::MAX);
+        let _ = writeln!(text, "{}", line.trim_end());
     }
     text
+}
+
+fn text_of(lines: &[Line]) -> String {
+    rendered(lines, false)
+}
+
+/// The commands for the day after, as what follows `helmroom`, each with what it gives.
+// why: a test runs each through the argument parser, so the setup cannot end on a command that does not exist
+pub(crate) const TOMORROW: [(&str, &str); 3] = [
+    ("open", "your command room, in the app or the browser"),
+    ("setup", "this check again, after a sign-in or a new tool"),
+    ("update", "the newest signed release, and what is new"),
+];
+
+fn fact(ink: Ink, sign: &str, text: impl Into<String>) -> Line {
+    let rest = if ink == Ink::Dim {
+        Ink::Dim
+    } else {
+        Ink::Plain
+    };
+    Line::of(ink, format!("{sign} ")).add(rest, text)
+}
+
+/// The names as a sentence begins with them: `Claude is`, `Claude and Codex are`, `Claude, Codex and Gemini are`.
+fn named(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => format!("{one} is"),
+        [first @ .., last] => format!("{} and {last} are", first.join(", ")),
+    }
+}
+
+/// What is true on this computer right now, in a few lines: the daemon, and the tools a Captain can put to work.
+// why: the setup ends on these, so its last words are about the person's own computer, and not that a setup is over
+pub(crate) fn result_lines(report: &Report) -> Vec<Line> {
+    let program = report.program();
+    let mut lines = vec![match &report.daemon {
+        Daemon::Running(version) => fact(
+            Ink::Good,
+            "✓",
+            format!("helmroomd {version} is running at {}", report.url),
+        ),
+        Daemon::Stopped => fact(
+            Ink::Warn,
+            "○",
+            format!("helmroomd is installed, not running — `{program} open` starts it"),
+        ),
+        Daemon::Missing => fact(
+            Ink::Dim,
+            "·",
+            "helmroomd was not found next to helmroom — run the installer again",
+        ),
+        Daemon::Unreachable => fact(
+            Ink::Warn,
+            "○",
+            format!("no answer from helmroomd at {}", report.url),
+        ),
+    }];
+    let with = |readiness| {
+        report
+            .tools
+            .iter()
+            .filter(move |tool| tool.readiness() == readiness)
+    };
+    let ready: Vec<&str> = with(Readiness::Ready)
+        .map(|tool| tool.plan.display_name())
+        .collect();
+    if !ready.is_empty() {
+        let text = format!("{} ready to join a crew", named(&ready));
+        lines.push(fact(Ink::Good, "✓", text));
+    }
+    for tool in with(Readiness::NeedsSignIn) {
+        let (name, sign_in) = (tool.plan.display_name(), scan::sign_in_command(tool.plan));
+        lines.push(fact(
+            Ink::Warn,
+            "○",
+            format!("{name} joins after `{sign_in}`"),
+        ));
+    }
+    if ready.is_empty() && with(Readiness::NeedsSignIn).next().is_none() {
+        let add = ProviderPlan::Claude.install_hint();
+        lines.push(fact(
+            Ink::Dim,
+            "·",
+            format!("no AI coding tool yet — add one with `{add}`"),
+        ));
+    }
+    if let Some(folder) = &report.off_path {
+        lines.push(fact(
+            Ink::Warn,
+            "○",
+            format!("add {folder} to your PATH to type just `helmroom`"),
+        ));
+    }
+    lines
+}
+
+/// The two or three commands a person needs the day after, each with what it gives them, and the farewell.
+pub(crate) fn tomorrow_lines(report: &Report) -> Vec<Line> {
+    let program = report.program();
+    let commands = TOMORROW.map(|(command, gives)| (format!("{program} {command}"), gives));
+    let wide = commands.iter().map(|(command, _)| command.chars().count());
+    let wide = wide.max().unwrap_or(0);
+    let mut lines = vec![Line::of(Ink::Bold, "Tomorrow")];
+    for (command, gives) in commands {
+        lines.push(Line::of(Ink::Plain, format!("  {command:<wide$}  ")).add(Ink::Dim, gives));
+    }
+    lines.push(Line::new());
+    lines.push(Line::of(Ink::Plain, report.farewell()));
+    lines
+}
+
+/// What the setup ends on, whichever way a person leaves it: what is true on this computer now, and the commands for tomorrow.
+pub(crate) fn closing_lines(report: &Report) -> Vec<Line> {
+    let mut lines = result_lines(report);
+    lines.push(Line::new());
+    lines.append(&mut tomorrow_lines(report));
+    lines
 }
 
 /// Everything the setup knows, as plain text: for a pipe, a CI job, `NO_COLOR` and `TERM=dumb`.
@@ -455,31 +580,45 @@ pub(crate) fn plain_guide(report: &Report, is_from_install: bool) -> String {
     text.push_str(&text_of(&ready_lines(report, is_from_install)));
     text.push('\n');
     text.push_str(&text_of(&launch_lines(None)));
-    text.push('\n');
+    // why: a script or an agent cannot press a key, so the guide names the option that answers the question
+    let _ = write!(
+        text,
+        "\nNothing is asked and nothing is started here. To start one, name it:\n  {} setup --run open     (or --run demo, --run doctor)\n\n",
+        report.program()
+    );
     text.push_str(&text_of(&sheet_lines()));
-    let _ = write!(text, "\n{}\n", report.farewell());
+    text.push('\n');
+    text.push_str(&text_of(&tomorrow_lines(report)));
     text
 }
 
-/// What to say instead of starting `action`, when it cannot do anything useful right now.
-pub(crate) fn why_not(action: Action, report: &Report) -> Option<String> {
+/// Why `action` cannot do anything useful right now, and what to do first.
+pub(crate) fn why_not(action: Action, report: &Report) -> Option<(String, String)> {
     match (action, &report.daemon) {
         (Action::Doctor, Daemon::Running(_)) => None,
-        (Action::Doctor, Daemon::Unreachable) => Some(format!(
-            "No answer from {}, so there is nothing to check yet.\nStart helmroomd on that computer, or check the address and the network.",
-            report.url
+        (Action::Doctor, Daemon::Unreachable) => Some((
+            format!(
+                "No answer from {}, so nothing can be checked yet.",
+                report.url
+            ),
+            "Start helmroomd on that computer, or check the address and the network.".to_string(),
         )),
-        (Action::Doctor, _) => Some(format!(
-            "helmroomd is not running at {}, so there is nothing to check yet.\nOpen Helmroom first (1, or `helmroom open`), then run `helmroom doctor`.",
-            report.url
+        (Action::Doctor, _) => Some((
+            format!(
+                "helmroomd is not running at {}, so nothing can be checked yet.",
+                report.url
+            ),
+            format!(
+                "Open Helmroom first with `{0} open`, then run `{0} doctor`.",
+                report.program()
+            ),
         )),
         _ => None,
     }
 }
 
-/// Runs `helmroom <args>` as its own program in this terminal, and says whether it ended well.
-// why: the setup starts the very command it names, so what a person sees here is what the command does when they type it later
-pub(crate) fn run(opts: &SetupOptions, args: &[&str]) -> io::Result<bool> {
+/// `helmroom <args>` as a program of its own, asking the daemon this setup looks at.
+fn command_for(opts: &SetupOptions, args: &[&str]) -> io::Result<Command> {
     let exe = clean_current_exe_path(&std::env::current_exe()?);
     let mut command = Command::new(exe);
     if let Some(url) = &opts.url {
@@ -488,7 +627,22 @@ pub(crate) fn run(opts: &SetupOptions, args: &[&str]) -> io::Result<bool> {
     if let Some(file) = &opts.token_file {
         command.arg("--token-file").arg(file);
     }
-    Ok(command.args(args).status()?.success())
+    command.args(args);
+    Ok(command)
+}
+
+/// What a program ended with, as the number this one can end with.
+fn code_of(status: ExitStatus) -> u8 {
+    // why: a program that a signal stopped has no number, and it did not end well
+    status
+        .code()
+        .map_or(1, |code| u8::try_from(code).unwrap_or(1))
+}
+
+/// Runs `helmroom <args>` in this terminal, and returns what it ended with.
+// why: the setup starts the very command it names, so what a person sees here is what the command does when they type it later
+pub(crate) fn run(opts: &SetupOptions, args: &[&str]) -> io::Result<u8> {
+    Ok(code_of(command_for(opts, args)?.status()?))
 }
 
 /// Starts `action` and says whether the setup is over with it.
@@ -500,15 +654,78 @@ pub(crate) fn start(action: Action, opts: &SetupOptions, report: &Report) -> io:
         print!("\n{}", text_of(&sheet_lines()));
         return Ok(false);
     }
-    if let Some(reason) = why_not(action, report) {
-        println!("{reason}");
+    if let Some((why, first)) = why_not(action, report) {
+        println!("{why}\n{first}");
         return Ok(false);
     }
     // why: seeing the command once is how a person learns to type it the next time
     println!("$ {} {}", report.program(), entry.command.join(" "));
-    let is_well = run(opts, entry.command)?;
+    let is_well = run(opts, entry.command)? == 0;
     // why: once Helmroom is open the person is in the product, and the setup has done its work
     Ok(is_well && action == Action::Open)
+}
+
+/// `helmroom setup --run <what>`: the ready check, the command, and what is true afterwards, with no question in between. Returns what the command ended with.
+// why: a script or an agent has no terminal to press keys in, so the one answer the setup asks for comes as an option
+async fn run_unasked(
+    action: Action,
+    opts: &SetupOptions,
+    report: Report,
+) -> Result<u8, CaptainError> {
+    let entry = ENTRIES
+        .iter()
+        .find(|entry| entry.action == action && !entry.command.is_empty());
+    let Some(entry) = entry else {
+        return Ok(0);
+    };
+    if let Some((why, first)) = why_not(action, &report) {
+        return Err(CaptainError::new(
+            ErrorCode::ProviderUnavailable,
+            why,
+            first,
+        ));
+    }
+    let said = entry.command.join(" ");
+    let could_not_run = |err: &io::Error| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            format!("`helmroom {said}` could not be started: {err}"),
+            "Check that Helmroom is still installed, then run that command by hand.",
+        )
+    };
+    if opts.is_json {
+        // why: a script reads one JSON document, so the command gives its answer as JSON too and the setup puts it into its own
+        let output = command_for(opts, &[&["--json"], entry.command].concat())
+            .and_then(|mut command| {
+                command
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .output()
+            })
+            .map_err(|err| could_not_run(&err))?;
+        let code = code_of(output.status);
+        let answer = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .unwrap_or_else(|_| json!(String::from_utf8_lossy(&output.stdout).trim()));
+        let mut json = look(&report.url).await.json();
+        if let Some(fields) = json.as_object_mut() {
+            fields.insert(
+                "ran".to_string(),
+                json!({ "command": format!("helmroom {said}"), "exit_code": code, "output": answer }),
+            );
+        }
+        crate::emit_json(&json)?;
+        return Ok(code);
+    }
+    println!(
+        "helmroom setup {}\n\n{}\n$ {} {said}",
+        env!("CARGO_PKG_VERSION"),
+        text_of(&ready_lines(&report, opts.is_from_install)),
+        report.program()
+    );
+    let code = run(opts, entry.command).map_err(|err| could_not_run(&err))?;
+    let after = look(&report.url).await;
+    print!("\n{}", text_of(&closing_lines(&after)));
+    Ok(code)
 }
 
 fn is_set(name: &str) -> bool {
@@ -533,13 +750,18 @@ fn is_person_here() -> bool {
 // why: Windows reads whole lines only, and a small window has no room for a view
 async fn ask(opts: &SetupOptions, mut report: Report) -> io::Result<()> {
     print!(
-        "helmroom setup {}\n\n{}\n{}",
+        "helmroom setup {}\n\n{}",
         env!("CARGO_PKG_VERSION"),
         text_of(&ready_lines(&report, opts.is_from_install)),
-        text_of(&launch_lines(None))
     );
+    let mut is_listed = false;
     loop {
-        print!("\nType 1, 2, 3 or 4 and Enter (q to leave): ");
+        if !is_listed {
+            print!("\n{}", text_of(&launch_lines(None)));
+            is_listed = true;
+        }
+        // why: Enter alone takes the first choice, so a person gets through without reading the numbers
+        print!("\nType 1, 2, 3 or 4 and Enter. Enter alone is 1, q leaves: ");
         io::stdout().flush()?;
         let mut answer = String::new();
         if io::stdin().read_line(&mut answer)? == 0 {
@@ -548,10 +770,15 @@ async fn ask(opts: &SetupOptions, mut report: Report) -> io::Result<()> {
         }
         let entry = match answer.trim() {
             "q" | "Q" | "quit" | "exit" => break,
-            "1" => 0,
+            "" | "1" => 0,
             "2" => 1,
             "3" => 2,
             "4" => 3,
+            // why: here Esc arrives with the Enter that follows it. It goes back to the list, as it goes back a view on the screen with single keys
+            "\x1b" | "b" | "back" => {
+                is_listed = false;
+                continue;
+            }
             _ => continue,
         };
         if start(ENTRIES[entry].action, opts, &report)? {
@@ -559,7 +786,8 @@ async fn ask(opts: &SetupOptions, mut report: Report) -> io::Result<()> {
         }
         report = look(&report.url).await;
     }
-    println!("\n{}", report.farewell());
+    let after = look(&report.url).await;
+    print!("\n{}", text_of(&closing_lines(&after)));
     Ok(())
 }
 
@@ -578,26 +806,30 @@ async fn show(opts: &SetupOptions, mut report: Report) -> io::Result<()> {
     use crate::setup_tui::{Screen, Step, wait_for_key, watch};
 
     let mut screen = Screen::default();
-    loop {
+    let is_open = loop {
         match watch(&mut screen, &report, opts.is_from_install)? {
-            Step::Quit => break,
+            Step::Quit => break false,
             Step::Stay => {}
             Step::Run(action) => {
                 if start(action, opts, &report)? {
-                    break;
+                    break true;
                 }
                 report = look(&report.url).await;
                 if !wait_for_key()? {
-                    break;
+                    break false;
                 }
             }
         }
-    }
-    println!("{}", report.farewell());
+    };
+    let after = look(&report.url).await;
+    // why: the views are gone from the screen by now. What `helmroom open` printed is not, and a line keeps it apart from the ending
+    let gap = if is_open { "\n" } else { "" };
+    print!("{gap}{}", rendered(&closing_lines(&after), true));
     Ok(())
 }
 
-pub(crate) async fn handle_setup(opts: &SetupOptions) -> Result<(), CaptainError> {
+/// Runs the setup and returns what the program ends with: 0, or what the command named with `--run` ended with.
+pub(crate) async fn handle_setup(opts: &SetupOptions) -> Result<u8, CaptainError> {
     let url = match opts.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => validate_cli_url(raw)?
             .as_str()
@@ -606,8 +838,12 @@ pub(crate) async fn handle_setup(opts: &SetupOptions) -> Result<(), CaptainError
         None => format!("http://{}", default_open_listen()),
     };
     let report = look(&url).await;
+    if let Some(action) = opts.run {
+        return run_unasked(action, opts, report).await;
+    }
     if opts.is_json {
-        return crate::emit_json(&report.json());
+        crate::emit_json(&report.json())?;
+        return Ok(0);
     }
     let shown = if !is_person_here() {
         print!("{}", plain_guide(&report, opts.is_from_install));
@@ -617,7 +853,7 @@ pub(crate) async fn handle_setup(opts: &SetupOptions) -> Result<(), CaptainError
     } else {
         ask(opts, report).await
     };
-    shown.map_err(|err| could_not_show(&err))
+    shown.map(|()| 0).map_err(|err| could_not_show(&err))
 }
 
 fn could_not_show(err: &io::Error) -> CaptainError {
@@ -673,12 +909,17 @@ pub(crate) mod tests {
             "Everyday commands",
             "  helmroom captain create --title \"Docs\" --goal \"Write the API guide\"",
             "  helmroom update                       install the newest signed release",
-            "Run 'helmroom open' anytime to launch your command room.",
+            "Nothing is asked and nothing is started here. To start one, name it:\n  helmroom setup --run open     (or --run demo, --run doctor)\n",
         ] {
             assert!(guide.contains(text), "`{text}` in:\n{guide}");
         }
         assert!(!guide.contains('\x1b'), "{guide:?}");
-        assert!(guide.ends_with("command room.\n"));
+        assert!(
+            guide.ends_with(
+                "\nTomorrow\n  helmroom open    your command room, in the app or the browser\n  helmroom setup   this check again, after a sign-in or a new tool\n  helmroom update  the newest signed release, and what is new\n\nRun 'helmroom open' anytime to launch your command room.\n"
+            ),
+            "{guide}"
+        );
         assert!(
             guide.lines().all(|line| line == line.trim_end()),
             "{guide:?}"
@@ -782,20 +1023,33 @@ pub(crate) mod tests {
         );
         assert!(!said.contains("starts it"), "{said}");
         assert_eq!(away.json()["helmroomd"]["status"], "unreachable");
-        let said = why_not(Action::Doctor, &away).unwrap_or_default();
+        let (why, first) = why_not(Action::Doctor, &away).unwrap_or_default();
+        assert_eq!(
+            why,
+            "No answer from https://helm.example.com, so nothing can be checked yet."
+        );
         assert!(
-            said.starts_with("No answer from https://helm.example.com"),
-            "{said}"
+            first.starts_with("Start helmroomd on that computer"),
+            "{first}"
+        );
+        assert_eq!(
+            text_of(&result_lines(&away)),
+            "○ no answer from helmroomd at https://helm.example.com\n✓ Claude is ready to join a crew\n"
         );
     }
 
     #[test]
     fn a_health_check_without_a_daemon_says_so_instead_of_failing() {
         let down = report(Daemon::Stopped, 1, 0);
-        let said = why_not(Action::Doctor, &down).unwrap_or_default();
-        assert!(
-            said.contains("helmroomd is not running at http://127.0.0.1:7710"),
-            "{said}"
+        let (why, first) = why_not(Action::Doctor, &down).unwrap_or_default();
+        assert_eq!(
+            why,
+            "helmroomd is not running at http://127.0.0.1:7710, so nothing can be checked yet."
+        );
+        // why: this is the hint of the error that `--run doctor` ends with, so it has to name what to run first
+        assert_eq!(
+            first,
+            "Open Helmroom first with `helmroom open`, then run `helmroom doctor`."
         );
         assert!(
             why_not(
@@ -825,6 +1079,99 @@ pub(crate) mod tests {
         assert!(text_of(&ready_lines(&away, false)).contains("add ~/.local/bin to your PATH"));
         assert_eq!(shown("1.3.0\x1b[2J\n"), "1.3.0?[2J?");
         assert_eq!(shown(&"x".repeat(500)).len(), WIDE);
+    }
+
+    #[test]
+    fn the_setup_ends_on_what_is_true_on_this_computer_and_the_commands_for_tomorrow() {
+        let said = |report: &Report| text_of(&closing_lines(report));
+        assert_eq!(
+            said(&report(Daemon::Running("1.3.0".into()), 2, 1)),
+            "✓ helmroomd 1.3.0 is running at http://127.0.0.1:7710\n✓ Claude and Codex are ready to join a crew\n○ Gemini joins after `agy login`\n\nTomorrow\n  helmroom open    your command room, in the app or the browser\n  helmroom setup   this check again, after a sign-in or a new tool\n  helmroom update  the newest signed release, and what is new\n\nRun 'helmroom open' anytime to launch your command room.\n"
+        );
+        let nothing = Report {
+            off_path: Some("~/.local/bin".into()),
+            ..report(Daemon::Missing, 0, 0)
+        };
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            said(&nothing),
+            format!(
+                "· helmroomd was not found next to helmroom — run the installer again\n· no AI coding tool yet — add one with `npm i -g @anthropic-ai/claude-code`\n○ add ~/.local/bin to your PATH to type just `helmroom`\n\nTomorrow\n  ~/.local/bin{sep}helmroom open    your command room, in the app or the browser\n  ~/.local/bin{sep}helmroom setup   this check again, after a sign-in or a new tool\n  ~/.local/bin{sep}helmroom update  the newest signed release, and what is new\n\nRun '~/.local/bin{sep}helmroom open' anytime to launch your command room.\n"
+            )
+        );
+        let lines =
+            |ready, waiting| text_of(&result_lines(&report(Daemon::Stopped, ready, waiting)));
+        assert_eq!(
+            lines(1, 0),
+            "○ helmroomd is installed, not running — `helmroom open` starts it\n✓ Claude is ready to join a crew\n"
+        );
+        assert!(
+            lines(4, 0).ends_with("✓ Claude, Codex, Gemini and Grok are ready to join a crew\n"),
+            "{}",
+            lines(4, 0)
+        );
+        assert!(
+            lines(0, 2).ends_with(
+                "starts it\n○ Claude joins after `claude auth login`\n○ Codex joins after `codex login`\n"
+            ),
+            "nothing is called ready that is not: {}",
+            lines(0, 2)
+        );
+
+        // why: every tool waiting for a sign-in, and the program off the PATH, is the most there is to say, and it still fits a terminal of 80 columns
+        let most = Report {
+            off_path: Some("~/.local/bin".into()),
+            ..report(Daemon::Stopped, 0, 6)
+        };
+        for line in said(&most).lines() {
+            assert!(line.chars().count() < 80, "{line}");
+        }
+        let coloured = rendered(&closing_lines(&most), true);
+        assert!(coloured.contains("\x1b[33m○ \x1b[0m"), "{coloured:?}");
+        assert!(!said(&most).contains('\x1b'));
+    }
+
+    #[test]
+    fn the_commands_for_tomorrow_and_the_values_of_run_are_real() {
+        use clap::ValueEnum;
+
+        for (command, _) in TOMORROW {
+            let parsed = crate::Cli::try_parse_from(["helmroom", command]);
+            assert!(parsed.is_ok(), "helmroom {command}");
+        }
+        // why: `--run` takes the entries of the launcher that start a command, by the name of that command
+        let values: Vec<String> = Action::value_variants()
+            .iter()
+            .filter_map(Action::to_possible_value)
+            .map(|value| value.get_name().to_string())
+            .collect();
+        assert_eq!(values, ["open", "demo", "doctor"]);
+        for (value, action) in values.iter().zip(Action::value_variants()) {
+            let entry = ENTRIES.iter().find(|entry| entry.action == *action);
+            assert_eq!(
+                entry.map(|entry| entry.command.first()),
+                Some(Some(&value.as_str()))
+            );
+            let parsed = crate::Cli::try_parse_from(["helmroom", "setup", "--run", value]);
+            assert!(
+                matches!(
+                    parsed.map(|cli| cli.command),
+                    Ok(Some(crate::Commands::Setup { run: Some(run), .. })) if run == *action
+                ),
+                "--run {value}"
+            );
+        }
+        assert!(crate::Cli::try_parse_from(["helmroom", "setup", "--run", "sheet"]).is_err());
+
+        // why: the help of `setup` names the values where the option stands. That list is written by hand, so it is held against the real one
+        let cmd = <crate::Cli as clap::CommandFactory>::command();
+        let shown = cmd
+            .find_subcommand("setup")
+            .and_then(|setup| setup.get_arguments().find(|arg| arg.get_id() == "run"))
+            .and_then(|arg| arg.get_value_names())
+            .and_then(|names| names.first())
+            .map(ToString::to_string);
+        assert_eq!(shown, Some(values.join("|")));
     }
 
     #[test]

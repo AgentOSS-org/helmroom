@@ -975,6 +975,17 @@ fn atomic_swap_binaries(
     }
 }
 
+/// Where the release notes of the version with this tag are.
+fn release_notes_url(tag: &str) -> String {
+    format!("{RELEASE_NOTES_URL}{tag}")
+}
+
+/// The line that says where to read what changed in the version with this tag.
+// why: it is printed for an update that waits and for one that was installed, in the same words, so a person finds the notes before and after
+fn whats_new(tag: &str) -> String {
+    format!("What's new: {}", release_notes_url(tag))
+}
+
 pub async fn handle_update_cmd(
     active_url: &str,
     token: Option<String>,
@@ -1047,6 +1058,7 @@ pub async fn handle_update_cmd(
                 "base_url": base_str,
                 "signed_by": UPDATE_SIGNER_IDENTITY,
                 "published_ts": published_ts,
+                "release_notes_url": release_notes_url(&latest_sv.canonical_tag()),
             });
             crate::emit_json(&payload)?;
         } else if update_available {
@@ -1057,10 +1069,7 @@ pub async fn handle_update_cmd(
                 UPDATE_SIGNER_IDENTITY,
                 base_str
             ));
-            crate::print_out(&format!(
-                "  What's new     : {RELEASE_NOTES_URL}{}",
-                latest_sv.canonical_tag()
-            ));
+            crate::print_out(&whats_new(&latest_sv.canonical_tag()));
             if let Some(dv) = daemon_version {
                 crate::print_out(&format!("  Running daemon : {dv}"));
             }
@@ -1357,6 +1366,7 @@ pub async fn handle_update_cmd(
             "restart_note": restart_note,
             "install_dir": install_dir.display().to_string(),
             "signed_by": UPDATE_SIGNER_IDENTITY,
+            "release_notes_url": release_notes_url(&target_tag),
         }))?;
     } else {
         crate::print_out(&format!(
@@ -1365,7 +1375,7 @@ pub async fn handle_update_cmd(
             target_tag,
             install_dir.display()
         ));
-        crate::print_out(&format!("What's new: {RELEASE_NOTES_URL}{target_tag}"));
+        crate::print_out(&whats_new(&target_tag));
         if restarted {
             crate::print_out(&format!(
                 "Daemon restarted and healthy ({}).",
@@ -1422,8 +1432,22 @@ mod tests {
 
     use super::{
         TempUpdateDir, atomic_swap_binaries, inspect_and_extract_archive,
-        optional_desktop_binary_for_target, remove_stale_old_binaries, tar_program,
+        optional_desktop_binary_for_target, release_notes_url, remove_stale_old_binaries,
+        tar_program, whats_new,
     };
+
+    #[test]
+    fn an_update_names_the_release_notes_of_its_version_on_a_line_of_its_own() {
+        // why: `helmroom update --check` and `helmroom update` both print this line, and people and scripts look for it by its first words
+        assert_eq!(
+            whats_new("v1.4.0"),
+            "What's new: https://github.com/AgentOSS-org/helmroom/releases/tag/v1.4.0"
+        );
+        assert_eq!(
+            release_notes_url("v1.4.0"),
+            "https://github.com/AgentOSS-org/helmroom/releases/tag/v1.4.0"
+        );
+    }
 
     #[test]
     fn optional_desktop_binary_name_matches_target_os() {
