@@ -8,8 +8,10 @@ self-hosted SIL Open Font License 1.1 web fonts:
 Bundled Fonts (OFL-1.1):
 - Instrument Sans (web/public/fonts/OFL-InstrumentSans.txt)
 - Martian Mono (web/public/fonts/OFL-MartianMono.txt)
+- Martian Mono, the letters of the `helmroom hello` card picture (crates/helmroom/assets/OFL-MartianMono.txt)
 
-Compiled Rust Dependencies (250 crates):
+Compiled Rust Dependencies (252 crates):
+- adler2 2.0.1
 - aho-corasick 1.1.5
 - android_system_properties 0.1.7
 - anstream 1.0.1
@@ -116,6 +118,7 @@ Compiled Rust Dependencies (250 crates):
 - matchit 0.8.4
 - memchr 2.8.4
 - mime 0.3.18
+- miniz_oxide 0.9.1
 - mio 1.2.6
 - nu-ansi-term 0.50.3
 - num-traits 0.2.19

@@ -60,7 +60,7 @@ pub fn default_open_listen() -> SocketAddr {
 }
 
 #[must_use]
-fn clean_current_exe_path(exe: &Path) -> PathBuf {
+pub(crate) fn clean_current_exe_path(exe: &Path) -> PathBuf {
     // why: on Linux, replacing an active binary causes /proc/self/exe to report a trailing " (deleted)" suffix
     let raw = exe.to_string_lossy();
     if let Some(stripped) = raw.strip_suffix(" (deleted)") {
@@ -205,6 +205,12 @@ fn resolve_desktop_binary() -> Option<PathBuf> {
     )
 }
 
+/// Whether the desktop app is installed where `helmroom open` looks for it.
+#[must_use]
+pub(crate) fn has_desktop_app() -> bool {
+    resolve_desktop_binary().is_some()
+}
+
 #[must_use]
 pub(crate) fn data_dir_override() -> Option<PathBuf> {
     std::env::var_os("HELMROOM_DATA_DIR")
@@ -337,6 +343,16 @@ async fn probe_healthz(client: &Client, base_url: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// The version of the daemon that answers at `base_url`, if one does.
+// why: the ready check of `helmroom setup` asks the same question in the same way as `helmroom open`, so the two never disagree about whether Helmroom is running
+pub(crate) async fn running_daemon_version(base_url: &str) -> Option<String> {
+    let is_loopback = Url::parse(base_url)
+        .ok()
+        .is_some_and(|url| url.host_str().is_some_and(is_explicit_loopback_host));
+    let client = build_probe_client(is_loopback).ok()?;
+    probe_healthz(&client, base_url).await
 }
 
 fn configure_detached(cmd: &mut Command) {
