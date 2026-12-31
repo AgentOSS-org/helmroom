@@ -236,7 +236,7 @@ interface Props {
     | ((config: RoleRoutingConfig, missionId: string) => Promise<void>)
     | undefined;
   readonly onSaveDefaultRoleRouting?: ((config: RoleRoutingConfig) => Promise<void>) | undefined;
-  readonly onResetRoleRouting?: (() => Promise<void>) | undefined;
+  readonly onResetRoleRouting?: ((missionId: string) => Promise<void>) | undefined;
   readonly onEnableHillclimb?: (() => Promise<void>) | undefined;
 }
 

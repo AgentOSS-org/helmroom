@@ -53,7 +53,7 @@ interface Props {
     | ((config: RoleRoutingConfig, missionId: string) => Promise<void>)
     | undefined;
   readonly onSaveDefaultRoleRouting?: ((config: RoleRoutingConfig) => Promise<void>) | undefined;
-  readonly onResetRoleRouting?: (() => Promise<void>) | undefined;
+  readonly onResetRoleRouting?: ((missionId: string) => Promise<void>) | undefined;
   readonly openSignal?: number | undefined;
 }
 
@@ -318,14 +318,14 @@ export function CrewDefaultsPopover({
   }
 
   async function handleResetRoles() {
-    if (!onResetRoleRouting || routingBusy) {
+    if (!onResetRoleRouting || !missionId || routingBusy) {
       return;
     }
     setErr(null);
     setRoutingNote(null);
     setRoutingBusy("reset");
     try {
-      await onResetRoleRouting();
+      await onResetRoleRouting(missionId);
       setRoutingDirty(false);
       setRoutingNote(`${captain} now follows your global Hillclimb roles.`);
     } catch (eObj) {

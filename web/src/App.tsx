@@ -3861,13 +3861,13 @@ export function App() {
     [client, captainViews, showSavedRoles],
   );
 
-  const handleResetRoleRouting = useCallback(async () => {
-    const mid = desiredMissionIdRef.current;
-    if (mid) {
-      const res = await client.deleteMissionRoleRouting(mid);
-      showSavedRoles(mid, res.config, "global");
-    }
-  }, [client, showSavedRoles]);
+  const handleResetRoleRouting = useCallback(
+    async (missionId: string) => {
+      const res = await client.deleteMissionRoleRouting(missionId);
+      showSavedRoles(missionId, res.config, "global");
+    },
+    [client, showSavedRoles],
+  );
 
   const handleEnableHillclimb = useCallback(async () => {
     const mid = desiredMissionIdRef.current;

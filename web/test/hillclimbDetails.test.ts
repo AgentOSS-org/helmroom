@@ -424,7 +424,13 @@ describe("the Crew menu of a Hillclimb Captain", () => {
   type Over = Partial<Parameters<typeof CrewDefaultsPopover>[0]>;
 
   function setup() {
-    const calls = { captain: [] as RoleRoutingConfig[], global: [] as RoleRoutingConfig[], crew: 0, reset: 0 };
+    const calls = {
+      captain: [] as RoleRoutingConfig[],
+      savedFor: [] as string[],
+      global: [] as RoleRoutingConfig[],
+      crew: 0,
+      resetFor: [] as string[],
+    };
     const element = (over: Over = {}) =>
       createElement(CrewDefaultsPopover, {
         project: null,
@@ -442,14 +448,15 @@ describe("the Crew menu of a Hillclimb Captain", () => {
         roleRouting: FIVE_ROLES,
         roleRoutingSource: "global",
         defaultRoleRouting: FIVE_ROLES,
-        onSaveRoleRouting: async (config: RoleRoutingConfig) => {
+        onSaveRoleRouting: async (config: RoleRoutingConfig, missionId: string) => {
           calls.captain.push(config);
+          calls.savedFor.push(missionId);
         },
         onSaveDefaultRoleRouting: async (config: RoleRoutingConfig) => {
           calls.global.push(config);
         },
-        onResetRoleRouting: async () => {
-          calls.reset += 1;
+        onResetRoleRouting: async (missionId: string) => {
+          calls.resetFor.push(missionId);
         },
         ...over,
       });
@@ -497,7 +504,7 @@ describe("the Crew menu of a Hillclimb Captain", () => {
     assert.equal(calls.global.length, 1);
     assert.ok(sameRoleRouting(calls.global[0]!, THREE_ROLES));
     await click(host, '[data-action="reset-role-routing"]');
-    assert.equal(calls.reset, 1);
+    assert.deepEqual(calls.resetFor, ["m-1"]);
     assert.deepEqual([calls.captain.length, calls.crew], [0, 0]);
   });
 
@@ -527,6 +534,21 @@ describe("the Crew menu of a Hillclimb Captain", () => {
     await click(host, '[data-action="open-crew-defaults"]');
     assert.equal(host.querySelectorAll(".rr-chip").length, 6);
     assert.equal(calls.captain.length, 0);
+  });
+
+  it("saves roles to the Captain they were made for when another room opens during the save", async () => {
+    const { calls, element } = setup();
+    let finishCrewSave = () => {};
+    const onSaveDefaults = () => new Promise<void>((done) => (finishCrewSave = done));
+    const { host, rerender } = await render(element({ onSaveDefaults }));
+    await click(host, '[data-action="open-crew-defaults"]');
+    await click(host, ".rr-chip-rm");
+    await click(host, '[data-crew-def-effort="low"]');
+    await submit(host);
+    assert.deepEqual(calls.savedFor, []);
+    await rerender(element({ onSaveDefaults, missionId: "m-2", captainName: "Lodestar" }));
+    await act(async () => finishCrewSave());
+    assert.deepEqual(calls.savedFor, ["m-1"]);
   });
 
   it("keeps the save buttons out of the part that scrolls", async () => {
