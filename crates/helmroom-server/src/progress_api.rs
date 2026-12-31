@@ -592,17 +592,37 @@ pub(crate) async fn resolve_spawn_profile(
     ) || defaults.allow_agent_override;
     let clean_req_model = req_model.map(str::trim).filter(|s| !s.is_empty());
 
-    // 1. Explicit provider/model override (when permitted by policy)
-    if allow_override && (req_provider.is_some() || clean_req_model.is_some()) {
+    // 1. Explicit provider/model choice: permitted when agent overrides are enabled OR when the
+    // chosen (provider, model) matches the human's configured specialist role list for this room.
+    if req_provider.is_some() || clean_req_model.is_some() {
         let provider = req_provider.unwrap_or(defaults.default_provider);
         let model = match clean_req_model {
             Some(m) => m.to_string(),
             None if provider == defaults.default_provider => defaults.default_model.clone(),
             None => default_model_for(provider).id.to_string(),
         };
-        let spec = lookup_model(provider, &model);
-        let effort = req_effort.unwrap_or(spec.default_effort);
-        return Ok((provider, model, effort, clean_req_model.is_some()));
+        let allowed_by_role_rule = mission.hillclimb_enabled
+            && role != WorkerRole::General
+            && state
+                .store
+                .get_mission_role_routing_internal(&principal.workspace_id, &mission.id)
+                .ok()
+                .is_some_and(|cfg| {
+                    cfg.roles.iter().any(|r| {
+                        r.role == role
+                            && r.allows_model(
+                                provider,
+                                &model,
+                                &cfg.approved_free_models,
+                                cfg.allow_any_free_models,
+                            )
+                    })
+                });
+        if allow_override || allowed_by_role_rule {
+            let spec = lookup_model(provider, &model);
+            let effort = req_effort.unwrap_or(spec.default_effort);
+            return Ok((provider, model, effort, clean_req_model.is_some()));
+        }
     }
 
     // 2. Operator-owned specialist role routing (Pool / Council / Cheapest / wildcards).

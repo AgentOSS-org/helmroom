@@ -6,9 +6,9 @@ use clap::Subcommand;
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::progress::{
     CardId, CardStatus, ChatCard, EnableHillclimbRequest, ListChatCardsResponse,
-    MAX_PROGRESS_JSON_BYTES, MissionProgress, MissionProgressResponse, PauseMissionProgressRequest,
-    PostChatCardRequest, RespondChatCardRequest, RespondChatCardResponse, UpdateChatCardRequest,
-    UpsertMissionProgressRequest,
+    MAX_PROGRESS_JSON_BYTES, MissionProgress, MissionProgressResponse, MissionRoleRoutingResponse,
+    ModelSelector, PauseMissionProgressRequest, PostChatCardRequest, RespondChatCardRequest,
+    RespondChatCardResponse, UpdateChatCardRequest, UpsertMissionProgressRequest,
 };
 use helmroom_core::types::{Mission, MissionId, WorkerId};
 use reqwest::Method;
@@ -61,6 +61,11 @@ pub enum ProgressCmd {
         about = "Permanently enable one-way Hillclimb mode for this mission (human operator only)"
     )]
     EnableHillclimb {
+        #[arg(long, help = "Mission ID (defaults to $HELMROOM_MISSION_ID)")]
+        mission: Option<String>,
+    },
+    #[command(about = "List configured specialist role models available to spin up in this room")]
+    Roles {
         #[arg(long, help = "Mission ID (defaults to $HELMROOM_MISSION_ID)")]
         mission: Option<String>,
     },
@@ -382,6 +387,57 @@ pub async fn handle_progress_cmd(
                     updated.captain_name,
                     updated.id.as_str()
                 ));
+            }
+            Ok(())
+        }
+        ProgressCmd::Roles { mission } => {
+            let mid = resolve_mission_id(mission)?;
+            let resp: MissionRoleRoutingResponse = api
+                .request_json::<(), _>(
+                    Method::GET,
+                    &format!("/v1/missions/{}/role-routing", mid.as_str()),
+                    None,
+                )
+                .await?;
+            if json {
+                emit_json(&resp)?;
+            } else if resp.config.roles.is_empty() {
+                print_line("No specialist role models configured; all roles use the Crew default.");
+            } else {
+                for rule in &resp.config.roles {
+                    if rule.entries.is_empty() {
+                        continue;
+                    }
+                    let items: Vec<String> = rule
+                        .entries
+                        .iter()
+                        .map(|e| match &e.selector {
+                            ModelSelector::Exact { provider, model } => {
+                                format!("{} / {} ({})", provider.id(), model, e.effort.as_str())
+                            }
+                            ModelSelector::Match {
+                                providers,
+                                max_cost,
+                            } => {
+                                let p = if providers.is_empty() {
+                                    "any plan".to_string()
+                                } else {
+                                    providers
+                                        .iter()
+                                        .map(|x| x.id())
+                                        .collect::<Vec<_>>()
+                                        .join("|")
+                                };
+                                let c = match max_cost {
+                                    Some(tier) => format!("any {}", tier.label()),
+                                    None => "any connected".to_string(),
+                                };
+                                format!("{c} [{p}] ({})", e.effort.as_str())
+                            }
+                        })
+                        .collect();
+                    print_line(&format!("{:<12} {}", rule.role.as_str(), items.join(", ")));
+                }
             }
             Ok(())
         }

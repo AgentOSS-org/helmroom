@@ -748,10 +748,15 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
     });
     assert.ok(popContainer.querySelector("[data-role-routing-editor]"));
     assert.ok(popContainer.textContent?.includes("Any cheap · Low"));
-    assert.ok(popContainer.textContent?.includes("Pool — balance load"));
-    assert.ok(popContainer.textContent?.includes("Council — spread providers"));
-    assert.ok(popContainer.textContent?.includes("Cheapest — lowest cost"));
-    assert.ok(popContainer.textContent?.includes("Next spawn:"));
+    assert.equal(
+      popContainer.querySelector("select.rr-strategy-select"),
+      null,
+      "Pool / Council / Cheapest strategy dropdown should be removed so agents decide themselves",
+    );
+    assert.ok(
+      popContainer.textContent?.includes("Researchers and Implementers diversify"),
+      "Explicit diversification guidance shown",
+    );
     assert.ok(popContainer.textContent?.includes("Free models"));
 
     // Toggle Free models policy to "Any free" and verify allow_any_free_models is saved

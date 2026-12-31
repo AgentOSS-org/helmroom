@@ -25,7 +25,6 @@ import {
   countOffProfileCrew,
   formatRoleEntryChip,
   previewNextRoleModel,
-  roleStrategyHint,
   type LiveCrewRoutingRef,
 } from "../lib/progress";
 
@@ -65,8 +64,8 @@ const EMPTY_ROUTING: RoleRoutingConfig = {
 const DEFAULT_STRATEGY_FOR_ROLE: Record<SpecialistRole, RoleStrategy> = {
   scout: "cheapest",
   researcher: "council",
-  implementer: "pool",
-  reviewer: "pool",
+  implementer: "council",
+  reviewer: "council",
   evaluator: "pool",
 };
 
@@ -662,7 +661,8 @@ export function CrewDefaultsPopover({
                     <span className="crew-def-scope">This room</span>
                   </div>
                   <p className="crew-def-sub">
-                    Add multiple models or wildcards per role. One spawn always creates one crewmate.
+                    Choose which models or wildcards agents may spin up per role. Researchers and
+                    Implementers diversify across providers.
                   </p>
                 </div>
                 {draftRouting.roles.length > 0 && (
@@ -731,24 +731,6 @@ export function CrewDefaultsPopover({
                         </div>
 
                         <div className="rr-role-controls">
-                          {rule.entries.length > 0 && (
-                            <select
-                              className="rr-strategy-select"
-                              aria-label={`${WORKER_ROLE_LABELS[role]} strategy`}
-                              title={roleStrategyHint(rule.strategy)}
-                              value={rule.strategy}
-                              onChange={(e) =>
-                                patchRoleRule(role, (prev) => ({
-                                  ...prev,
-                                  strategy: e.target.value as RoleStrategy,
-                                }))
-                              }
-                            >
-                              <option value="pool">Pool — balance load</option>
-                              <option value="council">Council — spread providers</option>
-                              <option value="cheapest">Cheapest — lowest cost</option>
-                            </select>
-                          )}
                           <button
                             type="button"
                             className="rr-add-btn"
@@ -794,18 +776,19 @@ export function CrewDefaultsPopover({
                             })}
                           </div>
 
-                          <div className="rr-strategy-caption">
-                            {roleStrategyHint(rule.strategy)}
-                          </div>
+                          {(role === "researcher" || role === "implementer") &&
+                            rule.entries.length >= 2 && (
+                              <div className="rr-strategy-caption">
+                                Agents diversify spawns across these providers &amp; models
+                              </div>
+                            )}
 
-                          {preview && (
+                          {preview && !preview.ok && (
                             <div
-                              className={`rr-next-line mono ${preview.ok ? "" : "is-warn"}`}
+                              className="rr-next-line mono is-warn"
                               data-role-next={role}
                             >
-                              {preview.ok
-                                ? `Next spawn: ${preview.modelLabel} · ${REASONING_LABELS[preview.effort]}`
-                                : `⚠ ${preview.reason}`}
+                              ⚠ {preview.reason}
                             </div>
                           )}
 

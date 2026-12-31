@@ -486,6 +486,16 @@ impl CaptainStore {
         resolve_role_profile_on_conn(&conn, workspace_id, mission_id, role)
     }
 
+    pub fn get_mission_role_routing_internal(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+    ) -> Result<RoleRoutingConfig, CaptainError> {
+        let conn = self.read_conn();
+        let (config, _, _) = load_role_routing_config_on_conn(&conn, workspace_id, mission_id)?;
+        Ok(config)
+    }
+
     pub fn get_mission_role_routing(
         &self,
         principal: &Principal,
@@ -518,7 +528,7 @@ impl CaptainStore {
             verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
             ensure_mission_exists_tx(&tx, &principal.workspace_id, mission_id)?;
             tx.execute(
-                "UPDATE missions SET hillclimb_enabled = 1, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+                "UPDATE missions SET hillclimb_enabled = 1, briefing_version = 0, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
                 params![
                     now.unix_secs(),
                     principal.workspace_id.as_str(),
@@ -582,6 +592,11 @@ impl CaptainStore {
                 actor_name,
                 now.unix_secs(),
             ],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "UPDATE missions SET briefing_version = 0 WHERE workspace_id = ?1 AND id = ?2",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
         )
         .map_err(map_sql_err)?;
         tx.commit().map_err(map_sql_err)?;

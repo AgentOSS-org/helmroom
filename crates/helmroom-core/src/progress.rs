@@ -1319,6 +1319,57 @@ impl RoleRouting {
             avoid_author_provider: self.avoid_author_provider,
         })
     }
+
+    /// Checks whether a caller-chosen `(provider, model)` is explicitly permitted by this role's
+    /// configured exact/wildcard entries so agents can freely choose among human-approved options.
+    #[must_use]
+    pub fn allows_model(
+        &self,
+        provider: ProviderPlan,
+        model: &str,
+        approved_free_models: &[String],
+        allow_any_free_models: bool,
+    ) -> bool {
+        self.entries.iter().any(|entry| match &entry.selector {
+            ModelSelector::Exact {
+                provider: ep,
+                model: em,
+            } => *ep == provider && em.eq_ignore_ascii_case(model),
+            ModelSelector::Match {
+                providers,
+                max_cost,
+            } => {
+                if !providers.is_empty() && !providers.contains(&provider) {
+                    return false;
+                }
+                if let Some(cap) = max_cost {
+                    match model_cost_tier(
+                        provider,
+                        model,
+                        approved_free_models,
+                        allow_any_free_models,
+                    ) {
+                        Some(tier) => tier.rank() <= cap.rank(),
+                        None => false,
+                    }
+                } else {
+                    true
+                }
+            }
+        })
+    }
+}
+
+/// Default automatic tie-breaker strategy per role when an agent omits explicit model flags.
+#[must_use]
+pub const fn default_strategy_for_role(role: WorkerRole) -> RoleStrategy {
+    match role {
+        WorkerRole::Scout => RoleStrategy::Cheapest,
+        WorkerRole::Researcher | WorkerRole::Implementer | WorkerRole::Reviewer => {
+            RoleStrategy::Council
+        }
+        WorkerRole::Evaluator | WorkerRole::General => RoleStrategy::Pool,
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

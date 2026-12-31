@@ -2207,6 +2207,13 @@ impl Supervisor {
             .store
             .get_mission_worker_defaults(&mission.workspace_id, &mission.id)
             .ok();
+        let role_routing = if mission.hillclimb_enabled {
+            self.store
+                .get_mission_role_routing_internal(&mission.workspace_id, &mission.id)
+                .ok()
+        } else {
+            None
+        };
         build_captain_system_prompt(
             mission,
             worker,
@@ -2214,6 +2221,7 @@ impl Supervisor {
             project_name,
             skills_section,
             crew_defaults.as_ref(),
+            role_routing.as_ref(),
         )
     }
 
@@ -8285,6 +8293,33 @@ fn env_var_compat(primary: &str, legacy: &str) -> Option<String> {
         .or_else(|| env::var(legacy).ok().filter(|v| !v.trim().is_empty()))
 }
 
+fn format_role_entry_for_prompt(entry: &helmroom_core::RoleEntry) -> String {
+    match &entry.selector {
+        helmroom_core::ModelSelector::Exact { provider, model } => {
+            format!("{} / {} ({})", provider.id(), model, entry.effort.as_str())
+        }
+        helmroom_core::ModelSelector::Match {
+            providers,
+            max_cost,
+        } => {
+            let prov_part = if providers.is_empty() {
+                "any plan".to_string()
+            } else {
+                providers
+                    .iter()
+                    .map(|p| p.id())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            };
+            let cost_part = match max_cost {
+                Some(tier) => format!("any {}", tier.label()),
+                None => "any connected".to_string(),
+            };
+            format!("{cost_part} [{prov_part}] ({})", entry.effort.as_str())
+        }
+    }
+}
+
 fn build_captain_system_prompt(
     mission: &Mission,
     worker: Option<&Worker>,
@@ -8292,6 +8327,7 @@ fn build_captain_system_prompt(
     project_name: Option<&str>,
     skills_section: &str,
     crew_defaults: Option<&WorkerDefaults>,
+    role_routing: Option<&helmroom_core::RoleRoutingConfig>,
 ) -> String {
     let mut lines = vec![
         "You are operating inside Helmroom, a local multi-agent command room desktop app."
@@ -8452,9 +8488,53 @@ fn build_captain_system_prompt(
     }
     if mission.hillclimb_enabled {
         lines.push(
-            "- Hillclimb mode is ENABLED for this room: publish benchmarks, lineage, ideas, gaps & brief via `helmroom progress show|set|clear --mission \"$HELMROOM_MISSION_ID\" ...` (with sealed holdout `vault_path` locks enforced against crewmates), post inline cards via `helmroom card post|list|update --mission \"$HELMROOM_MISSION_ID\" ...` (`decision`, `notice`, `media_compare`, `ab_pick`), and spawn specialists with `--role scout|researcher|implementer|reviewer|evaluator`."
+            "- Hillclimb mode is ENABLED for this room: publish benchmarks, lineage, ideas, gaps & brief via `helmroom progress show|set|clear --mission \"$HELMROOM_MISSION_ID\" ...` (with sealed holdout `vault_path` locks enforced against crewmates), inspect configured specialist models anytime via `helmroom progress roles --mission \"$HELMROOM_MISSION_ID\" --json`, post inline cards via `helmroom card post|list|update --mission \"$HELMROOM_MISSION_ID\" ...` (`decision`, `notice`, `media_compare`, `ab_pick`), and spawn specialists with `--role scout|researcher|implementer|reviewer|evaluator`."
                 .to_string(),
         );
+        lines.push(
+            "- Specialist diversification rule (IMPORTANT): You can inspect each role's allowed models and choose which provider/model/reasoning to spin up yourself (or omit model flags to auto-pick from that role's list). Whenever you spin up multiple `researcher` or `implementer` crewmates, explicitly diversify across different providers and models from their available options (checking `helmroom usage --json` and `helmroom crewmate list --mission \"$HELMROOM_MISSION_ID\" --json`) rather than putting every lane on the same model."
+                .to_string(),
+        );
+        if let Some(cfg) = role_routing {
+            let active_rules: Vec<_> = cfg.roles.iter().filter(|r| !r.entries.is_empty()).collect();
+            if !active_rules.is_empty() {
+                lines.push(
+                    "- Specialist role models available to spin up in this room:".to_string(),
+                );
+                for rule in active_rules {
+                    let entries = rule
+                        .entries
+                        .iter()
+                        .map(format_role_entry_for_prompt)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let note = match rule.role {
+                        helmroom_core::types::WorkerRole::Researcher
+                        | helmroom_core::types::WorkerRole::Implementer => {
+                            " [diversify across providers/models]"
+                        }
+                        helmroom_core::types::WorkerRole::Reviewer
+                            if rule.avoid_author_provider =>
+                        {
+                            " [prefer a different provider than the author]"
+                        }
+                        _ => "",
+                    };
+                    lines.push(format!("  * {}: {entries}{note}", rule.role.as_str()));
+                }
+                if cfg.allow_any_free_models {
+                    lines.push(
+                        "  * free models: any connected `:free` / zero-cost model is allowed."
+                            .to_string(),
+                    );
+                } else if !cfg.approved_free_models.is_empty() {
+                    lines.push(format!(
+                        "  * approved free models: {}",
+                        cfg.approved_free_models.join(", ")
+                    ));
+                }
+            }
+        }
     } else {
         lines.push(
             "- Interactive chat cards & optional progress: `helmroom card post|list|update --mission \"$HELMROOM_MISSION_ID\" ...` (`decision`, `notice`, `media_compare`, `ab_pick`). If the room runs benchmarks or hillclimbing, `helmroom progress show|set|clear --mission \"$HELMROOM_MISSION_ID\" ...` publishes the top progress bar (and enables Hillclimb mode)."
@@ -11267,7 +11347,8 @@ mod tests {
             )
             .expect("spawn worker");
 
-        let captain_prompt = build_captain_system_prompt(&mission, None, None, None, "", None);
+        let captain_prompt =
+            build_captain_system_prompt(&mission, None, None, None, "", None, None);
         assert!(captain_prompt.contains("[SILENT]"));
 
         let worker_prompt = build_captain_system_prompt(
@@ -11276,6 +11357,7 @@ mod tests {
             Some(&mission.captain_name),
             None,
             "",
+            None,
             None,
         );
         assert!(!worker_prompt.contains("[SILENT]"));
@@ -11734,7 +11816,7 @@ mod tests {
                 ProviderPlan::Claude,
             )
             .expect("mission");
-        let cap_prompt = build_captain_system_prompt(&mission, None, None, None, "", None);
+        let cap_prompt = build_captain_system_prompt(&mission, None, None, None, "", None, None);
         assert!(cap_prompt.contains("helmroom schedule create"));
         assert!(cap_prompt.contains("--in 1m"));
         assert!(cap_prompt.contains("--every 1m"));
@@ -11750,7 +11832,7 @@ mod tests {
             )
             .expect("worker");
         let worker_prompt =
-            build_captain_system_prompt(&mission, Some(&worker), None, None, "", None);
+            build_captain_system_prompt(&mission, Some(&worker), None, None, "", None, None);
         assert!(worker_prompt.contains("helmroom schedule create"));
         assert!(worker_prompt.contains("--crewmate \"$HELMROOM_CREWMATE_ID\""));
         assert!(worker_prompt.contains("--in 1m"));
@@ -11763,7 +11845,7 @@ mod tests {
         let mission = store
             .create_mission(&op, "Pins", "Reference", "", "main", ProviderPlan::Claude)
             .expect("mission");
-        let cap_prompt = build_captain_system_prompt(&mission, None, None, None, "", None);
+        let cap_prompt = build_captain_system_prompt(&mission, None, None, None, "", None, None);
         assert!(
             cap_prompt
                 .contains("durable standing rules, key commands, and lasting reference notes only")
@@ -11775,6 +11857,76 @@ mod tests {
         assert!(cap_prompt.contains("Update or delete your own obsolete pins"));
         assert!(cap_prompt.contains("helmroom pin delete <pin_id>"));
         assert!(cap_prompt.contains("Human-created pins are protected"));
+    }
+
+    #[test]
+    fn hillclimb_briefing_exposes_role_models_and_diversification_rule() {
+        let (_tmp, store, sup) = setup_live_supervisor();
+        let op = Principal::operator(WorkspaceId::default_workspace(), "local");
+        let mission = store
+            .create_mission(&op, "Remnant", "Climb", "", "main", ProviderPlan::Claude)
+            .expect("mission");
+        let mission = store
+            .enable_mission_hillclimb(&op, &mission.id)
+            .expect("enable hillclimb");
+        store
+            .put_mission_role_routing(
+                &op,
+                &mission.id,
+                &helmroom_core::RoleRoutingConfig {
+                    roles: vec![
+                        helmroom_core::RoleRouting {
+                            role: helmroom_core::types::WorkerRole::Researcher,
+                            strategy: helmroom_core::RoleStrategy::Council,
+                            entries: vec![
+                                helmroom_core::RoleEntry {
+                                    id: "r1".into(),
+                                    selector: helmroom_core::ModelSelector::Exact {
+                                        provider: ProviderPlan::Claude,
+                                        model: "claude-opus-4-6".into(),
+                                    },
+                                    effort: ReasoningEffort::High,
+                                },
+                                helmroom_core::RoleEntry {
+                                    id: "r2".into(),
+                                    selector: helmroom_core::ModelSelector::Exact {
+                                        provider: ProviderPlan::Gemini,
+                                        model: "gemini-4-neon".into(),
+                                    },
+                                    effort: ReasoningEffort::High,
+                                },
+                            ],
+                            avoid_author_provider: false,
+                        },
+                        helmroom_core::RoleRouting {
+                            role: helmroom_core::types::WorkerRole::Implementer,
+                            strategy: helmroom_core::RoleStrategy::Council,
+                            entries: vec![helmroom_core::RoleEntry {
+                                id: "i1".into(),
+                                selector: helmroom_core::ModelSelector::Exact {
+                                    provider: ProviderPlan::Codex,
+                                    model: "gpt-5.4".into(),
+                                },
+                                effort: ReasoningEffort::High,
+                            }],
+                            avoid_author_provider: false,
+                        },
+                    ],
+                    allow_any_free_models: true,
+                    approved_free_models: Vec::new(),
+                },
+            )
+            .expect("save routing");
+        let prompt = sup.render_node_system_prompt(&mission, None, None, None);
+        assert!(prompt.contains("helmroom progress roles"));
+        assert!(prompt.contains("explicitly diversify across different providers and models"));
+        assert!(prompt.contains("claude / claude-opus-4-6 (high), gemini / gemini-4-neon (high) [diversify across providers/models]"));
+        assert!(
+            prompt.contains(
+                "implementer: codex / gpt-5.4 (high) [diversify across providers/models]"
+            )
+        );
+        assert!(prompt.contains("any connected `:free` / zero-cost model is allowed"));
     }
 
     fn outcome_from_lines(
