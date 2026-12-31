@@ -1522,11 +1522,14 @@ impl CaptainStore {
         })
     }
 
-    pub(crate) fn hydrate_chat_cards(&self, workspace_id: &WorkspaceId, msgs: &mut [ChatMessage]) {
+    pub(crate) fn hydrate_chat_cards_on_conn(
+        conn: &Connection,
+        workspace_id: &WorkspaceId,
+        msgs: &mut [ChatMessage],
+    ) {
         if msgs.is_empty() {
             return;
         }
-        let conn = self.read_conn();
         let mut by_msg: HashMap<String, ChatCard> = HashMap::new();
         for chunk in msgs.chunks(80) {
             let placeholders = (0..chunk.len()).map(|_| "?").collect::<Vec<_>>().join(", ");

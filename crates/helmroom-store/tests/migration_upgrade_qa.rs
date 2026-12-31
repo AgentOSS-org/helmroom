@@ -2676,3 +2676,69 @@ fn migration_035_hillclimb_mode_backfills_existing_and_is_one_way()
     assert!(upgraded.get_mission(&op, &climber.id)?.hillclimb_enabled);
     Ok(())
 }
+
+#[test]
+fn concurrent_chat_page_card_hydration_never_deadlocks_reader_pool()
+-> Result<(), Box<dyn std::error::Error>> {
+    use helmroom_core::progress::{CardKind, ChatCardPayload, PostChatCardRequest, ProgressTone};
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("captain.db");
+    let store = Arc::new(CaptainStore::open(&db_path)?);
+    let op = Principal::operator(WorkspaceId::default_workspace(), "operator:tester");
+    let mission =
+        store.create_mission(&op, "Remnant", "Climb", "", "main", ProviderPlan::Claude)?;
+
+    let (card, _msg) = store.post_chat_card(
+        &op,
+        &mission.id,
+        &PostChatCardRequest {
+            room_worker_id: None,
+            kind: CardKind::Notice,
+            payload: ChatCardPayload {
+                tone: ProgressTone::Ok,
+                compact: true,
+                title: "Concurrent hydration test".into(),
+                summary: Some(
+                    "Must not re-acquire read_conn() while holding a reader guard.".into(),
+                ),
+                badge_label: None,
+                comparison: None,
+                frames: Vec::new(),
+                options: Vec::new(),
+                technical_details: None,
+                actions: Vec::new(),
+            },
+        },
+    )?;
+
+    // 8 concurrent threads > 4-reader pool size; nested read_conn() would deadlock immediately.
+    let threads = 8usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::new();
+    for _ in 0..threads {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let op = op.clone();
+        let mid = mission.id.clone();
+        let expected_card_id = card.id.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..25 {
+                let (msgs, _has_more) = store
+                    .list_chat_messages_page(&op, &mid, None, Some(50), None)
+                    .expect("list chat messages page");
+                assert!(
+                    msgs.iter()
+                        .any(|m| m.card.as_ref().is_some_and(|c| c.id == expected_card_id)),
+                    "hydrated card must be present"
+                );
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("reader thread completed without deadlock");
+    }
+    Ok(())
+}
