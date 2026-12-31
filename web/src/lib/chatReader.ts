@@ -3,8 +3,17 @@ import { insertMessage, mergeNewest, reconcileChatMessages, type ChatPage } from
 import { messageRowKey, settlePending } from "./pendingChat";
 import type { RoomStore } from "./roomStore";
 
-/** How many messages a room is opened with. */
+/** How many messages a whole page holds, read when many may have been missed. */
 export const CHAT_PAGE_SIZE = 60;
+
+/**
+ * How many messages a room nothing is held of is opened with.
+ * why: these fill several screens, and half a page is read and drawn in half the time; scrolling up brings older ones
+ */
+export const CHAT_OPEN_SIZE = 30;
+
+/** How many messages of a room are read ahead. A room that holds this many opens with no read of its own. */
+export const CHAT_WARM_SIZE = 25;
 
 /** How many of the newest messages are read when something was said in a room that is already loaded. */
 export const CHAT_TAIL_SIZE = 8;
@@ -29,16 +38,29 @@ export type ChatReach = "check" | "tail" | "cards" | "page";
 
 const REACH_ORDER: Readonly<Record<ChatReach, number>> = { check: 0, tail: 1, cards: 2, page: 3 };
 
-/** How many of the newest messages to ask for, given the ones already held. */
-export function chatReadSize(held: ChatPage | null, reach: ChatReach): number {
-  // why: a room cut down in the cache, or never read, has too few messages to fill the screen
-  if (
-    !held ||
-    held.messages.length === 0 ||
-    reach === "page" ||
-    (held.hasMore && held.messages.length < CHAT_PAGE_SIZE)
-  ) {
+/** Whether a room is held with enough messages to open it. One cut down in the cache may have too few to fill the screen. */
+export function holdsEnough(held: ChatPage | null): held is ChatPage {
+  return (
+    held !== null &&
+    held.messages.length > 0 &&
+    (!held.hasMore || held.messages.length >= CHAT_WARM_SIZE)
+  );
+}
+
+/**
+ * How many of the newest messages to ask for, given the ones already held. `openSize` is for a room of
+ * which too few are held.
+ */
+export function chatReadSize(
+  held: ChatPage | null,
+  reach: ChatReach,
+  openSize = CHAT_OPEN_SIZE,
+): number {
+  if (reach === "page") {
     return CHAT_PAGE_SIZE;
+  }
+  if (!holdsEnough(held)) {
+    return openSize;
   }
   if (reach !== "cards") {
     return CHAT_TAIL_SIZE;
@@ -67,9 +89,10 @@ export interface ChatReaderOptions {
 export interface ChatReader {
   /**
    * Brings a room up to date. At most one read per room is under way: a call that comes during one asks
-   * for a single further read when it ends, and is answered by that one.
+   * for a single further read when it ends, and is answered by that one. `openSize` is how many messages
+   * to read of a room of which too few are held.
    */
-  refresh(room: RoomRef, reach?: ChatReach): Promise<void>;
+  refresh(room: RoomRef, reach?: ChatReach, openSize?: number): Promise<void>;
   /**
    * Puts a message that arrived whole into its room, with no read. Returns false when the room is
    * neither held nor being read, so nobody needs the message now.
@@ -163,12 +186,17 @@ export function createChatReader(opts: ChatReaderOptions): ChatReader {
     land(roomKey, flight.arrived, () => page);
   }
 
-  async function readOnce(room: RoomRef, flight: Flight, reach: ChatReach): Promise<void> {
+  async function readOnce(
+    room: RoomRef,
+    flight: Flight,
+    reach: ChatReach,
+    openSize: number,
+  ): Promise<void> {
     const roomKey = roomKeyOf(room);
     const held = store.get(roomKey);
     const mark = marks.get(roomKey);
     const wanted: ChatReach = mark?.cards && reach !== "page" ? "cards" : reach;
-    const size = chatReadSize(held, wanted);
+    const size = chatReadSize(held, wanted, openSize);
     const newest = held?.messages[held.messages.length - 1]?.id;
     const after = mark?.missed ? mark.after : newest;
     const gapAfter = after === newest ? undefined : (after ?? null);
@@ -179,9 +207,10 @@ export function createChatReader(opts: ChatReaderOptions): ChatReader {
       if (
         !cursorWorks ||
         wanted === "cards" ||
-        size === CHAT_PAGE_SIZE ||
+        wanted === "page" ||
+        !holdsEnough(held) ||
         !after ||
-        !held?.messages.some((m) => m.id === after)
+        !held.messages.some((m) => m.id === after)
       ) {
         await readPage(room, flight, gapAfter === undefined ? size : CHAT_PAGE_SIZE, gapAfter);
         return;
@@ -249,7 +278,7 @@ export function createChatReader(opts: ChatReaderOptions): ChatReader {
   }
 
   return {
-    refresh(room, reach = "tail") {
+    refresh(room, reach = "tail", openSize = CHAT_OPEN_SIZE) {
       const roomKey = roomKeyOf(room);
       const flying = flights.get(roomKey);
       if (flying) {
@@ -264,7 +293,7 @@ export function createChatReader(opts: ChatReaderOptions): ChatReader {
         try {
           let current: ChatReach | null = reach;
           while (current !== null) {
-            await readOnce(room, flight, current);
+            await readOnce(room, flight, current, openSize);
             current = opts.isOpen(roomKey) ? flight.next : null;
             flight.next = null;
           }
@@ -301,8 +330,7 @@ export function createChatReader(opts: ChatReaderOptions): ChatReader {
       }
     },
     reachOnOpen: (roomKey) => (marks.get(roomKey)?.cards ? "cards" : "check"),
-    isCurrent: (roomKey) =>
-      !marks.has(roomKey) && chatReadSize(store.get(roomKey), "check") !== CHAT_PAGE_SIZE,
+    isCurrent: (roomKey) => !marks.has(roomKey) && holdsEnough(store.get(roomKey)),
   };
 }
 

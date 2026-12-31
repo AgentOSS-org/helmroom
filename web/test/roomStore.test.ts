@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import type { ChatMessage, SseEventPayload } from "../src/api/types";
 import { mergeNewest } from "../src/lib/chatMerge";
 import {
+  CHAT_OPEN_SIZE,
   CHAT_PAGE_SIZE,
   CHAT_TAIL_SIZE,
   chatEventTouchesRoom,
@@ -255,7 +256,7 @@ describe("reading a room of an older daemon after something was said in it", () 
     room.leave();
     await room.answer();
     assert.equal(room.inFlight(), 0);
-    assert.deepEqual(room.limits, [CHAT_PAGE_SIZE]);
+    assert.deepEqual(room.limits, [CHAT_OPEN_SIZE]);
   });
 });
 

@@ -4,7 +4,7 @@ import { isInteracting } from "./typingPause";
 export const WARM_HOVER_MS = 60;
 
 /** How many of the most recently active Captains are read once the console has settled. */
-export const WARM_CAPTAINS = 8;
+export const WARM_CAPTAINS = 24;
 
 /** The attribute that names, on a row, the room the row opens. */
 export const WARM_ROOM_ATTRIBUTE = "data-warm-room";

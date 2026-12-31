@@ -46,6 +46,7 @@ import {
   olderWindowStart,
   tailCountAtBottom,
 } from "../lib/chatWindow";
+import { CHAT_PAGE_SIZE } from "../lib/chatReader";
 import { draftAfterFailedSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
 import {
   collectCrewDescendants,
@@ -59,6 +60,7 @@ import {
   SILENT_RECEIPT_SHORT_LABEL,
 } from "../lib/silentReply";
 import { THINKING_LANE } from "../lib/paintLanes";
+import { useOpeningTail } from "../lib/openingTail";
 import { revokePendingPreview } from "../lib/pendingAttachment";
 import { messageRowKey } from "../lib/pendingChat";
 import { EVERY_ROOM, dropRoomUi, getRoomUi, setRoomUi, useRoomUi } from "../lib/roomUiState";
@@ -227,7 +229,9 @@ interface Props {
   readonly missionProgress?: MissionProgress | null | undefined;
   readonly missionRoleRouting?: RoleRoutingConfig | null | undefined;
   readonly routingCrew?: readonly Worker[] | undefined;
-  readonly onSaveRoleRouting?: ((config: RoleRoutingConfig) => Promise<void>) | undefined;
+  readonly onSaveRoleRouting?:
+    | ((config: RoleRoutingConfig, missionId: string) => Promise<void>)
+    | undefined;
   readonly onEnableHillclimb?: (() => Promise<void>) | undefined;
 }
 
@@ -2547,10 +2551,16 @@ export const ChatRoom = memo(function ChatRoom({
     () => (windowStartId ? threadItems.findIndex((item) => item.id === windowStartId) : -1),
     [threadItems, windowStartId],
   );
+  const openingTail = useOpeningTail({
+    roomKey: currentRoomKey,
+    total: threadItems.length,
+    count: visibleCount,
+    held: windowStartId !== null,
+  });
   const { start: threadStart, end: threadEnd } = chatWindowOf(
     threadItems.length,
     pinnedStartIdx,
-    visibleCount,
+    openingTail.count,
   );
   const visibleThreadItems = useMemo(
     () => threadItems.slice(threadStart, threadEnd),
@@ -2797,6 +2807,28 @@ export const ChatRoom = memo(function ChatRoom({
     isThinking,
     currentRoomKey,
   ]);
+
+  const { partial: isOpening, settle: settleOpening } = openingTail;
+  useLayoutEffect(() => settleOpening(scrollContainerRef.current), [settleOpening]);
+
+  // why: agents talking to each other are not in the thread, so the few messages a room opens with may leave it half empty; it cannot be scrolled up then either, so the older ones come by themselves
+  const filledRoomRef = useRef<string | null>(null);
+  const mayNeedOlder =
+    roomMessagesReady &&
+    hasMoreMessages &&
+    !isOpening &&
+    hiddenLocalThreadCount === 0 &&
+    roomMessages.length < CHAT_PAGE_SIZE;
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!mayNeedOlder || !el || filledRoomRef.current === currentRoomKey) {
+      return;
+    }
+    filledRoomRef.current = currentRoomKey;
+    if (el.clientHeight > 0 && el.scrollHeight <= el.clientHeight) {
+      void onLoadOlderMessages?.();
+    }
+  }, [mayNeedOlder, currentRoomKey, onLoadOlderMessages]);
 
   useEffect(() => {
     const threadEl = threadRef.current;
@@ -3715,6 +3747,7 @@ export const ChatRoom = memo(function ChatRoom({
             effectiveWorkerDefaults &&
             onSaveCrewDefaults && (
               <CrewDefaultsPopover
+                key={activeMission.id}
                 project={project}
                 globalDefaults={globalWorkerDefaults}
                 effectiveDefaults={effectiveWorkerDefaults}
@@ -3858,6 +3891,7 @@ export const ChatRoom = memo(function ChatRoom({
         progress={activeMissionProgress}
         hillclimbEnabled={!activeWorker && isHillclimbRoom}
         captainName={activeMission.captain_name}
+        roleRouting={missionRoleRouting}
         sheetOpen={progressSheetOpen}
         onToggleSheet={() => setProgressSheetOpen((v) => !v)}
         onOpenRoleRouting={

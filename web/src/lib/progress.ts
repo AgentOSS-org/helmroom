@@ -20,6 +20,7 @@ import {
   type ReasoningEffort,
   type RoleEntry,
   type RoleRouting,
+  type RoleRoutingConfig,
   type RoleStrategy,
   type WorkerRole,
 } from "../api/types";
@@ -928,6 +929,32 @@ export function costTierLabel(tier: CostTier): string {
     case "premium":
       return "premium";
   }
+}
+
+/** How many specialist roles have models of their own. */
+export function countCustomRoles(roleRouting: RoleRoutingConfig | null | undefined): number {
+  return (roleRouting?.roles ?? []).filter((r) => r.entries.length > 0).length;
+}
+
+/**
+ * Lays a draft that was begun before the saved roles were known over those roles, so that saving it
+ * changes only what was edited.
+ */
+export function draftOverSavedRoles(
+  draft: RoleRoutingConfig,
+  saved: RoleRoutingConfig,
+): RoleRoutingConfig {
+  const edited = new Set(draft.roles.map((r) => r.role));
+  const approved = new Set(draft.approved_free_models.map((m) => m.toLowerCase()));
+  return {
+    ...saved,
+    roles: [...saved.roles.filter((r) => !edited.has(r.role)), ...draft.roles],
+    allow_any_free_models: Boolean(draft.allow_any_free_models || saved.allow_any_free_models),
+    approved_free_models: [
+      ...saved.approved_free_models.filter((m) => !approved.has(m.toLowerCase())),
+      ...draft.approved_free_models,
+    ],
+  };
 }
 
 export function roleStrategyLabel(strategy: RoleStrategy): string {

@@ -64,6 +64,8 @@ export interface EventFocus {
   show(missionId: string | null): void;
   /** The stream is gone. */
   lost(): void;
+  /** Whether the open stream can be told which Captain is on screen, so that crew's whole statuses come by themselves. */
+  readonly active: boolean;
 }
 
 /**
@@ -119,6 +121,9 @@ export function createEventFocus(
     },
     lost() {
       stream = null;
+    },
+    get active() {
+      return stream !== null;
     },
   };
 }

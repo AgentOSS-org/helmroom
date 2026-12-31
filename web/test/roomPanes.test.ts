@@ -17,14 +17,15 @@ describe("nextPanes", () => {
   const go = (prev: Panes, key: string | null, keeps: (k: string) => boolean = () => true) =>
     nextPanes(prev, key, `room ${key}`, keeps);
 
-  it("keeps the last three rooms, the one on screen first, and gives the oldest one's place to the next", () => {
-    let panes = go([], "a");
-    panes = go(panes, "b");
-    panes = go(panes, "c");
-    assert.deepEqual(shape(panes), ["c#2", "b#1", "a#0"]);
-    panes = go(panes, "d");
-    assert.deepEqual(shape(panes), ["d#0", "c#2", "b#1"]);
-    assert.equal(panes.length, ROOM_PANES);
+  it("keeps the last six rooms, the one on screen first, and gives the oldest one's place to the next", () => {
+    let panes: Panes = [];
+    for (const key of ["a", "b", "c", "d", "e", "f"]) {
+      panes = go(panes, key);
+    }
+    assert.deepEqual(shape(panes), ["f#5", "e#4", "d#3", "c#2", "b#1", "a#0"]);
+    panes = go(panes, "g");
+    assert.deepEqual(shape(panes), ["g#0", "f#5", "e#4", "d#3", "c#2", "b#1"]);
+    assert.equal(ROOM_PANES, 6);
   });
 
   it("brings a kept room back in its own place, and leaves the drawing of the others as it was", () => {
@@ -134,14 +135,14 @@ describe("the rooms kept drawn", () => {
     assert.equal(page.mounts.length, 2, "neither room was built twice");
   });
 
-  it("are three at most", async () => {
+  it("are six at most", async () => {
     const page = await openPage();
-    for (const key of ["a", "b", "c", "d", "e"]) {
+    for (const key of ["a", "b", "c", "d", "e", "f", "g", "h"]) {
       await page.open(key);
-      assert.ok(page.host.querySelectorAll(".chat-pane").length <= 3);
+      assert.ok(page.host.querySelectorAll(".chat-pane").length <= 6);
     }
-    assert.equal(page.pane("b"), null);
-    assert.ok(page.pane("c") && page.pane("d") && page.pane("e"));
+    assert.ok(page.pane("a") === null && page.pane("b") === null);
+    assert.ok(["c", "d", "e", "f", "g", "h"].every((key) => page.pane(key)));
   });
 
   it("run nothing and hear no keys while they are out of sight", async () => {
@@ -220,8 +221,9 @@ describe("the rooms kept drawn", () => {
     await page.open("a");
     await page.open("b");
     assert.ok(page.rooms.isKept("a") && page.rooms.isKept("b"));
-    await page.open("c");
-    await page.open("d");
+    for (const key of ["c", "d", "e", "f", "g"]) {
+      await page.open(key);
+    }
     assert.ok(!page.rooms.isKept("a"));
     await act(async () => page.root.unmount());
     assert.ok(!page.rooms.isKept("c"), "and none is kept once the console is gone");
