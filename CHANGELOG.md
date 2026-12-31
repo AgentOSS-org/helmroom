@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-31
+
 Helmroom can now run a room that improves something step by step against a benchmark, and you decide where each Captain's crew runs.
 
 ### New
