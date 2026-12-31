@@ -15,7 +15,7 @@
         in {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "helmroom";
-            version = "1.4.0";
+            version = "1.4.1";
             src = self;
             cargoLock.lockFile = ./Cargo.lock;
             cargoBuildFlags = [ "--bin" "helmroom" "--bin" "helmroomd" ];
