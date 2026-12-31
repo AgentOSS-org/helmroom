@@ -16,6 +16,15 @@ BIN_DIR="${HOME}/.local/bin"
 UNINSTALL=0
 PURGE_DATA=0
 RUN_DEMO=1
+# why: macOS has no parts of a second in `date`, so there a started second counts in full
+now_ms() {
+  now="$(date +%s%N 2>/dev/null)" || now=""
+  case "$now" in
+    '' | *[!0-9]*) printf '%s000' "$(date +%s 2>/dev/null || echo 0)" ;;
+    *) printf '%s' "$((now / 1000000))" ;;
+  esac
+}
+STARTED="$(now_ms)"
 UNIX_BINS="helmroom helmroomd"
 
 usage() {
@@ -27,7 +36,7 @@ Install ${SLUG} from https://get.${DOMAIN} with offline OpenSSH signature and SH
 Options:
   --version <vX.Y.Z>  Install a specific release tag (default: latest via signed releases.json)
   --bin-dir <dir>     Installation directory (default: \$HOME/.local/bin)
-  --no-run-demo       Skip the post-install quickstart output
+  --no-run-demo       Plain text only: no card, no guided setup, and no quickstart output
   --uninstall         Remove installed binaries and shell completions
   --purge-data        With --uninstall, also remove local config, state, and data dirs
   -h, --help          Show this help message
@@ -124,17 +133,68 @@ case "${OS_RAW}:${ARCH_RAW}" in
     ;;
 esac
 
+# why: a script, a CI job or a pipe gets the same plain text as always, and nothing there waits for a key
+person_is_here() {
+  [ "$RUN_DEMO" -eq 1 ] && [ -t 1 ] && [ -z "${CI:-}" ] && [ -z "${NO_COLOR:-}" ] || return 1
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}:${OS_RAW}" in
+    *[Uu][Tt][Ff]8*|*[Uu][Tt][Ff]-8*|:Darwin) ;;
+    *) return 1 ;;
+  esac
+  case "${TERM:-dumb}" in dumb|linux) return 1 ;; esac
+  (: </dev/tty) 2>/dev/null
+}
+LOOK=0
+if person_is_here; then LOOK=1; fi
+
+HAD_ONE=0
+if [ -e "${BIN_DIR}/${SLUG}" ]; then HAD_ONE=1; fi
+
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/${SLUG}.XXXXXX")"
-cleanup() { rm -rf "$WORK_DIR"; }
+TTY_STATE=""
+COUNTER=""
+stop_counter() {
+  [ -n "$COUNTER" ] || return 0
+  rm -f "${WORK_DIR}/busy"
+  wait "$COUNTER" 2>/dev/null || true
+  COUNTER=""
+  printf '\r\033[K'
+}
+cleanup() {
+  stop_counter
+  if [ "$LOOK" -eq 1 ]; then printf '\033[?25h'; fi
+  [ -z "$TTY_STATE" ] || stty "$TTY_STATE" </dev/tty
+  rm -rf "$WORK_DIR"
+}
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+if [ "$LOOK" -eq 1 ]; then
+  TTY_STATE="$(stty -g </dev/tty 2>/dev/null)" || TTY_STATE=""
+  [ -z "$TTY_STATE" ] || stty -echo </dev/tty
+  printf '\033[?25l\n  \033[1;38;5;202m☸ %s\033[0m  \033[2ma signed download from get.%s\033[0m\n\n' "$SLUG" "$DOMAIN"
+fi
+
+# why: every file of one call shares one connection, which saves a slow link several trips
+fetch() { curl -fsSL --fail-early --connect-timeout 10 --proto '=https' --tlsv1.2 "$@"; }
+
+ticked() {
+  [ "$LOOK" -eq 1 ] || return 0
+  printf '\r\033[K  \033[32m✓\033[0m %-11s \033[2m%s\033[0m\n' "$1" "$2"
+}
+
+count_megabytes() {
+  while [ -e "${WORK_DIR}/busy" ]; do
+    got="$(wc -c 2>/dev/null < "${WORK_DIR}/${ARCHIVE}" || echo 0)"
+    printf '\r\033[K  \033[38;5;202m☸\033[0m downloading %d.%d MB' "$((got / 1000000))" "$((got / 100000 % 10))"
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+}
 
 printf '%s\n' "$ALLOWED_SIGNERS_CONTENT" > "${WORK_DIR}/allowed_signers"
 
 if [ "$VERSION" = "latest" ]; then
-  curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/releases.json" -o "${WORK_DIR}/releases.json"
-  curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/releases.json.sig" -o "${WORK_DIR}/releases.json.sig"
+  fetch "${BASE_URL}/releases.json" -o "${WORK_DIR}/releases.json" \
+    "${BASE_URL}/releases.json.sig" -o "${WORK_DIR}/releases.json.sig"
   ssh-keygen -Y verify \
     -f "${WORK_DIR}/allowed_signers" \
     -I "$SIGNER_IDENTITY" \
@@ -155,10 +215,26 @@ esac
 ARCHIVE="${SLUG}-${TARGET}.tar.gz"
 REL_URL="${BASE_URL}/${VERSION}"
 
-printf 'Downloading %s (%s) from %s...\n' "$ARCHIVE" "$VERSION" "$BASE_URL"
-curl -fsSL --proto '=https' --tlsv1.2 "${REL_URL}/SHA256SUMS" -o "${WORK_DIR}/SHA256SUMS"
-curl -fsSL --proto '=https' --tlsv1.2 "${REL_URL}/SHA256SUMS.sig" -o "${WORK_DIR}/SHA256SUMS.sig"
-curl -fsSL --proto '=https' --tlsv1.2 "${REL_URL}/${ARCHIVE}" -o "${WORK_DIR}/${ARCHIVE}"
+# why: the same programs are 40 % smaller as xz, and a signed list says whether this release has them
+if [ "$OS_RAW" = Darwin ] || command -v xz >/dev/null 2>&1; then
+  if grep -Fq "\"${VERSION}/${SLUG}-${TARGET}.tar.xz\"" "${WORK_DIR}/releases.json" 2>/dev/null; then
+    ARCHIVE="${SLUG}-${TARGET}.tar.xz"
+  fi
+fi
+
+if [ "$LOOK" -eq 1 ]; then
+  : > "${WORK_DIR}/busy"
+  count_megabytes &
+  COUNTER=$!
+else
+  printf 'Downloading %s (%s) from %s...\n' "$ARCHIVE" "$VERSION" "$BASE_URL"
+fi
+fetch "${REL_URL}/SHA256SUMS" -o "${WORK_DIR}/SHA256SUMS" \
+  "${REL_URL}/SHA256SUMS.sig" -o "${WORK_DIR}/SHA256SUMS.sig" \
+  "${REL_URL}/${ARCHIVE}" -o "${WORK_DIR}/${ARCHIVE}"
+stop_counter
+archive_bytes="$(wc -c < "${WORK_DIR}/${ARCHIVE}")"
+ticked "downloaded" "$((archive_bytes / 1000000)) MB, ${SLUG} ${VERSION#v}"
 
 ssh-keygen -Y verify \
   -f "${WORK_DIR}/allowed_signers" \
@@ -166,6 +242,7 @@ ssh-keygen -Y verify \
   -n "$SIGN_NAMESPACE" \
   -s "${WORK_DIR}/SHA256SUMS.sig" \
   < "${WORK_DIR}/SHA256SUMS" >/dev/null
+ticked "signature" "signed by ${SIGNER_IDENTITY}"
 
 EXPECTED_SHA="$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) { print $1; exit }' "${WORK_DIR}/SHA256SUMS")"
 if [ -z "$EXPECTED_SHA" ]; then
@@ -187,8 +264,13 @@ if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
   exit 1
 fi
 
+ticked "checksum" "matches the signed list"
+
 mkdir -p "${WORK_DIR}/unpack" "$BIN_DIR"
-tar -xzf "${WORK_DIR}/${ARCHIVE}" -C "${WORK_DIR}/unpack"
+case "$ARCHIVE" in
+  *.xz) tar -xJf "${WORK_DIR}/${ARCHIVE}" -C "${WORK_DIR}/unpack" ;;
+  *) tar -xzf "${WORK_DIR}/${ARCHIVE}" -C "${WORK_DIR}/unpack" ;;
+esac
 
 INSTALLED=0
 for bin in $UNIX_BINS; do
@@ -224,20 +306,60 @@ EOF
   mv -f "${APP_DIR}/${SLUG}.desktop.new" "${APP_DIR}/${SLUG}.desktop"
 fi
 
-printf 'Verified OpenSSH signature + SHA-256 and installed %s %s into %s\n' "$SLUG" "$VERSION" "$BIN_DIR"
-
-OPEN_CMD="${SLUG} open"
-DEMO_CMD="${SLUG} demo --once"
+case "$BIN_DIR" in
+  "$HOME"/*) SHOWN_DIR="~/${BIN_DIR#"$HOME"/}" ;;
+  *) SHOWN_DIR="$BIN_DIR" ;;
+esac
+# why: until the folder is on PATH, a command only runs when it is written with its folder
+RUN="$SLUG"
+PATH_HELP=""
 case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;
   *)
-    OPEN_CMD="${BIN_DIR}/${SLUG} open"
-    DEMO_CMD="${BIN_DIR}/${SLUG} demo --once"
-    printf 'Add %s to your PATH:\n  export PATH="%s:$PATH"\n' "$BIN_DIR" "$BIN_DIR"
+    RUN="${BIN_DIR}/${SLUG}"
+    PATH_HELP="$(printf 'Add %s to your PATH:\n  export PATH="%s:$PATH"' "$BIN_DIR" "$BIN_DIR")"
     ;;
 esac
 
+# why: --version can install a release from before the card, which has no `hello` and no `setup` to offer
+HAS_CARD=0
+if [ "$RUN_DEMO" -eq 1 ] && "${BIN_DIR}/${SLUG}" hello --help </dev/null >/dev/null 2>&1; then HAS_CARD=1; fi
+
+if [ "$LOOK" -eq 1 ] && [ "$HAD_ONE" -eq 1 ]; then
+  ticked "updated" "to ${VERSION#v} in ${SHOWN_DIR}"
+  printf '\n  Restart Helmroom to use it:\n    %s restart\n' "$RUN"
+  [ -z "$PATH_HELP" ] || printf '\n%s\n' "$PATH_HELP"
+  exit 0
+fi
+
+if [ "$LOOK" -eq 1 ] && [ "$HAS_CARD" -eq 1 ]; then
+  ticked "installed" "helmroom and helmroomd in ${SHOWN_DIR}"
+  cleanup
+  trap - EXIT INT TERM
+  choice=0
+  "${BIN_DIR}/${SLUG}" hello --installed-at "$STARTED" </dev/tty || choice=$?
+  # why: a card that was killed could not give the terminal back, so the installer does it again
+  [ -z "$TTY_STATE" ] || stty "$TTY_STATE" </dev/tty
+  [ -z "$PATH_HELP" ] || printf '%s\n\n' "$PATH_HELP"
+  # why: Enter on the card asks for the guided setup, and every other way off the card ends here with the next steps
+  if [ "$choice" -eq 10 ]; then
+    exec "${BIN_DIR}/${SLUG}" setup --from-install </dev/tty
+  fi
+  printf 'Guided setup:\n  %s setup\n\nOpen Helmroom:\n  %s open\n\nSee your crew again:\n  %s hello\n' "$RUN" "$RUN" "$RUN"
+  exit 0
+fi
+
+if [ "$LOOK" -eq 1 ]; then
+  ticked "installed" "helmroom and helmroomd in ${SHOWN_DIR}"
+  printf '\n'
+else
+  printf 'Verified OpenSSH signature + SHA-256 and installed %s %s into %s\n' "$SLUG" "$VERSION" "$BIN_DIR"
+fi
+[ -z "$PATH_HELP" ] || printf '%s\n' "$PATH_HELP"
 if [ "$RUN_DEMO" -eq 1 ]; then
-  "${BIN_DIR}/${SLUG}" --version
-  printf '\nOpen Helmroom:\n  %s\n\nOr try a 5-second demo:\n  %s\n' "$OPEN_CMD" "$DEMO_CMD"
+  "${BIN_DIR}/${SLUG}" --version </dev/null
+  if [ "$HAS_CARD" -eq 1 ]; then
+    printf '\nGuided setup:\n  %s setup\n' "$RUN"
+  fi
+  printf '\nOpen Helmroom:\n  %s open\n\nOr try a 5-second demo:\n  %s demo --once\n' "$RUN" "$RUN"
 fi

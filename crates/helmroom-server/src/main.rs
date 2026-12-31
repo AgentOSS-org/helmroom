@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -7,13 +8,19 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use helmroom_core::contract::{DEFAULT_APP_PORT, PROTOCOL_VERSION};
-use helmroom_core::error::ErrorCode;
+use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::security::redact_secrets;
 use helmroom_core::types::WorkspaceId;
+use helmroom_core::update::{
+    SystemUpdateCheckResponse, UPDATE_SIGNER_IDENTITY, UpgradeDecision, check_upgrade_policy,
+    parse_semver,
+};
+use helmroom_server::updater::{self, ApplyUpdateResult, UpdaterConfig};
 use helmroom_server::{AppConfig, AppState, RuntimeMode, Supervisor, build_router};
 use helmroom_store::{CaptainStore, maybe_migrate_legacy_captain_data_dir};
+use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -21,7 +28,7 @@ use tokio::sync::watch;
 #[command(
     name = "helmroomd",
     version,
-    about = "Helmroom coordination daemon: agent supervisor, HTTP API, MCP server, and web console"
+    about = "Helmroom daemon: agent supervisor, HTTP API, MCP server, and web console"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -30,7 +37,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    #[command(about = "Bootstrap an initial human operator account for VPC deployments")]
+    #[command(about = "Create the first human operator account for VPC deployments")]
     Init {
         #[arg(
             long,
@@ -69,14 +76,14 @@ enum Commands {
         #[arg(long, help = "Disable the local operator terminal")]
         no_terminal: bool,
     },
-    #[command(about = "Start an ephemeral zero-config simulated 3-worker demo on loopback")]
+    #[command(about = "Start a zero-config simulated 3-crewmate demo on loopback")]
     Demo {
         #[arg(long, default_value_t = default_listen(), help = "Bind address (loopback only)")]
         listen: SocketAddr,
         #[arg(long, help = "Path to compiled web/dist console assets")]
         assets_dir: Option<PathBuf>,
     },
-    #[command(about = "Reset a human operator password over local SSH and revoke active sessions")]
+    #[command(about = "Reset a human operator password and revoke active sessions")]
     ResetPassword {
         #[arg(
             long,
@@ -91,7 +98,7 @@ enum Commands {
         #[arg(long, help = "Read new password from file instead of argv")]
         password_file: Option<PathBuf>,
     },
-    #[command(about = "Inspect daemon storage health, provider harnesses, and effective settings")]
+    #[command(about = "Inspect storage health, provider harnesses, and settings")]
     Doctor {
         #[arg(
             long,
@@ -128,6 +135,108 @@ enum Commands {
         #[arg(help = "Source backup file path")]
         src: PathBuf,
     },
+    #[command(about = "Check for or install signed Helmroom releases")]
+    Update(UpdateArgs),
+}
+
+/// The flags of `helmroomd update`. They are the flags of `helmroom update`, so either program updates an installation in the same words.
+#[derive(Debug, Clone, Default, Args)]
+struct UpdateArgs {
+    #[arg(
+        long,
+        default_value_t = false,
+        help = "Check for newer signed releases without modifying installed binaries"
+    )]
+    check: bool,
+    #[arg(
+        long,
+        help = "Install a specific signed release version tag (e.g. v1.1.0); downgrades are always refused"
+    )]
+    version: Option<String>,
+    #[arg(
+        long,
+        default_value_t = false,
+        help = "Do not restart a running local daemon after swapping binaries"
+    )]
+    no_restart: bool,
+    #[arg(
+        long,
+        help = "Override release mirror base URL (https:// required off loopback)"
+    )]
+    base_url: Option<String>,
+    #[arg(
+        long,
+        default_value_t = false,
+        help = "Emit machine-readable JSON to stdout"
+    )]
+    json: bool,
+}
+
+impl UpdateArgs {
+    /// The same request, as the arguments of `helmroom`.
+    fn for_the_cli(&self) -> Vec<String> {
+        let mut args = vec!["update".to_string()];
+        if self.check {
+            args.push("--check".to_string());
+        }
+        if let Some(version) = &self.version {
+            args.extend(["--version".to_string(), version.clone()]);
+        }
+        if self.no_restart {
+            args.push("--no-restart".to_string());
+        }
+        if let Some(base_url) = &self.base_url {
+            args.extend(["--base-url".to_string(), base_url.clone()]);
+        }
+        if self.json {
+            args.push("--json".to_string());
+        }
+        args
+    }
+}
+
+/// The groups of `helmroomd --help`, in reading order.
+// why: clap lists subcommands in one flat block. Every command stands in exactly one group here, and a test keeps it so. They are few enough for one screen, so this page is also the page of every command
+const HELP_GROUPS: &[(&str, &[&str])] = &[
+    ("Run", &["serve", "demo"]),
+    ("Maintenance", &["update", "doctor", "backup", "restore"]),
+    ("Auth & VPC", &["init", "reset-password"]),
+];
+
+/// The command line of `helmroomd`, with a help page that lists the commands in groups, laid out like `helmroom --help`.
+// why: names and descriptions are read from the commands themselves, so the page cannot drift from what clap parses
+fn command() -> clap::Command {
+    let cmd = Cli::command();
+    let styles = cmd.get_styles().clone();
+    let (header, literal) = (styles.get_header(), styles.get_literal());
+    let mut page = String::from("{before-help}{about-with-newline}\n{usage-heading} {usage}\n\n");
+    for (title, names) in HELP_GROUPS {
+        let _ = writeln!(page, "{header}{title}:{header:#}");
+        for sub in names.iter().filter_map(|name| cmd.find_subcommand(name)) {
+            let (name, about) = (sub.get_name(), sub.get_about().unwrap_or_default());
+            let _ = writeln!(page, "  {literal}{name:<16}{literal:#}{about}");
+        }
+        page.push('\n');
+    }
+    let _ = write!(
+        page,
+        "{header}Options:{header:#}\n{{options}}\n\nRun '{literal}helmroomd <cmd> --help{literal:#}' for details.{{after-help}}"
+    );
+    cmd.help_template(page)
+}
+
+/// Whether these arguments ask for the page of every command, in the words of `helmroom help --all`.
+// why: somebody who learned those words there types them here too. clap's own `help` command takes the names of commands and nothing else, so it would answer with an error
+fn asks_for_everything(args: &[std::ffi::OsString]) -> bool {
+    let is_all = |arg: &std::ffi::OsString| arg.as_os_str() == "--all";
+    let is_help = |arg: &std::ffi::OsString| {
+        ["help", "--help", "-h"]
+            .iter()
+            .any(|word| arg.as_os_str() == *word)
+    };
+    args.iter().any(is_all)
+        && args.iter().any(is_help)
+        && args.iter().all(|arg| is_all(arg) || is_help(arg))
 }
 
 const APP_IDENTIFIER: &str = "org.agentoss.helmroom";
@@ -243,14 +352,208 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
+    let mut asked: Vec<_> = std::env::args_os().collect();
+    // why: `help --all` asks for the page that `--help` prints. clap is given that word and prints the page itself, so there is one page with one way to print it, and it names the program by what it was started as: `helmroomd.exe` on Windows
+    if asked.get(1..).is_some_and(asks_for_everything) {
+        asked.truncate(1);
+        asked.push("--help".into());
+    }
+    let cli = match Cli::from_arg_matches(&command().get_matches_from(asked)) {
+        Ok(cli) => cli,
+        Err(err) => err.exit(),
+    };
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, msg)) => {
-            eprintln!("error: {msg}");
+            // why: a command that has already said what went wrong passes on its exit code alone
+            if !msg.is_empty() {
+                eprintln!("error: {msg}");
+            }
             ExitCode::from(code)
         }
     }
+}
+
+const RELEASE_NOTES_URL: &str = "https://github.com/AgentOSS-org/helmroom/releases/tag/";
+const RESTART_NOTE: &str = "A running helmroomd keeps the old version until it restarts: run `helmroom restart`, or stop it and start `helmroomd serve` again.";
+
+/// The `helmroom` CLI of this installation: the one in the folder of this program.
+// why: a `helmroom` found on PATH can belong to another installation, and would update that one instead of this
+fn sibling_cli() -> Option<PathBuf> {
+    let exe = updater::clean_current_exe_path(&std::env::current_exe().ok()?);
+    let name = if cfg!(windows) {
+        "helmroom.exe"
+    } else {
+        "helmroom"
+    };
+    let cli = exe.parent()?.join(name);
+    cli.is_file().then_some(cli)
+}
+
+/// `helmroomd update`: the signed update that `helmroom update` does, for whoever has the daemon at hand.
+async fn run_update(args: &UpdateArgs) -> Result<(), (u8, String)> {
+    if let Some(cli) = sibling_cli() {
+        // why: the CLI also restarts a running daemon and waits until it is healthy again. It knows the daemon's address and token, which this program does not
+        let status = Command::new(&cli)
+            .args(args.for_the_cli())
+            .status()
+            .map_err(|err| {
+                (
+                    1u8,
+                    format!(
+                        "could not start `{}`: {err} (hint: Reinstall Helmroom: curl -fsSL https://helmroom.dev/install.sh | sh)",
+                        cli.display()
+                    ),
+                )
+            })?;
+        return match status.code() {
+            Some(0) => Ok(()),
+            Some(code) => Err((u8::try_from(code).unwrap_or(1), String::new())),
+            None => Err((
+                1,
+                "`helmroom update` was stopped before it finished (hint: Run `helmroomd update` again.)"
+                    .to_string(),
+            )),
+        };
+    }
+    match update_from_here(args).await {
+        Ok(report) => {
+            println!("{report}");
+            Ok(())
+        }
+        Err(err) if args.json => {
+            eprintln!(
+                "{}",
+                serde_json::to_string(&err.envelope()).unwrap_or_default()
+            );
+            Err((err.code.cli_exit_code(), String::new()))
+        }
+        Err(err) => Err((
+            err.code.cli_exit_code(),
+            format!("{err} (hint: {})", err.hint),
+        )),
+    }
+}
+
+/// Updates the folder of this program with the daemon's own verified updater, and returns what to print.
+// why: a server that was given `helmroomd` alone has no `helmroom` next to it, and must still be able to update itself
+async fn update_from_here(args: &UpdateArgs) -> Result<String, CaptainError> {
+    let mut cfg = UpdaterConfig::production();
+    let given = |text: &Option<String>| {
+        text.as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(base_url) = given(&args.base_url) {
+        cfg.base_url = base_url;
+    }
+    let found = updater::check_for_update(&cfg).await?;
+    if args.check {
+        return Ok(check_report(&found, args.json));
+    }
+    let wanted = given(&args.version);
+    let target = parse_semver(wanted.as_deref().unwrap_or(&found.latest_version))?.canonical_tag();
+    if check_upgrade_policy(&cfg.current_version, &target)? == UpgradeDecision::UpToDate {
+        return Ok(up_to_date_report(&found, &target, args.json));
+    }
+    let done = updater::apply_update(&cfg, wanted.as_deref()).await?;
+    Ok(updated_report(&done, args.json))
+}
+
+/// Where the release notes of the version with this tag are.
+fn release_notes_url(tag: &str) -> String {
+    format!("{RELEASE_NOTES_URL}{tag}")
+}
+
+/// The line that says where to read what changed in the version with this tag, in the words of `helmroom update`.
+fn whats_new(tag: &str) -> String {
+    format!("What's new: {}", release_notes_url(tag))
+}
+
+fn pretty(value: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_default()
+}
+
+fn check_report(found: &SystemUpdateCheckResponse, is_json: bool) -> String {
+    if is_json {
+        return pretty(&json!({
+            "status": if found.update_available { "update_available" } else { "up_to_date" },
+            "current_version": found.current_version,
+            "latest_version": found.latest_version,
+            "update_available": found.update_available,
+            "target_triple": found.target_triple,
+            "install_dir": found.install_dir,
+            "can_self_update": found.can_self_update,
+            "cannot_self_update_reason": found.cannot_self_update_reason,
+            "base_url": found.base_url,
+            "signed_by": found.signed_by,
+            "published_ts": found.published_ts,
+            "release_notes_url": release_notes_url(&found.latest_version),
+        }));
+    }
+    if !found.update_available {
+        return format!(
+            "Up to date ({}) - verified by {} via {}",
+            found.current_version, found.signed_by, found.base_url
+        );
+    }
+    let mut report = format!(
+        "Update available: {} -> {} (verified by {} via {})\n{}\n  Target         : {}\n  Install dir    : {}\n",
+        found.current_version,
+        found.latest_version,
+        found.signed_by,
+        found.base_url,
+        whats_new(&found.latest_version),
+        found.target_triple,
+        found.install_dir
+    );
+    match &found.cannot_self_update_reason {
+        Some(reason) => {
+            let _ = write!(report, "  Warning        : {reason}");
+        }
+        None => report.push_str("  Run `helmroomd update` to download, verify, and install."),
+    }
+    report
+}
+
+fn up_to_date_report(found: &SystemUpdateCheckResponse, target: &str, is_json: bool) -> String {
+    if is_json {
+        return pretty(&json!({
+            "status": "up_to_date",
+            "current_version": found.current_version,
+            "latest_version": target,
+            "updated": false,
+            "restarted": false,
+            "install_dir": found.install_dir,
+            "signed_by": found.signed_by,
+        }));
+    }
+    format!("Helmroom {} is already up to date.", found.current_version)
+}
+
+fn updated_report(done: &ApplyUpdateResult, is_json: bool) -> String {
+    if is_json {
+        return pretty(&json!({
+            "status": "updated",
+            "previous_version": done.previous_version,
+            "installed_version": done.installed_version,
+            "updated": true,
+            "restarted": false,
+            "daemon_version": null,
+            "restart_note": RESTART_NOTE,
+            "install_dir": done.install_dir,
+            "signed_by": UPDATE_SIGNER_IDENTITY,
+            "release_notes_url": release_notes_url(&done.installed_version),
+        }));
+    }
+    format!(
+        "Updated Helmroom {} -> {} in {}\n{}\n{RESTART_NOTE}",
+        done.previous_version,
+        done.installed_version,
+        done.install_dir,
+        whats_new(&done.installed_version)
+    )
 }
 
 async fn run(cli: Cli) -> Result<(), (u8, String)> {
@@ -370,6 +673,7 @@ async fn run(cli: Cli) -> Result<(), (u8, String)> {
             )
             .await
         }
+        Commands::Update(args) => run_update(&args).await,
         Commands::Demo { listen, assets_dir } => {
             if !listen.ip().is_loopback() {
                 return Err((
@@ -743,6 +1047,218 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn help_lists_every_command_once_under_its_group() {
+        let cmd = command();
+        let page = cmd.clone().render_help().to_string();
+        let mut from = 0;
+        for heading in [
+            "Usage: helmroomd <COMMAND>",
+            "Run:",
+            "  serve           Run the production Helmroom daemon",
+            "  demo            ",
+            "Maintenance:",
+            "  update          Check for or install signed Helmroom releases",
+            "  doctor          ",
+            "  backup          ",
+            "  restore         ",
+            "Auth & VPC:",
+            "  init            ",
+            "  reset-password  ",
+            "Options:",
+            "  -h, --help",
+            "Run 'helmroomd <cmd> --help' for details.",
+        ] {
+            let at = page[from..].find(heading);
+            assert!(
+                at.is_some(),
+                "`{heading}` is missing or out of order:\n{page}"
+            );
+            from += at.unwrap_or(0) + heading.len();
+        }
+        assert!(!page.contains("Commands:"), "{page}");
+        assert!(!page.contains('\x1b'), "plain help has no control codes");
+        // why: the page is for one screen: a window of 24 rows shows 23 lines and the next prompt, and one of 80 columns breaks a longer line in two
+        assert_eq!(page.lines().count(), 23, "{page}");
+        for line in page.lines() {
+            assert!(line.chars().count() <= 80, "wider than 80: `{line}`");
+        }
+
+        let asks = |args: &[&str]| {
+            asks_for_everything(
+                &args
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for args in [
+            &["help", "--all"][..],
+            &["--help", "--all"],
+            &["-h", "--all"],
+        ] {
+            assert!(asks(args), "{args:?}");
+        }
+        for args in [
+            &[][..],
+            &["help"],
+            &["--all"],
+            &["update", "--help", "--all"],
+        ] {
+            assert!(!asks(args), "{args:?}");
+        }
+
+        let grouped: Vec<&str> = HELP_GROUPS
+            .iter()
+            .flat_map(|(_, names)| names.iter().copied())
+            .collect();
+        let real: Vec<&str> = cmd
+            .get_subcommands()
+            .map(clap::Command::get_name)
+            .filter(|name| *name != "help")
+            .collect();
+        for name in &real {
+            assert_eq!(
+                grouped.iter().filter(|other| other == &name).count(),
+                1,
+                "`{name}` must be in exactly one help group"
+            );
+        }
+        assert_eq!(grouped.len(), real.len(), "{grouped:?} against {real:?}");
+    }
+
+    #[test]
+    fn update_takes_the_flags_of_the_cli_and_passes_them_on_unchanged() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from([
+            "helmroomd",
+            "update",
+            "--check",
+            "--version",
+            "v9.9.9",
+            "--no-restart",
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--json",
+        ])?;
+        let Commands::Update(args) = cli.command else {
+            panic!("`update` parses as the update command");
+        };
+        assert_eq!(
+            args.for_the_cli(),
+            [
+                "update",
+                "--check",
+                "--version",
+                "v9.9.9",
+                "--no-restart",
+                "--base-url",
+                "http://127.0.0.1:9",
+                "--json"
+            ]
+        );
+        assert_eq!(UpdateArgs::default().for_the_cli(), ["update"]);
+        let page = command()
+            .find_subcommand_mut("update")
+            .map(|update| update.render_help().to_string())
+            .unwrap_or_default();
+        for flag in [
+            "--check",
+            "--version <VERSION>",
+            "--no-restart",
+            "--base-url <BASE_URL>",
+            "--json",
+        ] {
+            assert!(page.contains(flag), "`{flag}` in:\n{page}");
+        }
+        Ok(())
+    }
+
+    fn found(latest: &str, reason: Option<&str>) -> SystemUpdateCheckResponse {
+        SystemUpdateCheckResponse {
+            current_version: "v1.3.0".to_string(),
+            latest_version: latest.to_string(),
+            update_available: latest != "v1.3.0",
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            install_dir: "/opt/helmroom".to_string(),
+            can_self_update: reason.is_none(),
+            cannot_self_update_reason: reason.map(str::to_string),
+            base_url: "https://get.helmroom.dev".to_string(),
+            signed_by: UPDATE_SIGNER_IDENTITY.to_string(),
+            published_ts: Some(1_700_000_000),
+        }
+    }
+
+    #[test]
+    fn a_check_says_what_is_new_and_how_to_get_it() {
+        assert_eq!(
+            check_report(&found("v1.3.0", None), false),
+            "Up to date (v1.3.0) - verified by release@agentoss.org via https://get.helmroom.dev"
+        );
+        assert_eq!(
+            check_report(&found("v1.4.0", None), false),
+            "Update available: v1.3.0 -> v1.4.0 (verified by release@agentoss.org via https://get.helmroom.dev)\nWhat's new: https://github.com/AgentOSS-org/helmroom/releases/tag/v1.4.0\n  Target         : x86_64-unknown-linux-gnu\n  Install dir    : /opt/helmroom\n  Run `helmroomd update` to download, verify, and install."
+        );
+        let locked = check_report(&found("v1.4.0", Some("not writable")), false);
+        assert!(
+            locked.ends_with("  Warning        : not writable"),
+            "{locked}"
+        );
+
+        let json: serde_json::Value =
+            serde_json::from_str(&check_report(&found("v1.4.0", None), true)).unwrap_or_default();
+        assert_eq!(json["status"], "update_available");
+        assert_eq!(json["latest_version"], "v1.4.0");
+        assert_eq!(json["update_available"], true);
+        assert_eq!(json["can_self_update"], true);
+        assert_eq!(json["cannot_self_update_reason"], serde_json::Value::Null);
+        assert_eq!(json["signed_by"], "release@agentoss.org");
+        assert_eq!(
+            json["release_notes_url"],
+            "https://github.com/AgentOSS-org/helmroom/releases/tag/v1.4.0"
+        );
+    }
+
+    #[test]
+    fn an_update_from_here_says_that_a_running_daemon_still_has_to_restart() {
+        let done = ApplyUpdateResult {
+            previous_version: "v1.3.0".to_string(),
+            installed_version: "v1.4.0".to_string(),
+            install_dir: "/opt/helmroom".to_string(),
+        };
+        let said = updated_report(&done, false);
+        assert!(
+            said.starts_with("Updated Helmroom v1.3.0 -> v1.4.0 in /opt/helmroom\n"),
+            "{said}"
+        );
+        assert!(
+            said.contains(
+                "\nWhat's new: https://github.com/AgentOSS-org/helmroom/releases/tag/v1.4.0\n"
+            ),
+            "{said}"
+        );
+        assert!(said.ends_with(RESTART_NOTE), "{said}");
+        let json: serde_json::Value =
+            serde_json::from_str(&updated_report(&done, true)).unwrap_or_default();
+        assert_eq!(json["status"], "updated");
+        assert_eq!(
+            json["release_notes_url"],
+            "https://github.com/AgentOSS-org/helmroom/releases/tag/v1.4.0"
+        );
+        assert_eq!(json["updated"], true);
+        assert_eq!(json["restarted"], false);
+        assert_eq!(json["restart_note"], RESTART_NOTE);
+
+        assert_eq!(
+            up_to_date_report(&found("v1.3.0", None), "v1.3.0", false),
+            "Helmroom v1.3.0 is already up to date."
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&up_to_date_report(&found("v1.3.0", None), "v1.3.0", true))
+                .unwrap_or_default();
+        assert_eq!(json["status"], "up_to_date");
+        assert_eq!(json["updated"], false);
+    }
 
     #[test]
     fn agents_get_a_reachable_loopback_url() -> Result<(), std::net::AddrParseError> {

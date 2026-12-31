@@ -8,6 +8,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# why: the card says how long the install took, so the clock starts before anything else does
+$Started = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 
 $Slug = "helmroom"
 $BaseUrl = "https://get.helmroom.dev"
@@ -53,6 +55,37 @@ $sshKeygen = Get-Command ssh-keygen -ErrorAction SilentlyContinue
 if (-not $sshKeygen) {
   throw "OpenSSH ssh-keygen is required to verify signed releases (built into Windows 10/11)."
 }
+
+# why: a script, a CI job or a redirected run gets the same plain lines as always, and nothing there waits for a key
+function Test-PersonIsHere {
+  if ($NoRunDemo -or $env:CI -or $env:NO_COLOR) { return $false }
+  if (-not [Environment]::UserInteractive) { return $false }
+  try {
+    return -not ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected)
+  } catch {
+    return $false
+  }
+}
+
+# why: -Version can install a release from before the card, which has no hello and no setup to offer
+function Test-HasCard([string]$Cli) {
+  $before = $ErrorActionPreference
+  try {
+    # why: with "Stop", Windows PowerShell turns a line on stderr of a redirected program into an error of its own
+    $ErrorActionPreference = "Continue"
+    & $Cli hello --help 2>&1 | Out-Null
+    return ($LASTEXITCODE -eq 0)
+  } catch {
+    return $false
+  } finally {
+    $ErrorActionPreference = $before
+  }
+}
+
+$HadOne = Test-Path (Join-Path $BinDir "$Slug.exe")
+# why: Windows PowerShell redraws its progress bar for every block of a download, which makes a download many times slower
+$ProgressBefore = $ProgressPreference
+$ProgressPreference = "SilentlyContinue"
 
 $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("$Slug-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
@@ -145,12 +178,32 @@ try {
     [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
     Write-Host "Added $BinDir to your user PATH (open a new terminal to use $Slug directly)."
   }
+  # why: the commands named below should also work in the terminal that ran the installer
+  if (($env:Path -split ";") -notcontains $BinDir) {
+    $env:Path = "$env:Path;$BinDir"
+  }
 
   Write-Host "Verified OpenSSH signature + SHA-256 and installed $Slug $Version into $BinDir"
   if (-not $NoRunDemo) {
-    & (Join-Path $BinDir "$Slug.exe") --version
-    Write-Host "`nOpen Helmroom:`n  $Slug open`n`nOr try a 5-second demo:`n  $Slug demo --once"
+    $Cli = Join-Path $BinDir "$Slug.exe"
+    $HasCard = Test-HasCard $Cli
+    $choice = 0
+    if ($HasCard -and -not $HadOne -and (Test-PersonIsHere)) {
+      & $Cli hello --installed-at $Started
+      $choice = $LASTEXITCODE
+    } else {
+      & $Cli --version
+    }
+    if ($choice -eq 10) {
+      # why: Enter on the card asks for the guided setup
+      & $Cli setup --from-install
+    } elseif ($HasCard) {
+      Write-Host "`nGuided setup:`n  $Slug setup`n`nOpen Helmroom:`n  $Slug open`n`nSee your crew again:`n  $Slug hello"
+    } else {
+      Write-Host "`nOpen Helmroom:`n  $Slug open`n`nOr try a 5-second demo:`n  $Slug demo --once"
+    }
   }
 } finally {
+  $ProgressPreference = $ProgressBefore
   Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
 }

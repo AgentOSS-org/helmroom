@@ -32,6 +32,21 @@ set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR" || exit 2
 
+# why: the checks before it built both release programs, and install.sh has to bring them over a slow link in less than 15 seconds
+install_moment() {
+  local tool
+  for tool in python3 curl ssh-keygen openssl xz; do
+    command -v "$tool" >/dev/null 2>&1 && continue
+    if [[ "${REQUIRE_GATE_DEPS:-0}" == "1" ]]; then
+      echo "error: $tool is missing, and the install check needs it (fail closed)" >&2
+      return 1
+    fi
+    echo "SKIP: the install check needs $tool (set REQUIRE_GATE_DEPS=1 to hard-fail)"
+    return 0
+  done
+  python3 -IB "$ROOT_DIR/tests/install-moment.py" --bins "${CARGO_TARGET_DIR:-$ROOT_DIR/target}/release"
+}
+
 run_check() {
   case "$1" in
     fmt)
@@ -61,7 +76,7 @@ run_check() {
       bash "$ROOT_DIR/tests/formal-gate.sh"
       ;;
     deploy-ttfv)
-      bash "$ROOT_DIR/tests/deploy-ttfv-gate.sh"
+      bash "$ROOT_DIR/tests/deploy-ttfv-gate.sh" && install_moment
       ;;
     *)
       return 2

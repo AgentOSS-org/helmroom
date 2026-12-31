@@ -15,10 +15,13 @@ Helmroom can now run a room that improves something step by step against a bench
 - **Choose models for each role.** In a Hillclimb room, the Crew menu sets which models agents may start as scout, researcher, implementer, reviewer or evaluator, and whether every free model is allowed.
 - **Cards in the chat.** Captains and crew can post decisions, notices, media comparisons and A/B picks. Your click is saved and wakes the room.
 - **Choose where a Captain's crew runs.** The new Switchboard turns sandbox VMs on or off for each Captain, sets which VM providers to use and in what order, spreads work across them or moves on when one fails, and limits how many VMs there are. On the command line: `helmroom sandbox policy show` and `helmroom sandbox policy set`.
+- **A welcome card and a guided setup.** Installing Helmroom in a terminal now ends on a card that shows the AI coding tools on your computer as your crew, which you can save as a picture. Press Enter for a short guided setup, or run `helmroom setup` whenever you like: it shows what is ready, opens Helmroom for you, and leaves you with the commands to use tomorrow. Enter accepts each step and Esc goes back.
+- **Updates tell you what is new.** `helmroom update` now shows a "What's new" link to the release notes when an update is waiting and again after it is installed. `helmroomd update` does the same on a computer that only has `helmroomd`.
 
 ### Changed
 - Opening a crewmate’s room uses less data. Busy crews also send fewer updates while you’re reading another room.
 - **Smoother and quicker to use with a busy crew:** Scrolling and typing stay smooth while many agents are working, and switching between Captains and crewmates shows the room right away without anything jumping around. Going back to a room also brings you back to where you were reading.
+- **Help that fits on one screen.** `helmroom --help` now shows the commands most people need, grouped by what they are for, and `helmroom help --all` lists every command. You can type `helmroom captain` where you used to type `helmroom mission`, and everything you already use keeps working.
 
 ## [1.3.0] - 2026-12-30
 

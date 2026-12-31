@@ -2,12 +2,19 @@
 
 mod client;
 mod config;
+mod hello;
+mod help;
 mod mcp_bridge;
+mod moment;
 mod open_cmd;
 mod pins_cmd;
 mod progress_cmd;
 mod sandbox_cmd;
+mod scan;
 mod schedules_cmd;
+mod setup_cmd;
+#[cfg(unix)]
+mod setup_tui;
 mod skills_cmd;
 mod uninstall_cmd;
 mod update_cmd;
@@ -18,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use helmroom_core::contract::{
     AskInboxRequest, BroadcastChatRequest, BroadcastChatResponse, CreateMissionRequest,
@@ -57,6 +64,7 @@ use crate::pins_cmd::{PinCmd, handle_pin_cmd};
 use crate::progress_cmd::{CardCmd, ProgressCmd, handle_card_cmd, handle_progress_cmd};
 use crate::sandbox_cmd::{SandboxCmd, handle_sandbox_cmd, resolve_sandbox_flag};
 use crate::schedules_cmd::{ScheduleCmd, handle_schedule};
+use crate::setup_cmd::{SetupOptions, handle_setup};
 use crate::skills_cmd::{SkillCmd, handle_skill_cmd};
 use crate::uninstall_cmd::handle_uninstall;
 use crate::update_cmd::{TempUpdateDir, handle_restart_cmd, handle_update_cmd};
@@ -75,7 +83,7 @@ enum ColorMode {
     name = "helmroom",
     version,
     about = "Coordinate Captains and arbitrarily nested crewmates with scoped chatrooms and a shared workspace",
-    after_help = "Examples:\n  helmroom open\n  helmroom demo\n  helmroom providers --json\n  helmroom mission create --name Nova --title \"Launch Crew\" --goal \"Coordinate API and docs\" --provider claude\n  helmroom crewmate spawn --mission m-1 --name Scout --title \"API research\" --prompt \"Draft spec\" --provider codex\n  helmroom chat send --mission m-1 \"Let's start with the API contract\"\n  helmroom workspace write --mission m-1 brief.md \"# Launch Brief\"\n  helmroom sandbox list --mission m-1"
+    after_help = "Examples:\n  helmroom open\n  helmroom setup\n  helmroom demo\n  helmroom providers --json\n  helmroom captain create --name Nova --title \"Launch Crew\" --goal \"Coordinate API and docs\" --provider claude\n  helmroom crewmate spawn --mission m-1 --name Scout --title \"API research\" --prompt \"Draft spec\" --provider codex\n  helmroom chat send --mission m-1 \"Let's start with the API contract\"\n  helmroom workspace write --mission m-1 brief.md \"# Launch Brief\"\n  helmroom sandbox list --mission m-1"
 )]
 struct Cli {
     #[arg(
@@ -114,7 +122,7 @@ struct Cli {
 enum Commands {
     #[command(
         visible_alias = "up",
-        about = "Start helmroomd if needed and launch the Helmroom desktop app or browser console"
+        about = "Start helmroomd and open the Helmroom desktop app or console"
     )]
     Open {
         #[arg(
@@ -143,11 +151,39 @@ enum Commands {
         )]
         data_dir: Option<PathBuf>,
     },
-    #[command(about = "List the 7 supported user-plan providers and local harness readiness")]
-    Providers,
     #[command(
-        about = "List exact live runnable models and supported reasoning levels for connected providers"
+        about = "Interactive guided setup, provider check, and quickstart TUI",
+        after_help = "In a terminal: Enter takes the first choice, Esc goes back, q leaves.\nElsewhere it prints what it found and starts nothing unless --run says what."
     )]
+    Setup {
+        // why: the installer starts the setup right after the card, and the first view then says that the install worked
+        #[arg(long, default_value_t = false, hide = true)]
+        from_install: bool,
+        // why: a script or an agent has no terminal to press keys in, so the one answer the setup asks for can be given here. The values stand in the name, because clap's own list of them after the help text makes the line 122 columns wide
+        #[arg(
+            long,
+            value_enum,
+            value_name = "open|demo|doctor",
+            hide_possible_values = true,
+            help = "Ask nothing and start this (for scripts and agents)"
+        )]
+        run: Option<setup_cmd::Action>,
+    },
+    #[command(about = "Interactive first-install crew card (saveable PNG)")]
+    Hello {
+        // why: the installer passes when it began, so the card can say how long the install took
+        #[arg(long, value_name = "UNIX_MILLISECONDS", hide = true)]
+        installed_at: Option<u64>,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "Write the card as a PNG picture to this file and exit"
+        )]
+        save: Option<PathBuf>,
+    },
+    #[command(about = "List connected AI plans and local CLI readiness")]
+    Providers,
+    #[command(about = "List live runnable models and reasoning levels")]
     Models {
         #[arg(
             long,
@@ -161,9 +197,7 @@ enum Commands {
         )]
         refresh: bool,
     },
-    #[command(
-        about = "Inspect pooled multi-account headroom, cache hit rates, and token usage across all 7 plans"
-    )]
+    #[command(about = "Inspect multi-account quota headroom and cache hit rates")]
     Usage {
         #[arg(
             long,
@@ -174,13 +208,18 @@ enum Commands {
     },
     #[command(
         visible_alias = "projects",
-        about = "Create, rename, nest, reorder, and delete sidebar projects"
+        about = "Organize Captains into sidebar projects"
     )]
     Project {
         #[command(subcommand)]
         action: ProjectCmd,
     },
-    #[command(about = "Manage Captains and Captain-to-Captain messaging")]
+    // why: people say "Captain", and the API and every script written so far say "mission", so both names run the same command
+    #[command(
+        name = "captain",
+        visible_alias = "mission",
+        about = "Create and manage Captains and Captain-to-Captain messaging"
+    )]
     Mission {
         #[command(subcommand)]
         action: MissionCmd,
@@ -195,33 +234,33 @@ enum Commands {
         #[command(subcommand)]
         action: WorkerCmd,
     },
-    #[command(about = "Read and send scoped Captain and Crewmate chatroom messages")]
+    #[command(about = "Read and send Captain and crewmate chatroom messages")]
     Chat {
         #[command(subcommand)]
         action: ChatCmd,
     },
-    #[command(about = "Read and write files in a Captain's lightweight shared workspace")]
+    #[command(about = "Read and write files in a Captain's shared workspace")]
     Workspace {
         #[command(subcommand)]
         action: WorkspaceCmd,
     },
     #[command(
         visible_alias = "skills",
-        about = "Manage reusable folder-based skills across Captains and crewmates"
+        about = "Manage reusable folder-based skills and proposals"
     )]
     Skill {
         #[command(subcommand)]
         action: SkillCmd,
     },
-    #[command(about = "Read, post, and answer filtered human inbox items")]
+    #[command(
+        hide = true,
+        about = "Read, post, and answer filtered human inbox items"
+    )]
     Inbox {
         #[command(subcommand)]
         action: InboxCmd,
     },
-    #[command(
-        visible_alias = "pins",
-        about = "Create, search, edit, and delete persistent Helmroom Pins"
-    )]
+    #[command(visible_alias = "pins", about = "Manage durable Captain Pins")]
     Pin {
         #[command(subcommand)]
         action: PinCmd,
@@ -245,7 +284,7 @@ enum Commands {
         visible_alias = "schedules",
         alias = "timer",
         alias = "timers",
-        about = "Manage daemon-owned scheduled prompts on timers"
+        about = "Manage daemon-owned scheduled timers"
     )]
     Schedule {
         #[command(subcommand)]
@@ -253,18 +292,18 @@ enum Commands {
     },
     #[command(
         visible_alias = "sandboxes",
-        about = "Manage MicroVM sandbox profiles and the VMs that Captains and crewmates run in"
+        about = "Manage MicroVM sandbox profiles and VMs"
     )]
     Sandbox {
         #[command(subcommand)]
         action: SandboxCmd,
     },
-    #[command(about = "Run the stdio MCP bridge or emit harness MCP config snippets")]
+    #[command(about = "Run stdio MCP bridge or print MCP client config")]
     Mcp {
         #[command(subcommand)]
         action: Option<McpCmd>,
     },
-    #[command(about = "Launch an instant zero-config 3-worker simulated demo (<5s TTFV)")]
+    #[command(about = "Run a 5-second simulated 3-crewmate walkthrough")]
     Demo {
         #[arg(
             long,
@@ -278,9 +317,7 @@ enum Commands {
         )]
         once: bool,
     },
-    #[command(
-        about = "Check daemon connectivity, provider readiness, and print redacted diagnostics"
-    )]
+    #[command(about = "Check daemon health and AI provider readiness")]
     Doctor {
         #[arg(
             long,
@@ -289,22 +326,25 @@ enum Commands {
         )]
         bundle: bool,
     },
-    #[command(about = "Inspect or update local Helmroom CLI configuration")]
+    #[command(about = "View or change local CLI settings")]
     Config {
         #[command(subcommand)]
         action: ConfigCmd,
     },
-    #[command(about = "Opt-in redacted bug and friction reporting (strictly OFF by default)")]
+    #[command(
+        hide = true,
+        about = "Opt-in redacted bug and friction reporting (strictly OFF by default)"
+    )]
     Feedback {
         #[command(subcommand)]
         action: FeedbackCmd,
     },
-    #[command(about = "Generate shell completion scripts")]
+    #[command(hide = true, about = "Generate shell completion scripts")]
     Completions {
         #[arg(value_enum, help = "Target shell")]
         shell: Shell,
     },
-    #[command(about = "Check for or install cryptographically signed Helmroom releases")]
+    #[command(about = "Check for or install signed Helmroom releases")]
     Update {
         #[arg(
             long,
@@ -329,9 +369,9 @@ enum Commands {
         )]
         base_url: Option<String>,
     },
-    #[command(about = "Gracefully restart the running Helmroom daemon and wait for health")]
+    #[command(about = "Gracefully restart helmroomd and wait for health")]
     Restart,
-    #[command(about = "Stop the daemon and remove installed Helmroom binaries and completions")]
+    #[command(about = "Stop helmroomd and remove Helmroom binaries")]
     Uninstall {
         #[arg(
             long,
@@ -991,10 +1031,125 @@ fn could_not_start(err: &io::Error) -> ExitCode {
     ExitCode::from(ErrorCode::Internal.cli_exit_code())
 }
 
+/// The command line of `helmroom`, with a help page that fits on one screen.
+fn command() -> clap::Command {
+    help::short(Cli::command())
+}
+
+/// Shows the first-install card, or says as text what it would show. The number is what the program ends with: the installer reads it to know what the person asked for.
+fn greet(installed_at: Option<u64>, save: Option<&Path>, is_json: bool) -> io::Result<u8> {
+    use moment::Scene as _;
+    let mut scene = hello::Hello::new(installed_at);
+    if let Some(path) = save {
+        hello::KIT.save_as(&mut scene, path)?;
+    } else if is_json || !moment::can_play() {
+        scene.finish();
+    }
+    if is_json {
+        print_out(&json!({ "text": scene.words(), "image": save }).to_string());
+        return Ok(0);
+    }
+    if let Some(path) = save {
+        print_out(&format!("Saved {}", moment::in_home(path)));
+        return Ok(0);
+    }
+    hello::KIT.play(&mut scene)
+}
+
+/// Whether the lines a bare `helmroom` prints may carry colour.
+fn is_welcome_colored(mode: ColorMode) -> bool {
+    let is_set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    match mode {
+        ColorMode::Always => true,
+        ColorMode::Never => false,
+        ColorMode::Auto => {
+            !is_set("NO_COLOR") && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+        }
+    }
+}
+
+fn failed(err: &CaptainError, is_json: bool) -> ExitCode {
+    let mut stderr = io::stderr().lock();
+    if is_json {
+        let text = serde_json::to_string(&err.envelope()).unwrap_or_default();
+        let _ = writeln!(stderr, "{text}");
+    } else {
+        let _ = writeln!(stderr, "error [{}]: {}", err.code.as_str(), err.message);
+        let _ = writeln!(stderr, "hint: {}", err.hint);
+    }
+    ExitCode::from(err.code.cli_exit_code())
+}
+
+/// `helmroom setup`, which looks at the daemon that `--url` or `HELMROOM_URL` names. Returns what the program ends with.
+// why: the saved config is left out, so the setup also opens while config.toml is broken
+async fn set_up(
+    cli: &Cli,
+    is_from_install: bool,
+    run: Option<setup_cmd::Action>,
+) -> Result<u8, CaptainError> {
+    let env_url = std::env::var("HELMROOM_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("CAPTAIN_URL").ok());
+    let url = resolve_active_url(cli.url.as_deref(), env_url.as_deref(), "");
+    handle_setup(&SetupOptions {
+        url: Some(url).filter(|url| !url.is_empty()),
+        token_file: cli.token_file.clone(),
+        is_from_install,
+        is_json: cli.json,
+        run,
+    })
+    .await
+}
+
 async fn cli_main() -> ExitCode {
-    let mut cli = Cli::parse();
+    let mut words = std::env::args_os();
+    // why: two pages below are printed before clap reads the arguments, and they name the program by what it was started as, like every page that clap prints
+    let started = words.next();
+    let args: Vec<_> = words.collect();
+    if help::asks_for_everything(&args) {
+        let _ = help::named_as(help::full(Cli::command()), started.as_deref()).print_help();
+        return ExitCode::SUCCESS;
+    }
+    let mut cli = match Cli::from_arg_matches(&command().get_matches()) {
+        Ok(cli) => cli,
+        Err(err) => err.exit(),
+    };
+    let json_mode = cli.json;
+    // why: the card is the first thing a person sees after an install, so it shows before the program reads a config file or looks for a daemon
+    if let Some(Commands::Hello { installed_at, save }) = &cli.command {
+        match greet(*installed_at, save.as_deref(), json_mode) {
+            // why: Enter on the card asks for the setup. The installer has more to say first, so it gets the number and starts the setup itself; a card opened by hand goes straight on
+            Ok(hello::SETUP) if installed_at.is_none() => {
+                cli.command = Some(Commands::Setup {
+                    from_install: false,
+                    run: None,
+                });
+            }
+            Ok(code) => return ExitCode::from(code),
+            Err(err) => {
+                let err = match save {
+                    Some(file) => CaptainError::new(
+                        ErrorCode::InvalidInput,
+                        format!("The card could not be saved to {}: {err}", file.display()),
+                        "Check the path passed to --save: its folder must exist and be writable.",
+                    ),
+                    None => CaptainError::new(
+                        ErrorCode::Internal,
+                        format!("The card could not be shown: {err}"),
+                        "Run `helmroom setup` for the same facts as plain text.",
+                    ),
+                };
+                return failed(&err, json_mode);
+            }
+        }
+    }
     if cli.command.is_none() {
         if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            // why: a bare `helmroom` opens the command room, as it always has. The lines before it name the two other ways in, for somebody who expected a list of commands
+            if !json_mode {
+                print_out(&help::welcome(is_welcome_colored(cli.color)));
+            }
             cli.command = Some(Commands::Open {
                 browser: false,
                 no_browser: false,
@@ -1002,26 +1157,22 @@ async fn cli_main() -> ExitCode {
                 data_dir: None,
             });
         } else {
-            let mut cmd = Cli::command();
+            let mut cmd = help::named_as(command(), started.as_deref());
             let _ = cmd.write_help(&mut io::stderr());
             let _ = writeln!(io::stderr());
             return ExitCode::from(2);
         }
     }
-    let json_mode = cli.json;
+    if let Some(Commands::Setup { from_install, run }) = &cli.command {
+        // why: the setup ends with what the command named by `--run` ended with, which is a number and not always an error of its own
+        return match set_up(&cli, *from_install, *run).await {
+            Ok(code) => ExitCode::from(code),
+            Err(err) => failed(&err, json_mode),
+        };
+    }
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            if json_mode {
-                let text = serde_json::to_string(&err.envelope()).unwrap_or_default();
-                let _ = writeln!(io::stderr().lock(), "{text}");
-            } else {
-                let mut stderr = io::stderr().lock();
-                let _ = writeln!(stderr, "error [{}]: {}", err.code.as_str(), err.message);
-                let _ = writeln!(stderr, "hint: {}", err.hint);
-            }
-            ExitCode::from(err.code.cli_exit_code())
-        }
+        Err(err) => failed(&err, json_mode),
     }
 }
 
@@ -2584,6 +2735,8 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
         }
         Commands::Restart => handle_restart_cmd(&api, cli.json).await,
         Commands::Open { .. }
+        | Commands::Setup { .. }
+        | Commands::Hello { .. }
         | Commands::Completions { .. }
         | Commands::Config { .. }
         | Commands::Feedback { .. }
