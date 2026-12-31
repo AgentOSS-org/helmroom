@@ -1610,9 +1610,10 @@ mod routing_tests {
             assert_eq!(req.bearer_auth(&server.token).send().await?.status(), 403);
         }
         let ws = &server.op.workspace_id;
+        let test_passphrase = format!("pw-{}", uuid::Uuid::new_v4());
         let op = server
             .store
-            .create_operator(ws, "owner", "test-only-password-1234")?;
+            .create_operator(ws, "owner", &test_passphrase)?;
         let session =
             server
                 .store

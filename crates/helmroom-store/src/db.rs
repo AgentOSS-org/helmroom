@@ -7162,7 +7162,7 @@ impl CaptainStore {
             principal,
             mission_id,
             eager_limit,
-            Duration::from_millis(12),
+            Duration::from_millis(25),
         )
     }
 
