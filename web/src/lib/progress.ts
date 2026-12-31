@@ -1145,9 +1145,10 @@ export function countConfiguredRoles(config: RoleRoutingConfig | null | undefine
   return (config?.roles ?? []).filter((r) => r.entries.length > 0).length;
 }
 
-/** A daemon that knows no global default says nothing about the source; there, only a saved row has a date. */
+/** A daemon that knows no global default says nothing about the source; roles it names are the Captain's own. */
 export function roleRoutingSourceOf(res: MissionRoleRoutingResponse): RoleRoutingSource {
-  return res.source ?? ((res.has_override ?? res.updated_at != null) ? "captain" : "global");
+  const own = res.has_override ?? (res.updated_at != null || countConfiguredRoles(res.config) > 0);
+  return res.source ?? (own ? "captain" : "global");
 }
 
 /** The words on a button that opens the roles. `null` means the roles have not been read yet. */

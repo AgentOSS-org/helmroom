@@ -2054,6 +2054,9 @@ export function App() {
       void refreshWorkspace();
       void refreshSkills();
       void refreshSandboxes();
+      if (missionsRef.current.some((m) => m.hillclimb_enabled)) {
+        void refreshDefaultRoleRouting();
+      }
       const curMissionId = desiredMissionIdRef.current;
       if (curMissionId) {
         void refreshActiveRoom(curMissionId, activeWorkerIdRef.current);
@@ -2974,14 +2977,14 @@ export function App() {
   ]);
   const sandboxLoadError = sandboxProfilesError ?? sandboxInstancesError;
   const sandboxesInUse = sandboxProfiles.length > 0 || sandboxInstances.length > 0;
-  // why: only Settings and a Hillclimb room show the global roles, so nobody else pays for the read
-  const showsDefaultRoles =
-    (settingsOpen && settingsSection === "defaults") || Boolean(selectedMission?.hillclimb_enabled);
+  // why: only Settings and Hillclimb rooms show the global roles. They are read once for all rooms, and events keep them current, so going from room to room reads nothing
+  const settingsShowRoles = settingsOpen && settingsSection === "defaults";
+  const hasHillclimbRoom = missions.some((m) => m.hillclimb_enabled);
   useEffect(() => {
-    if (auth?.authenticated && showsDefaultRoles) {
+    if (auth?.authenticated && (settingsShowRoles || hasHillclimbRoom)) {
       void refreshDefaultRoleRouting();
     }
-  }, [auth?.authenticated, showsDefaultRoles, refreshDefaultRoleRouting]);
+  }, [auth?.authenticated, settingsShowRoles, hasHillclimbRoom, refreshDefaultRoleRouting]);
 
   const sandboxSettingsVisible = settingsOpen && settingsSection === "sandboxes";
 

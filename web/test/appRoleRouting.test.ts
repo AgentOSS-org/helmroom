@@ -30,16 +30,24 @@ describe("the specialist roles of the whole console", () => {
   const defaultReads = () =>
     daemon.calls.filter((c) => c.method === "GET" && c.path === "/v1/settings/role-routing").length;
 
-  it("asks for the global roles only once a Hillclimb Captain is open", async () => {
+  it("reads the global roles once for all rooms, however often you go from one to another", async () => {
     await app.settle(() => app.title() !== null, "the first room");
-    await app.openCaptain("m-3");
-    await app.settle(() => app.title() === "Captain m-3", "a room without Hillclimb");
-    const before = defaultReads();
-    await app.wait(100);
-    assert.equal(defaultReads(), before);
-    await app.openCaptain("m-1");
+    for (const id of ["m-3", "m-1", "m-3", "m-2", "m-1"]) {
+      await app.openCaptain(id);
+      await app.wait(60);
+    }
     await app.settle(() => banner().includes("Roles: 5 default"), "the global roles in the banner");
-    assert.ok(defaultReads() >= 1);
+    assert.equal(defaultReads(), 1);
+  });
+
+  it("reads them again after events were missed, as one of them may have changed the roles", async () => {
+    const stream = daemon.stream();
+    await app.act(async () => {
+      stream.onopen?.();
+      stream.onerror?.();
+      stream.onopen?.();
+    });
+    await app.settle(() => defaultReads() === 2, "the global roles to be read again");
   });
 
   it("shows a global change from elsewhere right away", async () => {

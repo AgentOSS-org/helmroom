@@ -382,7 +382,10 @@ describe("what the roles buttons say", () => {
   it("treats the answer of an older daemon as the Captain's own roles", () => {
     const answer = { mission_id: "m", config: FIVE_ROLES, updated_by: "human", updated_at: 1_800_000_000 };
     assert.equal(roleRoutingSourceOf(answer), "captain");
+    assert.equal(roleRoutingSourceOf({ ...answer, updated_at: null }), "captain");
     assert.equal(roleRoutingSourceOf({ ...answer, source: "global" }), "global");
+    const none = { ...answer, config: { roles: [], approved_free_models: [] }, updated_at: null };
+    assert.equal(roleRoutingSourceOf(none), "global");
   });
 
   for (const [source, label] of [["captain", "Roles: 5 custom"], ["global", "Roles: 5 default"]] as const) {
