@@ -2922,6 +2922,7 @@ async fn update_mission_profile_on_pool(
 struct MissionDetailQuery {
     #[serde(default)]
     lite: Option<String>,
+    finished_limit: Option<usize>,
 }
 
 async fn get_mission(
@@ -2946,7 +2947,12 @@ async fn get_mission(
                 state,
                 principal,
                 &headers,
-                &("mission-lite", &mid, state.supervisor.live_pids(Some(&mid))),
+                &(
+                    "mission-lite",
+                    &mid,
+                    q.finished_limit,
+                    state.supervisor.live_pids(Some(&mid)),
+                ),
             )?)
         } else {
             None
@@ -2954,12 +2960,16 @@ async fn get_mission(
         let mission = store.get_mission(principal, &mid)?;
         let load = || {
             let inbox = store.list_inbox(principal, Some(&mid), false)?;
-            let messages = store.list_mission_messages(principal, &mid)?;
-            let shared_dir = store.shared_workspace_dir(&mid).display().to_string();
-            let workers = if is_lite {
-                store.list_workers_lite(principal, Some(&mid))?
+            let messages = if is_lite {
+                Vec::new()
             } else {
-                store.list_workers(principal, Some(&mid))?
+                store.list_mission_messages(principal, &mid)?
+            };
+            let shared_dir = store.shared_workspace_dir(&mid).display().to_string();
+            let workers = match (is_lite, q.finished_limit) {
+                (true, Some(limit)) => store.list_workers_lite_limited(principal, &mid, limit)?,
+                (true, None) => store.list_workers_lite(principal, Some(&mid))?,
+                (false, _) => store.list_workers(principal, Some(&mid))?,
             };
             let (chat_messages, shared_files, shared_folders, shared_files_truncated) = if is_lite {
                 (Vec::new(), Vec::new(), Vec::new(), false)
@@ -2969,8 +2979,13 @@ async fn get_mission(
                     store.list_shared_workspace_with_stats(principal, &mid)?;
                 (chat_messages, files, folders, truncated)
             };
-            let (captain_run_state, worker_run_states) =
-                state.supervisor.get_mission_run_states(&mission, &workers);
+            let (captain_run_state, worker_run_states) = if is_lite {
+                state
+                    .supervisor
+                    .get_lite_mission_run_states(&mission, &workers)
+            } else {
+                state.supervisor.get_mission_run_states(&mission, &workers)
+            };
             Ok(ok_json(MissionDetailResponse {
                 mission,
                 workers,
@@ -3450,7 +3465,7 @@ struct ListWorkersQuery {
     #[serde(default)]
     active_only: Option<String>,
     /// Keeps at most this many finished crewmates, the most recently updated ones.
-    #[serde(default)]
+    #[serde(default, alias = "finished_limit")]
     terminal_limit: Option<usize>,
 }
 
@@ -3475,20 +3490,29 @@ async fn list_workers(
         let mid = q.mission_id.as_deref().map(MissionId::parse).transpose()?;
         principal.require_scope(Scope::WorkerRead)?;
         Validator::new(state, principal, &headers, &("workers", &q))?.respond(|| {
-            let mut workers = if is_truthy_query_flag(q.lite.as_deref()) {
-                state.store.list_workers_lite(principal, mid.as_ref())?
-            } else {
-                state.store.list_workers(principal, mid.as_ref())?
-            };
             // why: both filters are opt-in, so a caller that sends neither still gets every crewmate
             let terminal_limit = if is_truthy_query_flag(q.active_only.as_deref()) {
                 Some(0)
             } else {
                 q.terminal_limit
             };
-            if let Some(limit) = terminal_limit {
-                keep_recent_finished_workers(&mut workers, limit);
-            }
+            let lite = is_truthy_query_flag(q.lite.as_deref());
+            let workers =
+                if let (true, Some(id), Some(limit)) = (lite, mid.as_ref(), terminal_limit) {
+                    state
+                        .store
+                        .list_workers_lite_limited(principal, id, limit)?
+                } else {
+                    let mut workers = if lite {
+                        state.store.list_workers_lite(principal, mid.as_ref())?
+                    } else {
+                        state.store.list_workers(principal, mid.as_ref())?
+                    };
+                    if let Some(limit) = terminal_limit {
+                        keep_recent_finished_workers(&mut workers, limit);
+                    }
+                    workers
+                };
             Ok(ok_json(ListWorkersResponse { workers }))
         })
     })
@@ -4196,15 +4220,57 @@ struct WorkspaceListQuery {
     mode: Option<String>,
 }
 
+/// A lazy listing exposes only the root. Include its children's timestamps to
+/// catch in-place file edits and directory changes, and their names for renames
+/// on filesystems with coarse timestamps. Never follow a link.
+fn browse_root_stamp(root: &Path) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    let modified = |meta: &std::fs::Metadata| {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos())
+    };
+    if let Ok(meta) = std::fs::metadata(root) {
+        hash.update(&modified(&meta).to_le_bytes());
+    }
+    if let Ok(entries) = std::fs::read_dir(root) {
+        let mut children = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.') || entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata()
+                && (meta.is_dir() || meta.is_file())
+            {
+                children.push((name, meta.is_dir(), meta.len(), modified(&meta)));
+            }
+        }
+        children.sort_unstable();
+        for (name, dir, len, mtime) in children {
+            hash.update(name.as_bytes());
+            hash.update(&[0, u8::from(dir)]);
+            hash.update(&len.to_le_bytes());
+            hash.update(&mtime.to_le_bytes());
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
 async fn list_workspace_files(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceListQuery>,
     headers: HeaderMap,
 ) -> Response {
-    blocking_read(state, headers, move |state, principal| {
+    blocking_read(state, headers.clone(), move |state, principal| {
         let mid = MissionId::parse(&id)?;
-        let shared_dir = state.store.shared_workspace_dir(&mid).display().to_string();
+        let root = state.store.shared_workspace_dir(&mid);
+        let shared_dir = root.display().to_string();
+        let mut validator = None;
         let (files, folders, total_files, truncated, lazy) = if let Some(dir) = q.dir {
             let (files, folders) = state.store.list_shared_dir_entries(principal, &mid, &dir)?;
             let total = files.len();
@@ -4218,9 +4284,34 @@ async fn list_workspace_files(
             let total = files.len();
             (files, folders, total, truncated, false)
         } else if q.mode.as_deref() == Some("browse") {
+            state.store.check_workspace_browse_access(principal, &mid)?;
+            // Run-state ticks do not change files. SQLite does cover author,
+            // reader and sealed-vault changes, including writes without events.
+            let key = (
+                "workspace-browse",
+                &mid,
+                state.store.data_revision()?,
+                browse_root_stamp(&root),
+            );
+            let lazy_tag = Validator::from_revision(state, principal, &headers, &key)?;
+            if let Some(response) = lazy_tag.not_modified() {
+                return Ok(response);
+            }
             let (files, folders, total, lazy) = state
                 .store
                 .list_shared_workspace_adaptive(principal, &mid, 600)?;
+            // A nested edit need not touch any root entry. Validate the actual
+            // small tree and never reuse a lazy tag for a recursive listing.
+            validator = Some(if lazy {
+                lazy_tag
+            } else {
+                Validator::from_revision(
+                    state,
+                    principal,
+                    &headers,
+                    &(key, &files, &folders, total),
+                )?
+            });
             (files, folders, total, false, lazy)
         } else {
             let (files, folders, total, truncated) = state
@@ -4228,15 +4319,21 @@ async fn list_workspace_files(
                 .list_shared_workspace_with_stats(principal, &mid)?;
             (files, folders, total, truncated, false)
         };
-        Ok(ok_json(ListWorkspaceResponse {
-            mission_id: mid,
-            shared_dir: helmroom_core::security::redact_secrets(&shared_dir),
-            files,
-            folders,
-            total_files,
-            truncated,
-            lazy,
-        }))
+        let load = || {
+            Ok(ok_json(ListWorkspaceResponse {
+                mission_id: mid,
+                shared_dir: helmroom_core::security::redact_secrets(&shared_dir),
+                files,
+                folders,
+                total_files,
+                truncated,
+                lazy,
+            }))
+        };
+        match validator {
+            Some(tag) => tag.respond(load),
+            None => load(),
+        }
     })
     .await
 }

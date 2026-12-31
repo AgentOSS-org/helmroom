@@ -227,6 +227,7 @@ fn churn_shared_files(
     mission: &Mission,
     stop: &AtomicBool,
     rows_written: &AtomicUsize,
+    first_trim: &tokio::sync::Notify,
 ) -> Result<(), helmroom_core::error::CaptainError> {
     let ws = WorkspaceId::default_workspace();
     let mut round = 0usize;
@@ -248,6 +249,9 @@ fn churn_shared_files(
         rows_written.fetch_add(recorded.authored, Ordering::AcqRel);
         let trimmed = store.trim_shared_file_rows_to_cap()?;
         rows_written.fetch_add(trimmed.removed, Ordering::AcqRel);
+        if round == 0 {
+            first_trim.notify_one();
+        }
         // why: none of these files exist, so the upkeep pass has every remaining row to remove
         let pruned = store.prune_missing_shared_file_rows()?;
         rows_written.fetch_add(pruned.removed, Ordering::AcqRel);
@@ -286,10 +290,14 @@ async fn a_chat_message_is_answered_quickly_while_bookkeeping_and_upkeep_write()
 
     let stop = Arc::new(AtomicBool::new(false));
     let rows_written = Arc::new(AtomicUsize::new(0));
+    let first_trim = Arc::new(tokio::sync::Notify::new());
     let churn = {
+        let first_trim = Arc::clone(&first_trim);
         let (store, mission) = (Arc::clone(&store), busy_mission.clone());
         let (stop, rows_written) = (Arc::clone(&stop), Arc::clone(&rows_written));
-        std::thread::spawn(move || churn_shared_files(&store, &mission, &stop, &rows_written))
+        std::thread::spawn(move || {
+            churn_shared_files(&store, &mission, &stop, &rows_written, &first_trim)
+        })
     };
 
     let client = reqwest::Client::builder()
@@ -297,6 +305,17 @@ async fn a_chat_message_is_answered_quickly_while_bookkeeping_and_upkeep_write()
         .build()?;
     let mut times = Vec::new();
     for i in 0..60 {
+        // A fast machine can finish all 60 requests before the first trim.
+        // Measure sends on both sides of it, outside the synchronization wait.
+        if i == 30
+            && tokio::time::timeout(Duration::from_secs(30), first_trim.notified())
+                .await
+                .is_err()
+        {
+            stop.store(true, Ordering::Release);
+            churn.join().map_err(|_| "bookkeeping thread panicked")??;
+            return Err("bookkeeping did not finish its first trim".into());
+        }
         let started = Instant::now();
         let resp = client
             .post(format!("{url}/v1/chat"))

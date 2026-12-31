@@ -23,7 +23,7 @@ use super::{
     AppState, RequestPermit, SSE_SESSION_CHECK_INTERVAL, blocking_read, check_proto, err_response,
     extract_session_cookie, is_stream_session_alive, resolve_request_principal,
 };
-use crate::events::{Frame, RESYNC, encode};
+use crate::events::{FocusSnapshot, Frame, RESYNC, encode};
 
 const PAGE: usize = 128;
 const PING: Duration = Duration::from_secs(15);
@@ -97,7 +97,13 @@ pub(super) async fn set_focus(
                             "Use the stream ID from the current ready event.",
                         )
                     })?;
-                registration.focus.send_replace(focus);
+                registration.focus.send_if_modified(|previous| {
+                    if *previous == focus {
+                        return false;
+                    }
+                    *previous = focus;
+                    true
+                });
                 Ok(())
             };
             match update() {
@@ -167,6 +173,7 @@ struct Feed {
     id: String,
     owner: Arc<Owner>,
     focus: watch::Receiver<Option<MissionId>>,
+    snapshot: FocusSnapshot,
     ready: bool,
     window: Duration,
     batch: Batch,
@@ -215,6 +222,24 @@ impl Feed {
                         return None;
                     }
                 }
+                changed = self.focus.changed() => {
+                    changed.ok()?;
+                    let mission = self.focus.borrow_and_update().clone();
+                    self.snapshot = mission.as_ref().map(|mid| {
+                        self.state.supervisor.focus_snapshot(&self.owner.principal, mid)
+                    }).unwrap_or_default();
+                }
+                _ = std::future::ready(()), if !self.snapshot.pending.as_slice().is_empty() => {
+                    let event = self.snapshot.pending.next()?;
+                    if let Some(bytes) = self.batch.push(encode(&event, false), None, self.window) {
+                        return Some(bytes);
+                    }
+                    // A focus change is interactive. Keep the batch wire format
+                    // and flush its last page without waiting for the timer.
+                    if self.snapshot.pending.as_slice().is_empty() {
+                        return Some(self.batch.flush());
+                    }
+                }
                 _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => return Some(self.batch.flush()),
                 _ = self.ping.tick() => return Some(Bytes::from_static(b": ping\n\n")),
                 _ = std::future::ready(()), if !self.pending.as_slice().is_empty() || self.replay.is_some() => {
@@ -243,7 +268,9 @@ impl Feed {
                 incoming = self.frames.recv() => {
                     match incoming {
                         Ok(frame) => {
-                            let Some(bytes) = frame.for_stream(&self.owner.principal, self.focus.borrow().as_ref()) else {continue;};
+                            let focus = self.focus.borrow();
+                            if self.snapshot.covers(&frame, focus.as_ref()) {continue;}
+                            let Some(bytes) = frame.for_stream(&self.owner.principal, focus.as_ref()) else {continue;};
                             // The subscription predates the snapshot. Its first frames
                             // may have already been delivered from a replay page.
                             if let Some(seq) = frame.sequence {
@@ -304,6 +331,7 @@ pub(super) async fn events_stream(
             id,
             owner,
             focus,
+            snapshot: FocusSnapshot::default(),
             ready: true,
             window: Duration::from_millis(q.batch_ms.clamp(0, 200).unsigned_abs()),
             batch: Batch::default(),

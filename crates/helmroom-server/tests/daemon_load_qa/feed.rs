@@ -149,6 +149,184 @@ async fn full_worker_read_and_conditional_gets_are_scoped_and_never_reuse_a_stal
     Ok(())
 }
 
+#[tokio::test]
+async fn browse_tags_track_disk_and_database_changes_and_respect_access() -> TestResult {
+    let (url, state, _tx, tmp) = spawn_test_server().await?;
+    let store = &state.store;
+    let mission = add_mission(store, "Alpha")?;
+    let mid = &mission.id;
+    let root = store.shared_workspace_dir(mid);
+    std::fs::create_dir_all(root.join("one/two"))?;
+    std::fs::write(root.join("one/two/start"), "test")?;
+    std::fs::write(root.join("file"), "test")?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(tmp.path(), root.join("outside"))?;
+        std::os::unix::fs::symlink(tmp.path().join("captain.db"), root.join("link"))?;
+    }
+    let client = Client::new();
+    let endpoint = format!("{url}/v1/missions/{}/workspace?mode=browse", mid.as_str());
+    let get = || client.get(&endpoint);
+    let denied = token(store, &operator(), BTreeSet::new())?;
+    let other = Principal::operator(WorkspaceId::parse("other")?, "operator");
+    let foreign = token(store, &other, Scope::external_agent_scopes())?;
+    for (key, expected) in [
+        (&denied, StatusCode::FORBIDDEN),
+        (&foreign, StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            get()
+                .bearer_auth(key)
+                .header("if-none-match", "*")
+                .send()
+                .await?
+                .status(),
+            expected
+        );
+    }
+    assert_eq!(
+        client
+            .get(format!("{endpoint}&dir=../"))
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut tag = String::new();
+    for step in 0..9 {
+        match step {
+            0 => {}
+            1 => std::fs::write(root.join("one/two/extra"), "new")?,
+            2 => std::fs::rename(root.join("one/two/extra"), root.join("one/two/renamed"))?,
+            3 => std::fs::remove_file(root.join("one/two/renamed"))?,
+            4 => store.record_shared_file_read(&mission.workspace_id, mid, "file", "Scout")?,
+            5 => {
+                for n in 0..601 {
+                    std::fs::write(root.join(format!("one/{n}")), "")?;
+                }
+            }
+            6 => std::fs::create_dir(root.join("added"))?,
+            7 => std::fs::rename(root.join("added"), root.join("renamed"))?,
+            _ => std::fs::remove_dir(root.join("renamed"))?,
+        }
+        let response = get().header("if-none-match", &tag).send().await?;
+        assert_eq!(response.status(), StatusCode::OK, "step {step}");
+        let next = response.headers()["etag"].to_str()?.to_string();
+        assert!(next.starts_with("W/"), "{next}");
+        assert_ne!(tag, next);
+        tag = next;
+        let body: Value = response.json().await?;
+        assert_eq!(body["lazy"], step >= 5);
+        assert!(!body.to_string().contains("outside"));
+        assert!(!body.to_string().contains("link"));
+        if step == 4 {
+            assert_eq!(body["files"][0]["read_by"], json!(["Scout"]));
+        }
+        if step >= 5 {
+            assert_eq!(body["files"].as_array().ok_or("files")?.len(), 1);
+        }
+        state.supervisor.set_run_state(
+            &mission.workspace_id,
+            mid,
+            None,
+            status("thinking", "working"),
+        );
+        let repeat = get().header("if-none-match", &tag).send().await?;
+        assert_eq!(repeat.status(), StatusCode::NOT_MODIFIED, "step {step}");
+        assert_eq!(repeat.headers()["etag"], tag);
+        assert!(repeat.bytes().await?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lite_omits_idle_defaults_and_messages_and_limits_only_finished_workers() -> TestResult {
+    use helmroom_core::contract::MissionDetailResponse;
+    let (url, state, _tx, _root) = spawn_test_server().await?;
+    let mission = add_mission(&state.store, "Alpha")?;
+    let mid = &mission.id;
+    let mut workers = Vec::new();
+    for i in 0..14 {
+        let w = add_worker(&state.store, &mission, &format!("Worker {i}"))?;
+        if i >= 5 {
+            state
+                .store
+                .abort_worker_subtree(&operator(), &w.id, "finished")?;
+        }
+        workers.push(w);
+    }
+    for (w, (phase, detail)) in workers.iter().zip([
+        ("thinking", "running"),
+        ("error", "failed"),
+        ("idle", "handoff"),
+        ("idle", ""),
+    ]) {
+        let mut st = status(phase, detail);
+        st.model.clone_from(&w.model);
+        if detail.is_empty() {
+            st.queued_turns = 1;
+        }
+        state
+            .supervisor
+            .set_run_state(&mission.workspace_id, mid, Some(&w.id), st);
+    }
+    state
+        .store
+        .send_mission_message(&operator(), mid, None, None, 0, &"m".repeat(8192))?;
+    let client = Client::new();
+    let path = format!("{url}/v1/missions/{}", mid.as_str());
+    let full = client
+        .get(format!("{path}?finished_limit=0"))
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    let response = client
+        .get(format!("{path}?lite=true"))
+        .send()
+        .await?
+        .error_for_status()?;
+    let tag = response.headers()["etag"].clone();
+    let lite = response.bytes().await?;
+    assert!(lite.len() * 2 < full.len());
+    let full: MissionDetailResponse = serde_json::from_slice(&full)?;
+    let lite: MissionDetailResponse = serde_json::from_slice(&lite)?;
+    assert_eq!(full.workers.len(), 14);
+    assert_eq!(full.worker_run_states.len(), 14);
+    assert_eq!(full.messages.len(), 1);
+    assert_eq!(lite.workers.len(), 14);
+    assert!(lite.messages.is_empty());
+    assert_eq!(lite.worker_run_states.len(), 4);
+    assert_eq!(
+        lite.worker_run_states[workers[2].id.as_str()].detail,
+        "handoff"
+    );
+    assert_eq!(
+        lite.worker_run_states[workers[3].id.as_str()].queued_turns,
+        1
+    );
+    for limit in [0, 2] {
+        let bounded = client
+            .get(format!("{path}?lite=1&finished_limit={limit}"))
+            .header("if-none-match", &tag)
+            .send()
+            .await?;
+        assert_eq!(bounded.status(), StatusCode::OK);
+        let detail: MissionDetailResponse = bounded.json().await?;
+        assert_eq!(detail.workers.len(), 5 + limit);
+        assert_eq!(detail.worker_run_states, lite.worker_run_states);
+        assert!(detail.workers.iter().all(|w| w.prompt.is_empty()));
+        assert_eq!(
+            detail.workers,
+            state
+                .store
+                .list_workers_lite_limited(&operator(), mid, limit)?
+        );
+    }
+    Ok(())
+}
+
 struct Wire {
     response: Response,
     received: Vec<u8>,
@@ -232,6 +410,7 @@ async fn focus_changes_in_place_for_only_the_opening_session() -> TestResult {
         tick(&beta, worker, "thinking", "hidden-preview");
         let (_, event) = wire.next().await?;
         assert_eq!(event["run_status"]["phase"], "thinking");
+        assert_eq!(event["run_status"]["detail"], "");
         assert!(!event.to_string().contains("hidden-preview"));
         tick(&beta, worker, "thinking", "suppressed");
     }
@@ -240,6 +419,20 @@ async fn focus_changes_in_place_for_only_the_opening_session() -> TestResult {
         wire.next().await?.1["run_status"]["last_output_preview"],
         "latest"
     );
+    assert_eq!(
+        post(&owner, &id, Some("beta")).await?.status(),
+        StatusCode::NO_CONTENT
+    );
+    // Neither a new tick nor a detail GET is needed to restore full previews.
+    for worker in [None, Some(&wid)] {
+        let (kind, event) = wire.next().await?;
+        assert_eq!(kind, "event: agent.state");
+        assert_eq!(event["seq"], 0);
+        assert_eq!(event["mission_id"], "beta");
+        assert_eq!(event["worker_id"], json!(worker));
+        assert_eq!(event["run_status"]["detail"], "suppressed");
+        assert_eq!(event["run_status"]["last_output_preview"], "suppressed");
+    }
     assert_eq!(
         post(&owner, &id, Some("beta")).await?.status(),
         StatusCode::NO_CONTENT
@@ -256,6 +449,69 @@ async fn focus_changes_in_place_for_only_the_opening_session() -> TestResult {
     );
     tick(&alpha, None, "starting", "back");
     assert_eq!(wire.next().await?.1["run_status"]["detail"], "back");
+    Ok(())
+}
+
+#[tokio::test]
+async fn focus_snapshot_is_private_batched_and_scoped() -> TestResult {
+    let (url, state, _tx, _root) = spawn_test_server().await?;
+    let client = Client::new();
+    let ws = WorkspaceId::default_workspace();
+    let mid = MissionId::parse("alpha")?;
+    let busy = WorkerId::parse("busy")?;
+    let sup = &state.supervisor;
+    sup.set_run_state(&ws, &mid, None, status("thinking", "captain"));
+    sup.set_run_state(&ws, &mid, Some(&busy), status("tool", "worker"));
+    sup.set_run_state(
+        &ws,
+        &mid,
+        Some(&WorkerId::parse("idle")?),
+        status("idle", "done"),
+    );
+    sup.set_run_state(
+        &WorkspaceId::parse("other")?,
+        &mid,
+        Some(&WorkerId::parse("foreign")?),
+        status("thinking", "secret"),
+    );
+    let limited = token(
+        &state.store,
+        &operator(),
+        BTreeSet::from([Scope::MissionRead]),
+    )?;
+    let events = format!("{url}/v1/events?batch_ms=30&focus_mission=other");
+    let (mut first, id) = Wire::open(client.get(&events).send().await?).await?;
+    let (mut second, restricted_id) =
+        Wire::open(client.get(&events).bearer_auth(&limited).send().await?).await?;
+    let post = |stream: &str| {
+        client
+            .post(format!("{url}/v1/events/focus"))
+            .json(&json!({"stream_id":stream, "mission_id":"alpha"}))
+    };
+    assert_eq!(post(&id).send().await?.status(), StatusCode::NO_CONTENT);
+    let (kind, batch) = first.next().await?;
+    assert_eq!(kind, "event: batch");
+    assert_eq!(batch["seq"], 0);
+    assert_eq!(batch["events"].as_array().ok_or("events")?.len(), 2);
+    assert_eq!(batch["events"][0]["run_status"]["detail"], "captain");
+    assert_eq!(batch["events"][1]["run_status"]["detail"], "worker");
+    assert_eq!(
+        post(&restricted_id)
+            .bearer_auth(&limited)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let (_, batch) = second.next().await?;
+    assert_eq!(batch["events"].as_array().ok_or("events")?.len(), 1);
+    assert_eq!(batch["events"][0]["run_status"]["detail"], "captain");
+    sup.clear_run_state(&mid, Some(&busy));
+    sup.set_run_state(&ws, &mid, None, status("idle", "done"));
+    assert_eq!(
+        first.next().await?.1["events"][0]["run_status"]["phase"],
+        "idle"
+    );
     Ok(())
 }
 
@@ -327,6 +583,151 @@ async fn batch_reuses_inline_rows_has_a_durable_cursor_and_keeps_control_frames_
     assert_eq!(
         changed["events"][0]["message"]["card"]["status"],
         "dismissed"
+    );
+    Ok(())
+}
+
+/// Run this fixture unchanged against the base and the new daemon. Time through
+/// the last body byte, including the detail GET needed by a pre-snapshot server.
+#[tokio::test]
+#[ignore = "switch latency and payload measurement"]
+async fn switch_wire_sizes() -> TestResult {
+    use std::time::Instant;
+    let (url, state, _tx, _root) = spawn_test_server().await?;
+    let mission = add_mission(&state.store, "Alpha")?;
+    let mid = mission.id.as_str();
+    let root = state.store.shared_workspace_dir(&mission.id);
+    for i in 0..50 {
+        let dir = root.join(format!("folder-{i:02}"));
+        std::fs::create_dir_all(&dir)?;
+        for j in 0..100 {
+            std::fs::write(dir.join(format!("{j:03}.txt")), "example")?;
+        }
+    }
+    for _ in 0..40 {
+        state.store.send_mission_message(
+            &operator(),
+            &mission.id,
+            None,
+            None,
+            0,
+            &"m".repeat(512),
+        )?;
+    }
+    for i in 0..400 {
+        let w = add_worker(&state.store, &mission, &format!("Crew {i}"))?;
+        if i > 2 {
+            state
+                .store
+                .abort_worker_subtree(&operator(), &w.id, "finished")?;
+        } else {
+            let mut st = status("thinking", "checking results");
+            st.model.clone_from(&w.model);
+            state
+                .supervisor
+                .set_run_state(&mission.workspace_id, &mission.id, Some(&w.id), st);
+        }
+    }
+
+    let client = Client::new();
+    let detail = format!("{url}/v1/missions/{mid}?lite=true");
+    let browse = format!("{url}/v1/missions/{mid}/workspace?mode=browse");
+    let initial = client.get(&browse).send().await?.error_for_status()?;
+    let tag = initial.headers().get("etag").cloned();
+    assert_eq!(initial.json::<Value>().await?["lazy"], true);
+    let report = |label: &str, mut times: Vec<Duration>, len: usize| {
+        times.sort();
+        eprintln!(
+            "{label}: median {:?}, p95 {:?}, {len} B",
+            times[15], times[29]
+        );
+    };
+    for (label, endpoint) in [
+        ("browse", &browse),
+        ("browse repeat", &browse),
+        ("lite", &detail),
+        (
+            "lite finished_limit=20",
+            &format!("{detail}&finished_limit=20"),
+        ),
+    ] {
+        let mut times = Vec::new();
+        let mut len = 0;
+        for i in 0..34 {
+            let mut get = client.get(endpoint);
+            if label == "browse repeat"
+                && let Some(tag) = &tag
+            {
+                get = get.header("if-none-match", tag);
+            }
+            let start = Instant::now();
+            len = get.send().await?.error_for_status()?.bytes().await?.len();
+            if i >= 3 {
+                times.push(start.elapsed());
+            }
+        }
+        report(label, times, len);
+    }
+    let (mut wire, id) = Wire::open(
+        client
+            .get(format!("{url}/v1/events?focus_mission=other"))
+            .send()
+            .await?,
+    )
+    .await?;
+    let focus = |to: &str| {
+        client
+            .post(format!("{url}/v1/events/focus"))
+            .json(&json!({"stream_id":id,"mission_id":to}))
+            .send()
+    };
+    assert_eq!(focus(mid).await?.status(), StatusCode::NO_CONTENT);
+    let pushed = tokio::time::timeout(Duration::from_millis(100), wire.next())
+        .await
+        .ok()
+        .transpose()?
+        .is_some();
+    if pushed {
+        wire.next().await?;
+        wire.next().await?;
+    }
+    let mut times = Vec::new();
+    let mut len = 0;
+    for i in 0..34 {
+        assert_eq!(focus("other").await?.status(), StatusCode::NO_CONTENT);
+        let start = Instant::now();
+        assert_eq!(focus(mid).await?.status(), StatusCode::NO_CONTENT);
+        if pushed {
+            while wire.received.windows(2).filter(|w| *w == b"\n\n").count() < 3 {
+                let bytes = tokio::time::timeout(Duration::from_secs(2), wire.response.chunk())
+                    .await??
+                    .ok_or("early EOF")?;
+                wire.received.extend_from_slice(&bytes);
+            }
+            len = wire.received.len();
+            wire.received.clear();
+        } else {
+            len = client
+                .get(&detail)
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?
+                .len();
+        }
+        if i >= 3 {
+            times.push(start.elapsed());
+        }
+    }
+    report(
+        if pushed {
+            "focus + SSE"
+        } else {
+            "focus + lite GET"
+        },
+        times,
+        len,
     );
     Ok(())
 }
