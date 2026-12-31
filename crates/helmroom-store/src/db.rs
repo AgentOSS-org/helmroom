@@ -254,7 +254,7 @@ pub const MAX_LISTED_WORKSPACE_FILES: usize = 50_000;
 /// The most folders one full listing of a mission's shared workspace returns.
 pub const MAX_LISTED_WORKSPACE_FOLDERS: usize = 20_000;
 
-// Keep at most one small, repeatedly requested sidebar snapshot. A busy
+// Keep one small, repeatedly requested sidebar snapshot per reader. A busy
 // workspace that commits between every request never pays for a second copy.
 struct MissionSnapshot {
     workspace: WorkspaceId,
@@ -266,7 +266,7 @@ pub struct CaptainStore {
     // why: fields drop in order, and only a writable last connection can checkpoint and remove the WAL, so readers must close before `conn`
     pub(crate) read_pool: Vec<Mutex<Connection>>,
     read_cursor: AtomicUsize,
-    mission_snapshot: Mutex<Option<MissionSnapshot>>,
+    mission_snapshots: [Mutex<Option<MissionSnapshot>>; READ_POOL_SIZE],
     /// Opened on first use and only ever used for passive checkpoints.
     pub(crate) checkpoint_conn: Mutex<Option<Connection>>,
     /// Held by one bulk writer at a time while it waits for and uses the writer, so a request waits behind one of them, not all.
@@ -326,7 +326,7 @@ impl CaptainStore {
         let mut store = Self {
             read_pool: Vec::new(),
             read_cursor: AtomicUsize::new(0),
-            mission_snapshot: Mutex::new(None),
+            mission_snapshots: std::array::from_fn(|_| Mutex::new(None)),
             checkpoint_conn: Mutex::new(None),
             bulk_lane: Mutex::new(()),
             conn: Mutex::new(conn),
@@ -401,16 +401,21 @@ impl CaptainStore {
     /// Borrows a read-only connection that sees every committed write and never waits for a writer.
     /// Falls back to the main connection when the database has no reader pool.
     pub(crate) fn read_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.indexed_reader().1
+    }
+
+    fn indexed_reader(&self) -> (Option<usize>, parking_lot::MutexGuard<'_, Connection>) {
         let size = self.read_pool.len();
         if size == 0 {
-            return self.conn.lock();
+            return (None, self.conn.lock());
         }
         let start = self.read_cursor.fetch_add(1, Ordering::Relaxed) % size;
-        self.read_pool[start..]
-            .iter()
-            .chain(&self.read_pool[..start])
-            .find_map(Mutex::try_lock)
-            .unwrap_or_else(|| self.read_pool[start].lock())
+        for index in (start..size).chain(0..start) {
+            if let Some(conn) = self.read_pool[index].try_lock() {
+                return (Some(index), conn);
+            }
+        }
+        (Some(start), self.read_pool[start].lock())
     }
 
     pub(crate) fn clock_now(&self) -> Timestamp {
@@ -1437,17 +1442,18 @@ impl CaptainStore {
         principal.require_scope(Scope::MissionRead)?;
         let workspace = &principal.workspace_id;
         // data_version is comparable only on the same connection and advances
-        // on commits from *other* connections. Use one read-only WAL reader,
-        // and bypass the snapshot entirely when busy or in single-connection mode.
-        let Some(conn) = self.read_pool.first().and_then(Mutex::try_lock) else {
-            return Self::missions_on_conn(&self.read_conn(), workspace);
+        // on commits from *other* connections. Preserve reader rotation, pair
+        // each version with its own read-only WAL connection and skip the writer.
+        let (index, conn) = self.indexed_reader();
+        let Some(index) = index else {
+            return Self::missions_on_conn(&conn, workspace);
         };
         let version: i64 = conn
             .prepare_cached("PRAGMA data_version")
             .map_err(map_sql_err)?
             .query_row([], |r| r.get(0))
             .map_err(map_sql_err)?;
-        let mut slot = self.mission_snapshot.lock();
+        let mut slot = self.mission_snapshots[index].lock();
         let repeated = slot
             .as_ref()
             .filter(|m| m.workspace == *workspace && m.version == version);
@@ -1471,7 +1477,7 @@ impl CaptainStore {
                         + m.captain_session_id.as_ref().map_or(0, String::len)
                 })
                 .sum::<usize>()
-                <= 128 * 1024;
+                <= 128 * 1024 / READ_POOL_SIZE;
         *slot = Some(MissionSnapshot {
             workspace: workspace.clone(),
             version,
@@ -11914,32 +11920,31 @@ mod read_path_tests {
         let store = CaptainStore::open(&path)?;
         add_mission(&store, "Alpha")?;
         let op = operator();
-        for _ in 0..3 {
+        for _ in 0..3 * READ_POOL_SIZE {
             assert_eq!(store.list_missions(&op)?[0].title, "Alpha");
         }
         assert!(
             store
-                .mission_snapshot
-                .lock()
-                .as_ref()
-                .is_some_and(|m| m.rows.is_some())
+                .mission_snapshots
+                .iter()
+                .all(|slot| slot.lock().as_ref().is_some_and(|m| m.rows.is_some()))
         );
         let writer = Connection::open(&path)?;
         writer.execute("UPDATE missions SET title='New title'", [])?;
-        assert_eq!(store.list_missions(&op)?[0].title, "New title");
-        assert_eq!(store.list_missions(&op)?[0].title, "New title");
+        for _ in 0..2 * READ_POOL_SIZE {
+            assert_eq!(store.list_missions(&op)?[0].title, "New title");
+        }
         let other = Principal::operator(WorkspaceId::parse("ws-other")?, "other");
         assert!(store.list_missions(&other)?.is_empty());
         writer.execute("UPDATE missions SET goal=?1", ["a".repeat(130 * 1024)])?;
-        for _ in 0..3 {
+        for _ in 0..3 * READ_POOL_SIZE {
             assert_eq!(store.list_missions(&op)?[0].goal.len(), 130 * 1024);
         }
         assert!(
             store
-                .mission_snapshot
-                .lock()
-                .as_ref()
-                .is_some_and(|m| m.rows.is_none())
+                .mission_snapshots
+                .iter()
+                .all(|slot| slot.lock().as_ref().is_some_and(|m| m.rows.is_none()))
         );
         Ok(())
     }
