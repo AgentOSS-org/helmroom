@@ -4,12 +4,15 @@ use helmroom_core::auth::{ActorType, Principal, Scope};
 use helmroom_core::clock::Timestamp;
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::progress::{
-    CardId, CardKind, CardResponseRecord, CardStatus, ChatCard, ChatCardPayload, MissionProgress,
-    MissionProgressPayload, PostChatCardRequest, RespondChatCardRequest, RespondChatCardResponse,
-    UpdateChatCardRequest, UpsertMissionProgressRequest, is_path_inside_vault,
+    BannerSlot, CardId, CardKind, CardResponseRecord, CardStatus, ChatCard, ChatCardPayload,
+    MissionProgress, MissionProgressPayload, PostChatCardRequest, ProgressTone,
+    RespondChatCardRequest, RespondChatCardResponse, RoleProfileOverride, UpdateChatCardRequest,
+    UpdateRoleProfilesRequest, UpsertMissionProgressRequest, is_path_inside_vault,
 };
 use helmroom_core::security::sanitize_user_text;
-use helmroom_core::types::{ChatMessage, ChatRelation, MissionId, WorkerId, WorkspaceId};
+use helmroom_core::types::{
+    ChatMessage, ChatRelation, MissionId, WorkerId, WorkerRole, WorkspaceId,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
@@ -271,7 +274,43 @@ pub(crate) fn sealed_vault_paths_on_conn(
         .collect())
 }
 
+pub(crate) fn resolve_role_profile_on_conn(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    mission_id: &MissionId,
+    role: WorkerRole,
+) -> Result<Option<RoleProfileOverride>, CaptainError> {
+    if role == WorkerRole::General {
+        return Ok(None);
+    }
+    let payload_s: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM mission_progress WHERE workspace_id = ?1 AND mission_id = ?2",
+            params![workspace_id.as_str(), mission_id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    let Some(raw) = payload_s else {
+        return Ok(None);
+    };
+    let Ok(payload) = serde_json::from_str::<MissionProgressPayload>(&raw) else {
+        return Ok(None);
+    };
+    Ok(payload.role_profiles.into_iter().find(|r| r.role == role))
+}
+
 impl CaptainStore {
+    pub fn get_role_profile_override(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        role: WorkerRole,
+    ) -> Result<Option<RoleProfileOverride>, CaptainError> {
+        let conn = self.read_conn();
+        resolve_role_profile_on_conn(&conn, workspace_id, mission_id, role)
+    }
+
     pub(crate) fn sealed_vault_paths_for_principal(
         &self,
         principal: &Principal,
@@ -331,14 +370,7 @@ impl CaptainStore {
         req: &UpsertMissionProgressRequest,
     ) -> Result<MissionProgress, CaptainError> {
         require_progress_write(principal, mission_id)?;
-        let clean = req.payload.validate()?;
-        let payload_json = serde_json::to_string(&clean).map_err(|err| {
-            CaptainError::new(
-                ErrorCode::Internal,
-                format!("Failed serializing mission progress: {err}"),
-                "Check payload JSON.",
-            )
-        })?;
+        let mut clean = req.payload.validate()?;
         let now = self.clock.now();
         let mut conn = self.conn.lock();
         let tx = conn
@@ -347,14 +379,30 @@ impl CaptainStore {
         verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
         ensure_mission_exists_tx(&tx, &principal.workspace_id, mission_id)?;
 
-        let existing_paused: Option<i64> = tx
+        let existing_row: Option<(i64, String)> = tx
             .query_row(
-                "SELECT paused FROM mission_progress WHERE workspace_id = ?1 AND mission_id = ?2",
+                "SELECT paused, payload_json FROM mission_progress WHERE workspace_id = ?1 AND mission_id = ?2",
                 params![principal.workspace_id.as_str(), mission_id.as_str()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(map_sql_err)?;
+        let existing_paused = existing_row.as_ref().map(|(p, _)| *p);
+        // Preserve operator-configured role_profiles if an agent progress update omits them.
+        if clean.role_profiles.is_empty()
+            && let Some((_, ref prev_json)) = existing_row
+            && let Ok(prev_payload) = serde_json::from_str::<MissionProgressPayload>(prev_json)
+            && !prev_payload.role_profiles.is_empty()
+        {
+            clean.role_profiles = prev_payload.role_profiles;
+        }
+        let payload_json = serde_json::to_string(&clean).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed serializing mission progress: {err}"),
+                "Check payload JSON.",
+            )
+        })?;
         let paused = match req.paused {
             Some(p) => {
                 // Only human operator (or system) may unpause once paused by an operator.
@@ -399,6 +447,113 @@ impl CaptainStore {
             workspace_id: principal.workspace_id.clone(),
             mission_id: mission_id.clone(),
             payload: clean,
+            paused,
+            updated_by: actor_name,
+            updated_at: now,
+        })
+    }
+
+    pub fn update_mission_role_profiles(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        req: &UpdateRoleProfilesRequest,
+    ) -> Result<MissionProgress, CaptainError> {
+        require_progress_write(principal, mission_id)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut clean_profiles = Vec::with_capacity(req.role_profiles.len());
+        for rp in &req.role_profiles {
+            let valid = rp.validate()?;
+            if seen.insert(valid.role) {
+                clean_profiles.push(valid);
+            }
+        }
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        ensure_mission_exists_tx(&tx, &principal.workspace_id, mission_id)?;
+
+        let existing_row: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT paused, payload_json FROM mission_progress WHERE workspace_id = ?1 AND mission_id = ?2",
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+
+        let (paused, mut payload) = match existing_row {
+            Some((p, raw)) => {
+                let parsed: MissionProgressPayload = serde_json::from_str(&raw).map_err(|err| {
+                    CaptainError::new(
+                        ErrorCode::Internal,
+                        format!("Corrupt mission_progress payload: {err}"),
+                        "Reset mission progress via `helmroom progress clear`.",
+                    )
+                })?;
+                (p != 0, parsed)
+            }
+            None => (
+                false,
+                MissionProgressPayload {
+                    title: Some("Role Routing".to_string()),
+                    our_label: None,
+                    sparkline: None,
+                    slots: vec![BannerSlot {
+                        label: "Crew routing".to_string(),
+                        value: format!("{} role override(s)", clean_profiles.len()),
+                        delta: None,
+                        tone: ProgressTone::Neutral,
+                        locked: false,
+                    }],
+                    chart: None,
+                    benchmark_groups: Vec::new(),
+                    benchmarks: Vec::new(),
+                    lineage: Vec::new(),
+                    ideas: Vec::new(),
+                    learnings: Vec::new(),
+                    brief: None,
+                    research: None,
+                    role_profiles: Vec::new(),
+                    splits: Vec::new(),
+                },
+            ),
+        };
+        payload.role_profiles = clean_profiles;
+        let validated = payload.validate()?;
+        let payload_json = serde_json::to_string(&validated).map_err(|err| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                format!("Failed serializing role profiles: {err}"),
+                "Check role profile payload.",
+            )
+        })?;
+        let actor_name = resolve_principal_display_name(&tx, principal, mission_id);
+        tx.execute(
+            "INSERT INTO mission_progress (mission_id, workspace_id, payload_json, paused, updated_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(mission_id) DO UPDATE SET
+               payload_json = excluded.payload_json,
+               updated_by = excluded.updated_by,
+               updated_at = excluded.updated_at",
+            params![
+                mission_id.as_str(),
+                principal.workspace_id.as_str(),
+                payload_json,
+                i64::from(paused),
+                actor_name,
+                now.unix_secs(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(MissionProgress {
+            workspace_id: principal.workspace_id.clone(),
+            mission_id: mission_id.clone(),
+            payload: validated,
             paused,
             updated_by: actor_name,
             updated_at: now,

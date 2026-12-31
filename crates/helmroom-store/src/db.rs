@@ -2434,34 +2434,43 @@ impl CaptainStore {
         crate::progress::check_mission_not_paused_tx(&tx, principal, mission_id)?;
 
         let defaults = load_mission_worker_defaults_tx(&tx, &principal.workspace_id, mission_id)?;
+        let role_override = crate::progress::resolve_role_profile_on_conn(
+            &tx,
+            &principal.workspace_id,
+            mission_id,
+            role,
+        )?;
+        let base_provider = role_override
+            .as_ref()
+            .map_or(defaults.default_provider, |o| o.provider);
+        let base_model = role_override
+            .as_ref()
+            .map_or(defaults.default_model.as_str(), |o| o.model.as_str());
+        let base_reasoning = role_override
+            .as_ref()
+            .map_or(defaults.default_reasoning, |o| o.reasoning_effort);
         let can_choose_profile = matches!(
             principal.actor_type,
             ActorType::Operator | ActorType::System
         ) || defaults.allow_agent_override;
         let (eff_provider, eff_model, eff_reasoning) = if can_choose_profile {
-            let p = provider.unwrap_or(defaults.default_provider);
+            let p = provider.unwrap_or(base_provider);
             let m = match requested_model {
                 Some(ref chosen) => chosen.clone(),
-                None if provider.is_none() || p == defaults.default_provider => {
-                    defaults.default_model.clone()
-                }
+                None if provider.is_none() || p == base_provider => base_model.to_string(),
                 None => default_model_for(p).id.to_string(),
             };
             let spec = lookup_model(p, &m);
             let r = reasoning_effort.unwrap_or_else(|| {
                 if provider.is_none() && requested_model.is_none() {
-                    defaults.default_reasoning
+                    base_reasoning
                 } else {
                     spec.default_effort
                 }
             });
             (p, m, r)
         } else {
-            (
-                defaults.default_provider,
-                defaults.default_model.clone(),
-                defaults.default_reasoning,
-            )
+            (base_provider, base_model.to_string(), base_reasoning)
         };
         let eff_spec = lookup_model(eff_provider, &eff_model);
 

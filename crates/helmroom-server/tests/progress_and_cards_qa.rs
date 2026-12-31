@@ -252,6 +252,39 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
                 "verdict": "proven"
             }
         ],
+        "brief": {
+            "version": "Cycle 23 (e3252d42)",
+            "summary": "Deterministic lexical + anchor memory index with zero write-time LLM calls.",
+            "specs": [
+                { "label": "Query P50", "value": "9.3 ms", "tone": "ok" },
+                { "label": "Delete leaks", "value": "0 / 30", "tone": "ok" }
+            ],
+            "components": [
+                { "name": "Secrets Filter", "detail": "Redacts credentials before ingest", "status": "99.3%", "tone": "ok" }
+            ],
+            "gaps": ["Cross-session 3-hop alias drift"]
+        },
+        "research": {
+            "summary": "29 benchmarks & 12 rival engines tracked.",
+            "stats": [
+                { "label": "Sources", "value": "41" },
+                { "label": "Rivals", "value": "12" }
+            ],
+            "sources": [
+                { "kind": "Benchmarks", "count": 29 },
+                { "kind": "Papers", "count": 12 }
+            ],
+            "findings": [
+                {
+                    "id": "order-escort",
+                    "title": "Keep superseded facts ordered instead of hiding",
+                    "source_kind": "Blind Audit",
+                    "found_by": "Scout",
+                    "found_by_role": "scout",
+                    "takeaway": "Eliminates temporal history amnesia."
+                }
+            ]
+        },
         "splits": [
             {
                 "id": "train",
@@ -300,7 +333,75 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
     assert_eq!(saved_prog.payload.slots.len(), 3);
     assert_eq!(saved_prog.payload.benchmarks.len(), 1);
     assert_eq!(saved_prog.payload.lineage.len(), 3);
+    assert!(saved_prog.payload.brief.is_some());
+    assert!(saved_prog.payload.research.is_some());
     assert!(!saved_prog.paused);
+
+    // 2b. Operator tweaks specialist role routing (Reviewer -> Codex / gpt-5.4 / high)
+    let rp_resp = client
+        .patch(format!("{url}/v1/missions/{mid}/progress/role-profiles"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({
+            "role_profiles": [
+                {
+                    "role": "reviewer",
+                    "provider": "codex",
+                    "model": "gpt-5.4",
+                    "reasoning_effort": "high"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .expect("patch role profiles");
+    assert_eq!(rp_resp.status(), 200);
+    let rp_prog: MissionProgress = rp_resp.json().await.expect("role profiles json");
+    assert_eq!(rp_prog.payload.role_profiles.len(), 1);
+
+    // Spawning a Reviewer without explicit provider/model uses the configured role override
+    let routed_resp = client
+        .post(format!("{url}/v1/workers"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .json(&SpawnWorkerRequest {
+            mission_id: mission.id.clone(),
+            parent_worker_id: None,
+            name: Some("AuditBot".to_string()),
+            avatar: None,
+            title: "Blind review".to_string(),
+            role: Some(WorkerRole::Reviewer),
+            prompt: "Audit patch".to_string(),
+            provider: None,
+            model: None,
+            reasoning_effort: None,
+            account_id: None,
+            sandbox_profile_id: None,
+        })
+        .send()
+        .await
+        .expect("spawn routed reviewer");
+    assert_eq!(routed_resp.status(), 200);
+    let routed_worker: Worker = routed_resp.json().await.expect("routed worker json");
+    assert_eq!(routed_worker.role, WorkerRole::Reviewer);
+    assert_eq!(routed_worker.provider, ProviderPlan::Codex);
+    assert_eq!(routed_worker.model, "gpt-5.4");
+    assert_eq!(
+        routed_worker.reasoning_effort,
+        helmroom_core::ReasoningEffort::High
+    );
+
+    // Subsequent Captain progress update omitting role_profiles preserves operator routing
+    let cap_reupdate = client
+        .put(format!("{url}/v1/missions/{mid}/progress"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .json(&progress_payload)
+        .send()
+        .await
+        .expect("re-update progress");
+    assert_eq!(cap_reupdate.status(), 200);
+    let reupdated: MissionProgress = cap_reupdate.json().await.expect("reupdated json");
+    assert_eq!(reupdated.payload.role_profiles.len(), 1);
 
     // 3. Sealed holdout vault enforcement at the store/HTTP layer
     for (rel, body) in [

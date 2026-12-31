@@ -99,6 +99,7 @@ import {
   type ProviderPlan,
   type ReasoningEffort,
   type RespondChatCardRequest,
+  type RoleProfileOverride,
   type Worker,
   type WorkerDefaults,
 } from "../api/types";
@@ -190,6 +191,9 @@ interface Props {
   readonly sandboxPillTitle?: string | undefined;
   readonly onOpenSandboxControls?: (() => void) | undefined;
   readonly missionProgress?: MissionProgress | null | undefined;
+  readonly onUpdateRoleProfiles?:
+    | ((roleProfiles: readonly RoleProfileOverride[]) => Promise<void>)
+    | undefined;
 }
 
 const GAP_DIVIDER_SECS = 45 * 60;
@@ -1857,6 +1861,7 @@ export const ChatRoom = memo(function ChatRoom({
   onOpenSandboxControls,
   missionProgress = null,
   onRespondCard,
+  onUpdateRoleProfiles,
 }: Props) {
   const [progressSheetOpen, setProgressSheetOpen] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -3363,7 +3368,12 @@ export const ChatRoom = memo(function ChatRoom({
           open={progressSheetOpen}
           onClose={() => setProgressSheetOpen(false)}
           crew={missionCrew}
+          liveModels={liveModels}
+          planUsage={planUsage}
+          workerDefaults={effectiveWorkerDefaults ?? globalWorkerDefaults}
           onSelectWorker={onNavigateWorker}
+          onOpenWorkspaceFile={onOpenWorkspaceFile}
+          onUpdateRoleProfiles={onUpdateRoleProfiles}
         />
         <div className="chat-scroll-pane">
           <div

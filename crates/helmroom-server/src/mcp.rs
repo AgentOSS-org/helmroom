@@ -492,7 +492,26 @@ async fn dispatch_tool(
                 .transpose()?
                 .unwrap_or_default();
             let mission = state.store.get_mission(principal, &mid)?;
-            let eff_provider = provider.unwrap_or(mission.captain_provider);
+            let role_override = state
+                .store
+                .get_role_profile_override(&principal.workspace_id, &mid, role)
+                .ok()
+                .flatten();
+            let eff_provider = provider
+                .or_else(|| role_override.as_ref().map(|o| o.provider))
+                .unwrap_or(mission.captain_provider);
+            let eff_model = model.or_else(|| {
+                role_override
+                    .as_ref()
+                    .filter(|o| o.provider == eff_provider)
+                    .map(|o| o.model.as_str())
+            });
+            let eff_reasoning = reasoning.or_else(|| {
+                role_override
+                    .as_ref()
+                    .filter(|o| o.provider == eff_provider)
+                    .map(|o| o.reasoning_effort)
+            });
             state
                 .supervisor
                 .preflight_live_chat(&principal.workspace_id, eff_provider)?;
@@ -500,8 +519,8 @@ async fn dispatch_tool(
                 state,
                 &principal.workspace_id,
                 eff_provider,
-                model,
-                reasoning,
+                eff_model,
+                eff_reasoning,
             )
             .await?;
             let account_id = args

@@ -10,7 +10,7 @@ import type {
   ProgressTone,
 } from "../api/types";
 
-export type ProgressTabId = "benchmarks" | "lineage";
+export type ProgressTabId = "benchmarks" | "lineage" | "brief" | "research";
 
 export interface ProgressSheetTab {
   readonly id: ProgressTabId;
@@ -211,12 +211,16 @@ export function resolveBenchmarkGroups(
 }
 
 /**
- * Only two high-value tabs: Benchmarks (grouped overlay + table) and Ideas (convergence +
- * assignment table). Sealed split / vault status is surfaced compactly inline instead of wasting
- * a dedicated tab.
+ * Builds up to 4 high-signal utilitarian tabs:
+ * 1. Benchmarks — grouped multi-benchmark overlays + table
+ * 2. Ideas — compact 1:1 lineage + operational claimed/unclaimed assignment table
+ * 3. Brief & AHAs — current implementation/playbook + proven AHAs & disproven myths
+ * 4. Research & Crew — sources, scouts/council findings + live specialist role-to-plan routing
+ * Sealed holdout vaults render as a compact header pill instead of a dedicated tab.
  */
 export function buildProgressSheetTabs(
   progress: MissionProgress,
+  hasSpecialistsOrRouting = false,
 ): readonly ProgressSheetTab[] {
   const tabs: ProgressSheetTab[] = [];
   const suites = resolveBenchmarkSuites(progress);
@@ -229,12 +233,33 @@ export function buildProgressSheetTabs(
   }
   const ideasCount = progress.ideas?.length ?? 0;
   const lineageCount = progress.lineage?.length ?? 0;
-  const learningsCount = progress.learnings?.length ?? 0;
-  if (ideasCount > 0 || lineageCount > 0 || learningsCount > 0) {
+  if (ideasCount > 0 || lineageCount > 0) {
     tabs.push({
       id: "lineage",
       label: "Ideas",
-      count: ideasCount > 0 ? ideasCount : learningsCount > 0 ? learningsCount : lineageCount,
+      count: ideasCount > 0 ? ideasCount : lineageCount,
+    });
+  }
+  const learningsCount = progress.learnings?.length ?? 0;
+  if (progress.brief || learningsCount > 0) {
+    tabs.push({
+      id: "brief",
+      label: "Brief & AHAs",
+      ...(learningsCount > 0 ? { count: learningsCount } : {}),
+    });
+  }
+  const findingsCount = progress.research?.findings?.length ?? 0;
+  const sourcesTotal = (progress.research?.sources ?? []).reduce((sum, s) => sum + s.count, 0);
+  const roleProfilesCount = progress.role_profiles?.length ?? 0;
+  if (progress.research || roleProfilesCount > 0 || hasSpecialistsOrRouting) {
+    tabs.push({
+      id: "research",
+      label: "Research & Crew",
+      ...(findingsCount > 0
+        ? { count: findingsCount }
+        : sourcesTotal > 0
+          ? { count: sourcesTotal }
+          : {}),
     });
   }
   return tabs;

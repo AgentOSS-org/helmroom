@@ -14,6 +14,7 @@ export interface CrewRef {
   readonly parent_worker_id: string | null;
   readonly name: string;
   readonly avatar: string;
+  readonly role?: Worker["role"];
   readonly state: Worker["state"];
 }
 
@@ -28,6 +29,7 @@ function sameCrewRef(a: CrewRef, w: Worker): boolean {
     a.parent_worker_id === w.parent_worker_id &&
     a.name === w.name &&
     a.avatar === w.avatar &&
+    a.role === w.role &&
     a.state === w.state
   );
 }
@@ -77,6 +79,7 @@ export function deriveCrewRefs(
         parent_worker_id: w.parent_worker_id,
         name: w.name,
         avatar: w.avatar,
+        ...(w.role !== undefined ? { role: w.role } : {}),
         state: w.state,
       });
       changed = true;

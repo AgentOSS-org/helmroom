@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::Timestamp;
 use crate::error::{CaptainError, ErrorCode};
+use crate::provider::{ProviderPlan, ReasoningEffort};
 use crate::security::{sanitize_user_text, validate_shared_rel_path};
 use crate::types::{ChatMessage, MissionId, WorkerId, WorkerRole, WorkspaceId};
 
@@ -19,6 +20,13 @@ pub const MAX_LINEAGE_NODES: usize = 32;
 pub const MAX_PROGRESS_IDEAS: usize = 96;
 pub const MAX_PROGRESS_LEARNINGS: usize = 64;
 pub const MAX_PROGRESS_SPLITS: usize = 16;
+pub const MAX_BRIEF_COMPONENTS: usize = 24;
+pub const MAX_BRIEF_SPECS: usize = 16;
+pub const MAX_BRIEF_GAPS: usize = 12;
+pub const MAX_RESEARCH_STATS: usize = 8;
+pub const MAX_RESEARCH_SOURCES: usize = 16;
+pub const MAX_RESEARCH_FINDINGS: usize = 48;
+pub const MAX_ROLE_PROFILE_OVERRIDES: usize = 8;
 pub const MAX_CARD_ACTIONS: usize = 6;
 pub const MAX_CARD_COMPARISON_ITEMS: usize = 4;
 pub const MAX_CARD_FRAME_SETS: usize = 8;
@@ -746,6 +754,289 @@ impl ProgressSplit {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefComponent {
+    pub name: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub tone: ProgressTone,
+}
+
+impl BriefComponent {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        Ok(Self {
+            name: sanitize_user_text("brief.component.name", &self.name, 80)?,
+            detail: sanitize_user_text("brief.component.detail", &self.detail, 240)?,
+            status: opt_text("brief.component.status", self.status.as_deref(), 40)?,
+            tone: self.tone,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefSpec {
+    pub label: String,
+    pub value: String,
+    #[serde(default)]
+    pub tone: ProgressTone,
+}
+
+impl BriefSpec {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        Ok(Self {
+            label: sanitize_user_text("brief.spec.label", &self.label, 48)?,
+            value: sanitize_user_text("brief.spec.value", &self.value, 64)?,
+            tone: self.tone,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressBrief {
+    pub version: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub specs: Vec<BriefSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<BriefComponent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<String>,
+}
+
+impl ProgressBrief {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        if self.specs.len() > MAX_BRIEF_SPECS {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_BRIEF_SPECS} brief specs are allowed."),
+                "Keep operational specs concise (16 or fewer).",
+            ));
+        }
+        if self.components.len() > MAX_BRIEF_COMPONENTS {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_BRIEF_COMPONENTS} brief components are allowed."),
+                "Keep architecture components to 24 or fewer.",
+            ));
+        }
+        if self.gaps.len() > MAX_BRIEF_GAPS {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_BRIEF_GAPS} known gaps are allowed."),
+                "Keep known gaps to 12 or fewer.",
+            ));
+        }
+        Ok(Self {
+            version: sanitize_user_text("brief.version", &self.version, 80)?,
+            summary: sanitize_user_text("brief.summary", &self.summary, 640)?,
+            specs: self
+                .specs
+                .iter()
+                .map(BriefSpec::validate)
+                .collect::<Result<Vec<_>, _>>()?,
+            components: self
+                .components
+                .iter()
+                .map(BriefComponent::validate)
+                .collect::<Result<Vec<_>, _>>()?,
+            gaps: self
+                .gaps
+                .iter()
+                .map(|g| sanitize_user_text("brief.gap", g, 200))
+                .collect::<Result<Vec<_>, _>>()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResearchStat {
+    pub label: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl ResearchStat {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        Ok(Self {
+            label: sanitize_user_text("research.stat.label", &self.label, 48)?,
+            value: sanitize_user_text("research.stat.value", &self.value, 48)?,
+            note: opt_text("research.stat.note", self.note.as_deref(), 80)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResearchSourceGroup {
+    pub kind: String,
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl ResearchSourceGroup {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        Ok(Self {
+            kind: sanitize_user_text("research.source.kind", &self.kind, 64)?,
+            count: self.count,
+            note: opt_text("research.source.note", self.note.as_deref(), 120)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResearchFinding {
+    pub id: String,
+    pub title: String,
+    pub source_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_by_role: Option<WorkerRole>,
+    pub takeaway: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub tone: ProgressTone,
+}
+
+impl ResearchFinding {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        let file_path = match self
+            .file_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => Some(validate_shared_rel_path(p)?),
+            None => None,
+        };
+        let url = match self.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) if u.starts_with("https://") || u.starts_with("http://") => {
+                Some(sanitize_user_text("research.finding.url", u, 512)?)
+            }
+            Some(_) => {
+                return Err(CaptainError::new(
+                    ErrorCode::InvalidInput,
+                    "research.finding.url must start with https:// or http://.",
+                    "Provide a standard HTTP(S) URL or omit url.",
+                ));
+            }
+            None => None,
+        };
+        Ok(Self {
+            id: validate_slug_id("research.finding.id", &self.id, 64)?,
+            title: sanitize_user_text("research.finding.title", &self.title, 140)?,
+            source_kind: sanitize_user_text("research.finding.source_kind", &self.source_kind, 48)?,
+            source_origin: opt_text(
+                "research.finding.source_origin",
+                self.source_origin.as_deref(),
+                80,
+            )?,
+            found_by: opt_text("research.finding.found_by", self.found_by.as_deref(), 64)?,
+            found_by_role: self.found_by_role,
+            takeaway: sanitize_user_text("research.finding.takeaway", &self.takeaway, 280)?,
+            file_path,
+            url,
+            tone: self.tone,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressResearch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stats: Vec<ResearchStat>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<ResearchSourceGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<ResearchFinding>,
+}
+
+impl ProgressResearch {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        if self.stats.len() > MAX_RESEARCH_STATS {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_RESEARCH_STATS} research stats are allowed."),
+                "Keep summary stat tiles to 8 or fewer.",
+            ));
+        }
+        if self.sources.len() > MAX_RESEARCH_SOURCES {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_RESEARCH_SOURCES} source groups are allowed."),
+                "Keep source breakdown groups to 16 or fewer.",
+            ));
+        }
+        if self.findings.len() > MAX_RESEARCH_FINDINGS {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_RESEARCH_FINDINGS} research findings are allowed."),
+                "Keep research findings to 48 or fewer.",
+            ));
+        }
+        Ok(Self {
+            summary: opt_text("research.summary", self.summary.as_deref(), 320)?,
+            stats: self
+                .stats
+                .iter()
+                .map(ResearchStat::validate)
+                .collect::<Result<Vec<_>, _>>()?,
+            sources: self
+                .sources
+                .iter()
+                .map(ResearchSourceGroup::validate)
+                .collect::<Result<Vec<_>, _>>()?,
+            findings: self
+                .findings
+                .iter()
+                .map(ResearchFinding::validate)
+                .collect::<Result<Vec<_>, _>>()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleProfileOverride {
+    pub role: WorkerRole,
+    pub provider: ProviderPlan,
+    pub model: String,
+    pub reasoning_effort: ReasoningEffort,
+}
+
+impl RoleProfileOverride {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        if self.role == WorkerRole::General {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                "Role routing overrides apply to specialist roles (scout, researcher, implementer, reviewer, evaluator).",
+                "Use the global or project Crew Default for general crewmates.",
+            ));
+        }
+        Ok(Self {
+            role: self.role,
+            provider: self.provider,
+            model: sanitize_user_text("role_profile.model", &self.model, 128)?,
+            reasoning_effort: self.reasoning_effort,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateRoleProfilesRequest {
+    #[serde(default)]
+    pub role_profiles: Vec<RoleProfileOverride>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MissionProgressPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -768,6 +1059,12 @@ pub struct MissionProgressPayload {
     pub ideas: Vec<ProgressIdea>,
     #[serde(default)]
     pub learnings: Vec<ProgressLearning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<ProgressBrief>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub research: Option<ProgressResearch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_profiles: Vec<RoleProfileOverride>,
     #[serde(default)]
     pub splits: Vec<ProgressSplit>,
 }
@@ -826,6 +1123,21 @@ impl MissionProgressPayload {
                 "Keep splits to 16 or fewer.",
             ));
         }
+        if self.role_profiles.len() > MAX_ROLE_PROFILE_OVERRIDES {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_ROLE_PROFILE_OVERRIDES} role profile overrides are allowed."),
+                "Provide at most one override per specialist role.",
+            ));
+        }
+        let mut seen_roles = std::collections::HashSet::new();
+        let mut clean_role_profiles = Vec::with_capacity(self.role_profiles.len());
+        for rp in &self.role_profiles {
+            let valid_rp = rp.validate()?;
+            if seen_roles.insert(valid_rp.role) {
+                clean_role_profiles.push(valid_rp);
+            }
+        }
         let clean = Self {
             title: opt_text("progress.title", self.title.as_deref(), 120)?,
             our_label: opt_text("progress.our_label", self.our_label.as_deref(), 48)?,
@@ -869,6 +1181,17 @@ impl MissionProgressPayload {
                 .iter()
                 .map(ProgressLearning::validate)
                 .collect::<Result<Vec<_>, _>>()?,
+            brief: self
+                .brief
+                .as_ref()
+                .map(ProgressBrief::validate)
+                .transpose()?,
+            research: self
+                .research
+                .as_ref()
+                .map(ProgressResearch::validate)
+                .transpose()?,
+            role_profiles: clean_role_profiles,
             splits: self
                 .splits
                 .iter()
@@ -1399,6 +1722,9 @@ mod tests {
             lineage: Vec::new(),
             ideas: Vec::new(),
             learnings: Vec::new(),
+            brief: None,
+            research: None,
+            role_profiles: Vec::new(),
             splits: vec![ProgressSplit {
                 id: "holdout".into(),
                 step: 3,

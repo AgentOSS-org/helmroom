@@ -31,6 +31,7 @@ import type {
   Project,
   ProviderStatus,
   RespondChatCardRequest,
+  RoleProfileOverride,
   SandboxInstance,
   SandboxKindInfo,
   SandboxProfile,
@@ -3081,6 +3082,21 @@ export function App() {
     [client, refreshActiveRoom],
   );
 
+  const handleUpdateRoleProfiles = useCallback(
+    async (roleProfiles: readonly RoleProfileOverride[]) => {
+      const mid = desiredMissionIdRef.current;
+      if (!mid) {
+        return;
+      }
+      const updated = await client.updateMissionRoleProfiles(mid, roleProfiles);
+      missionProgressCacheRef.current.set(mid, updated);
+      if (desiredMissionIdRef.current === mid) {
+        setMissionProgress(updated);
+      }
+    },
+    [client],
+  );
+
   const handleRespondCard = useCallback(
     async (card: ChatCard, payload: RespondChatCardRequest) => {
       const res = await client.respondChatCard(card.mission_id, card.id, payload);
@@ -3833,6 +3849,7 @@ export function App() {
                     onSendChat={handleSendChat}
                     missionProgress={missionProgress}
                     onRespondCard={handleRespondCard}
+                    onUpdateRoleProfiles={handleUpdateRoleProfiles}
                   />
                 )}
 

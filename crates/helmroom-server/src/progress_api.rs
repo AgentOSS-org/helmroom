@@ -11,7 +11,8 @@ use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::progress::{
     CardId, CardStatus, ChatCard, ListChatCardsResponse, MissionProgress, MissionProgressResponse,
     PauseMissionProgressRequest, PostChatCardRequest, RespondChatCardRequest,
-    RespondChatCardResponse, UpdateChatCardRequest, UpsertMissionProgressRequest,
+    RespondChatCardResponse, UpdateChatCardRequest, UpdateRoleProfilesRequest,
+    UpsertMissionProgressRequest,
 };
 use helmroom_core::types::{ChatMessage, MissionId, WorkerId};
 use serde::Deserialize;
@@ -40,6 +41,10 @@ pub fn progress_routes() -> Router<Arc<AppState>> {
             post(pause_mission_progress),
         )
         .route(
+            "/v1/missions/{id}/progress/role-profiles",
+            patch(update_mission_role_profiles),
+        )
+        .route(
             "/v1/missions/{id}/cards",
             get(list_chat_cards).post(post_chat_card),
         )
@@ -65,6 +70,12 @@ pub fn progress_openapi_entries() -> Vec<(&'static str, Value)> {
             "/v1/missions/{id}/progress/pause",
             json!({
                 "post": { "summary": "Pause or resume agent fleet spawning for this mission" }
+            }),
+        ),
+        (
+            "/v1/missions/{id}/progress/role-profiles",
+            json!({
+                "patch": { "summary": "Configure per-specialist-role provider, model, and reasoning routing overrides for this mission" }
             }),
         ),
         (
@@ -471,6 +482,75 @@ pub async fn pause_mission_progress(
     }
 }
 
+pub async fn update_mission_role_profiles(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateRoleProfilesRequest>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mission_id = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    for rp in &req.role_profiles {
+        if let Err(err) = crate::http::validate_provider_model_effort(
+            &state,
+            &principal.workspace_id,
+            rp.provider,
+            Some(rp.model.as_str()),
+            Some(rp.reasoning_effort),
+        )
+        .await
+        {
+            return err_response(err);
+        }
+    }
+    match state
+        .store
+        .update_mission_role_profiles(&principal, &mission_id, &req)
+    {
+        Ok(progress) => {
+            let _ = state.store.append_event(
+                &principal.workspace_id,
+                Some(&mission_id),
+                None,
+                principal.actor_type,
+                &principal.actor_id,
+                "progress.updated",
+                &format!(
+                    "Updated specialist role routing ({} override(s))",
+                    progress.payload.role_profiles.len()
+                ),
+            );
+            let _ = state.store.record_audit(
+                &principal.workspace_id,
+                principal.actor_type,
+                &principal.actor_id,
+                "progress.role_profiles",
+                mission_id.as_str(),
+                &format!(
+                    "updated {} role profile override(s)",
+                    progress.payload.role_profiles.len()
+                ),
+            );
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(progress)
+        }
+        Err(err) => err_response(err),
+    }
+}
+
 pub async fn list_chat_cards(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -794,6 +874,9 @@ pub fn progress_mcp_tool_schemas() -> Vec<Value> {
                     "lineage": { "type": "array", "items": { "type": "object" } },
                     "ideas": { "type": "array", "items": { "type": "object" } },
                     "learnings": { "type": "array", "items": { "type": "object" } },
+                    "brief": { "type": "object" },
+                    "research": { "type": "object" },
+                    "role_profiles": { "type": "array", "items": { "type": "object" } },
                     "splits": { "type": "array", "items": { "type": "object" } },
                     "paused": { "type": "boolean" }
                 }

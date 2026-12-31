@@ -1,13 +1,31 @@
 import { memo, useEffect, useId, useMemo, useState } from "react";
 import {
+  PROVIDER_PLANS,
+  REASONING_LABELS,
+  SPECIALIST_ROLES,
+  WORKER_ROLE_LABELS,
   WORKER_ROLE_SHORT_LABELS,
+  defaultModelSpec,
+  findModelSpec,
+  modelsForProvider,
+  providerLabel,
+  resolvePlanHeadline,
   type BenchmarkSuite,
   type IdeaStage,
   type LineageNode,
+  type LiveModelInfo,
   type MissionProgress,
+  type PlanUsageSummary,
+  type ProgressBrief,
   type ProgressIdea,
+  type ProgressLearning,
+  type ProgressResearch,
   type ProgressSplit,
+  type ProviderPlan,
+  type ReasoningEffort,
+  type RoleProfileOverride,
   type SparklineConfig,
+  type WorkerDefaults,
   type WorkerRole,
 } from "../api/types";
 import {
@@ -40,7 +58,8 @@ import {
 export interface ProgressCrewRef {
   readonly id: string;
   readonly name: string;
-  readonly role?: WorkerRole;
+  readonly role?: WorkerRole | undefined;
+  readonly state?: string | undefined;
 }
 
 interface BannerProps {
@@ -54,7 +73,14 @@ interface SheetProps {
   readonly open: boolean;
   readonly onClose: () => void;
   readonly crew?: readonly ProgressCrewRef[];
+  readonly liveModels?: readonly LiveModelInfo[];
+  readonly planUsage?: readonly PlanUsageSummary[];
+  readonly workerDefaults?: WorkerDefaults | undefined;
   readonly onSelectWorker?: ((workerId: string) => void) | undefined;
+  readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
+  readonly onUpdateRoleProfiles?:
+    | ((roleProfiles: readonly RoleProfileOverride[]) => Promise<void>)
+    | undefined;
 }
 
 /** High-contrast, restrained palette for overlaid benchmarks & rival lines (no neon gradients). */
@@ -1465,9 +1491,9 @@ function CompactConvergenceStrip({
     ];
   }, [nodes]);
 
-  const stepW = Math.max(150, Math.min(210, Math.floor(560 / Math.max(2, effectiveNodes.length - 1))));
-  const padX = 68;
-  const svgW = Math.max(660, padX * 2 + (effectiveNodes.length - 1) * stepW);
+  const stepW = Math.max(185, Math.min(235, Math.floor(680 / Math.max(2, effectiveNodes.length - 1))));
+  const padX = 72;
+  const svgW = Math.max(820, padX * 2 + (effectiveNodes.length - 1) * stepW);
 
   const nodeX = new Map<string, number>();
   effectiveNodes.forEach((n, idx) => nodeX.set(n.id, padX + idx * stepW));
@@ -1518,7 +1544,7 @@ function CompactConvergenceStrip({
         const endX =
           targetX != null && targetX > fromX + 26
             ? targetX
-            : Math.min(svgW - 44, fromX + 128 + laneIdx * 12);
+            : Math.min(svgW - 44, fromX + 148 + laneIdx * 12);
 
         return {
           idea,
@@ -1535,16 +1561,16 @@ function CompactConvergenceStrip({
 
     const maxUpper = Math.max(1, ...Array.from(upperSlots.values()));
     const maxLower = Math.max(1, ...Array.from(lowerSlots.values()));
-    const laneStep = 20;
-    const computedSpineY = 18 + maxUpper * laneStep + 8;
-    const computedSvgH = computedSpineY + 20 + maxLower * laneStep + 10;
+    const laneStep = 14;
+    const computedSpineY = 14 + maxUpper * laneStep + 8;
+    const computedSvgH = computedSpineY + 14 + maxLower * laneStep + 10;
 
     return {
       branches: raw.map((item) => ({
         ...item,
         branchY: item.isLower
-          ? computedSpineY + 24 + item.laneIdx * laneStep
-          : computedSpineY - 22 - item.laneIdx * laneStep,
+          ? computedSpineY + 18 + item.laneIdx * laneStep
+          : computedSpineY - 16 - item.laneIdx * laneStep,
       })),
       spineY: computedSpineY,
       svgH: computedSvgH,
@@ -1569,6 +1595,8 @@ function CompactConvergenceStrip({
     <div className="lineage-svg-scroll">
       <svg
         className="lineage-svg"
+        width={svgW}
+        height={svgH}
         viewBox={`0 0 ${svgW} ${svgH}`}
         role="img"
         aria-label="Idea convergence timeline"
@@ -1579,7 +1607,7 @@ function CompactConvergenceStrip({
           x2={solidEndX}
           y2={spineY}
           stroke="var(--accent)"
-          strokeWidth="2.2"
+          strokeWidth="1.9"
           strokeLinecap="round"
         />
         {finalEndX > solidEndX && (
@@ -1589,23 +1617,23 @@ function CompactConvergenceStrip({
             x2={finalEndX}
             y2={spineY}
             stroke="var(--ok)"
-            strokeWidth="1.8"
-            strokeDasharray="4 3"
+            strokeWidth="1.5"
+            strokeDasharray="3.5 3"
           />
         )}
 
         {branches.map((b) => {
           const color = stageColor(b.stage);
           const selected = selectedIdeaId === b.idea.id;
-          const startX = b.fromX + 10;
-          const bend1X = startX + 18;
-          const bend2X = b.endX - 18;
+          const startX = b.fromX + 8;
+          const bend1X = startX + 16;
+          const bend2X = b.endX - 16;
           const pathD = b.mergesBack
-            ? `M ${startX} ${spineY} C ${bend1X} ${spineY}, ${bend1X} ${b.branchY}, ${bend1X + 14} ${b.branchY} L ${Math.max(bend1X + 14, bend2X)} ${b.branchY} C ${b.endX - 6} ${b.branchY}, ${b.endX - 6} ${spineY}, ${b.endX} ${spineY}`
-            : `M ${startX} ${spineY} C ${bend1X} ${spineY}, ${bend1X} ${b.branchY}, ${bend1X + 14} ${b.branchY} L ${b.endX} ${b.branchY}`;
+            ? `M ${startX} ${spineY} C ${bend1X} ${spineY}, ${bend1X} ${b.branchY}, ${bend1X + 12} ${b.branchY} L ${Math.max(bend1X + 12, bend2X)} ${b.branchY} C ${b.endX - 5} ${b.branchY}, ${b.endX - 5} ${spineY}, ${b.endX} ${spineY}`
+            : `M ${startX} ${spineY} C ${bend1X} ${spineY}, ${bend1X} ${b.branchY}, ${bend1X + 12} ${b.branchY} L ${b.endX} ${b.branchY}`;
           const nodeCx = b.mergesBack ? b.midX : b.endX;
           const shortTitle =
-            b.idea.title.length > 22 ? `${b.idea.title.slice(0, 21)}…` : b.idea.title;
+            b.idea.title.length > 26 ? `${b.idea.title.slice(0, 25)}…` : b.idea.title;
           return (
             <g
               key={b.idea.id}
@@ -1624,27 +1652,27 @@ function CompactConvergenceStrip({
                 d={pathD}
                 fill="none"
                 stroke={color}
-                strokeWidth={selected ? 2.2 : 1.5}
+                strokeWidth={selected ? 1.9 : 1.25}
                 strokeDasharray={b.stage === "ready" ? "3 2.5" : undefined}
                 opacity={b.stage === "retired" ? 0.78 : 0.95}
               />
               {b.stage === "retired" ? (
-                <text x={nodeCx + 4} y={b.branchY + 3.5} fill={color} fontSize="11" fontWeight="700">
+                <text x={nodeCx + 3} y={b.branchY + 3} fill={color} fontSize="9.5" fontWeight="700">
                   ×
                 </text>
               ) : (
                 <circle
                   cx={nodeCx}
                   cy={b.branchY}
-                  r={selected ? 4 : 3.2}
+                  r={selected ? 3.2 : 2.4}
                   fill={b.stage === "adopted" || b.stage === "ready" ? color : "var(--bg)"}
                   stroke={color}
-                  strokeWidth="1.6"
+                  strokeWidth="1.4"
                 />
               )}
               <text
                 x={b.midX}
-                y={b.isLower ? b.branchY + 10.5 : b.branchY - 5.5}
+                y={b.isLower ? b.branchY + 8.5 : b.branchY - 4}
                 textAnchor="middle"
                 className="lineage-branch-title bench-svg-halo"
                 fill={selected ? color : "var(--ink-secondary)"}
@@ -1663,14 +1691,14 @@ function CompactConvergenceStrip({
               <circle
                 cx={cx}
                 cy={spineY}
-                r={isCurrent ? 4.8 : 3.8}
+                r={isCurrent ? 3.8 : 3.0}
                 fill={isCurrent ? "var(--accent)" : "var(--bg)"}
                 stroke={n.projected ? "var(--ok)" : "var(--accent)"}
-                strokeWidth="1.8"
+                strokeWidth="1.6"
               />
               <text
                 x={cx}
-                y={spineY + 13}
+                y={spineY + 11}
                 textAnchor="middle"
                 className={`lineage-node-label ${isCurrent ? "is-current" : ""}`}
                 fill={n.projected ? "var(--ok)" : isCurrent ? "var(--ink)" : "var(--ink-secondary)"}
@@ -2005,6 +2033,595 @@ function IdeaTableRow({
 }
 
 /* -------------------------------------------------------------------------
+ * Brief & AHAs Tab — Current Implementation/Playbook + Fundamentals / AHAs
+ * ------------------------------------------------------------------------- */
+
+function BriefAndAhasTabContent({
+  brief,
+  learnings,
+}: {
+  readonly brief: ProgressBrief | null | undefined;
+  readonly learnings: readonly ProgressLearning[];
+}) {
+  const [ahaFilter, setAhaFilter] = useState<"all" | "proven" | "disproven">("all");
+  const [expandedAhaId, setExpandedAhaId] = useState<string | null>(null);
+
+  const provenCount = learnings.filter((l) => l.verdict === "proven").length;
+  const mythCount = learnings.filter(
+    (l) => l.verdict === "disproven" || l.verdict === "retired",
+  ).length;
+  const filteredLearnings = useMemo(() => {
+    if (ahaFilter === "proven") return learnings.filter((l) => l.verdict === "proven");
+    if (ahaFilter === "disproven") {
+      return learnings.filter((l) => l.verdict === "disproven" || l.verdict === "retired");
+    }
+    return learnings;
+  }, [learnings, ahaFilter]);
+
+  const twoCol = Boolean(brief && learnings.length > 0);
+
+  return (
+    <div className={twoCol ? "brief-grid" : "brief-grid-single"}>
+      {brief && (
+        <section className="progress-panel brief-impl-panel" aria-label="Current implementation">
+          <div className="progress-panel-head">
+            <h3 className="progress-panel-title">Current Implementation</h3>
+            <span className="brief-version-pill mono">{brief.version}</span>
+          </div>
+          <p className="brief-summary-text">{brief.summary}</p>
+
+          {brief.specs && brief.specs.length > 0 && (
+            <div className="brief-spec-grid">
+              {brief.specs.map((spec, idx) => (
+                <div className="brief-spec-tile" key={`${spec.label}-${idx}`}>
+                  <span className="brief-spec-lbl">{spec.label}</span>
+                  <span className={`brief-spec-val mono tone-${toneClassSuffix(spec.tone)}`}>
+                    {spec.value}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {brief.components && brief.components.length > 0 && (
+            <div className="brief-section">
+              <div className="brief-subhead">Active building blocks</div>
+              <div className="brief-comp-list">
+                {brief.components.map((comp, idx) => (
+                  <div className="brief-comp-row" key={`${comp.name}-${idx}`}>
+                    <span className="brief-comp-name">{comp.name}</span>
+                    <span className="brief-comp-detail">{comp.detail}</span>
+                    {comp.status && (
+                      <span className={`brief-comp-stat mono tone-${toneClassSuffix(comp.tone)}`}>
+                        {comp.status}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {brief.gaps && brief.gaps.length > 0 && (
+            <div className="brief-section">
+              <div className="brief-subhead">Open gaps &amp; bottlenecks</div>
+              <ul className="brief-gap-list">
+                {brief.gaps.map((gap, idx) => (
+                  <li key={idx}>{gap}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
+      )}
+
+      {learnings.length > 0 && (
+        <section className="progress-panel brief-aha-panel" aria-label="Fundamentals and AHAs">
+          <div className="progress-panel-head">
+            <h3 className="progress-panel-title">Fundamentals &amp; AHAs</h3>
+            <div className="bench-submode-pills" role="group" aria-label="Filter learnings">
+              <button
+                type="button"
+                className={`bench-submode-pill ${ahaFilter === "all" ? "active" : ""}`}
+                onClick={() => setAhaFilter("all")}
+              >
+                All {learnings.length}
+              </button>
+              <button
+                type="button"
+                className={`bench-submode-pill ${ahaFilter === "proven" ? "active" : ""}`}
+                onClick={() => setAhaFilter("proven")}
+              >
+                AHAs {provenCount}
+              </button>
+              <button
+                type="button"
+                className={`bench-submode-pill ${ahaFilter === "disproven" ? "active" : ""}`}
+                onClick={() => setAhaFilter("disproven")}
+              >
+                Myths {mythCount}
+              </button>
+            </div>
+          </div>
+
+          <div className="aha-list">
+            {filteredLearnings.map((item) => {
+              const isExpanded = expandedAhaId === item.id;
+              const badgeLabel =
+                item.verdict === "proven"
+                  ? "AHA"
+                  : item.verdict === "testing"
+                    ? "Test"
+                    : "Myth";
+              return (
+                <div
+                  key={item.id}
+                  className={`aha-row verdict-${item.verdict} ${item.details ? "is-clickable" : ""}`}
+                  onClick={() => {
+                    if (item.details) {
+                      setExpandedAhaId((prev) => (prev === item.id ? null : item.id));
+                    }
+                  }}
+                >
+                  <div className="aha-row-top">
+                    <span className={`aha-verdict-tag verdict-${item.verdict}`}>{badgeLabel}</span>
+                    <span className="aha-title">{item.title}</span>
+                    <span className={`aha-impact mono verdict-${item.verdict}`}>
+                      {item.impact_label}
+                    </span>
+                  </div>
+                  <div className="aha-bar-track" aria-hidden="true">
+                    <div
+                      className={`aha-bar-fill verdict-${item.verdict}`}
+                      style={{ width: `${Math.max(4, Math.min(100, item.bar_pct))}%` }}
+                    />
+                  </div>
+                  {item.details && (isExpanded || filteredLearnings.length <= 6) && (
+                    <p className={`aha-details ${isExpanded ? "" : "aha-details-clamp"}`}>
+                      {item.details}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------
+ * Research & Crew Tab — Sources / Scouts / Council + Live Role Plan Routing
+ * ------------------------------------------------------------------------- */
+
+const FALLBACK_DEFAULTS: WorkerDefaults = {
+  workspace_id: "default",
+  default_provider: "claude",
+  default_model: "claude-opus-4-6",
+  default_reasoning: "medium",
+  allow_agent_override: true,
+  max_concurrent_workers: 0,
+};
+
+function ResearchAndCrewTabContent({
+  research,
+  roleProfiles,
+  crew,
+  liveModels,
+  planUsage,
+  workerDefaults,
+  onOpenWorkspaceFile,
+  onUpdateRoleProfiles,
+}: {
+  readonly research: ProgressResearch | null | undefined;
+  readonly roleProfiles: readonly RoleProfileOverride[];
+  readonly crew: readonly ProgressCrewRef[];
+  readonly liveModels: readonly LiveModelInfo[];
+  readonly planUsage: readonly PlanUsageSummary[];
+  readonly workerDefaults: WorkerDefaults | undefined;
+  readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
+  readonly onUpdateRoleProfiles?:
+    | ((next: readonly RoleProfileOverride[]) => Promise<void>)
+    | undefined;
+}) {
+  const [sourceFilter, setSourceFilter] = useState<string>("__all__");
+  const [savingRole, setSavingRole] = useState<string | null>(null);
+  const [saveNote, setSaveNote] = useState<string | null>(null);
+  const [saveErr, setSaveErr] = useState<string | null>(null);
+
+  const effDefaults = workerDefaults ?? FALLBACK_DEFAULTS;
+  const connectedPlanMap = useMemo(() => {
+    const m = new Map<ProviderPlan, PlanUsageSummary>();
+    for (const p of planUsage) {
+      if (p.account_count > 0) m.set(p.plan, p);
+    }
+    return m;
+  }, [planUsage]);
+
+  const roleCounts = useMemo(() => {
+    const m = new Map<WorkerRole, number>();
+    for (const c of crew) {
+      if (c.role && c.role !== "general") {
+        const isDone = c.state === "merged" || c.state === "aborted" || c.state === "failed";
+        if (!isDone) {
+          m.set(c.role, (m.get(c.role) ?? 0) + 1);
+        }
+      }
+    }
+    return m;
+  }, [crew]);
+
+  const overrideByRole = useMemo(() => {
+    const m = new Map<Exclude<WorkerRole, "general">, RoleProfileOverride>();
+    for (const rp of roleProfiles) {
+      m.set(rp.role, rp);
+    }
+    return m;
+  }, [roleProfiles]);
+
+  const sources = research?.sources ?? [];
+  const findings = research?.findings ?? [];
+  const maxSourceCount = Math.max(1, ...sources.map((s) => s.count));
+  const filteredFindings = useMemo(() => {
+    if (sourceFilter === "__all__") return findings;
+    return findings.filter(
+      (f) => f.source_kind.toLowerCase() === sourceFilter.toLowerCase(),
+    );
+  }, [findings, sourceFilter]);
+
+  async function commitRoleOverrides(
+    roleTag: string,
+    nextList: readonly RoleProfileOverride[],
+  ) {
+    if (!onUpdateRoleProfiles) return;
+    setSavingRole(roleTag);
+    setSaveErr(null);
+    setSaveNote(null);
+    try {
+      await onUpdateRoleProfiles(nextList);
+      setSaveNote("Saved");
+    } catch (eObj) {
+      setSaveErr(eObj instanceof Error ? eObj.message : "Failed saving role routing.");
+    } finally {
+      setSavingRole(null);
+    }
+  }
+
+  function handleProviderChange(
+    role: Exclude<WorkerRole, "general">,
+    rawValue: string,
+  ) {
+    if (rawValue === "__default__") {
+      const next = roleProfiles.filter((r) => r.role !== role);
+      void commitRoleOverrides(role, next);
+      return;
+    }
+    const prov = rawValue as ProviderPlan;
+    const defSpec = defaultModelSpec(prov, liveModels);
+    const updated: RoleProfileOverride = {
+      role,
+      provider: prov,
+      model: defSpec.id,
+      reasoning_effort: defSpec.defaultEffort,
+    };
+    const next = [...roleProfiles.filter((r) => r.role !== role), updated];
+    void commitRoleOverrides(role, next);
+  }
+
+  function handleModelChange(
+    role: Exclude<WorkerRole, "general">,
+    current: RoleProfileOverride,
+    nextModelId: string,
+  ) {
+    const spec = findModelSpec(current.provider, nextModelId, liveModels);
+    const eff = spec.supportedEfforts.includes(current.reasoning_effort)
+      ? current.reasoning_effort
+      : spec.defaultEffort;
+    const next = [
+      ...roleProfiles.filter((r) => r.role !== role),
+      { ...current, model: spec.id, reasoning_effort: eff },
+    ];
+    void commitRoleOverrides(role, next);
+  }
+
+  function handleReasoningChange(
+    role: Exclude<WorkerRole, "general">,
+    current: RoleProfileOverride,
+    nextEffort: ReasoningEffort,
+  ) {
+    const next = [
+      ...roleProfiles.filter((r) => r.role !== role),
+      { ...current, reasoning_effort: nextEffort },
+    ];
+    void commitRoleOverrides(role, next);
+  }
+
+  const defModelSpec = findModelSpec(
+    effDefaults.default_provider,
+    effDefaults.default_model,
+    liveModels,
+  );
+
+  return (
+    <div className={research ? "research-grid" : "brief-grid-single"}>
+      {research && (
+        <section className="progress-panel research-panel" aria-label="Research and sources">
+          <div className="progress-panel-head">
+            <h3 className="progress-panel-title">Scouts, Council &amp; Sources</h3>
+            {research.summary && (
+              <span className="progress-panel-sub">{research.summary}</span>
+            )}
+          </div>
+
+          {research.stats && research.stats.length > 0 && (
+            <div className="research-kpi-row">
+              {research.stats.map((st, idx) => (
+                <div className="research-kpi-tile" key={`${st.label}-${idx}`}>
+                  <span className="research-kpi-val mono">{st.value}</span>
+                  <span className="research-kpi-lbl">{st.label}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {sources.length > 0 && (
+            <div className="research-sources-wrap">
+              <div className="research-sources-head">
+                <span className="brief-subhead">Where sources come from</span>
+                {sourceFilter !== "__all__" && (
+                  <button
+                    type="button"
+                    className="bench-link-btn"
+                    onClick={() => setSourceFilter("__all__")}
+                  >
+                    Show all
+                  </button>
+                )}
+              </div>
+              <div className="research-source-bars">
+                {sources.map((src) => {
+                  const pct = Math.max(8, Math.round((src.count / maxSourceCount) * 100));
+                  const active = sourceFilter.toLowerCase() === src.kind.toLowerCase();
+                  return (
+                    <button
+                      type="button"
+                      key={src.kind}
+                      className={`research-src-row ${active ? "active" : ""}`}
+                      title={src.note || `Filter findings by ${src.kind}`}
+                      onClick={() =>
+                        setSourceFilter((prev) =>
+                          prev.toLowerCase() === src.kind.toLowerCase() ? "__all__" : src.kind,
+                        )
+                      }
+                    >
+                      <span className="research-src-kind">{src.kind}</span>
+                      <span className="research-src-track" aria-hidden="true">
+                        <span className="research-src-fill" style={{ width: `${pct}%` }} />
+                      </span>
+                      <span className="research-src-cnt mono">{src.count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {findings.length > 0 && (
+            <div className="research-findings-scroll">
+              <table className="research-findings-table">
+                <thead>
+                  <tr>
+                    <th className="col-rf-src">Source</th>
+                    <th>Finding &amp; Takeaway</th>
+                    <th className="col-rf-by">By</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredFindings.map((f) => (
+                    <tr key={f.id}>
+                      <td className="col-rf-src">
+                        <span className="research-src-pill">{f.source_kind}</span>
+                      </td>
+                      <td>
+                        <div className="rf-cell-line">
+                          {f.file_path && onOpenWorkspaceFile ? (
+                            <button
+                              type="button"
+                              className="rf-file-link"
+                              title={`Open ${f.file_path}`}
+                              onClick={() => onOpenWorkspaceFile(f.file_path!)}
+                            >
+                              {f.title}
+                            </button>
+                          ) : f.url ? (
+                            <a
+                              className="rf-file-link"
+                              href={f.url}
+                              target="_blank"
+                              rel="noreferrer"
+                            >
+                              {f.title}
+                            </a>
+                          ) : (
+                            <span className="rf-title">{f.title}</span>
+                          )}
+                          <span className="rf-takeaway">{f.takeaway}</span>
+                        </div>
+                      </td>
+                      <td className="col-rf-by">
+                        <span className="rf-by-wrap">
+                          {f.found_by && <span className="rf-by-name">{f.found_by}</span>}
+                          {f.found_by_role && f.found_by_role !== "general" && (
+                            <RoleChip role={f.found_by_role} />
+                          )}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      <section className="progress-panel routing-panel" aria-label="Specialist role plan routing">
+        <div className="progress-panel-head">
+          <div className="bench-head-inline">
+            <h3 className="progress-panel-title">Role Plan Routing</h3>
+            <span className="progress-panel-sub">
+              Default: {providerLabel(effDefaults.default_provider)} · {defModelSpec.label}
+            </span>
+          </div>
+          <div className="bench-head-inline bench-head-fixed">
+            {savingRole ? (
+              <span className="routing-status mono">Saving…</span>
+            ) : saveErr ? (
+              <span className="routing-status tone-danger">{saveErr}</span>
+            ) : saveNote ? (
+              <span className="routing-status tone-ok">{saveNote}</span>
+            ) : null}
+            {roleProfiles.length > 0 && onUpdateRoleProfiles && (
+              <button
+                type="button"
+                className="bench-link-btn"
+                onClick={() => void commitRoleOverrides("all", [])}
+              >
+                Reset
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="routing-table-wrap">
+          <table className="routing-table">
+            <thead>
+              <tr>
+                <th>Role</th>
+                <th>Plan</th>
+                <th>Model</th>
+                <th>Effort</th>
+              </tr>
+            </thead>
+            <tbody>
+              {SPECIALIST_ROLES.map((role) => {
+                const override = overrideByRole.get(role) ?? null;
+                const activeCount = roleCounts.get(role) ?? 0;
+                const effProv = override?.provider ?? effDefaults.default_provider;
+                const isConnected = connectedPlanMap.has(effProv);
+                const planInfo = connectedPlanMap.get(effProv);
+                const headroom = planInfo ? resolvePlanHeadline(planInfo) : null;
+                const models = modelsForProvider(effProv, liveModels, isConnected);
+                const activeSpec = findModelSpec(
+                  effProv,
+                  override?.model ?? effDefaults.default_model,
+                  liveModels,
+                );
+                const disabled = !onUpdateRoleProfiles || savingRole !== null;
+
+                return (
+                  <tr key={role} className={override ? "routing-row-custom" : ""}>
+                    <td className="col-rt-role">
+                      <div className="rt-role-cell">
+                        <span className={`role-tag role-${role}`}>
+                          {WORKER_ROLE_LABELS[role]}
+                        </span>
+                        <span className="rt-live-cnt mono" title={`${activeCount} active`}>
+                          {activeCount > 0 ? `${activeCount}` : "·"}
+                        </span>
+                      </div>
+                    </td>
+                    <td>
+                      <select
+                        className="rt-select"
+                        aria-label={`${WORKER_ROLE_LABELS[role]} plan`}
+                        value={override ? override.provider : "__default__"}
+                        disabled={disabled}
+                        onChange={(e) => handleProviderChange(role, e.target.value)}
+                      >
+                        <option value="__default__">
+                          Default ({providerLabel(effDefaults.default_provider)})
+                        </option>
+                        {PROVIDER_PLANS.map((p) => {
+                          const pu = connectedPlanMap.get(p.id);
+                          const h = pu ? resolvePlanHeadline(pu) : null;
+                          const shortPct = h ? h.label.replace(/\s*left$/i, "") : null;
+                          return (
+                            <option key={p.id} value={p.id}>
+                              {p.label}
+                              {shortPct ? ` · ${shortPct}` : ""}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </td>
+                    <td>
+                      {override ? (
+                        <select
+                          className="rt-select"
+                          aria-label={`${WORKER_ROLE_LABELS[role]} model`}
+                          value={activeSpec.id}
+                          disabled={disabled || models.length === 0}
+                          onChange={(e) =>
+                            handleModelChange(role, override, e.target.value)
+                          }
+                        >
+                          {models.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.label}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="rt-inherit-txt mono" title={headroom?.label}>
+                          {defModelSpec.label}
+                        </span>
+                      )}
+                    </td>
+                    <td>
+                      {override ? (
+                        <select
+                          className="rt-select rt-select-effort"
+                          aria-label={`${WORKER_ROLE_LABELS[role]} effort`}
+                          value={override.reasoning_effort}
+                          disabled={disabled}
+                          onChange={(e) =>
+                            handleReasoningChange(
+                              role,
+                              override,
+                              e.target.value as ReasoningEffort,
+                            )
+                          }
+                        >
+                          {activeSpec.supportedEfforts.map((eff) => (
+                            <option key={eff} value={eff}>
+                              {REASONING_LABELS[eff]}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="rt-inherit-txt mono">
+                          {REASONING_LABELS[effDefaults.default_reasoning]}
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        <div className="routing-foot">
+          New crewmates spawned with <code>--role</code> automatically route to the plan &amp; model
+          chosen above.
+        </div>
+      </section>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------
  * Sealed Vault Compact Strip (replaces the old Test integrity tab)
  * ------------------------------------------------------------------------- */
 
@@ -2037,15 +2654,26 @@ export const MissionProgressSheet = memo(function MissionProgressSheet({
   open,
   onClose,
   crew = [],
+  liveModels = [],
+  planUsage = [],
+  workerDefaults,
   onSelectWorker,
+  onOpenWorkspaceFile,
+  onUpdateRoleProfiles,
 }: SheetProps) {
   const suites = useMemo(
     () => (progress ? resolveBenchmarkSuites(progress) : []),
     [progress],
   );
+  const hasSpecialistsOrRouting = useMemo(
+    () =>
+      Boolean(onUpdateRoleProfiles) ||
+      crew.some((c) => c.role && c.role !== "general"),
+    [crew, onUpdateRoleProfiles],
+  );
   const tabs = useMemo(
-    () => (progress ? buildProgressSheetTabs(progress) : []),
-    [progress],
+    () => (progress ? buildProgressSheetTabs(progress, hasSpecialistsOrRouting) : []),
+    [progress, hasSpecialistsOrRouting],
   );
   const sealedSplits = useMemo(
     () => (progress ? resolveSealedSplits(progress) : []),
@@ -2176,6 +2804,31 @@ export const MissionProgressSheet = memo(function MissionProgressSheet({
                     }
                   : undefined
               }
+            />
+          )}
+          {effectiveTab === "brief" && (
+            <BriefAndAhasTabContent
+              brief={progress.brief}
+              learnings={progress.learnings ?? []}
+            />
+          )}
+          {effectiveTab === "research" && (
+            <ResearchAndCrewTabContent
+              research={progress.research}
+              roleProfiles={progress.role_profiles ?? []}
+              crew={crew}
+              liveModels={liveModels}
+              planUsage={planUsage}
+              workerDefaults={workerDefaults}
+              onOpenWorkspaceFile={
+                onOpenWorkspaceFile
+                  ? (relPath) => {
+                      onOpenWorkspaceFile(relPath);
+                      onClose();
+                    }
+                  : undefined
+              }
+              onUpdateRoleProfiles={onUpdateRoleProfiles}
             />
           )}
         </div>

@@ -168,7 +168,65 @@ const REMNANT_PROGRESS: MissionProgress = {
       owner_name: "Scale Evaluator",
     },
   ],
-  learnings: [],
+  learnings: [
+    {
+      id: "order-escort",
+      title: "Keep superseded facts ordered instead of hiding",
+      impact_label: "Zero amnesia",
+      bar_pct: 92,
+      verdict: "proven",
+      details: "Order + escort keeps temporal history intact on blind evals.",
+    },
+    {
+      id: "ml-router",
+      title: "Learned ML router switch on talks",
+      impact_label: "0.53 AUC myth",
+      bar_pct: 26,
+      verdict: "disproven",
+    },
+  ],
+  brief: {
+    version: "Cycle 23 (e3252d42)",
+    summary: "Deterministic hybrid Rust memory index with zero write-time LLM calls.",
+    specs: [
+      { label: "Query P50", value: "9.3 ms", tone: "ok" },
+      { label: "Delete leaks", value: "0 / 30", tone: "ok" },
+    ],
+    components: [
+      { name: "Secrets Filter", detail: "Redacts keys before ingest", status: "99.3%", tone: "ok" },
+    ],
+    gaps: ["3-hop cross-session alias drift"],
+  },
+  research: {
+    summary: "29 benchmarks & 12 rivals tracked",
+    stats: [
+      { label: "Sources", value: "41" },
+      { label: "Rivals", value: "12" },
+    ],
+    sources: [
+      { kind: "Benchmarks", count: 29 },
+      { kind: "Papers", count: 12 },
+    ],
+    findings: [
+      {
+        id: "compendium",
+        title: "Scout Trove Compendium",
+        source_kind: "Benchmarks",
+        found_by: "Memory Scout",
+        found_by_role: "scout",
+        takeaway: "Deterministic guards beat ML routers on talk streams.",
+        file_path: "meeting.rs",
+      },
+    ],
+  },
+  role_profiles: [
+    {
+      role: "reviewer",
+      provider: "claude",
+      model: "claude-opus-4-6",
+      reasoning_effort: "high",
+    },
+  ],
   splits: [
     {
       id: "vault",
@@ -223,18 +281,18 @@ const LAUNCH_PROGRESS: MissionProgress = {
 };
 
 describe("progress benchmarks, lineage, and chat card helpers", () => {
-  it("builds only the two high-value tabs (Benchmarks and Ideas) and never a Test integrity tab", () => {
+  it("builds all four high-value tabs (Benchmarks, Ideas, Brief & AHAs, Research & Crew) and never Test integrity", () => {
     const remnantTabs = buildProgressSheetTabs(REMNANT_PROGRESS);
     assert.deepEqual(
       remnantTabs.map((t) => t.id),
-      ["benchmarks", "lineage"],
+      ["benchmarks", "lineage", "brief", "research"],
     );
     assert.equal(remnantTabs.some((t) => t.label.includes("integrity")), false);
 
     const launchTabs = buildProgressSheetTabs(LAUNCH_PROGRESS);
     assert.deepEqual(
       launchTabs.map((t) => t.id),
-      ["lineage"],
+      ["brief"],
     );
   });
 
@@ -412,6 +470,26 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
       agentBtn.click();
     });
     assert.deepEqual(navigated, ["w-multihop"]);
+
+    // Switch to Brief & AHAs tab
+    const briefTab = tabs.find((b) => b.textContent?.includes("Brief"));
+    assert.ok(briefTab, "Brief & AHAs tab rendered");
+    await act(async () => {
+      briefTab.click();
+    });
+    assert.ok(container.textContent?.includes("Current Implementation"));
+    assert.ok(container.textContent?.includes("Cycle 23 (e3252d42)"));
+    assert.ok(container.textContent?.includes("Keep superseded facts ordered"));
+
+    // Switch to Research & Crew tab
+    const researchTab = tabs.find((b) => b.textContent?.includes("Research"));
+    assert.ok(researchTab, "Research & Crew tab rendered");
+    await act(async () => {
+      researchTab.click();
+    });
+    assert.ok(container.textContent?.includes("Scouts, Council & Sources"));
+    assert.ok(container.textContent?.includes("Scout Trove Compendium"));
+    assert.ok(container.textContent?.includes("Role Plan Routing"));
   });
 
   it("renders interactive decision and ab_pick cards and dispatches click responses", async () => {

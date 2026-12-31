@@ -5390,14 +5390,23 @@ async fn spawn_worker_on_pool(
         Ok(d) => d,
         Err(err) => return err_response(err),
     };
+    let req_role = req.role.unwrap_or_default();
+    let role_override = state
+        .store
+        .get_role_profile_override(&principal.workspace_id, &req.mission_id, req_role)
+        .ok()
+        .flatten();
+    let base_provider = role_override
+        .as_ref()
+        .map_or(defaults.default_provider, |o| o.provider);
     let allow_override = matches!(
         principal.actor_type,
         ActorType::Operator | ActorType::System
     ) || defaults.allow_agent_override;
     let chosen_provider = if allow_override {
-        req.provider.unwrap_or(defaults.default_provider)
+        req.provider.unwrap_or(base_provider)
     } else {
-        defaults.default_provider
+        base_provider
     };
     let effective_provider = if req.provider.is_none()
         && state.supervisor.mode() == RuntimeMode::Live
@@ -5433,14 +5442,30 @@ async fn spawn_worker_on_pool(
         return err_response(err);
     }
     let resolved_model_str = if allow_override {
-        req.model.as_deref()
+        req.model.as_deref().or_else(|| {
+            role_override
+                .as_ref()
+                .filter(|o| o.provider == effective_provider)
+                .map(|o| o.model.as_str())
+        })
     } else {
-        None
+        role_override
+            .as_ref()
+            .filter(|o| o.provider == effective_provider)
+            .map(|o| o.model.as_str())
     };
     let resolved_effort = if allow_override {
-        req.reasoning_effort
+        req.reasoning_effort.or_else(|| {
+            role_override
+                .as_ref()
+                .filter(|o| o.provider == effective_provider)
+                .map(|o| o.reasoning_effort)
+        })
     } else {
-        None
+        role_override
+            .as_ref()
+            .filter(|o| o.provider == effective_provider)
+            .map(|o| o.reasoning_effort)
     };
     if let Err(err) = validate_provider_model_effort(
         &state,
@@ -5468,11 +5493,11 @@ async fn spawn_worker_on_pool(
         req.name.as_deref(),
         req.avatar.as_deref(),
         &req.title,
-        req.role.unwrap_or_default(),
+        req_role,
         &req.prompt,
         spawn_provider,
-        req.model.as_deref(),
-        req.reasoning_effort,
+        resolved_model_str,
+        resolved_effort,
         req.account_id.as_ref(),
     ) {
         Ok(w) => w,

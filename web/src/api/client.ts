@@ -58,6 +58,7 @@ import type {
   RespondChatCardRequest,
   RespondChatCardResponse,
   RestartDaemonResponse,
+  RoleProfileOverride,
   RunNowScheduleResponse,
   SandboxDetectResponse,
   SandboxExposedPortResponse,
@@ -1652,6 +1653,17 @@ export class CaptainClient {
       "POST",
       `/v1/missions/${encodeURIComponent(missionId)}/progress/pause`,
       { paused },
+    );
+  }
+
+  updateMissionRoleProfiles(
+    missionId: string,
+    roleProfiles: readonly RoleProfileOverride[],
+  ): Promise<MissionProgress> {
+    return this.request(
+      "PATCH",
+      `/v1/missions/${encodeURIComponent(missionId)}/progress/role-profiles`,
+      { role_profiles: roleProfiles },
     );
   }
 

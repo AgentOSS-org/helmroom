@@ -1311,6 +1311,66 @@ export interface ProgressSplit {
   readonly checksum?: string | null;
 }
 
+export interface BriefComponent {
+  readonly name: string;
+  readonly detail: string;
+  readonly status?: string | null;
+  readonly tone?: ProgressTone;
+}
+
+export interface BriefSpec {
+  readonly label: string;
+  readonly value: string;
+  readonly tone?: ProgressTone;
+}
+
+export interface ProgressBrief {
+  readonly version: string;
+  readonly summary: string;
+  readonly specs?: readonly BriefSpec[];
+  readonly components?: readonly BriefComponent[];
+  readonly gaps?: readonly string[];
+}
+
+export interface ResearchStat {
+  readonly label: string;
+  readonly value: string;
+  readonly note?: string | null;
+}
+
+export interface ResearchSourceGroup {
+  readonly kind: string;
+  readonly count: number;
+  readonly note?: string | null;
+}
+
+export interface ResearchFinding {
+  readonly id: string;
+  readonly title: string;
+  readonly source_kind: string;
+  readonly source_origin?: string | null;
+  readonly found_by?: string | null;
+  readonly found_by_role?: WorkerRole | null;
+  readonly takeaway: string;
+  readonly file_path?: string | null;
+  readonly url?: string | null;
+  readonly tone?: ProgressTone;
+}
+
+export interface ProgressResearch {
+  readonly summary?: string | null;
+  readonly stats?: readonly ResearchStat[];
+  readonly sources?: readonly ResearchSourceGroup[];
+  readonly findings?: readonly ResearchFinding[];
+}
+
+export interface RoleProfileOverride {
+  readonly role: Exclude<WorkerRole, "general">;
+  readonly provider: ProviderPlan;
+  readonly model: string;
+  readonly reasoning_effort: ReasoningEffort;
+}
+
 export interface MissionProgress {
   readonly workspace_id: string;
   readonly mission_id: string;
@@ -1324,6 +1384,9 @@ export interface MissionProgress {
   readonly lineage?: readonly LineageNode[];
   readonly ideas?: readonly ProgressIdea[];
   readonly learnings?: readonly ProgressLearning[];
+  readonly brief?: ProgressBrief | null;
+  readonly research?: ProgressResearch | null;
+  readonly role_profiles?: readonly RoleProfileOverride[];
   readonly splits?: readonly ProgressSplit[];
   readonly paused: boolean;
   readonly updated_by: string;

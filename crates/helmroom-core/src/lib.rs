@@ -34,13 +34,15 @@ pub use pins::{
 };
 pub use progress::{
     AbOption, BannerSlot, BenchmarkCompetitor, BenchmarkGroup, BenchmarkObservation,
-    BenchmarkSplit, BenchmarkSuite, CardAction, CardActionStyle, CardBarItem, CardComparison,
-    CardId, CardKind, CardResponseRecord, CardStatus, ChartBaseline, ChartPoint, ChatCard,
-    ChatCardPayload, IdeaStage, LearningVerdict, LineageNode, ListChatCardsResponse, MediaFrameSet,
-    MediaFrameSide, MissionProgress, MissionProgressPayload, MissionProgressResponse,
-    PauseMissionProgressRequest, PostChatCardRequest, ProgressChart, ProgressIdea,
-    ProgressLearning, ProgressSplit, ProgressTone, RespondChatCardRequest, RespondChatCardResponse,
-    SparklineConfig, SparklineKind, UpdateChatCardRequest, UpsertMissionProgressRequest,
+    BenchmarkSplit, BenchmarkSuite, BriefComponent, BriefSpec, CardAction, CardActionStyle,
+    CardBarItem, CardComparison, CardId, CardKind, CardResponseRecord, CardStatus, ChartBaseline,
+    ChartPoint, ChatCard, ChatCardPayload, IdeaStage, LearningVerdict, LineageNode,
+    ListChatCardsResponse, MediaFrameSet, MediaFrameSide, MissionProgress, MissionProgressPayload,
+    MissionProgressResponse, PauseMissionProgressRequest, PostChatCardRequest, ProgressBrief,
+    ProgressChart, ProgressIdea, ProgressLearning, ProgressResearch, ProgressSplit, ProgressTone,
+    ResearchFinding, ResearchSourceGroup, ResearchStat, RespondChatCardRequest,
+    RespondChatCardResponse, RoleProfileOverride, SparklineConfig, SparklineKind,
+    UpdateChatCardRequest, UpdateRoleProfilesRequest, UpsertMissionProgressRequest,
     is_path_inside_vault, normalize_vault_path,
 };
 pub use provider::{
