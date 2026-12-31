@@ -54,7 +54,7 @@ use crate::stdout_frame::StdoutLines;
 mod sandbox_seam;
 use sandbox_seam::{RemoteRun, launch_harness};
 
-const CURRENT_BRIEFING_VERSION: i64 = 13;
+const CURRENT_BRIEFING_VERSION: i64 = 14;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorkerReplyDestination {
@@ -8637,6 +8637,17 @@ fn build_captain_system_prompt(
         );
     }
     if mission.hillclimb_enabled {
+        if worker.is_none() {
+            lines.push(concat!(
+                "- Write the Brief for a person who has never read the chat. Use plain English and spell out unfamiliar terms. ",
+                "In `brief.summary` (up to 2,400 characters), explain what the system does, how its parts work together, what changed and what still fails. ",
+                "Make each `learnings[].details` self-contained. Describe the experiment, what you discovered, why it worked or failed, and what you changed or kept as a result. ",
+                "Give concrete evidence such as the before and after scores, units and sample size. Separate measured results from guesses. ",
+                "In `research.findings[].takeaway`, explain the evidence and why it matters for this system. Avoid cryptic shorthand. ",
+                "Link each learning to its `idea_id`, `benchmark_ids` and `finding_ids` when available. Credit `found_by` and `found_by_role`, and link the full report with a `file_path` relative to `$HELMROOM_SHARED_DIR`. ",
+                "Keep sealed holdout details private."
+            ).to_string());
+        }
         lines.push(
             "- Hillclimb mode is ENABLED for this room: publish benchmarks, lineage, ideas, gaps & brief via `helmroom progress show|set|clear --mission \"$HELMROOM_MISSION_ID\" ...` (with sealed holdout `vault_path` locks enforced against crewmates), inspect configured specialist models anytime via `helmroom progress roles --mission \"$HELMROOM_MISSION_ID\" --json`, post inline cards via `helmroom card post|list|update --mission \"$HELMROOM_MISSION_ID\" ...` (`decision`, `notice`, `media_compare`, `ab_pick`), and spawn specialists with `--role scout|researcher|implementer|reviewer|evaluator`."
                 .to_string(),
@@ -12054,9 +12065,8 @@ mod tests {
             .enable_mission_hillclimb(&op, &mission.id)
             .expect("enable hillclimb");
         store
-            .put_mission_role_routing(
+            .put_default_role_routing(
                 &op,
-                &mission.id,
                 &helmroom_core::RoleRoutingConfig {
                     roles: vec![
                         helmroom_core::RoleRouting {
@@ -12111,6 +12121,32 @@ mod tests {
             )
         );
         assert!(prompt.contains("any connected `:free` / zero-cost model is allowed"));
+        for field in [
+            "brief.summary",
+            "learnings[].details",
+            "research.findings[].takeaway",
+            "file_path",
+            "idea_id",
+            "benchmark_ids",
+        ] {
+            assert!(prompt.contains(field), "missing {field}");
+        }
+        store
+            .put_mission_role_routing(
+                &op,
+                &mission.id,
+                &helmroom_core::RoleRoutingConfig::default(),
+            )
+            .expect("override the inherited pools with an empty list");
+        let overridden = sup.render_node_system_prompt(&mission, None, None, None);
+        assert!(!overridden.contains("implementer: codex / gpt-5.4"));
+        store
+            .delete_mission_role_routing(&op, &mission.id)
+            .expect("restore the defaults");
+        assert_eq!(
+            sup.render_node_system_prompt(&mission, None, None, None),
+            prompt
+        );
     }
 
     fn outcome_from_lines(
