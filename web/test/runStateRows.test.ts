@@ -86,10 +86,12 @@ async function settle(done: () => boolean, what: string, lingerMs = 250): Promis
     }
     await act(async () => {
       await sleep(20);
+      win.runFrames();
     });
   }
   await act(async () => {
     await sleep(lingerMs);
+    win.runFrames();
   });
 }
 
@@ -108,6 +110,7 @@ async function report(
     }
     // longer than the wait a report can spend behind an earlier one
     await sleep(200);
+    win.runFrames();
   });
 }
 
@@ -213,7 +216,7 @@ describe("a live status report draws only the row of the agent that sent it", ()
     assert.equal(drawn.CrewLiveRow, 0);
     assert.equal(drawn.CaptainRow, 1);
     assert.equal(drawn.CrewCaptainBadge, 1);
-    assert.equal(drawn.ChatRoom, 1, "the open room shows this status, so it draws");
+    assert.equal(drawn.ChatRoom, 0, "only the parts of the room that show this status draw");
     assert.equal(drawn.ChatComposer, 0);
     assert.equal(captainLabel("m-1"), "Compiling the release");
     assert.ok(host.textContent.includes("Compiling the release"), "the open room's header shows the new status");
@@ -245,8 +248,10 @@ describe("a live status report draws only the row of the agent that sent it", ()
           });
         }
         await sleep(100);
+        win.runFrames();
       }
       await sleep(200);
+      win.runFrames();
     });
     const drawn = draws();
     assert.equal(drawn.App, 0, "900 reports and the console did not draw once");
@@ -283,7 +288,7 @@ describe("a live status report draws only the row of the agent that sent it", ()
     assert.equal(captainCount("m-1"), String(OPEN_CREW - 1));
   });
 
-  it("forgets the crew's statuses when another Captain's room opens, and reads them again on the way back", async () => {
+  it("shows only the open crew's statuses, and puts them right with the daemon's on the way back", async () => {
     daemon.setRunStates({
       workers: { "w-1-2": makeRunStatus({ phase: "tool", detail: "From the daemon" }) },
     });
@@ -293,7 +298,7 @@ describe("a live status report draws only the row of the agent that sent it", ()
     });
     await settle(() => host.querySelector(".chat-title")?.textContent === "Captain m-2", "the other room");
     assert.ok(draws().App > 0 && draws().CrewRail > 0, "opening a room does draw the console, so the zeros above are real");
-    assert.deepEqual(store.getWorkerRunStates(), {}, "no status of the first Captain's crew is held");
+    assert.deepEqual(store.getWorkerRunStates(), {}, "no status of the first Captain's crew is on screen");
     assert.equal(crewRows().length, 1 + 2);
 
     await act(async () => {

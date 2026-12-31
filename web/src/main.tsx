@@ -14,10 +14,11 @@ import "./styles/sandbox-controls.css";
 import "./styles/sandbox-settings.css";
 import { installExternalLinkHandler } from "./api/externalLink";
 import { App } from "./App";
-import { watchTyping } from "./lib/typingPause";
+import { watchScrolling, watchTyping } from "./lib/typingPause";
 
 installExternalLinkHandler();
 watchTyping(document);
+watchScrolling(document);
 
 const rootEl = document.getElementById("root");
 if (rootEl) {

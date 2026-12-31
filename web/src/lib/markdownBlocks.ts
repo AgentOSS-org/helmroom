@@ -365,7 +365,7 @@ export interface ParsedMarkdown {
 /** Bodies shorter than this parse in well under a millisecond, so remembering them is not worth the memory. */
 const CACHE_MIN_CHARS = 4096;
 const CACHE_MAX_ENTRIES = 48;
-const CACHE_MAX_CHARS = 12 * 1024 * 1024;
+const CACHE_MAX_CHARS = 2 * 1024 * 1024;
 
 const parsedCache = new Map<string, ParsedMarkdown>();
 let parsedCacheChars = 0;

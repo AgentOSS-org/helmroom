@@ -1,12 +1,19 @@
-import { isTyping } from "./typingPause";
+import {
+  ALL_PAINT_LANES,
+  PAINT_LANE_REGIONS,
+  pageLanes,
+  type PaintLane,
+  type PaintLanes,
+} from "./paintLanes";
+import { isInteracting } from "./typingPause";
 
 /** How long the busy indicators keep each of their two looks. */
 export const LIVE_BEAT_HALF_MS = 800;
 
-/** The attribute the page root carries during the low half of the beat; see "Live beat" in console.css. */
+/** The attribute each live region carries during the low half of the beat; see "Live beat" in console.css. */
 export const LIVE_BEAT_ATTRIBUTE = "data-live-beat";
 
-/** The value of `LIVE_BEAT_ATTRIBUTE` during the low half. The root does not carry the attribute in the other half. */
+/** The value of `LIVE_BEAT_ATTRIBUTE` during the low half. A region does not carry the attribute in the other half. */
 export const LIVE_BEAT_LOW = "low";
 
 export interface LiveBeatOptions {
@@ -31,7 +38,7 @@ export interface LiveBeat {
  * the low look every `halfMs`.
  * why: an indicator that animates on its own asks for a frame whenever it likes, and the desktop app's
  * WebKitGTK view paints each of those frames on the thread that also handles input. With one clock,
- * every indicator changes in the same frame, however many agents are busy.
+ * a beat costs one frame per region of the page, however many agents are busy.
  */
 export function createLiveBeat(opts: LiveBeatOptions): LiveBeat {
   const halfMs = opts.halfMs ?? LIVE_BEAT_HALF_MS;
@@ -71,11 +78,13 @@ export function createLiveBeat(opts: LiveBeatOptions): LiveBeat {
   };
 }
 
+interface BeatRegion {
+  setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
+}
+
 interface BeatPage {
-  readonly documentElement: {
-    setAttribute(name: string, value: string): void;
-    removeAttribute(name: string): void;
-  };
+  querySelectorAll(selectors: string): ArrayLike<BeatRegion>;
   readonly visibilityState: string;
   addEventListener(type: "visibilitychange", listener: () => void): void;
   removeEventListener(type: "visibilitychange", listener: () => void): void;
@@ -83,21 +92,32 @@ interface BeatPage {
 
 /**
  * Runs the beat on `page` while it is on screen, and returns a function that stops it.
- * The indicators hold still while the user types, as the animations they replace did.
+ * Each region changes look in a frame of its own, right after one another.
+ * The indicators hold still while the user types or scrolls, when a late frame would be felt.
  */
 export function watchLiveBeat(
   page: BeatPage,
-  opts: Omit<LiveBeatOptions, "mark"> = {},
+  opts: Omit<LiveBeatOptions, "mark"> & { readonly lanes?: PaintLanes } = {},
 ): () => void {
-  const beat = createLiveBeat({
-    held: isTyping,
-    ...opts,
-    mark: (low) => {
+  const { lanes = pageLanes, ...beatOpts } = opts;
+  let low = false;
+  const showLook = (lane: PaintLane) => {
+    const regions = page.querySelectorAll(PAINT_LANE_REGIONS[lane]!);
+    for (let i = 0; i < regions.length; i += 1) {
       if (low) {
-        page.documentElement.setAttribute(LIVE_BEAT_ATTRIBUTE, LIVE_BEAT_LOW);
+        regions[i]!.setAttribute(LIVE_BEAT_ATTRIBUTE, LIVE_BEAT_LOW);
       } else {
-        page.documentElement.removeAttribute(LIVE_BEAT_ATTRIBUTE);
+        regions[i]!.removeAttribute(LIVE_BEAT_ATTRIBUTE);
       }
+    }
+  };
+  const looks = lanes.source(showLook);
+  const beat = createLiveBeat({
+    held: isInteracting,
+    ...beatOpts,
+    mark: (nextLow) => {
+      low = nextLow;
+      looks.mark(ALL_PAINT_LANES);
     },
   });
   // why: a page nobody can see has nothing to show, and its timers would only wake the thread
@@ -113,5 +133,7 @@ export function watchLiveBeat(
   return () => {
     page.removeEventListener("visibilitychange", follow);
     beat.stop();
+    lanes.flush();
+    looks.remove();
   };
 }

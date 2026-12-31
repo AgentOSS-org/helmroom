@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from "react";
+import { noteOwnScroll } from "./typingPause";
 
 /** The part of a scrolling list the anchor reads and moves. */
 export interface AnchorList {
@@ -6,6 +7,9 @@ export interface AnchorList {
   readonly scrollHeight: number;
   readonly clientHeight: number;
 }
+
+/** How far from the end of a list its reader still counts as being at the newest message. */
+export const AT_NEWEST_PX = 48;
 
 const lists = new Set<() => void>();
 
@@ -32,8 +36,55 @@ export function keepAtNewest(list: AnchorList): boolean {
   if (list.scrollHeight - list.clientHeight - list.scrollTop < 1) {
     return false;
   }
+  noteOwnScroll();
   list.scrollTop = list.scrollHeight;
   return true;
+}
+
+export function isAtNewest(list: AnchorList): boolean {
+  return list.scrollHeight - list.clientHeight - list.scrollTop <= AT_NEWEST_PX;
+}
+
+/** A part of a list, and how far below the start of the list's contents it began. */
+export interface HeldPlace {
+  readonly part: Element;
+  readonly offset: number;
+}
+
+function offsetInList(list: Element, part: Element): number {
+  return part.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
+}
+
+/**
+ * Notes where a part of the list is, just before what is above it changes height.
+ * why: the place is counted from the start of the contents, so a reader who scrolls on before the change
+ * is drawn keeps that move as well
+ */
+export function holdPlace(list: Element, part: Element): HeldPlace {
+  return { part, offset: offsetInList(list, part) };
+}
+
+/** Moves the list by as much as the held part has moved, so it looks as if nothing changed above it. */
+export function restorePlace(list: Element, held: HeldPlace): void {
+  if (!held.part.isConnected) {
+    return;
+  }
+  const moved = offsetInList(list, held.part) - held.offset;
+  if (Math.abs(moved) >= 0.5) {
+    noteOwnScroll();
+    list.scrollTop += moved;
+  }
+}
+
+/** The first of `parts` that is on screen in the list, or null when all of them are above it. */
+export function firstOnScreen(list: Element, parts: Iterable<Element>): Element | null {
+  const top = list.getBoundingClientRect().top;
+  for (const part of parts) {
+    if (part.getBoundingClientRect().bottom > top) {
+      return part;
+    }
+  }
+  return null;
 }
 
 export interface ViewportAnchorOptions {

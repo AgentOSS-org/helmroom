@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import type { ComponentProps } from "react";
 import type { ChatMessage } from "../src/api/types";
-import type { SandboxRoomNote } from "../src/utils/sandboxes";
+import type { RoomSandboxStatus, SandboxRoomNote } from "../src/utils/sandboxes";
 import { installFakeDom } from "./helpers/fakeDom";
-import { CONNECTED_PLAN, makeMessage, makeMission } from "./helpers/fixtures";
+import { CONNECTED_PLAN, makeMessage, makeMission, makeRunStatus } from "./helpers/fixtures";
 
 // why: React looks at the document once, as it loads, so the test document has to be in place first
 const win = installFakeDom();
@@ -12,6 +12,7 @@ const { act, createElement } = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { ChatRoom } = await import("../src/components/ChatRoom");
 const { useRoomPeople } = await import("../src/lib/useRoomPeople");
+const { applyRunStateEvents, resetRunStates } = await import("../src/lib/runStateStore");
 const { SANDBOX_SOLO_MODE_TEXT } = await import("../src/utils/sandboxes");
 
 // why: a room left mounted by a failed test keeps its one-second clocks running, and the run would never end
@@ -33,10 +34,19 @@ const ACCOUNT: SandboxRoomNote = {
   text: "This Codex account is signed in on this machine only, so it cannot be used inside boat.dev. Run this agent on this machine, or use a VM image where `codex` is already signed in.",
 };
 
+const READY: RoomSandboxStatus = {
+  visible: true,
+  label: "boat.dev · Ready (next turn)",
+  tone: "muted",
+  title: "The VM starts with the next turn.",
+  placement: "microvm",
+  provider: "boat.dev",
+};
+
 interface RoomOptions {
   readonly messages?: readonly ChatMessage[];
   readonly notes?: readonly SandboxRoomNote[];
-  readonly pill?: string;
+  readonly sandbox?: RoomSandboxStatus;
   readonly controls?: boolean;
 }
 
@@ -79,9 +89,7 @@ async function mountRoom(options: RoomOptions = {}) {
       breadcrumbs: people.breadcrumbs,
       messages: options.messages ?? [],
       messagesRoomKey: `${OPEN}:captain`,
-      runStatus: null,
-      sandboxPillLabel: options.pill ?? "boat.dev · Ready (next turn)",
-      sandboxPillTone: "muted",
+      roomSandbox: options.sandbox ?? READY,
       sandboxNotes: options.notes,
       onOpenSandboxControls:
         options.controls === false
@@ -174,6 +182,25 @@ describe("a sandboxed room says what its VM cannot do before the first message",
     assert.equal(room.host.querySelector("[data-sandbox-room-note]"), null);
     assert.equal(room.host.querySelector('[data-meta-pill="sandbox-solo"]'), null);
     assert.ok(room.host.querySelector('[data-meta-pill="sandbox"]'), "the sandbox pill itself is still there");
+  });
+
+  it("lets a turn in progress have the last word on the pill", async () => {
+    const room = await mountRoom();
+    const pill = () => room.host.querySelector('[data-meta-pill="sandbox"]');
+    assert.equal(pill()?.textContent, "boat.dev · Ready (next turn)");
+    await act(async () => {
+      applyRunStateEvents([
+        {
+          missionId: OPEN,
+          workerId: null,
+          status: makeRunStatus({ phase: "starting", sandbox: { stage: "running", provider: "boat" } }),
+        },
+      ]);
+      win.runFrames();
+    });
+    assert.match(pill()?.textContent ?? "", /· Running$/);
+    assert.equal(pill()?.getAttribute("data-sandbox-tone"), "ok");
+    resetRunStates();
   });
 
   it("shows the note without a button when the room cannot open the controls", async () => {

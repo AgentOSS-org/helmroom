@@ -2,9 +2,17 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
+  SCROLL_HOLD_MAX_MS,
+  SCROLL_HOLD_MS,
+  STATUS_BATCH_MS,
+  STATUS_BATCH_TYPING_MS,
   TYPING_ATTRIBUTE,
   TYPING_HOLD_MS,
+  createCalmGate,
+  createInteractionScheduler,
+  createScrollPause,
   createTypingPause,
+  watchScrolling,
   watchTyping,
 } from "../src/lib/typingPause";
 
@@ -232,5 +240,159 @@ describe("the style rule that holds busy indicators still while typing", () => {
     for (const selector of pauseRule.selectors) {
       assert.ok(endless.has(selector.slice(prefix.length)), `${selector} matches no endless animation`);
     }
+  });
+});
+
+describe("the scroll hold", () => {
+  it("lasts 250 ms from the last wheel or scroll event", () => {
+    const clock = fakeClock();
+    const pause = createScrollPause({ now: clock.now });
+    assert.equal(pause.scrolling, false);
+    pause.note();
+    assert.equal(pause.scrolling, true);
+    assert.equal(SCROLL_HOLD_MS, 250);
+    clock.advance(200);
+    pause.note();
+    clock.advance(249);
+    assert.equal(pause.scrolling, true);
+    assert.equal(pause.holdLeft, 1);
+    clock.advance(1);
+    assert.equal(pause.scrolling, false);
+    assert.equal(pause.holdLeft, 0);
+  });
+
+  it("sets no timer, however many events come", () => {
+    const clock = fakeClock();
+    const pause = createScrollPause({ now: clock.now });
+    for (let i = 0; i < 500; i += 1) {
+      pause.note();
+      clock.advance(8);
+    }
+    assert.equal(clock.timersSet(), 0);
+  });
+
+  /** A page that keeps its listeners, so the test can send events and see how they were added. */
+  function fakePage() {
+    const added: { type: string; listener: (e: Event) => void; opts: AddEventListenerOptions }[] = [];
+    return {
+      added,
+      addEventListener(type: string, listener: (e: Event) => void, opts: AddEventListenerOptions) {
+        added.push({ type, listener, opts });
+      },
+      removeEventListener(type: string, listener: (e: Event) => void, opts: AddEventListenerOptions) {
+        const at = added.findIndex(
+          (a) => a.type === type && a.listener === listener && a.opts.capture === opts.capture,
+        );
+        added.splice(at, 1);
+      },
+      send(type: string) {
+        for (const a of added.filter((x) => x.type === type)) {
+          a.listener({ type } as Event);
+        }
+      },
+    };
+  }
+
+  it("listens once for the whole page, before any list, and never blocks the scroll", () => {
+    const page = fakePage();
+    const stop = watchScrolling(page, createScrollPause({ now: fakeClock().now }));
+    assert.deepEqual(page.added.map((a) => a.type).sort(), ["scroll", "wheel"]);
+    assert.equal(new Set(page.added.map((a) => a.listener)).size, 1);
+    for (const a of page.added) {
+      assert.deepEqual(a.opts, { capture: true, passive: true });
+    }
+    stop();
+    assert.equal(page.added.length, 0);
+  });
+
+  it("does not take a move made from code for the reader's own", () => {
+    const clock = fakeClock();
+    const page = fakePage();
+    const pause = createScrollPause({ now: clock.now });
+    watchScrolling(page, pause);
+    pause.noteOwnMove();
+    clock.advance(16);
+    page.send("scroll");
+    assert.equal(pause.scrolling, false, "the list followed a reply that is being written");
+    page.send("wheel");
+    assert.equal(pause.scrolling, true, "a wheel turn is always the reader's");
+    clock.advance(1000);
+    page.send("scroll");
+    assert.equal(pause.scrolling, true, "a scroll with no move from code before it is the reader's");
+  });
+});
+
+describe("updates that wait for the scroll to end", () => {
+  function gateOnFakeClock() {
+    const clock = fakeClock();
+    const pause = createScrollPause({ now: clock.now });
+    return { clock, pause, gate: createCalmGate({ pause, ...clock }) };
+  }
+
+  it("run at once at rest", () => {
+    const { gate, clock } = gateOnFakeClock();
+    let ran = 0;
+    gate.run(() => (ran += 1));
+    assert.equal(ran, 1);
+    assert.equal(clock.pending, 0);
+  });
+
+  it("wait while the reader scrolls and run once they have stopped", () => {
+    const { gate, clock, pause } = gateOnFakeClock();
+    let ran = 0;
+    pause.note();
+    gate.run(() => (ran += 1));
+    clock.advance(200);
+    pause.note();
+    clock.advance(249);
+    assert.equal(ran, 0);
+    clock.advance(1);
+    assert.equal(ran, 1);
+  });
+
+  it("run after a second at the latest, so a reader who never stops still sees news", () => {
+    const { gate, clock, pause } = gateOnFakeClock();
+    const ranAt: number[] = [];
+    const start = clock.now();
+    pause.note();
+    gate.run(() => ranAt.push(clock.now() - start));
+    for (let i = 0; i < 100; i += 1) {
+      clock.advance(16);
+      pause.note();
+    }
+    assert.equal(ranAt.length, 1);
+    assert.ok(ranAt[0]! >= SCROLL_HOLD_MAX_MS && ranAt[0]! < SCROLL_HOLD_MAX_MS + 20, `ran after ${ranAt[0]} ms`);
+  });
+
+  it("are forgotten when cancelled or when the gate goes away", () => {
+    const { gate, clock, pause } = gateOnFakeClock();
+    let ran = 0;
+    pause.note();
+    gate.run(() => (ran += 1))();
+    gate.run(() => (ran += 1), 40);
+    gate.dispose();
+    clock.advance(5000);
+    assert.equal(ran, 0);
+    assert.equal(clock.pending, 0);
+  });
+
+  it("pace live status by what the user is doing", () => {
+    const { clock, pause } = gateOnFakeClock();
+    let typing = false;
+    const schedule = createInteractionScheduler({ pause, typing: () => typing, ...clock });
+    /** How long one batch waits. */
+    const waited = (): number => {
+      const start = clock.now();
+      let at = -1;
+      schedule(() => (at = clock.now() - start));
+      clock.advance(3000);
+      return at;
+    };
+    assert.equal(waited(), STATUS_BATCH_MS);
+    typing = true;
+    assert.equal(waited(), STATUS_BATCH_TYPING_MS);
+    typing = false;
+    pause.note();
+    assert.equal(waited(), SCROLL_HOLD_MS);
   });
 });

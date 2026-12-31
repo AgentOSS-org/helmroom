@@ -1262,6 +1262,7 @@ export function WorkspaceFilePane({
             )}
             <MarkdownBody
               text={draft}
+              originalPictures
               missionId={file.mission_id}
               sharedDir={sharedDir}
               resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}

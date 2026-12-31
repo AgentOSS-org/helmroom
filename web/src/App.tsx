@@ -13,6 +13,7 @@ import {
 } from "react";
 import {
   CaptainClient,
+  isNotFound,
   loadDaemonConfig,
   saveDaemonConfig,
 } from "./api/client";
@@ -23,7 +24,6 @@ import type {
   DaemonConnectionConfig,
   LiveModelInfo,
   Mission,
-  MissionProgress,
   PeerConvoTarget,
   PinItem,
   PlanUsageResponse,
@@ -40,7 +40,6 @@ import type {
   MissionSandboxPolicy,
   ScheduledPrompt,
   SharedFile,
-  SharedFileMeta,
   SkillSummary,
   SseEventPayload,
   SystemUpdateCheckResponse,
@@ -69,13 +68,29 @@ import {
 } from "./lib/fleetSync";
 import { createFrameBatcher } from "./lib/frameBatcher";
 import { watchLiveBeat } from "./lib/liveBeat";
-import { sameChatCard } from "./lib/progress";
+import {
+  createCaptainViews,
+  useCaptainSharedDir,
+  useCaptainView,
+  type CaptainViews,
+} from "./lib/captainViews";
+import { appendMessage, prependOlder } from "./lib/chatMerge";
+import {
+  chatEventTouchesRoom,
+  createChatReader,
+  roomKeyOf,
+  type ChatReach,
+} from "./lib/chatReader";
+import { applyMapRunEvents, seedMapRunStates, useMapAnyBusy } from "./lib/mapRunStates";
+import { createRoomStore, useRoomChat, type RoomStore } from "./lib/roomStore";
+import { resetRoomUi } from "./lib/roomUiState";
 import { createDetailRefreshScheduler, detailNeedForEvent } from "./lib/roomDetailSync";
 import {
   applyRunStateEvents,
-  clearWorkerRunStates,
+  forgetHeldCrews,
   getCaptainRunState,
   getWorkerRunState,
+  openCrewRunStates,
   reconcileCaptainRunStates,
   reconcileWorkerRunStates,
   resetRunStates,
@@ -86,7 +101,7 @@ import {
   useRoomRunState,
   useWorkerRunStates,
 } from "./lib/runStateStore";
-import { isTyping } from "./lib/typingPause";
+import { createCalmGate, interactionScheduler } from "./lib/typingPause";
 import { useRoomPeople } from "./lib/useRoomPeople";
 import {
   clearManualDesktopRestartVersion,
@@ -120,14 +135,12 @@ import {
 } from "./lib/workspaceOpen";
 import {
   SANDBOX_SOLO_MODE_TEXT,
-  applySandboxRunNote,
   describeRoomSandbox,
   describeSandboxError,
   reconcileSandboxInstances,
   reconcileSandboxKinds,
   reconcileSandboxProfiles,
   spawnInheritLabel,
-  type RoomSandboxStatus,
   type SandboxErrorText,
   type SandboxRoomNote,
   movePoolProfile,
@@ -136,11 +149,9 @@ import {
 import { sandboxAgentAccountNote } from "./utils/sandboxOnboarding";
 import {
   createTurnEndWatch,
-  foldTopologyRunStates,
   runStateEventKey,
   type RunStateEvent,
 } from "./lib/runStatus";
-import { isRunStateBusy } from "./utils/workerActivity";
 import { CrewRail } from "./components/CrewRail";
 import { DismissButton } from "./components/DismissButton";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -189,24 +200,6 @@ function resolveInitialTheme(): "dark" | "light" {
   return "dark";
 }
 
-function mergeChatPages(
-  existing: readonly ChatMessage[],
-  incoming: readonly ChatMessage[],
-  mode: "prepend" | "latest",
-): readonly ChatMessage[] {
-  if (existing.length === 0) {
-    return incoming;
-  }
-  if (incoming.length === 0) {
-    return existing;
-  }
-  const incomingIds = new Set(incoming.map((m) => m.id));
-  if (mode === "prepend") {
-    return [...incoming, ...existing.filter((m) => !incomingIds.has(m.id))];
-  }
-  return [...existing.filter((m) => !incomingIds.has(m.id)), ...incoming];
-}
-
 const EMPTY_SANDBOX_PROFILES: readonly SandboxProfile[] = [];
 const EMPTY_SANDBOX_KINDS: readonly SandboxKindInfo[] = [];
 const EMPTY_SANDBOX_INSTANCES: readonly SandboxInstance[] = [];
@@ -231,78 +224,6 @@ function parseSsePayload(e: Event): SseEventPayload | null {
   }
 }
 
-function sameChatMessage(a: ChatMessage, b: ChatMessage): boolean {
-  if (a === b) {
-    return true;
-  }
-  if (
-    a.id !== b.id ||
-    a.body !== b.body ||
-    a.created_at !== b.created_at ||
-    a.relation !== b.relation ||
-    a.sender_name !== b.sender_name ||
-    a.recipient_name !== b.recipient_name ||
-    !sameChatCard(a.card, b.card)
-  ) {
-    return false;
-  }
-  const attA = a.attachments ?? [];
-  const attB = b.attachments ?? [];
-  if (attA.length !== attB.length) {
-    return false;
-  }
-  for (let i = 0; i < attA.length; i += 1) {
-    if (attA[i]?.rel_path !== attB[i]?.rel_path) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function reconcileChatMessages(
-  prev: readonly ChatMessage[],
-  next: readonly ChatMessage[],
-): readonly ChatMessage[] {
-  if (prev === next) {
-    return prev;
-  }
-  if (prev.length === 0) {
-    return next;
-  }
-  if (next.length === 0) {
-    return next;
-  }
-  const prevById = new Map<string, ChatMessage>();
-  for (const m of prev) {
-    prevById.set(m.id, m);
-  }
-  let changed = prev.length !== next.length;
-  const reconciled: ChatMessage[] = [];
-  for (let i = 0; i < next.length; i += 1) {
-    const incoming = next[i]!;
-    const existing = prevById.get(incoming.id);
-    if (existing && sameChatMessage(existing, incoming)) {
-      reconciled.push(existing);
-      if (!changed && prev[i] !== existing) {
-        changed = true;
-      }
-    } else {
-      reconciled.push(incoming);
-      changed = true;
-    }
-  }
-  return changed ? reconciled : prev;
-}
-
-/** Longest a live status report waits behind an earlier one during a burst; a lone report is shown at once. */
-const RUN_STATE_BATCH_INTERVAL_MS = 80;
-
-/**
- * The same wait while the user is typing.
- * why: every status redraw repaints rows on the thread that handles keystrokes, so they come less often while keys are going down
- */
-const RUN_STATE_TYPING_BATCH_INTERVAL_MS = 320;
-
 /**
  * How long after a turn ends the open room's detail is read.
  * why: the Captain's row carries its usage, context, session and cache numbers, and they change when a turn ends
@@ -312,28 +233,62 @@ const TURN_END_DETAIL_DELAY_MS = 400;
 type ChatRoomProps = ComponentProps<typeof ChatRoom>;
 
 /**
- * The open room, with the live status of whoever it belongs to read here and not in the console above.
- * why: a status report for the open room's agent draws the room, and the console around it stays as it was
+ * The open room, with its messages and what is known about its Captain read here and not in the console above.
+ * why: opening a room draws it once with everything already there, and a new message draws the room alone
  */
 const LiveChatRoom = memo(function LiveChatRoom({
-  roomSandbox,
+  rooms,
+  views,
+  roomKey,
   ...props
 }: Omit<
   ChatRoomProps,
-  "runStatus" | "sandboxPillLabel" | "sandboxPillTone" | "sandboxPillTitle"
+  | "messages"
+  | "messagesRoomKey"
+  | "hasMoreMessages"
+  | "loadingOlderMessages"
+  | "sharedDir"
+  | "missionProgress"
+  | "missionRoleRouting"
 > & {
-  /** The room's sandbox status as the lists last had it; a turn in progress has the last word here. */
-  readonly roomSandbox: RoomSandboxStatus;
+  readonly rooms: RoomStore;
+  readonly views: CaptainViews;
+  readonly roomKey: string;
 }) {
-  const runStatus = useRoomRunState(props.mission?.id, props.activeWorker?.id);
-  const sandbox = applySandboxRunNote(roomSandbox, runStatus?.sandbox);
+  const chat = useRoomChat(rooms, roomKey);
+  const view = useCaptainView(views, props.mission?.id ?? null);
   return (
     <ChatRoom
       {...props}
-      runStatus={runStatus}
-      sandboxPillLabel={sandbox.visible ? sandbox.label : "Sandbox"}
-      sandboxPillTone={sandbox.tone}
-      sandboxPillTitle={sandbox.title}
+      messages={chat?.messages ?? NO_MESSAGES}
+      messagesRoomKey={chat ? roomKey : ""}
+      hasMoreMessages={chat?.hasMore ?? false}
+      loadingOlderMessages={chat?.loadingOlder ?? false}
+      sharedDir={view.sharedDir}
+      missionProgress={view.progress}
+      missionRoleRouting={view.roleRouting}
+    />
+  );
+});
+
+const NO_MESSAGES: readonly ChatMessage[] = [];
+
+/** The crew rail, with the open Captain's workspace listing read here for the same reason. */
+const LiveCrewRail = memo(function LiveCrewRail({
+  views,
+  ...props
+}: Omit<
+  ComponentProps<typeof CrewRail>,
+  "sharedFiles" | "sharedFolders" | "sharedFilesTruncated" | "workspaceLazy"
+> & { readonly views: CaptainViews }) {
+  const view = useCaptainView(views, props.mission?.id ?? null);
+  return (
+    <CrewRail
+      {...props}
+      sharedFiles={view.files}
+      sharedFolders={view.folders}
+      sharedFilesTruncated={view.truncated}
+      workspaceLazy={view.lazy}
     />
   );
 });
@@ -415,7 +370,16 @@ export function App() {
   const [projects, setProjects] = useState<readonly Project[]>([]);
   const [missions, setMissions] = useState<readonly Mission[]>([]);
   const [workersByMission, setWorkersByMission] = useState<WorkersByMission>(() => new Map());
-  const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
+  const missionsRef = useRef(missions);
+  missionsRef.current = missions;
+  const workersByMissionRef = useRef(workersByMission);
+  workersByMissionRef.current = workersByMission;
+  const [selectedMissionId, setSelectedMissionIdState] = useState<string | null>(null);
+  const setSelectedMissionId = useCallback((missionId: string | null) => {
+    // why: the crew's statuses are brought back before the room is drawn, so its rows are drawn once and right
+    openCrewRunStates(missionId);
+    setSelectedMissionIdState(missionId);
+  }, []);
   const [activeWorkerId, setActiveWorkerId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"chat" | "map">("chat");
   const [openChatterSignal, setOpenChatterSignal] = useState(0);
@@ -432,6 +396,7 @@ export function App() {
     return () => {
       revokeAllPendingAttachments();
       resetRunStates();
+      resetRoomUi();
     };
   }, []);
 
@@ -442,23 +407,15 @@ export function App() {
   const [connectionLost, setConnectionLost] = useState(false);
   const [sseEpoch, setSseEpoch] = useState(0);
   const sseMissedEventsRef = useRef(false);
-  const [chatMessages, setChatMessages] = useState<readonly ChatMessage[]>([]);
-  const [loadedRoomKey, setLoadedRoomKey] = useState("");
-  const [chatHasMore, setChatHasMore] = useState(false);
-  const [loadingOlderChat, setLoadingOlderChat] = useState(false);
-  const activeRoomKeyRef = useRef("");
-  const loadedRoomKeyRef = useRef("");
-  loadedRoomKeyRef.current = loadedRoomKey;
-  const chatHasMoreRef = useRef(false);
-  chatHasMoreRef.current = chatHasMore;
+  // why: true only while events are arriving; what was read then stays right until an event says otherwise
+  const sseLiveRef = useRef(false);
+  const [rooms] = useState(() => createRoomStore());
+  const [captainViews] = useState(() => createCaptainViews());
   const prevMissionIdRef = useRef<string | null>(null);
-  const chatMessagesRef = useRef<readonly ChatMessage[]>([]);
   const hydratedWorkerPromptIdsRef = useRef<Set<string>>(new Set());
-  const roomCacheRef = useRef<Map<string, { messages: readonly ChatMessage[]; hasMore: boolean }>>(
-    new Map(),
-  );
-  const roomChatSeqMapRef = useRef<Map<string, number>>(new Map());
-  const roomChatSeqCounterRef = useRef(0);
+  /** When each crewmate last ended a turn, and when each crew was last asked for; a row can only be old when the turn is the later one. */
+  const workerTurnEndAtRef = useRef<Map<string, number>>(new Map());
+  const crewReadAtRef = useRef<Map<string, number>>(new Map());
   const missionDetailSeqMapRef = useRef<Map<string, number>>(new Map());
   const missionDetailSeqCounterRef = useRef(0);
   // why: a Captain's crew is read by its room, by crewmate events, and with the whole fleet; the read that began last must win
@@ -490,11 +447,7 @@ export function App() {
   activePeerConvoRef.current = activePeerConvo;
   desiredRoomKeyRef.current = desiredRoomKey;
   activePeerKeyRef.current = activePeerKey;
-  const [sharedFiles, setSharedFiles] = useState<readonly SharedFileMeta[]>([]);
-  const [sharedFolders, setSharedFolders] = useState<readonly string[]>([]);
-  const [sharedDir, setSharedDir] = useState<string>("");
-  const [sharedFilesTruncated, setSharedFilesTruncated] = useState(false);
-  const [workspaceLazy, setWorkspaceLazy] = useState(false);
+  const sharedDir = useCaptainSharedDir(captainViews, selectedMissionId);
   const wsInFlightRef = useRef<Set<string>>(new Set());
   const wsLastFetchAtRef = useRef<Map<string, number>>(new Map());
   const wsLoadedMissionRef = useRef<string | null>(null);
@@ -504,10 +457,6 @@ export function App() {
   const [folderReveal, setFolderReveal] = useState<WorkspaceFolderReveal | null>(null);
   // why: the answer to an earlier click must not replace what a later click opened
   const fileOpenSeqRef = useRef(0);
-  const sharedFilesRef = useRef(sharedFiles);
-  sharedFilesRef.current = sharedFiles;
-  const sharedFoldersRef = useRef(sharedFolders);
-  sharedFoldersRef.current = sharedFolders;
   const [newFileFolder, setNewFileFolder] = useState("");
   const [openInboxCounts, setOpenInboxCounts] = useState<Readonly<Record<string, number>>>({});
   // why: fleet reads leave most finished crewmates out, so "Past crew" is counted only for Captains named here, whose crew has been read whole
@@ -595,11 +544,7 @@ export function App() {
   const [sandboxControlsOpen, setSandboxControlsOpen] = useState(false);
   const sandboxProfilesSeqRef = useRef(0);
   const sandboxInstancesSeqRef = useRef(0);
-  const [missionProgress, setMissionProgress] = useState<MissionProgress | null>(null);
-  const missionProgressCacheRef = useRef<Map<string, MissionProgress | null>>(new Map());
   const missionProgressSeqRef = useRef<Map<string, number>>(new Map());
-  const [missionRoleRouting, setMissionRoleRouting] = useState<RoleRoutingConfig | null>(null);
-  const missionRoleRoutingCacheRef = useRef<Map<string, RoleRoutingConfig | null>>(new Map());
   const missionRoleRoutingSeqRef = useRef<Map<string, number>>(new Map());
   const [fileModalOpen, setFileModalOpen] = useState(false);
   const [editingFile, setEditingFile] = useState<SharedFile | null>(null);
@@ -744,19 +689,15 @@ export function App() {
   const topologyInFlightRef = useRef(false);
   const topologyPendingRef = useRef<{ promise: Promise<void>; resolve: () => void } | null>(null);
 
-  const cacheRoomPage = useCallback(
-    (roomKey: string, messages: readonly ChatMessage[], hasMore: boolean) => {
-      const cache = roomCacheRef.current;
-      cache.delete(roomKey);
-      cache.set(roomKey, { messages, hasMore });
-      if (cache.size > 60) {
-        const oldestKey = cache.keys().next().value;
-        if (oldestKey !== undefined) {
-          cache.delete(oldestKey);
-        }
+  /** Opens the first Captain when none is open, or when the open one is gone. */
+  const keepOrPickCaptain = useCallback(
+    (list: readonly Mission[]) => {
+      const open = desiredMissionIdRef.current;
+      if (!open || !list.some((m) => m.id === open)) {
+        setSelectedMissionId(list[0]?.id ?? null);
       }
     },
-    [],
+    [setSelectedMissionId],
   );
 
   const refreshPins = useCallback(async () => {
@@ -1164,12 +1105,7 @@ export function App() {
 
           applyFleetWorkerRead(allWorkersRes.workers, mRes.missions, crewSeqAtStart, finishedLimit);
 
-          setSelectedMissionId((prev) => {
-            if (prev && mRes.missions.some((m) => m.id === prev)) {
-              return prev;
-            }
-            return mRes.missions[0]?.id ?? null;
-          });
+          keepOrPickCaptain(mRes.missions);
           return;
         } catch (eObj) {
           lastErr = eObj;
@@ -1245,12 +1181,7 @@ export function App() {
         if (allWorkersRes) {
           applyFleetWorkerRead(allWorkersRes.workers, mRes.missions, crewSeqAtStart, finishedLimit);
         }
-        setSelectedMissionId((prev) => {
-          if (prev && mRes.missions.some((m) => m.id === prev)) {
-            return prev;
-          }
-          return mRes.missions[0]?.id ?? null;
-        });
+        keepOrPickCaptain(mRes.missions);
       } catch {
         return;
       } finally {
@@ -1280,6 +1211,7 @@ export function App() {
         missionCrewSeqMapRef.current.set(missionId, seq);
         return { missionId, seq };
       });
+      const readAt = performance.now();
       const results = await readMissionCrews(client, missionIds);
       const landed: { missionId: string; seq: number; workers: readonly Worker[] }[] = [];
       for (let i = 0; i < reads.length; i += 1) {
@@ -1287,6 +1219,7 @@ export function App() {
         const result = results[i];
         if (result?.status === "fulfilled") {
           landed.push({ ...read, workers: result.value.workers });
+          crewReadAtRef.current.set(read.missionId, readAt);
         }
       }
       applyMissionCrewReads(landed);
@@ -1423,6 +1356,8 @@ export function App() {
         return;
       }
       missionInFlightRef.current.add(missionId);
+      const readAt = performance.now();
+      const wasLive = sseLiveRef.current;
       const seq = ++missionDetailSeqCounterRef.current;
       missionDetailSeqMapRef.current.set(missionId, seq);
       missionCrewSeqMapRef.current.set(missionId, seq);
@@ -1434,16 +1369,17 @@ export function App() {
         // why: the room is read again after events in it, and most reads carry the row already shown
         setMissions((prev) => replaceMission(prev, detail.mission));
         applyMissionCrewReads([{ missionId, seq, workers: detail.workers }]);
+        crewReadAtRef.current.set(missionId, readAt);
+        if (wasLive && sseLiveRef.current) {
+          captainViews.markRead(missionId, "detail");
+        }
         if (detail.captain_run_state) {
           setCaptainRunState(missionId, detail.captain_run_state);
         }
-        if (desiredMissionIdRef.current !== missionId) {
-          return;
-        }
         if (detail.shared_dir) {
-          setSharedDir(detail.shared_dir);
+          captainViews.update(missionId, { sharedDir: detail.shared_dir });
         }
-        reconcileWorkerRunStates(detail.worker_run_states ?? {});
+        reconcileWorkerRunStates(missionId, detail.worker_run_states ?? {});
       } catch {
         return;
       } finally {
@@ -1456,7 +1392,7 @@ export function App() {
         }
       }
     },
-    [client, applyMissionCrewReads],
+    [client, applyMissionCrewReads, captainViews],
   );
 
   const refreshMissionWorkspace = useCallback(
@@ -1473,126 +1409,103 @@ export function App() {
       try {
         const res = await client.listWorkspace(missionId, { mode: "browse" });
         wsLastFetchAtRef.current.set(missionId, Date.now());
-        if (desiredMissionIdRef.current !== missionId) {
-          return;
-        }
-        setSharedFiles(res.files);
-        setSharedFolders(res.folders ?? []);
-        setSharedDir(res.shared_dir ?? "");
-        setSharedFilesTruncated(Boolean(res.truncated));
-        setWorkspaceLazy(Boolean(res.lazy));
+        captainViews.update(missionId, {
+          files: res.files,
+          folders: res.folders ?? [],
+          sharedDir: res.shared_dir ?? "",
+          truncated: Boolean(res.truncated),
+          lazy: Boolean(res.lazy),
+        });
       } catch {
         return;
       } finally {
         wsInFlightRef.current.delete(missionId);
       }
     },
-    [client],
+    [client, captainViews],
+  );
+
+  const chatReader = useMemo(
+    () =>
+      createChatReader({
+        store: rooms,
+        read: (room, limit) => client.listChat(room.missionId, room.workerId, { limit }),
+        isOpen: (roomKey) => desiredRoomKeyRef.current === roomKey,
+      }),
+    [client, rooms],
   );
 
   const refreshActiveChatOnly = useCallback(
-    async (missionId: string, workerId: string | null) => {
-      const roomKey = `${missionId}:${workerId ?? "captain"}`;
-      const chatSeq = ++roomChatSeqCounterRef.current;
-      roomChatSeqMapRef.current.set(roomKey, chatSeq);
+    async (missionId: string, workerId: string | null, reach: ChatReach = "tail") => {
       try {
-        const chatRes = await client.listChat(missionId, workerId, { limit: 60 });
-        if (chatSeq < (roomChatSeqMapRef.current.get(roomKey) ?? 0)) {
-          return;
-        }
-        const prevEntry = roomCacheRef.current.get(roomKey);
-        const mergedMessages =
-          prevEntry && prevEntry.messages.length > chatRes.messages.length
-            ? mergeChatPages(prevEntry.messages, chatRes.messages, "latest")
-            : chatRes.messages;
-        const nextHasMore =
-          prevEntry && mergedMessages.length > chatRes.messages.length
-            ? prevEntry.hasMore
-            : Boolean(chatRes.has_more);
-        const baseline =
-          desiredRoomKeyRef.current === roomKey
-            ? chatMessagesRef.current
-            : (prevEntry?.messages ?? []);
-        const stableMessages = reconcileChatMessages(baseline, mergedMessages);
-        cacheRoomPage(roomKey, stableMessages, nextHasMore);
-
-        if (desiredRoomKeyRef.current !== roomKey) {
-          return;
-        }
-        if (
-          activeRoomKeyRef.current === roomKey &&
-          loadedRoomKeyRef.current === roomKey &&
-          stableMessages === chatMessagesRef.current &&
-          chatHasMoreRef.current === nextHasMore
-        ) {
-          return;
-        }
-        activeRoomKeyRef.current = roomKey;
-        chatMessagesRef.current = stableMessages;
-        setChatMessages(stableMessages);
-        setChatHasMore(nextHasMore);
-        setLoadedRoomKey(roomKey);
+        await chatReader.refresh({ missionId, workerId }, reach);
       } catch {
         return;
       }
     },
-    [client, cacheRoomPage],
+    [chatReader],
   );
 
   const refreshMissionProgress = useCallback(
     async (missionId: string) => {
       const seq = (missionProgressSeqRef.current.get(missionId) ?? 0) + 1;
       missionProgressSeqRef.current.set(missionId, seq);
+      const wasLive = sseLiveRef.current;
       try {
         const res = await client.getMissionProgress(missionId);
         if (seq < (missionProgressSeqRef.current.get(missionId) ?? 0)) {
           return;
         }
-        const next = res.progress ?? null;
-        missionProgressCacheRef.current.set(missionId, next);
-        if (desiredMissionIdRef.current === missionId) {
-          setMissionProgress((prev) => keepIfSameJson(prev, next));
+        captainViews.update(missionId, { progress: res.progress ?? null });
+        if (wasLive && sseLiveRef.current) {
+          captainViews.markRead(missionId, "progress");
         }
-      } catch {
-        return;
+      } catch (eObj) {
+        if (wasLive && sseLiveRef.current && isNotFound(eObj)) {
+          captainViews.markRead(missionId, "progress");
+        }
       }
     },
-    [client],
+    [client, captainViews],
   );
 
   const refreshMissionRoleRouting = useCallback(
     async (missionId: string) => {
       const seq = (missionRoleRoutingSeqRef.current.get(missionId) ?? 0) + 1;
       missionRoleRoutingSeqRef.current.set(missionId, seq);
+      const wasLive = sseLiveRef.current;
       try {
         const res = await client.getMissionRoleRouting(missionId);
         if (seq < (missionRoleRoutingSeqRef.current.get(missionId) ?? 0)) {
           return;
         }
-        const next = res.config ?? null;
-        missionRoleRoutingCacheRef.current.set(missionId, next);
-        if (desiredMissionIdRef.current === missionId) {
-          setMissionRoleRouting((prev) => keepIfSameJson(prev, next));
+        captainViews.update(missionId, { roleRouting: res.config ?? null });
+        if (wasLive && sseLiveRef.current) {
+          captainViews.markRead(missionId, "roleRouting");
         }
-      } catch {
-        return;
+      } catch (eObj) {
+        if (wasLive && sseLiveRef.current && isNotFound(eObj)) {
+          captainViews.markRead(missionId, "roleRouting");
+        }
       }
     },
-    [client],
+    [client, captainViews],
   );
 
+  /** Reads everything about a room again, for after something was changed in it or events may have been missed. */
   const refreshActiveRoom = useCallback(
     async (missionId: string, workerId: string | null) => {
-      const chatTask = refreshActiveChatOnly(missionId, workerId);
-      const detailTask = refreshMissionDetail(missionId);
-      const progressTask = refreshMissionProgress(missionId);
-      const routingTask = refreshMissionRoleRouting(missionId);
       const usageTask =
         Date.now() - lastPlanUsageFetchAtRef.current >= 2000
           ? refreshPlanUsage()
           : Promise.resolve();
-
-      await Promise.allSettled([chatTask, detailTask, progressTask, routingTask, usageTask]);
+      await Promise.allSettled([
+        refreshActiveChatOnly(missionId, workerId, "page"),
+        refreshMissionDetail(missionId),
+        refreshMissionProgress(missionId),
+        refreshMissionRoleRouting(missionId),
+        usageTask,
+      ]);
     },
     [
       refreshActiveChatOnly,
@@ -1603,40 +1516,64 @@ export function App() {
     ],
   );
 
-  const handleLoadOlderChat = useCallback(async () => {
-    if (!selectedMissionId || loadingOlderChat || !chatHasMore) {
-      return;
-    }
-    const oldest = chatMessagesRef.current[0];
-    if (!oldest) {
-      setChatHasMore(false);
-      return;
-    }
-    const targetRoomKey = `${selectedMissionId}:${activeWorkerId ?? "captain"}`;
-    setLoadingOlderChat(true);
-    try {
-      const res = await client.listChat(selectedMissionId, activeWorkerId, {
-        limit: 50,
-        beforeId: oldest.id,
-      });
-      if (desiredRoomKeyRef.current !== targetRoomKey) {
-        return;
+  /**
+   * Reads what a room that has just been opened still needs: its newest messages, and those of the
+   * Captain's reads that an event has made old, or that were never made.
+   */
+  const openRoom = useCallback(
+    (missionId: string, workerId: string | null) => {
+      void refreshActiveChatOnly(missionId, workerId, "cards");
+      const live = sseLiveRef.current;
+      const turnEndAt = workerId ? workerTurnEndAtRef.current.get(workerId) : undefined;
+      const rowIsOld =
+        turnEndAt !== undefined && turnEndAt > (crewReadAtRef.current.get(missionId) ?? 0);
+      if (!live || rowIsOld || !captainViews.isFresh(missionId, "detail")) {
+        void refreshMissionDetail(missionId);
       }
-      const nextSeq = ++roomChatSeqCounterRef.current;
-      roomChatSeqMapRef.current.set(targetRoomKey, nextSeq);
-      const merged = mergeChatPages(chatMessagesRef.current, res.messages, "prepend");
-      const nextHasMore = Boolean(res.has_more);
-      chatMessagesRef.current = merged;
-      cacheRoomPage(targetRoomKey, merged, nextHasMore);
-      setChatMessages(merged);
-      setChatHasMore(nextHasMore);
-      setLoadedRoomKey(targetRoomKey);
+      if (!live || !captainViews.isFresh(missionId, "progress")) {
+        void refreshMissionProgress(missionId);
+      }
+      if (!live || !captainViews.isFresh(missionId, "roleRouting")) {
+        void refreshMissionRoleRouting(missionId);
+      }
+    },
+    [
+      captainViews,
+      refreshActiveChatOnly,
+      refreshMissionDetail,
+      refreshMissionProgress,
+      refreshMissionRoleRouting,
+    ],
+  );
+
+  const handleLoadOlderChat = useCallback(async () => {
+    const missionId = desiredMissionIdRef.current;
+    if (!missionId) {
+      return;
+    }
+    const workerId = activeWorkerIdRef.current;
+    const roomKey = roomKeyOf({ missionId, workerId });
+    const oldest = rooms.get(roomKey)?.messages[0];
+    if (!oldest || rooms.get(roomKey)?.loadingOlder || !rooms.get(roomKey)?.hasMore) {
+      return;
+    }
+    rooms.setLoadingOlder(roomKey, true);
+    try {
+      const res = await client.listChat(missionId, workerId, { limit: 50, beforeId: oldest.id });
+      const held = rooms.get(roomKey);
+      // why: a room that was left meanwhile may have been cut down, and these messages would no longer join on to what it holds
+      if (desiredRoomKeyRef.current === roomKey && held?.messages[0]?.id === oldest.id) {
+        rooms.put(roomKey, {
+          messages: prependOlder(held.messages, res.messages),
+          hasMore: Boolean(res.has_more),
+        });
+      }
     } catch {
       return;
     } finally {
-      setLoadingOlderChat(false);
+      rooms.setLoadingOlder(roomKey, false);
     }
-  }, [client, selectedMissionId, activeWorkerId, loadingOlderChat, chatHasMore, cacheRoomPage]);
+  }, [client, rooms]);
 
   const handleRefreshLiveUsage = useCallback(async () => {
     setRefreshingUsage(true);
@@ -1679,7 +1616,11 @@ export function App() {
     topologyInFlightRef.current = true;
     try {
       const snap = await client.topology();
-      setTopology(snap);
+      seedMapRunStates(snap.captain_run_states, snap.worker_run_states);
+      // why: the map takes statuses from their own store, so a read that brings only new statuses lays nothing out again
+      setTopology((prev) =>
+        keepIfSameJson(prev, { ...snap, captain_run_states: {}, worker_run_states: {} }),
+      );
     } catch {
       return;
     } finally {
@@ -1839,48 +1780,15 @@ export function App() {
     };
   }, [auth?.authenticated, client]);
 
-  // why: a layout effect swaps in the cached room before the browser paints, so a switch shows the new room in one frame with no empty flash
+  // why: the room itself is already on the page here, drawn from what was held; this only asks for what is new in it
   useLayoutEffect(() => {
     const missionChanged = prevMissionIdRef.current !== selectedMissionId;
-    if (missionChanged) {
-      prevMissionIdRef.current = selectedMissionId;
-      setSharedFiles([]);
-      setSharedFolders([]);
-      setSharedDir("");
-      setSharedFilesTruncated(false);
-      setWorkspaceLazy(false);
-      clearWorkerRunStates();
-      setMissionProgress(
-        selectedMissionId ? (missionProgressCacheRef.current.get(selectedMissionId) ?? null) : null,
-      );
-      setMissionRoleRouting(
-        selectedMissionId
-          ? (missionRoleRoutingCacheRef.current.get(selectedMissionId) ?? null)
-          : null,
-      );
-    }
-    const nextRoomKey = selectedMissionId
-      ? `${selectedMissionId}:${activeWorkerId ?? "captain"}`
-      : "";
-    if (activeRoomKeyRef.current !== nextRoomKey) {
-      activeRoomKeyRef.current = nextRoomKey;
-      const cached = nextRoomKey ? roomCacheRef.current.get(nextRoomKey) : undefined;
-      if (cached) {
-        chatMessagesRef.current = cached.messages;
-        setChatMessages(cached.messages);
-        setChatHasMore(cached.hasMore);
-        setLoadedRoomKey(nextRoomKey);
-      } else {
-        chatMessagesRef.current = [];
-        setChatMessages([]);
-        setChatHasMore(false);
-        setLoadedRoomKey("");
-      }
-    }
+    prevMissionIdRef.current = selectedMissionId;
+    rooms.open(selectedMissionId ? roomKeyOf({ missionId: selectedMissionId, workerId: activeWorkerId }) : "");
     if (!auth?.authenticated || !selectedMissionId) {
       return;
     }
-    void refreshActiveRoom(selectedMissionId, activeWorkerId);
+    openRoom(selectedMissionId, activeWorkerId);
     if (missionChanged || wsLoadedMissionRef.current !== selectedMissionId) {
       wsLoadedMissionRef.current = selectedMissionId;
       void refreshMissionWorkspace(selectedMissionId, true);
@@ -1889,7 +1797,8 @@ export function App() {
     auth?.authenticated,
     selectedMissionId,
     activeWorkerId,
-    refreshActiveRoom,
+    rooms,
+    openRoom,
     refreshMissionWorkspace,
   ]);
 
@@ -1901,31 +1810,42 @@ export function App() {
     }
     const es = new EventSource(client.eventsUrl(), { withCredentials: true });
     let chatTimer: number | null = null;
-    let wsTimer: number | null = null;
+    let chatReach: ChatReach = "tail";
     let peerTimer: number | null = null;
-    let topoTimer: number | null = null;
-    let pinsTimer: number | null = null;
-    let schedulesTimer: number | null = null;
-    let skillsTimer: number | null = null;
-    let usageTimer: number | null = null;
-    let sandboxProfilesTimer: number | null = null;
-    let sandboxInstancesTimer: number | null = null;
-    let progressTimer: number | null = null;
     let lastSandboxInstancesSyncAt = 0;
     let lastTopologySyncAt = 0;
     let lostBannerTimer: number | null = null;
     let reopenTimer: number | null = null;
 
-    // why: thirty busy agents can report state hundreds of times a second; redrawing for each report leaves no time for typing
+    // why: a list, a count or a number of tokens can wait until the reader has stopped scrolling; a message in the open room cannot
+    const calm = createCalmGate();
+    /** Runs `run` once, `delayMs` after the first of a burst of calls. */
+    const once = (run: () => void, delayMs: number | (() => number)) => {
+      let waiting = false;
+      return () => {
+        if (waiting) {
+          return;
+        }
+        waiting = true;
+        calm.run(
+          () => {
+            waiting = false;
+            run();
+          },
+          typeof delayMs === "function" ? delayMs() : delayMs,
+        );
+      };
+    };
+
+    // why: thirty busy agents can report state hundreds of times a second; redrawing for each report leaves no time for typing or scrolling
     const runStateBatcher = createFrameBatcher<RunStateEvent>({
       keyOf: runStateEventKey,
-      minIntervalMs: () =>
-        isTyping() ? RUN_STATE_TYPING_BATCH_INTERVAL_MS : RUN_STATE_BATCH_INTERVAL_MS,
+      schedule: interactionScheduler,
       apply: (batch) => {
         // why: statuses go to a store that each row reads for itself, so a report draws one row and not the console
-        applyRunStateEvents(batch, desiredMissionIdRef.current);
+        applyRunStateEvents(batch);
         if (viewModeRef.current === "map") {
-          setTopology((prev) => foldTopologyRunStates(prev, batch));
+          applyMapRunEvents(batch);
         }
       },
     });
@@ -1947,6 +1867,7 @@ export function App() {
       }
       setSseConnected(true);
       setConnectionLost(false);
+      sseLiveRef.current = true;
       if (!sseMissedEventsRef.current) {
         return;
       }
@@ -1955,6 +1876,8 @@ export function App() {
       runStateBatcher.flush();
       turnEnds.clear();
       forgetWholeCrews();
+      forgetHeldCrews();
+      captainViews.markStale(null);
       // why: the daemon does not replay events, so reload everything that may have changed while disconnected
       void verifyLiveUiVersion();
       void refreshWorkspace();
@@ -1978,6 +1901,7 @@ export function App() {
     };
     es.onerror = () => {
       runStateBatcher.flush();
+      sseLiveRef.current = false;
       setSseConnected(false);
       sseMissedEventsRef.current = true;
       if (lostBannerTimer === null) {
@@ -1998,41 +1922,59 @@ export function App() {
 
     // why: throttle fleet reads under 200-agent SSE bursts without touching auth/providers/pins/schedules/skills/usage, and read only the crews that changed
     const fleetSync = createFleetSyncScheduler({
-      syncFleet: (req) => void refreshFleetCore(req),
-      syncMissionWorkers: (missionIds) => void refreshMissionWorkers(missionIds),
+      syncFleet: (req) => void calm.run(() => void refreshFleetCore(req)),
+      syncMissionWorkers: (missionIds) =>
+        void calm.run(() => void refreshMissionWorkers(missionIds)),
     });
 
-    const scheduleTopologyRefresh = () => {
-      if (viewModeRef.current !== "map") {
-        return;
-      }
-      if (topoTimer !== null) {
-        return;
-      }
-      const now = Date.now();
-      const elapsed = now - lastTopologySyncAt;
-      const delay = elapsed >= 4000 ? 400 : 4000 - elapsed;
-      topoTimer = window.setTimeout(() => {
-        topoTimer = null;
+    const refreshTopologySoon = once(
+      () => {
         lastTopologySyncAt = Date.now();
         if (viewModeRef.current === "map") {
           setChatRevision((n) => n + 1);
           void refreshTopology();
         }
-      }, delay);
+      },
+      () => {
+        const elapsed = Date.now() - lastTopologySyncAt;
+        return elapsed >= 4000 ? 400 : 4000 - elapsed;
+      },
+    );
+    const scheduleTopologyRefresh = () => {
+      if (viewModeRef.current === "map") {
+        refreshTopologySoon();
+      }
     };
 
-    const scheduleActiveChatRefresh = () => {
+    const scheduleActiveChatRefresh = (reach: ChatReach) => {
+      if (reach !== "tail") {
+        chatReach = reach;
+      }
       if (chatTimer !== null) {
         return;
       }
       chatTimer = window.setTimeout(() => {
         chatTimer = null;
+        const nextReach = chatReach;
+        chatReach = "tail";
         const curMissionId = desiredMissionIdRef.current;
         if (curMissionId) {
-          void refreshActiveChatOnly(curMissionId, activeWorkerIdRef.current);
+          void refreshActiveChatOnly(curMissionId, activeWorkerIdRef.current, nextReach);
         }
       }, 180);
+    };
+
+    /** The open room with the name of whoever it belongs to, or null while none is open. */
+    const openRoomNow = () => {
+      const missionId = desiredMissionIdRef.current;
+      if (!missionId) {
+        return null;
+      }
+      const workerId = activeWorkerIdRef.current;
+      const agentName = workerId
+        ? workersByMissionRef.current.get(missionId)?.find((w) => w.id === workerId)?.name
+        : missionsRef.current.find((m) => m.id === missionId)?.captain_name;
+      return { missionId, workerId, agentName: agentName ?? null };
     };
 
     const scheduleActiveDetailRefresh = (delayMs = 400) => {
@@ -2060,9 +2002,12 @@ export function App() {
     const onMissionOrWorkerEvent = (e: Event) => {
       const ev = parseSsePayload(e);
       fleetSync.noteMissionOrWorkerEvent(e.type, ev?.mission_id);
+      // why: the crew read above already brings the crew; most crewmate events change nothing else
+      const need = detailNeedForEvent(e.type);
+      if (need !== "none") {
+        captainViews.markStale(ev?.mission_id ?? null, "detail");
+      }
       if (!ev?.mission_id || ev.mission_id === desiredMissionIdRef.current) {
-        // why: the crew read above already brings the open Captain's crew; most crewmate events change nothing else
-        const need = detailNeedForEvent(e.type);
         if (need === "now") {
           scheduleActiveDetailRefresh(350);
         } else if (need === "paced") {
@@ -2092,20 +2037,21 @@ export function App() {
       if (viewModeRef.current === "map") {
         scheduleTopologyRefresh();
       }
-      // why: ignore chat events for unselected Captains so active room chat and fleet lists stay untouched
-      if (evMissionId && evMissionId !== desiredMissionIdRef.current) {
-        return;
+      // why: most messages of a busy fleet go to rooms nobody is looking at, and those are read when they are opened
+      const room = openRoomNow();
+      if (room && chatEventTouchesRoom(ev, room)) {
+        scheduleActiveChatRefresh(e.type === "card.updated" ? "cards" : "tail");
       }
-      scheduleActiveChatRefresh();
     };
 
     const onContextEvent = (e: Event) => {
       const ev = parseSsePayload(e);
       const evMissionId = ev?.mission_id ?? null;
+      captainViews.markStale(evMissionId, "detail");
       if (evMissionId && evMissionId !== desiredMissionIdRef.current) {
         return;
       }
-      scheduleActiveChatRefresh();
+      scheduleActiveChatRefresh("tail");
       scheduleActiveDetailRefresh(300);
     };
 
@@ -2124,12 +2070,18 @@ export function App() {
             : getWorkerRunState(report.workerId),
         );
         // why: the row of whoever the open room belongs to changes when its turn ends, and no other event says so
-        if (
-          turnEnded &&
-          report.missionId === desiredMissionIdRef.current &&
-          (report.workerId === null || report.workerId === activeWorkerIdRef.current)
-        ) {
-          scheduleActiveDetailRefresh(TURN_END_DETAIL_DELAY_MS);
+        if (turnEnded) {
+          if (report.workerId === null) {
+            captainViews.markStale(report.missionId, "detail");
+          } else {
+            workerTurnEndAtRef.current.set(report.workerId, performance.now());
+          }
+          if (
+            report.missionId === desiredMissionIdRef.current &&
+            (report.workerId === null || report.workerId === activeWorkerIdRef.current)
+          ) {
+            scheduleActiveDetailRefresh(TURN_END_DETAIL_DELAY_MS);
+          }
         }
         runStateBatcher.push(report);
         return;
@@ -2149,100 +2101,53 @@ export function App() {
       if (ev?.mission_id && ev.mission_id !== desiredMissionIdRef.current) {
         return;
       }
-      if (wsTimer === null) {
-        wsTimer = window.setTimeout(() => {
-          wsTimer = null;
-          const curMissionId = desiredMissionIdRef.current;
-          if (curMissionId) {
-            void refreshMissionWorkspace(curMissionId, false);
-          }
-          if (viewModeRef.current === "map") {
-            scheduleTopologyRefresh();
-          }
-        }, 1200);
-      }
+      refreshOpenWorkspaceSoon();
     };
+    const refreshOpenWorkspaceSoon = once(() => {
+      const curMissionId = desiredMissionIdRef.current;
+      if (curMissionId) {
+        void refreshMissionWorkspace(curMissionId, false);
+      }
+      scheduleTopologyRefresh();
+    }, 1200);
 
-    const onPinsChanged = () => {
-      if (pinsTimer === null) {
-        pinsTimer = window.setTimeout(() => {
-          pinsTimer = null;
-          void refreshPins();
-        }, 200);
-      }
-    };
+    const onPinsChanged = once(() => void refreshPins(), 200);
 
     const onProgressChanged = (e: Event) => {
       const ev = parseSsePayload(e);
+      captainViews.markStale(ev?.mission_id ?? null, "progress", "roleRouting");
       if (ev?.mission_id && ev.mission_id !== desiredMissionIdRef.current) {
-        missionProgressCacheRef.current.delete(ev.mission_id);
-        missionRoleRoutingCacheRef.current.delete(ev.mission_id);
         return;
       }
-      if (progressTimer === null) {
-        progressTimer = window.setTimeout(() => {
-          progressTimer = null;
-          const curMissionId = desiredMissionIdRef.current;
-          if (curMissionId) {
-            void refreshMissionProgress(curMissionId);
-            void refreshMissionRoleRouting(curMissionId);
-          }
-        }, 120);
-      }
+      refreshOpenProgressSoon();
     };
-
-    const onSchedulesChanged = () => {
-      if (schedulesTimer === null) {
-        schedulesTimer = window.setTimeout(() => {
-          schedulesTimer = null;
-          void refreshSchedules();
-        }, 250);
+    const refreshOpenProgressSoon = once(() => {
+      const curMissionId = desiredMissionIdRef.current;
+      if (curMissionId) {
+        void refreshMissionProgress(curMissionId);
+        void refreshMissionRoleRouting(curMissionId);
       }
-    };
+    }, 120);
 
-    const onSkillsUpdated = () => {
-      if (skillsTimer === null) {
-        skillsTimer = window.setTimeout(() => {
-          skillsTimer = null;
-          void refreshSkills();
-        }, 300);
-      }
-    };
-
-    const onUsageUpdated = () => {
-      if (usageTimer === null) {
-        usageTimer = window.setTimeout(() => {
-          usageTimer = null;
-          void refreshPlanUsage();
-        }, 250);
-      }
-    };
-
-    const onSandboxProfilesChanged = () => {
-      if (sandboxProfilesTimer === null) {
-        sandboxProfilesTimer = window.setTimeout(() => {
-          sandboxProfilesTimer = null;
-          void refreshSandboxProfiles();
-        }, 250);
-      }
-    };
-
+    const onSchedulesChanged = once(() => void refreshSchedules(), 250);
+    const onSkillsUpdated = once(() => void refreshSkills(), 300);
+    // why: a proposal changes no skill until it is approved, and then an event of its own says so; only the Skills page reads proposals
+    const onSkillProposalChanged = once(() => setSkillsRevision((n) => n + 1), 300);
+    const onUsageUpdated = once(() => void refreshPlanUsage(), 250);
+    const onSandboxProfilesChanged = once(() => void refreshSandboxProfiles(), 250);
     // why: every turn in a VM reports its state, so a busy crew is read at most once per gap, not once per event
-    const onSandboxInstancesChanged = () => {
-      if (sandboxInstancesTimer !== null) {
-        return;
-      }
-      const elapsed = Date.now() - lastSandboxInstancesSyncAt;
-      const delay =
-        elapsed >= SANDBOX_INSTANCE_SYNC_MIN_GAP_MS
-          ? 250
-          : SANDBOX_INSTANCE_SYNC_MIN_GAP_MS - elapsed;
-      sandboxInstancesTimer = window.setTimeout(() => {
-        sandboxInstancesTimer = null;
+    const onSandboxInstancesChanged = once(
+      () => {
         lastSandboxInstancesSyncAt = Date.now();
         void refreshSandboxInstances();
-      }, delay);
-    };
+      },
+      () => {
+        const elapsed = Date.now() - lastSandboxInstancesSyncAt;
+        return elapsed >= SANDBOX_INSTANCE_SYNC_MIN_GAP_MS
+          ? 250
+          : SANDBOX_INSTANCE_SYNC_MIN_GAP_MS - elapsed;
+      },
+    );
 
     es.addEventListener("mission.created", onMissionOrWorkerEvent);
     es.addEventListener("mission.updated", onMissionOrWorkerEvent);
@@ -2256,8 +2161,11 @@ export function App() {
     es.addEventListener("worker.spawned", onMissionOrWorkerEvent);
     es.addEventListener("worker.reassigned", onMissionOrWorkerEvent);
     es.addEventListener("worker.profile_updated", onMissionOrWorkerEvent);
+    es.addEventListener("worker.queued", onMissionOrWorkerEvent);
     es.addEventListener("worker.running", onMissionOrWorkerEvent);
+    es.addEventListener("worker.needs_human", onMissionOrWorkerEvent);
     es.addEventListener("worker.ready_for_review", onMissionOrWorkerEvent);
+    es.addEventListener("worker.merged", onMissionOrWorkerEvent);
     es.addEventListener("worker.aborted", onMissionOrWorkerEvent);
     es.addEventListener("worker.failed", onMissionOrWorkerEvent);
     es.addEventListener("worker.destroyed", onMissionOrWorkerEvent);
@@ -2270,6 +2178,8 @@ export function App() {
     es.addEventListener("context.compacted", onContextEvent);
     es.addEventListener("context.cleared", onContextEvent);
     es.addEventListener("inbox.asked", onInboxEvent);
+    es.addEventListener("inbox.answered", onInboxEvent);
+    // the name an answered question went by before `inbox.answered`
     es.addEventListener("inbox.replied", onInboxEvent);
     es.addEventListener("schedule.created", onSchedulesChanged);
     es.addEventListener("schedule.updated", onSchedulesChanged);
@@ -2281,6 +2191,10 @@ export function App() {
     es.addEventListener("skill.attached", onSkillsUpdated);
     es.addEventListener("skill.detached", onSkillsUpdated);
     es.addEventListener("skill.pulled", onSkillsUpdated);
+    es.addEventListener("skill.proposal.created", onSkillProposalChanged);
+    es.addEventListener("skill.proposal.approved", onSkillProposalChanged);
+    es.addEventListener("skill.proposal.rejected", onSkillProposalChanged);
+    es.addEventListener("skill.proposal.superseded", onSkillProposalChanged);
     es.addEventListener("workspace.updated", onWorkspaceUpdated);
     es.addEventListener("agent.state", onAgentState);
     es.addEventListener("pin.created", onPinsChanged);
@@ -2306,36 +2220,11 @@ export function App() {
         window.clearTimeout(chatTimer);
       }
       detailSync.dispose();
-      if (wsTimer !== null) {
-        window.clearTimeout(wsTimer);
-      }
       if (peerTimer !== null) {
         window.clearTimeout(peerTimer);
       }
-      if (topoTimer !== null) {
-        window.clearTimeout(topoTimer);
-      }
-      if (pinsTimer !== null) {
-        window.clearTimeout(pinsTimer);
-      }
-      if (schedulesTimer !== null) {
-        window.clearTimeout(schedulesTimer);
-      }
-      if (skillsTimer !== null) {
-        window.clearTimeout(skillsTimer);
-      }
-      if (usageTimer !== null) {
-        window.clearTimeout(usageTimer);
-      }
-      if (sandboxProfilesTimer !== null) {
-        window.clearTimeout(sandboxProfilesTimer);
-      }
-      if (sandboxInstancesTimer !== null) {
-        window.clearTimeout(sandboxInstancesTimer);
-      }
-      if (progressTimer !== null) {
-        window.clearTimeout(progressTimer);
-      }
+      calm.dispose();
+      sseLiveRef.current = false;
       es.close();
       runStateBatcher.dispose();
       setSseConnected(false);
@@ -2363,6 +2252,7 @@ export function App() {
     refreshSandboxProfiles,
     refreshSandboxInstances,
     forgetWholeCrews,
+    captainViews,
   ]);
 
   const selectedMission = useMemo(
@@ -2434,12 +2324,7 @@ export function App() {
 
   // why: this is all the console itself needs to know of the live statuses, and it changes only when the fleet goes from idle to busy or back
   const fleetBusy = useAnyAgentBusy();
-  const mapBusy = useMemo(
-    () =>
-      Object.values(topology?.captain_run_states ?? {}).some((st) => isRunStateBusy(st)) ||
-      Object.values(topology?.worker_run_states ?? {}).some((st) => isRunStateBusy(st)),
-    [topology],
-  );
+  const mapBusy = useMapAnyBusy();
   const anyAgentBusy = fleetBusy || mapBusy;
 
   useEffect(() => {
@@ -2588,7 +2473,9 @@ export function App() {
 
   // why: the controls belong to one room, so they close when the room changes or its Captain is removed
   useEffect(() => {
-    setSandboxControlsOpen(false);
+    if (sandboxControlsOpen) {
+      setSandboxControlsOpen(false);
+    }
   }, [desiredRoomKey]);
 
   // why: opening either sandbox view reads the lists again; a probe sends no live event, and some consoles get none at all
@@ -2889,8 +2776,6 @@ export function App() {
     }
   }
 
-  const missionsRef = useRef(missions);
-  missionsRef.current = missions;
 
   // why: the fleet was read without most finished crewmates; a view that looks them up fleet-wide reads them once as it opens
   useEffect(() => {
@@ -2925,10 +2810,14 @@ export function App() {
   const dismissLoadErr = useCallback(() => setLoadErr(null), []);
   const handleFolderRevealed = useCallback(() => setFolderReveal(null), []);
 
-  // why: a notice about one room's link means nothing in the next room
+  // why: a notice about one room's link means nothing in the next room; with none open, asking would still draw the whole console again
   useEffect(() => {
-    setWorkspaceNotice(null);
-    setFolderReveal(null);
+    if (workspaceNotice !== null) {
+      setWorkspaceNotice(null);
+    }
+    if (folderReveal !== null) {
+      setFolderReveal(null);
+    }
   }, [noticeContextKey]);
 
   // why: before the console has loaded, the error is the daemon's state, and it is retried until it clears by itself
@@ -2975,12 +2864,10 @@ export function App() {
       const stillAsked = () =>
         seq === fileOpenSeqRef.current && context === noticeContextKeyRef.current;
       const onScreen = () => missionId === desiredMissionIdRef.current;
+      const listed = captainViews.get(missionId);
       setWorkspaceNotice(null);
       // why: a folder has no contents to open, and the list already shows this one, so go straight to it
-      if (
-        onScreen() &&
-        isListedWorkspaceFolder(path, sharedFilesRef.current, sharedFoldersRef.current)
-      ) {
+      if (onScreen() && isListedWorkspaceFolder(path, listed.files, listed.folders)) {
         setFilePaneLoading(false);
         revealWorkspaceFolder(missionId, path);
         return;
@@ -3224,11 +3111,8 @@ export function App() {
   const handleDeleteCaptain = useCallback(
     async (missionId: string) => {
       await client.deleteMission(missionId);
-      for (const key of Array.from(roomCacheRef.current.keys())) {
-        if (key.startsWith(`${missionId}:`)) {
-          roomCacheRef.current.delete(key);
-        }
-      }
+      rooms.forget((roomKey) => roomKey.startsWith(`${missionId}:`));
+      captainViews.forget(missionId);
       setActivePeerConvo((prev) =>
         prev && (prev.sender.missionId === missionId || prev.receiver.missionId === missionId)
           ? null
@@ -3436,12 +3320,9 @@ export function App() {
         return;
       }
       const res = await client.putMissionRoleRouting(mid, config);
-      missionRoleRoutingCacheRef.current.set(mid, res.config);
-      if (desiredMissionIdRef.current === mid) {
-        setMissionRoleRouting(res.config);
-      }
+      captainViews.update(mid, { roleRouting: res.config });
     },
-    [client],
+    [client, captainViews],
   );
 
   const handleEnableHillclimb = useCallback(async () => {
@@ -3457,25 +3338,21 @@ export function App() {
   const handleRespondCard = useCallback(
     async (card: ChatCard, payload: RespondChatCardRequest) => {
       const res = await client.respondChatCard(card.mission_id, card.id, payload);
-      const targetRoomKey = `${card.mission_id}:${card.room_worker_id ?? "captain"}`;
-      const prevCached = roomCacheRef.current.get(targetRoomKey);
-      const baseList =
-        prevCached?.messages ??
-        (desiredRoomKeyRef.current === targetRoomKey ? chatMessagesRef.current : []);
-      let nextList: readonly ChatMessage[] = baseList.map((m) =>
-        m.card?.id === res.card.id ? { ...m, card: res.card } : m,
-      );
-      if (res.reply_message) {
-        nextList = mergeChatPages(nextList, [res.reply_message], "latest");
+      const room = { missionId: card.mission_id, workerId: card.room_worker_id ?? null };
+      const roomKey = roomKeyOf(room);
+      const held = rooms.get(roomKey);
+      if (held) {
+        const messages = held.messages.map((m) =>
+          m.card?.id === res.card.id ? { ...m, card: res.card } : m,
+        );
+        rooms.put(roomKey, {
+          messages: res.reply_message ? appendMessage(messages, res.reply_message) : messages,
+          hasMore: held.hasMore,
+        });
       }
-      cacheRoomPage(targetRoomKey, nextList, prevCached?.hasMore ?? false);
-      if (desiredRoomKeyRef.current === targetRoomKey) {
-        chatMessagesRef.current = nextList;
-        setChatMessages(nextList);
-      }
-      void refreshActiveChatOnly(card.mission_id, card.room_worker_id ?? null);
+      void refreshActiveChatOnly(room.missionId, room.workerId);
     },
-    [client, cacheRoomPage, refreshActiveChatOnly],
+    [client, rooms, refreshActiveChatOnly],
   );
 
   const handleSendChat = useCallback(
@@ -3486,32 +3363,24 @@ export function App() {
       readonly attachments?: readonly string[];
     }) => {
       const created = await client.sendChat(payload);
-      const sentRoomKey = `${payload.mission_id}:${payload.target_worker_id ?? "captain"}`;
-      const sentSeq = ++roomChatSeqCounterRef.current;
-      roomChatSeqMapRef.current.set(sentRoomKey, sentSeq);
-      const prevCached = roomCacheRef.current.get(sentRoomKey);
-      const merged = mergeChatPages(
-        prevCached?.messages ??
-          (desiredRoomKeyRef.current === sentRoomKey ? chatMessagesRef.current : []),
-        [created],
-        "latest",
-      );
-      cacheRoomPage(sentRoomKey, merged, prevCached?.hasMore ?? false);
-      if (desiredRoomKeyRef.current === sentRoomKey) {
-        activeRoomKeyRef.current = sentRoomKey;
-        chatMessagesRef.current = merged;
-        setChatMessages(merged);
-        setLoadedRoomKey(sentRoomKey);
-      }
-      const curMissionId = desiredMissionIdRef.current;
-      if (curMissionId) {
-        void refreshActiveRoom(curMissionId, activeWorkerIdRef.current);
+      const room = { missionId: payload.mission_id, workerId: payload.target_worker_id ?? null };
+      const roomKey = roomKeyOf(room);
+      const held = rooms.get(roomKey);
+      rooms.put(roomKey, {
+        messages: appendMessage(held?.messages ?? NO_MESSAGES, created),
+        hasMore: held?.hasMore ?? true,
+      });
+      if (sseLiveRef.current) {
+        // why: whatever else the message changes, a turn that starts or a crewmate that wakes, arrives as an event
+        void refreshActiveChatOnly(room.missionId, room.workerId);
+      } else {
+        void refreshActiveRoom(room.missionId, room.workerId);
       }
       if (payload.attachments && payload.attachments.length > 0) {
         void refreshMissionWorkspace(payload.mission_id, true);
       }
     },
-    [client, cacheRoomPage, refreshActiveRoom, refreshMissionWorkspace],
+    [client, rooms, refreshActiveChatOnly, refreshActiveRoom, refreshMissionWorkspace],
   );
 
   const handlePeerBack = useCallback(() => {
@@ -3584,12 +3453,14 @@ export function App() {
         return;
       }
       const res = await client.createWorkspaceFolder(mid, folderPath);
-      setSharedFiles(res.files);
-      setSharedFolders(res.folders ?? []);
-      setSharedFilesTruncated(Boolean(res.truncated));
-      setWorkspaceLazy(Boolean(res.lazy));
+      captainViews.update(mid, {
+        files: res.files,
+        folders: res.folders ?? [],
+        truncated: Boolean(res.truncated),
+        lazy: Boolean(res.lazy),
+      });
     },
-    [client],
+    [client, captainViews],
   );
 
   const handleLoadWorkspaceDir = useCallback(
@@ -4193,16 +4064,15 @@ export function App() {
                   />
                 ) : (
                   <LiveChatRoom
+                    rooms={rooms}
+                    views={captainViews}
+                    roomKey={desiredRoomKey}
                     mission={selectedMission}
                     project={selectedProject}
                     activeWorker={activeWorker}
                     captains={captainRefs}
                     missionCrew={missionCrew}
                     breadcrumbs={breadcrumbs}
-                    messages={chatMessages}
-                    messagesRoomKey={loadedRoomKey}
-                    hasMoreMessages={chatHasMore}
-                    loadingOlderMessages={loadingOlderChat}
                     onLoadOlderMessages={handleLoadOlderChat}
                     liveModels={liveModels}
                     planUsage={planUsage}
@@ -4213,7 +4083,6 @@ export function App() {
                     rightRailCollapsed={rightRailCollapsed}
                     onExpandLeftRail={handleExpandLeftRail}
                     onExpandRightRail={handleExpandRightRail}
-                    sharedDir={sharedDir}
                     resolveWorkspaceRawUrl={resolveSelectedWorkspaceRawUrl}
                     onOpenWorkspaceFile={handleOpenWorkspaceFile}
                     onUploadAttachment={handleUploadAttachment}
@@ -4250,8 +4119,6 @@ export function App() {
                     onClearContext={handleClearContext}
                     onCancelTurn={handleCancelTurn}
                     onSendChat={handleSendChat}
-                    missionProgress={missionProgress}
-                    missionRoleRouting={missionRoleRouting}
                     routingCrew={missionWorkers}
                     onRespondCard={handleRespondCard}
                     onSaveRoleRouting={handleSaveRoleRouting}
@@ -4261,17 +4128,14 @@ export function App() {
                 </RoomStage>
 
                 {!rightRailCollapsed && (
-                  <CrewRail
+                  <LiveCrewRail
+                    views={captainViews}
                     mission={selectedMission}
                     activeWorker={activeWorker}
                     allWorkers={missionWorkers}
                     pastCrewLoaded={
                       selectedMissionId !== null && wholeCrewMissionIds.has(selectedMissionId)
                     }
-                    sharedFiles={sharedFiles}
-                    sharedFolders={sharedFolders}
-                    sharedFilesTruncated={sharedFilesTruncated}
-                    workspaceLazy={workspaceLazy}
                     liveModels={liveModels}
                     planUsage={planUsage}
                     onSelectCaptainRoom={handleSelectCaptainRoom}
@@ -4448,6 +4312,7 @@ export function App() {
                   setSkillsDisplayMode("page");
                 }}
                 client={client}
+                live={sseConnected}
                 skills={skills}
                 skillsDir={skillsDir}
                 skillsRevision={skillsRevision}

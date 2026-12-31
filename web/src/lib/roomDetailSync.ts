@@ -11,7 +11,7 @@ const DEFAULT_PACED_GAP_MS = 5000;
  * Captain's own row, every crewmate with its full prompt, and the run states the daemon holds.
  *
  * - A Captain or context event changed the Captain's row, so the detail is read at once.
- * - A crewmate that joined, was spun down, failed or was removed changes who is in the crew. The light
+ * - A crewmate that joined, was spun down, merged, failed or was removed changes who is in the crew. The light
  *   crew read that every crewmate event already causes brings the rows; the detail adds the new
  *   crewmate's prompt and drops run states of crewmates that are gone, and neither is urgent.
  * - Any other crewmate event (a turn starting or ending, a profile or parent change) changes only
@@ -25,6 +25,7 @@ export function detailNeedForEvent(eventType: string): DetailNeed {
     case "worker.spawned":
     case "worker.aborted":
     case "worker.failed":
+    case "worker.merged":
     case "worker.destroyed":
       return "paced";
     default:

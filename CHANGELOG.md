@@ -15,6 +15,9 @@ Helmroom can now run a room that improves something step by step against a bench
 - **Cards in the chat.** Captains and crew can post decisions, notices, media comparisons and A/B picks. Your click is saved and wakes the room.
 - **Choose where a Captain's crew runs.** The new Switchboard turns sandbox VMs on or off for each Captain, sets which VM providers to use and in what order, spreads work across them or moves on when one fails, and limits how many VMs there are. On the command line: `helmroom sandbox policy show` and `helmroom sandbox policy set`.
 
+### Changed
+- **Smoother and quicker to use with a busy crew:** Scrolling and typing stay smooth while many agents are working, and switching between Captains and crewmates shows the room right away without anything jumping around. Going back to a room also brings you back to where you were reading.
+
 ## [1.3.0] - 2026-12-30
 
 ### Added

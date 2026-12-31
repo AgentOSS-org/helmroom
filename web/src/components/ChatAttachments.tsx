@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import type { ChatAttachment } from "../api/types";
 import { revokePendingPreview, type PendingAttachment } from "../lib/pendingAttachment";
+import { WorkspacePicture } from "./WorkspacePicture";
 
 export const MAX_CHAT_ATTACHMENTS = 16;
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
@@ -420,11 +421,12 @@ export function isRoomPasteTarget(e: {
   readonly target: EventTarget;
   readonly currentTarget: HTMLElement;
 }): boolean {
+  // why: this runs on every key typed in the room, and nearly all of them go into a text field, so the look through the whole page comes last
   return (
-    !document.querySelector('[aria-modal="true"]') &&
     e.target instanceof Element &&
+    !e.target.closest("input, textarea, select, [contenteditable]") &&
     e.currentTarget.contains(e.target) &&
-    !e.target.closest("input, textarea, select, [contenteditable]")
+    !document.querySelector('[aria-modal="true"]')
   );
 }
 
@@ -495,11 +497,12 @@ export function MessageAttachmentGrid({
                 title={`Open ${att.name} (${formatAttachmentBytes(att.size_bytes)})`}
               >
                 {rawUrl ? (
-                  <img
+                  <WorkspacePicture
                     className="attach-img-thumb"
-                    src={rawUrl}
+                    rawUrl={rawUrl}
                     alt={att.name}
-                    loading="lazy"
+                    width={compact ? 156 : 210}
+                    height={compact ? 98 : 132}
                   />
                 ) : (
                   <div className="attach-img-fallback">

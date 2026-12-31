@@ -5,6 +5,7 @@ import type {
   RespondChatCardRequest,
 } from "../api/types";
 import { toneClassSuffix } from "../lib/progress";
+import { WorkspacePicture } from "./WorkspacePicture";
 
 interface Props {
   readonly card: ChatCard;
@@ -209,7 +210,7 @@ export const ChatCardBlock = memo(function ChatCardBlock({
                   title={`Open ${side.path}`}
                   onClick={() => onOpenWorkspaceFile?.(side.path)}
                 >
-                  <img src={imgSrc} alt={side.title} loading="lazy" />
+                  <WorkspacePicture rawUrl={imgSrc} alt={side.title} width={480} height={270} />
                   {side.badge && (
                     <span
                       className={`chat-card-media-badge tone-${
