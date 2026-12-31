@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Switching Captains loads less data and opens large workspaces one folder at a time. When you return to a busy room, the Captain and crew show what they’re doing right away.
+
 ## [1.4.0] - 2026-12-31
 
 Helmroom can now run a room that improves something step by step against a benchmark, and you decide where each Captain's crew runs.

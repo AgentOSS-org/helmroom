@@ -46,6 +46,8 @@ enum Delivery {
     },
     Status {
         mission: MissionId,
+        worker: Option<WorkerId>,
+        revision: u64,
         background: Option<Bytes>,
     },
 }
@@ -69,14 +71,51 @@ impl Frame {
         }
         match &self.delivery {
             Delivery::Status {
+                mission, worker, ..
+            } if !can_read_status(principal, mission, worker.as_ref()) => None,
+            Delivery::Status {
                 mission,
                 background,
+                ..
             } if focus.is_some_and(|mid| mid != mission) => background.clone(),
             Delivery::Inline { scope, fallback } if !scope.allowed(principal) => {
                 Some(fallback.clone())
             }
             _ => Some(self.bytes.clone()),
         }
+    }
+}
+
+fn can_read_status(principal: &Principal, mission: &MissionId, worker: Option<&WorkerId>) -> bool {
+    let scope = if worker.is_some() {
+        Scope::WorkerRead
+    } else {
+        Scope::MissionRead
+    };
+    principal.scopes.contains(&scope)
+        && principal
+            .mission_scope
+            .as_ref()
+            .is_none_or(|id| id == mission)
+        && principal
+            .worker_scope
+            .as_ref()
+            .is_none_or(|id| Some(id) == worker)
+}
+
+/// A private, transient replay for one subscriber. A queued broadcast or a
+/// delayed preview from before the snapshot must not overwrite a newer status.
+#[derive(Default)]
+pub(crate) struct FocusSnapshot {
+    pub pending: std::vec::IntoIter<Arc<Event>>,
+    revisions: HashMap<Option<WorkerId>, u64>,
+}
+
+impl FocusSnapshot {
+    pub fn covers(&self, frame: &Frame, focus: Option<&MissionId>) -> bool {
+        matches!(&frame.delivery,
+            Delivery::Status { mission, worker, revision, .. }
+                if Some(mission) == focus && self.revisions.get(worker).is_some_and(|seen| revision <= seen))
     }
 }
 
@@ -186,7 +225,9 @@ fn encode_payload(event: &Event, persisted: bool, payload: &impl Serialize) -> B
 
 #[derive(Debug, Default)]
 struct Previews {
-    pending: HashMap<String, Event>,
+    revision: u64,
+    latest: HashMap<String, (u64, Arc<Event>)>,
+    pending: HashMap<String, (u64, Arc<Event>)>,
     flushing: bool,
     runtime: Option<Handle>,
 }
@@ -250,7 +291,34 @@ impl EventBus {
     }
 
     pub(crate) fn clear_status(&self, key: &str) {
-        self.previews.lock().pending.remove(key);
+        let mut slots = self.previews.lock();
+        slots.pending.remove(key);
+        slots.latest.remove(key);
+    }
+
+    pub(crate) fn focus_snapshot(
+        &self,
+        principal: &Principal,
+        mission: &MissionId,
+    ) -> FocusSnapshot {
+        let slots = self.previews.lock();
+        let mut events = Vec::new();
+        let mut revisions = HashMap::new();
+        for (revision, event) in slots.latest.values() {
+            if event.workspace_id == principal.workspace_id
+                && event.mission_id.as_ref() == Some(mission)
+                && can_read_status(principal, mission, event.worker_id.as_ref())
+            {
+                events.push(Arc::clone(event));
+                revisions.insert(event.worker_id.clone(), *revision);
+            }
+        }
+        drop(slots);
+        events.sort_unstable_by(|a, b| a.worker_id.cmp(&b.worker_id));
+        FocusSnapshot {
+            pending: events.into_iter(),
+            revisions,
+        }
     }
 
     pub(crate) fn status(&self, key: &str, event: Event, transition: bool) {
@@ -258,18 +326,32 @@ impl EventBus {
             let _ = self.typed.send(event.clone());
         }
         let mut slots = self.previews.lock();
+        slots.revision += 1;
+        let revision = slots.revision;
+        let event = Arc::new(event);
+        if event
+            .run_status
+            .as_ref()
+            .is_some_and(|st| st.phase != "idle" || st.queued_turns > 0)
+        {
+            slots
+                .latest
+                .insert(key.to_owned(), (revision, Arc::clone(&event)));
+        } else {
+            slots.latest.remove(key);
+        }
         if transition || self.frames.receiver_count() == 0 {
             slots.pending.remove(key);
             if self.frames.receiver_count() > 0 {
-                self.publish_status(event, transition);
+                self.publish_status(&event, revision, transition);
             }
             return;
         }
         let Some(runtime) = slots.runtime.clone() else {
-            self.publish_status(event, false);
+            self.publish_status(&event, revision, false);
             return;
         };
-        slots.pending.insert(key.to_string(), event);
+        slots.pending.insert(key.to_string(), (revision, event));
         if !slots.flushing {
             slots.flushing = true;
             let bus = self.clone();
@@ -287,20 +369,21 @@ impl EventBus {
                         slots.flushing = false;
                         break;
                     }
-                    for (_, event) in slots.pending.drain() {
-                        bus.publish_status(event, false);
+                    for (_, (revision, event)) in slots.pending.drain() {
+                        bus.publish_status(&event, revision, false);
                     }
                 }
             });
         }
     }
 
-    fn publish_status(&self, mut event: Event, transition: bool) {
+    fn publish_status(&self, event: &Event, revision: u64, transition: bool) {
         let Some(mission) = event.mission_id.clone() else {
             return;
         };
-        let bytes = encode(&event, false);
+        let bytes = encode(event, false);
         let background = transition.then(|| {
+            let mut event = event.clone();
             // Preserve the status shape for existing consumers. The summary and
             // queued items also contain text from the active turn.
             if let Some(status) = event.run_status.as_mut() {
@@ -312,11 +395,13 @@ impl EventBus {
             encode(&event, false)
         });
         let _ = self.frames.send(Arc::new(Frame {
-            workspace: event.workspace_id,
+            workspace: event.workspace_id.clone(),
             sequence: None,
             bytes,
             delivery: Delivery::Status {
                 mission,
+                worker: event.worker_id.clone(),
+                revision,
                 background,
             },
         }));
@@ -475,8 +560,18 @@ mod tests {
             tick(worker, "thinking", "latest");
         }
         assert!(rx.try_recv().is_err());
+        let reader = Principal::operator(ws.clone(), "op");
+        let snapshot = sup.focus_snapshot(&reader, &mid);
+        assert_eq!(snapshot.pending.len(), 2);
+        for event in snapshot.pending.as_slice() {
+            assert_eq!(
+                event.run_status.as_ref().ok_or("missing status")?.detail,
+                "latest"
+            );
+        }
         for _ in 0..2 {
             let frame = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await??;
+            assert!(snapshot.covers(&frame, Some(&mid)));
             assert!(started.elapsed() >= Duration::from_millis(240));
             assert_eq!(
                 data(&frame.bytes)?["run_status"]["last_output_preview"],
@@ -485,9 +580,12 @@ mod tests {
         }
         tick(None, "thinking", "obsolete");
         tick(None, "idle", "done");
-        assert_eq!(data(&rx.try_recv()?.bytes)?["run_status"]["phase"], "idle");
+        let idle = rx.try_recv()?;
+        assert!(!snapshot.covers(&idle, Some(&mid)));
+        assert_eq!(data(&idle.bytes)?["run_status"]["phase"], "idle");
         tick(Some(&wid), "thinking", "cleared");
         sup.clear_run_state(&mid, Some(&wid));
+        assert_eq!(sup.focus_snapshot(&reader, &mid).pending.len(), 0);
         assert!(
             tokio::time::timeout(Duration::from_millis(300), rx.recv())
                 .await

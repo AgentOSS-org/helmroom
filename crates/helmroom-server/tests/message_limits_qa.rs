@@ -146,8 +146,10 @@ async fn large_chat_broadcast_and_mission_messages_round_trip() -> TestResult {
     let req = json!({ "body": body, "from_mission_id": alpha.id });
     let (status, text) = call(&url, Method::POST, &path, Some(req)).await?;
     assert_eq!(status, StatusCode::OK, "{text}");
-    let detail: MissionDetailResponse =
-        get(&url, &format!("/v1/missions/{}?lite=1", bravo.id.as_str())).await?;
+    let detail_path = format!("/v1/missions/{}", bravo.id.as_str());
+    let lite: MissionDetailResponse = get(&url, &format!("{detail_path}?lite=1")).await?;
+    assert!(lite.messages.is_empty());
+    let detail: MissionDetailResponse = get(&url, &detail_path).await?;
     assert!(detail.messages.iter().any(|m| m.body == body));
 
     let topology: TopologyResponse = get(&url, "/v1/topology").await?;
