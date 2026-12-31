@@ -20,6 +20,7 @@ Helmroom can now run a room that improves something step by step against a bench
 - **Use this machine's CLI logins inside sandbox VMs.** Turn on **Sync local CLI logins into VMs** on a sandbox profile, and the login file of an agent's Codex, Claude, Grok or Gemini CLI account is copied into that profile's VMs before its turn, so a subscription that is signed in here works there without a second sign-in. It is off until you turn it on and then holds for every Captain and crewmate on the profile. Only that one file is copied, one way, and never into the synced workspace. Antigravity (`agy`) keeps its login in a local daemon, so it cannot be copied. What is copied, the checks and the limits are in `docs/SANDBOXES.md`.
 
 ### Changed
+- The Linux desktop app tries smoother scrolling and falls back to the previous display mode on the next launch if it crashes. On all desktops, you can keep working while links open and downloads save.
 - Opening a crewmate’s room uses less data. Busy crews also send fewer updates while you’re reading another room.
 - **Smoother and quicker to use with a busy crew:** Scrolling and typing stay smooth while many agents are working, and switching between Captains and crewmates shows the room right away without anything jumping around. Going back to a room also brings you back to where you were reading.
 - **Rooms and messages appear right away:** A message you send is in the chat the moment you press Enter, and the rooms you use most open without waiting. Long crew lists also scroll smoothly.
