@@ -185,7 +185,7 @@ impl SparklineConfig {
                         "Provide between 2 and 32 finite numbers for a line sparkline.",
                     ));
                 }
-                let mut clean = Vec::with_capacity(self.values.len());
+                let mut clean = Vec::new();
                 for &v in &self.values {
                     clean.push(validate_finite("sparkline value", v)?);
                 }
@@ -1384,6 +1384,13 @@ pub struct RoleRoutingConfig {
 
 impl RoleRoutingConfig {
     pub fn validate(&self) -> Result<Self, CaptainError> {
+        if self.roles.len() > MAX_ROLE_PROFILE_OVERRIDES {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_ROLE_PROFILE_OVERRIDES} role routing rules are allowed."),
+                "Provide at most one routing rule per specialist role.",
+            ));
+        }
         if self.approved_free_models.len() > MAX_APPROVED_FREE_MODELS {
             return Err(CaptainError::new(
                 ErrorCode::InvalidInput,
@@ -1392,7 +1399,7 @@ impl RoleRoutingConfig {
             ));
         }
         let mut seen_roles = std::collections::HashSet::new();
-        let mut clean_roles = Vec::with_capacity(self.roles.len());
+        let mut clean_roles = Vec::new();
         for rr in &self.roles {
             let valid = rr.validate()?;
             if seen_roles.insert(valid.role) {
@@ -1800,7 +1807,7 @@ impl MissionProgressPayload {
             ));
         }
         let mut seen_roles = std::collections::HashSet::new();
-        let mut clean_role_profiles = Vec::with_capacity(self.role_profiles.len());
+        let mut clean_role_profiles = Vec::new();
         for rp in &self.role_profiles {
             let valid_rp = rp.validate()?;
             if seen_roles.insert(valid_rp.role) {
@@ -2509,5 +2516,23 @@ mod tests {
         assert_eq!(picked.provider, ProviderPlan::OpenRouter);
         assert_eq!(picked.model, "qwen/qwen3-coder:free");
         assert_eq!(picked.reasoning_effort, ReasoningEffort::Low);
+    }
+
+    #[test]
+    fn role_routing_rejects_oversized_role_list() {
+        let too_many = (0..=MAX_ROLE_PROFILE_OVERRIDES)
+            .map(|_| RoleRouting {
+                role: WorkerRole::Scout,
+                strategy: RoleStrategy::Cheapest,
+                entries: Vec::new(),
+                avoid_author_provider: false,
+            })
+            .collect();
+        let cfg = RoleRoutingConfig {
+            roles: too_many,
+            allow_any_free_models: false,
+            approved_free_models: Vec::new(),
+        };
+        assert_eq!(cfg.validate().unwrap_err().code, ErrorCode::InvalidInput);
     }
 }
