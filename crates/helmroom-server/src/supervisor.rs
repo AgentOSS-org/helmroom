@@ -44,9 +44,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 
+use crate::events::{EventBus, Frame};
 use crate::live_probe::LiveUsageRefresher;
 use crate::run_paths::ObservedPaths;
 use crate::sandbox::SandboxManager;
+use crate::stdout_frame::StdoutLines;
 
 #[path = "supervisor_sandbox.rs"]
 mod sandbox_seam;
@@ -100,6 +102,7 @@ struct PendingCrewReport {
 
 #[derive(Debug)]
 struct PendingCaptainWake {
+    changed: Arc<Notify>,
     entries: Vec<PendingCrewReport>,
     started_at: std::time::Instant,
     last_updated_at: std::time::Instant,
@@ -192,7 +195,7 @@ pub struct Supervisor {
     store: Arc<CaptainStore>,
     mode: RuntimeMode,
     daemon_url: String,
-    events_tx: broadcast::Sender<Event>,
+    events_tx: EventBus,
     usage_refresher: Arc<LiveUsageRefresher>,
     provider_probe_cache: Mutex<Option<(Instant, Vec<ProviderStatus>)>>,
     /// When each provider's CLI was last found for a workspace, so sending a message does not search PATH again.
@@ -212,7 +215,7 @@ pub struct Supervisor {
     last_skills_fingerprints: Mutex<HashMap<String, String>>,
     active_worker_slots: Arc<Mutex<usize>>,
     slot_notify: Arc<Notify>,
-    last_published_seq: AtomicI64,
+    published: Mutex<HashMap<WorkspaceId, i64>>,
     bg_queued_timeout_secs: AtomicU64,
     bg_idle_timeout_secs: AtomicU64,
     post_result_grace_secs: AtomicU64,
@@ -255,11 +258,11 @@ impl std::fmt::Debug for Supervisor {
 impl Supervisor {
     #[must_use]
     pub fn new(store: Arc<CaptainStore>, mode: RuntimeMode, daemon_url: String) -> Self {
-        let (events_tx, _) = broadcast::channel(512);
+        let events_tx = EventBus::new(broadcast::channel(512).0);
         let initial_seq = store
             .max_event_seq(&WorkspaceId::default_workspace())
             .unwrap_or(0);
-        let usage_refresher = Arc::new(LiveUsageRefresher::new(
+        let usage_refresher = Arc::new(LiveUsageRefresher::with_bus(
             Arc::clone(&store),
             events_tx.clone(),
         ));
@@ -285,7 +288,10 @@ impl Supervisor {
             last_skills_fingerprints: Mutex::new(HashMap::new()),
             active_worker_slots: Arc::new(Mutex::new(0)),
             slot_notify: Arc::new(Notify::new()),
-            last_published_seq: AtomicI64::new(initial_seq),
+            published: Mutex::new(HashMap::from([(
+                WorkspaceId::default_workspace(),
+                initial_seq,
+            )])),
             terminals: Arc::default(),
             sandbox_manager: std::sync::OnceLock::new(),
             sandbox_runs: Arc::new(Mutex::new(HashMap::new())),
@@ -906,21 +912,31 @@ impl Supervisor {
         if self.mode != RuntimeMode::Live {
             return 0;
         }
-        let Ok(inflight) = self.store.list_inflight_workers_all_workspaces() else {
+        let now_secs = SystemClock.now().unix_secs();
+        let cutoff = if on_startup {
+            i64::MAX
+        } else {
+            now_secs.saturating_sub(10)
+        };
+        let Ok(inflight) = self.store.inflight_worker_ids(cutoff) else {
             return 0;
         };
-        let now_secs = SystemClock.now().unix_secs();
         let mut recovered = 0usize;
         let mut touched_workspaces: HashMap<WorkspaceId, ()> = HashMap::new();
-        for w in inflight {
-            let tracked = self.active_worker_tasks.lock().contains_key(&w.id);
-            if tracked {
+        for (workspace, id) in inflight {
+            if self.active_worker_tasks.lock().contains_key(&id) {
                 continue;
             }
-            if !on_startup && now_secs.saturating_sub(w.updated_at.unix_secs()) < 10 {
+            let sys = Principal::operator(workspace, "system:supervisor");
+            let Ok(w) = self.store.get_worker(&sys, &id) else {
+                continue;
+            };
+            if w.updated_at.unix_secs() > cutoff
+                || !matches!(w.state, WorkerState::Queued | WorkerState::Running)
+                || self.active_worker_tasks.lock().contains_key(&id)
+            {
                 continue;
             }
-            let sys = Principal::operator(w.workspace_id.clone(), "system:supervisor");
             let has_session = w
                 .session_id
                 .as_deref()
@@ -1014,7 +1030,7 @@ impl Supervisor {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                 sup.stop_unowned_runs().await;
-                let _ = sup.reconcile_orphaned_workers(false);
+                off_the_async_path(|| sup.reconcile_orphaned_workers(false));
                 let now_secs = SystemClock.now().unix_secs();
                 let snapshot: Vec<(WorkerId, ActiveWorkerTask)> = {
                     let guard = sup.active_worker_tasks.lock();
@@ -1278,26 +1294,13 @@ impl Supervisor {
 
     /// Kills processes whose agent was stopped, archived or removed without going through the supervisor.
     async fn stop_unowned_runs(&self) {
-        for run in self.store.list_unfinished_agent_runs().unwrap_or_default() {
-            let sys = Principal::operator(run.workspace_id.clone(), "system:supervisor");
-            let owned = self
-                .store
-                .get_mission(&sys, &run.mission_id)
-                .is_ok_and(|m| m.status == helmroom_core::types::MissionStatus::Active)
-                && run.worker_id.as_ref().is_none_or(|wid| {
-                    self.store
-                        .get_worker(&sys, wid)
-                        .is_ok_and(|w| !w.state.is_terminal())
-                });
-            if owned {
-                continue;
-            }
-            match run.worker_id {
-                Some(wid) => {
-                    self.terminate_worker_pids(&run.mission_id, &[wid], true)
-                        .await;
-                }
-                None => self.terminate_captain(&run.mission_id).await,
+        let Ok(unowned) = off_the_async_path(|| self.store.unowned_runs()) else {
+            return;
+        };
+        for (mission, worker) in unowned {
+            match worker {
+                Some(wid) => self.terminate_worker_pids(&mission, &[wid], true).await,
+                None => self.terminate_captain(&mission).await,
             }
         }
     }
@@ -1610,7 +1613,10 @@ impl Supervisor {
         let summary = format!("{} ({}): {}", status.phase, status.model, status.detail);
         // why: clients apply `run_status` directly, so events must leave in the same order the states were written
         let mut states = self.run_states.lock();
-        states.insert(key, status.clone());
+        let busy = status.is_busy();
+        let was_busy = states
+            .insert(key, status.clone())
+            .is_some_and(|old| old.is_busy());
         self.emit_run_state_event(
             workspace_id,
             mission_id,
@@ -1619,6 +1625,16 @@ impl Supervisor {
             SystemClock.now(),
             status,
         );
+        drop(states);
+        if was_busy != busy {
+            self.notify_pending_reports(mission_id);
+        }
+    }
+
+    fn notify_pending_reports(&self, mission_id: &MissionId) {
+        if let Some(wake) = self.pending_crew_reports.lock().get(mission_id) {
+            wake.changed.notify_one();
+        }
     }
 
     /// The sandbox note a status carries: the stage while a turn runs, and the failure only on the error that follows it.
@@ -1653,24 +1669,28 @@ impl Supervisor {
         created_at: Timestamp,
         status: AgentRunStatus,
     ) {
-        let _ = self.events_tx.send(Event {
-            seq: self.last_published_seq.load(Ordering::Acquire),
-            workspace_id: workspace_id.clone(),
-            mission_id: Some(mission_id.clone()),
-            worker_id: worker_id.cloned(),
-            actor_type: if worker_id.is_some() {
-                "worker".to_string()
-            } else {
-                "captain".to_string()
+        self.events_tx.send(
+            Event {
+                // Like usage updates, a preview has no durable replay position.
+                seq: 0,
+                workspace_id: workspace_id.clone(),
+                mission_id: Some(mission_id.clone()),
+                worker_id: worker_id.cloned(),
+                actor_type: if worker_id.is_some() {
+                    "worker".to_string()
+                } else {
+                    "captain".to_string()
+                },
+                actor_id: worker_id
+                    .map(|w| w.as_str().to_string())
+                    .unwrap_or_else(|| mission_id.as_str().to_string()),
+                kind: "agent.state".to_string(),
+                summary,
+                created_at,
+                run_status: Some(status),
             },
-            actor_id: worker_id
-                .map(|w| w.as_str().to_string())
-                .unwrap_or_else(|| mission_id.as_str().to_string()),
-            kind: "agent.state".to_string(),
-            summary,
-            created_at,
-            run_status: Some(status),
-        });
+            false,
+        );
     }
 
     fn note_run_activity(
@@ -1979,6 +1999,7 @@ impl Supervisor {
         let key = run_state_key(mission_id, worker_id);
         self.run_states.lock().remove(&key);
         self.sandbox_notes.lock().remove(&key);
+        self.notify_pending_reports(mission_id);
     }
 
     #[must_use]
@@ -2329,22 +2350,31 @@ impl Supervisor {
         self.render_node_system_prompt(mission, worker, parent_name, project_name)
     }
 
+    pub(crate) fn subscribe_frames(&self) -> broadcast::Receiver<Arc<Frame>> {
+        self.events_tx.frames()
+    }
+
     pub fn publish_latest_events(&self, principal: &Principal, since_seq: i64) {
-        let cursor = if since_seq > 0 {
-            since_seq
-        } else {
-            self.last_published_seq.load(Ordering::Acquire)
-        };
-        if let Ok(events) = self.store.list_events_since(principal, cursor, 128) {
-            let mut max_seq = cursor;
-            for ev in events {
-                if ev.seq > max_seq {
-                    max_seq = ev.seq;
+        // The read, ordered sends and cursor advance form one operation. Different
+        // workspaces share SQLite sequence numbers but never share a cursor.
+        const PAGE: usize = 128;
+        let mut published = self.published.lock();
+        let cursor = published
+            .entry(principal.workspace_id.clone())
+            .or_insert(since_seq.max(0));
+        while let Ok(events) = self.store.list_events_since(principal, *cursor, PAGE) {
+            let more = events.len() == PAGE;
+            for event in events {
+                if let Some(mid) = &event.mission_id
+                    && event.kind.starts_with("worker.")
+                {
+                    self.notify_pending_reports(mid);
                 }
-                let _ = self.events_tx.send(ev);
+                *cursor = event.seq;
+                self.events_tx.send(event, true);
             }
-            if max_seq > cursor {
-                self.last_published_seq.fetch_max(max_seq, Ordering::AcqRel);
+            if !more {
+                break;
             }
         }
     }
@@ -5232,20 +5262,12 @@ impl Supervisor {
             };
             let turn_lock = sup.agent_turn_lock(&mission_id, None);
             let _turn_guard = turn_lock.lock().await;
-            let sys = Principal::operator(workspace_id.clone(), "system:supervisor");
             loop {
-                let remaining_active = sup.store.list_workers(&sys, Some(&mission_id)).ok().map_or(
-                    0usize,
-                    |workers| {
-                        workers
-                            .iter()
-                            .filter(|w| {
-                                w.parent_worker_id.is_none()
-                                    && matches!(w.state, WorkerState::Running | WorkerState::Queued)
-                            })
-                            .count()
-                    },
-                );
+                let remaining_active = off_the_async_path(|| {
+                    sup.store
+                        .active_direct_workers(&workspace_id, &mission_id)
+                        .unwrap_or_default()
+                });
                 let Some(batch) =
                     sup.pop_coalesced_batch(&workspace_id, &mission_id, None, remaining_active)
                 else {
@@ -7611,6 +7633,7 @@ impl Supervisor {
         let should_spawn = {
             let mut map = self.pending_crew_reports.lock();
             if let Some(wake) = map.get_mut(&mission_id) {
+                wake.changed.notify_one();
                 wake.last_updated_at = now;
                 let same_worker: Vec<(usize, Option<CrewReportKind>)> = wake
                     .entries
@@ -7636,6 +7659,7 @@ impl Supervisor {
                 map.insert(
                     mission_id.clone(),
                     PendingCaptainWake {
+                        changed: Arc::default(),
                         entries: vec![PendingCrewReport {
                             worker_id,
                             worker_name,
@@ -7655,67 +7679,73 @@ impl Supervisor {
         }
         let sup = Arc::clone(self);
         tokio::spawn(async move {
-            let sys = Principal::operator(workspace_id.clone(), "system:supervisor");
+            let prefix = format!("{}:", mission_id.as_str());
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 if sup.is_captain_busy(&mission_id) {
-                    sup.fold_pending_crew_reports_into_inbox(&workspace_id, &mission_id);
-                    return;
+                    break;
                 }
                 let snapshot = {
                     let map = sup.pending_crew_reports.lock();
-                    map.get(&mission_id).map(|w| {
-                        let has_failure =
-                            w.entries.iter().any(|e| e.kind == CrewReportKind::Failed);
-                        let has_explicit = w
-                            .entries
-                            .iter()
-                            .any(|e| e.kind == CrewReportKind::ExplicitMessage);
+                    map.get(&mission_id).map(|wake| {
+                        let urgent = wake.entries.iter().any(|e| {
+                            matches!(
+                                e.kind,
+                                CrewReportKind::Failed | CrewReportKind::ExplicitMessage
+                            )
+                        });
                         (
-                            w.started_at.elapsed(),
-                            w.last_updated_at.elapsed(),
-                            has_failure,
-                            has_explicit,
+                            Arc::clone(&wake.changed),
+                            wake.started_at,
+                            wake.last_updated_at,
+                            urgent,
                         )
                     })
                 };
-                let Some((since_start, since_last, has_failure, has_explicit)) = snapshot else {
+                let Some((changed, start, last, urgent)) = snapshot else {
                     return;
                 };
-
-                let active_direct = sup.store.list_workers(&sys, Some(&mission_id)).ok().map_or(
-                    0usize,
-                    |workers| {
-                        let states = sup.run_states.lock();
-                        workers
-                            .iter()
-                            .filter(|w| w.parent_worker_id.is_none())
-                            .filter(|w| {
-                                let wkey = run_state_key(&mission_id, Some(&w.id));
-                                let live_busy =
-                                    states.get(&wkey).is_some_and(AgentRunStatus::is_busy);
-                                live_busy
-                                    || matches!(w.state, WorkerState::Running | WorkerState::Queued)
-                            })
-                            .count()
-                    },
-                );
-
-                let ready_to_flush = if active_direct == 0 {
-                    since_last >= std::time::Duration::from_millis(1200)
-                } else if has_failure || has_explicit {
-                    since_last >= std::time::Duration::from_millis(4000)
-                        || since_start >= std::time::Duration::from_secs(15)
+                let quiet_until = last + Duration::from_millis(1200);
+                let deadline = if urgent {
+                    (last + Duration::from_secs(4)).min(start + Duration::from_secs(15))
                 } else {
-                    since_start >= std::time::Duration::from_secs(25)
+                    start + Duration::from_secs(25)
                 };
-
-                if ready_to_flush {
+                let now = Instant::now();
+                if now >= deadline {
                     break;
                 }
+                let next = if now < quiet_until {
+                    quiet_until.min(deadline)
+                } else {
+                    // A live turn can outlast its durable running state. Recheck
+                    // parentage without fetching prompts or holding a lock in SQLite.
+                    let live: Vec<_> = sup
+                        .run_states
+                        .lock()
+                        .iter()
+                        .filter_map(|(key, state)| {
+                            let id = key.strip_prefix(&prefix)?;
+                            (id != "captain" && state.is_busy()).then(|| id.to_owned())
+                        })
+                        .collect();
+                    let active = off_the_async_path(|| {
+                        sup.store
+                            .has_busy_direct_worker(&workspace_id, &mission_id, &live)
+                    });
+                    if matches!(active, Ok(false)) {
+                        break;
+                    }
+                    // Fallback for state changes made outside this supervisor.
+                    (now + Duration::from_secs(3)).min(deadline)
+                };
+                tokio::select! {
+                    _ = changed.notified() => {},
+                    _ = tokio::time::sleep_until(next.into()) => {},
+                }
             }
-
-            sup.fold_pending_crew_reports_into_inbox(&workspace_id, &mission_id);
+            off_the_async_path(|| {
+                sup.fold_pending_crew_reports_into_inbox(&workspace_id, &mission_id)
+            });
         });
     }
 
@@ -9369,7 +9399,7 @@ fn cleanup_run_files(stdout_path: &Path, stderr_path: &Path, exit_path: &Path) {
 fn drain_stdout_file(
     stdout_file: &mut Option<std::fs::File>,
     stdout_path: &Path,
-    pending: &mut Vec<u8>,
+    pending: &mut StdoutLines,
     provider: ProviderPlan,
     run_id: Option<&str>,
     skills_dir: &str,
@@ -9380,63 +9410,45 @@ fn drain_stdout_file(
     emitted_streaming: &mut bool,
     state_target: &mut RunStateTarget<'_>,
     flush_partial: bool,
-) -> bool {
-    let mut read_any = false;
+) -> usize {
+    let mut emit = |line: &str| {
+        process_harness_line(
+            line,
+            provider,
+            run_id,
+            skills_dir,
+            attached_skills,
+            observed_pulled_skills,
+            observed_paths,
+            out,
+            emitted_streaming,
+            state_target,
+        );
+    };
     if stdout_file.is_none() && !stdout_path.as_os_str().is_empty() {
         *stdout_file = std::fs::File::open(stdout_path).ok();
     }
+    let mut read = 0;
     if let Some(file) = stdout_file.as_mut() {
         let mut buf = [0u8; 8192];
-        loop {
+        // Yield between chunks of backlog, but always drain through EOF at exit.
+        while flush_partial || read < STDOUT_QUANTUM {
             match file.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    read_any = true;
-                    pending.extend_from_slice(&buf[..n]);
+                    read += n;
+                    pending.push(&buf[..n], &mut emit);
                 }
             }
         }
     }
-    while let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
-        let mut raw_line: Vec<u8> = pending.drain(..=nl_pos).collect();
-        while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
-            raw_line.pop();
-        }
-        let line = String::from_utf8_lossy(&raw_line);
-        process_harness_line(
-            &line,
-            provider,
-            run_id,
-            skills_dir,
-            attached_skills,
-            observed_pulled_skills,
-            observed_paths,
-            out,
-            emitted_streaming,
-            state_target,
-        );
+    if flush_partial {
+        pending.finish(emit);
     }
-    if flush_partial && !pending.is_empty() {
-        let mut raw_line = std::mem::take(pending);
-        while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
-            raw_line.pop();
-        }
-        let line = String::from_utf8_lossy(&raw_line);
-        process_harness_line(
-            &line,
-            provider,
-            run_id,
-            skills_dir,
-            attached_skills,
-            observed_pulled_skills,
-            observed_paths,
-            out,
-            emitted_streaming,
-            state_target,
-        );
-    }
-    read_any
+    read
 }
+
+const STDOUT_QUANTUM: usize = 256 * 1024;
 
 fn is_waiting_bg_stderr(line: &str) -> bool {
     let low = line.to_ascii_lowercase();
@@ -9632,7 +9644,7 @@ async fn tail_detached_harness(
     let mut emitted_streaming = false;
     let mut stdout_file: Option<std::fs::File> = None;
     let mut stderr_file: Option<std::fs::File> = None;
-    let mut pending: Vec<u8> = Vec::new();
+    let mut pending = StdoutLines::default();
     let mut lost_process = false;
     let mut quiet_ticks = 0u32;
     let mut bg_wait_since: Option<std::time::Instant> = None;
@@ -9710,7 +9722,7 @@ async fn tail_detached_harness(
         }
         // why: reading the run files, parsing their lines and the writes that follow all block, so each pass runs off the async path and the other tasks on this thread keep moving
         let reattached = child.is_none();
-        let (out_active, err_res, tick_exit_code, pid_gone) = off_the_async_path(|| {
+        let (out_bytes, err_res, tick_exit_code, pid_gone) = off_the_async_path(|| {
             // why: a process seen alive here may end before its exit file is read below, and then the next pass finds it gone
             let pid_gone = reattached && (pid == 0 || !is_os_pid_or_group_alive(pid));
             let out_active = drain_stdout_file(
@@ -9731,6 +9743,7 @@ async fn tail_detached_harness(
             let err_res = drain_stderr_preview(&mut stderr_file, stderr_path, state_target);
             (out_active, err_res, read_exit_code(exit_path), pid_gone)
         });
+        let out_active = out_bytes > 0;
         if out_active {
             last_stdout_at = std::time::Instant::now();
             if out.final_reply.trim().is_empty() {
@@ -9865,7 +9878,16 @@ async fn tail_detached_harness(
             break;
         }
 
-        let sleep_ms = if quiet_ticks < 6 { 45 } else { 150 };
+        if out_bytes >= STDOUT_QUANTUM {
+            tokio::task::yield_now().await;
+            continue;
+        }
+        // Fast follow-up for a burst. Keep the quiet polling interval unchanged.
+        let sleep_ms = match quiet_ticks {
+            0..=1 => 15,
+            2..=4 => 60,
+            _ => 150,
+        };
         tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
     }
 
@@ -10080,7 +10102,7 @@ async fn run_harness_once_in_sandbox(
     let mut out = HarnessRunOutcome::default();
     let mut emitted_streaming = false;
     let mut stdout_file: Option<std::fs::File> = None;
-    let mut pending: Vec<u8> = Vec::new();
+    let mut pending = StdoutLines::default();
     let mut sandbox_stage = sandbox_seam::TurnStage::StartingVm;
     loop {
         let done = remote.done.is_cancelled();
@@ -10089,7 +10111,7 @@ async fn run_harness_once_in_sandbox(
             sandbox_stage = stage;
             sandbox_seam::report_stage(state_target, &remote, stage);
         }
-        off_the_async_path(|| {
+        let read = off_the_async_path(|| {
             drain_stdout_file(
                 &mut stdout_file,
                 &handle.stdout_path,
@@ -10109,7 +10131,11 @@ async fn run_harness_once_in_sandbox(
         if done {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        if read >= STDOUT_QUANTUM {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(if read > 0 { 15 } else { 120 })).await;
+        }
     }
     out.exit_code = read_exit_code_off_path(&handle.exit_path);
     out.stderr_raw = off_the_async_path(|| read_stderr_capped(&handle.stderr_path));

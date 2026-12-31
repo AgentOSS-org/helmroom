@@ -911,3 +911,241 @@ async fn open_ended_media_range_requests_stream_past_legacy_4mb_chunk_cap() {
 
     let _ = tx.send(true);
 }
+
+#[tokio::test]
+async fn thumbnails_keep_scope_dimensions_and_cache_identity()
+-> Result<(), Box<dyn std::error::Error>> {
+    use helmroom_core::auth::{ActorType, Principal, Scope};
+    use image::{DynamicImage, ImageFormat, ImageReader};
+    use std::io::Cursor;
+
+    let (url, state, tx, tmp) = spawn_test_server().await?;
+    let client = reqwest::Client::new();
+    let mission = create_mission(&client, &url, "Images").await?;
+    let other = create_mission(&client, &url, "Other").await?;
+    let root = state.store.shared_workspace_dir(&mission.id);
+    fs::create_dir_all(&root)?;
+    let endpoint = format!("{url}/v1/missions/{}/workspace/thumb", mission.id.as_str());
+    let src = root.join("wide.png");
+    let img = DynamicImage::new_rgb8(1200, 600);
+    img.save(&src)?;
+    let get = |path: &str| client.get(format!("{endpoint}?path={path}"));
+    let first = get("wide.png").send().await?;
+    assert_eq!(first.status(), 200);
+    assert_eq!(first.headers()["cache-control"], "private, max-age=3600");
+    assert_eq!(first.headers()["content-type"], "image/png");
+    let bytes = first.bytes().await?;
+    assert_eq!(
+        ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Png).into_dimensions()?,
+        (480, 240)
+    );
+    let cache = tmp.path().join("thumbnails");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("wide.png", root.join("alias.png"))?;
+        assert_eq!(bytes, get("alias.png").send().await?.bytes().await?);
+    }
+    let cached = fs::read_dir(&cache)?
+        .next()
+        .ok_or("missing thumbnail")??
+        .path();
+    let modified = fs::metadata(&cached)?.modified()?;
+    assert_eq!(bytes, get("wide.png").send().await?.bytes().await?);
+    assert_eq!(fs::metadata(&cached)?.modified()?, modified);
+    assert_eq!(fs::read_dir(&cache)?.count(), 1);
+    for (width, expected) in [(-1, 64), (2000, 1024)] {
+        let bytes = client
+            .get(format!("{endpoint}?path=wide.png&w={width}"))
+            .send()
+            .await?
+            .bytes()
+            .await?;
+        assert_eq!(image::load_from_memory(&bytes)?.width(), expected);
+    }
+    DynamicImage::new_rgb8(40, 30).save(&src)?;
+    let bytes = get("wide.png").send().await?.bytes().await?;
+    assert_eq!(image::load_from_memory(&bytes)?.width(), 40);
+    for path in ["small.webp", "small.jpg"] {
+        DynamicImage::new_rgb8(40, 30).save(root.join(path))?;
+        assert_eq!(get(path).send().await?.status(), 200);
+    }
+    for (name, body) in [
+        ("vector.svg", "<svg/>"),
+        ("report.pdf", "%PDF-1.7"),
+        ("bad.png", "broken"),
+    ] {
+        fs::write(root.join(name), body)?;
+        let response = get(name).send().await?;
+        assert_eq!(response.status(), 415);
+        assert!(
+            !response
+                .text()
+                .await?
+                .contains(root.to_string_lossy().as_ref())
+        );
+    }
+    assert_eq!(
+        get("wide.png")
+            .bearer_auth(uuid::Uuid::new_v4())
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    let op = Principal::operator(mission.workspace_id.clone(), "test");
+    let (_, token) = state.store.mint_token(
+        &op,
+        "other",
+        ActorType::Captain,
+        other.id.as_str(),
+        Some(&other.id),
+        None,
+        Scope::captain_scopes(),
+        None,
+    )?;
+    assert_eq!(
+        get("wide.png").bearer_auth(token).send().await?.status(),
+        403
+    );
+    assert!(get("../wide.png").send().await?.status().is_client_error());
+    #[cfg(unix)]
+    {
+        img.save(tmp.path().join("outside.png"))?;
+        std::os::unix::fs::symlink(tmp.path().join("outside.png"), root.join("link.png"))?;
+        assert!(get("link.png").send().await?.status().is_client_error());
+    }
+    tx.send(true)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lite_missions_and_forward_chat_keep_the_wire_schema()
+-> Result<(), Box<dyn std::error::Error>> {
+    use helmroom_core::Principal;
+    use helmroom_core::contract::{ListChatResponse, MissionDetailResponse};
+
+    let (url, state, tx, _tmp) = spawn_test_server().await?;
+    let client = reqwest::Client::new();
+    let mission = create_mission(&client, &url, "Delta").await?;
+    let op = Principal::operator(mission.workspace_id.clone(), "test");
+    let worker = state.store.spawn_worker(
+        &op,
+        &mission.id,
+        "Worker",
+        &"task".repeat(1024),
+        ProviderPlan::Claude,
+    )?;
+    let endpoint = format!("{url}/v1/missions/{}", mission.id.as_str());
+    let lite = client
+        .get(format!("{endpoint}?lite=true"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<MissionDetailResponse>()
+        .await?;
+    assert_eq!(lite.workers[0].id, worker.id);
+    assert!(lite.workers[0].prompt.is_empty());
+    assert_eq!(lite.workers[0].model, worker.model);
+    let full = client
+        .get(endpoint)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<MissionDetailResponse>()
+        .await?;
+    assert_eq!(full.workers[0].prompt, worker.prompt);
+    let mut ids = Vec::new();
+    for message in ["a", "b", "c", "d"] {
+        ids.push(
+            state
+                .store
+                .send_chat_message(&op, &mission.id, None, None, None, message)?
+                .id,
+        );
+    }
+    let forward = format!(
+        "{url}/v1/chat?mission_id={}&limit=2&after_id={}",
+        mission.id.as_str(),
+        ids[0]
+    );
+    let page = client
+        .get(&forward)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<ListChatResponse>()
+        .await?;
+    assert!(page.has_more);
+    assert_eq!(
+        page.messages.iter().map(|m| &m.id).collect::<Vec<_>>(),
+        [&ids[1], &ids[2]]
+    );
+    assert_eq!(
+        client
+            .get(format!("{forward}&before_id={}", ids[3]))
+            .send()
+            .await?
+            .status(),
+        400
+    );
+    tx.send(true)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "isolated thumbnail benchmark, run in release mode"]
+async fn thumbnail_latency() -> Result<(), Box<dyn std::error::Error>> {
+    let (url, state, tx, _tmp) = spawn_test_server().await?;
+    let client = reqwest::Client::new();
+    let mission = create_mission(&client, &url, "Images").await?;
+    let root = state.store.shared_workspace_dir(&mission.id);
+    fs::create_dir_all(&root)?;
+    image::RgbImage::from_fn(2560, 1440, |x, y| {
+        image::Rgb([
+            x.to_le_bytes()[0],
+            y.to_le_bytes()[0],
+            (x ^ y).to_le_bytes()[0],
+        ])
+    })
+    .save(root.join("large.png"))?;
+    let raw = format!(
+        "{url}/v1/missions/{}/workspace/raw?path=large.png",
+        mission.id.as_str()
+    );
+    let thumb = raw.replace("/raw?", "/thumb?");
+    for (name, url, count) in [
+        ("raw", &raw, 101),
+        ("cold", &thumb, 1),
+        ("cached", &thumb, 101),
+    ] {
+        let mut times = Vec::new();
+        let mut len = 0;
+        for _ in 0..count {
+            let start = std::time::Instant::now();
+            let bytes = client
+                .get(url)
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?;
+            len = bytes.len();
+            times.push(start.elapsed());
+        }
+        times.sort_unstable();
+        eprintln!(
+            "{name}: {len} bytes, p50 {:?}, p99 {:?}",
+            times[count / 2],
+            times[count * 99 / 100]
+        );
+    }
+    #[cfg(target_os = "linux")]
+    for line in fs::read_to_string("/proc/self/status")?
+        .lines()
+        .filter(|l| l.starts_with("VmHWM:") || l.starts_with("VmRSS:"))
+    {
+        eprintln!("{line}");
+    }
+    tx.send(true)?;
+    Ok(())
+}

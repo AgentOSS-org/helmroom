@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Helmroom can now run a room that improves something step by step against a benchmark, and you decide where each Captain's crew runs.
 
 ### New
+- Large rooms open faster and use less memory. When you reconnect, Helmroom can catch up on missed updates and show smaller previews of shared images.
 - **Hillclimb rooms.** Turn on Hillclimb in a Captain's header for work that is measured and repeated. A sheet at the top shows the benchmarks, the ideas tried and the brief. It cannot be turned off again for that room.
 - **Choose models for each role.** In a Hillclimb room, the Crew menu sets which models agents may start as scout, researcher, implementer, reviewer or evaluator, and whether every free model is allowed.
 - **Cards in the chat.** Captains and crew can post decisions, notices, media comparisons and A/B picks. Your click is saved and wakes the room.

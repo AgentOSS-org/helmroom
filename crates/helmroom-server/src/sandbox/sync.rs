@@ -9,6 +9,7 @@ use std::time::Duration;
 use helmroom_core::sandbox::{validate_guest_path, validate_synced_rel_path};
 use helmroom_core::{CaptainError, ErrorCode};
 use helmroom_store::SandboxArtifactDir;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::JoinSet;
 
 use super::{CancelToken, DriverContext, ExecSpec, SandboxDriver, exec_collect, sh_quote};
@@ -62,6 +63,29 @@ impl Default for SyncLimits {
             concurrency: 8,
         }
     }
+}
+
+// All VM syncs share one budget. Charge by KiB before reading, with a
+// little headroom for host or guest changes between listing and transfer.
+const PAYLOAD_KIB: usize = 64 * 1024;
+static PAYLOADS: Semaphore = Semaphore::const_new(PAYLOAD_KIB);
+
+async fn transfer_budget(
+    size: u64,
+    limit: u64,
+    cancel: &CancelToken,
+) -> Result<(SemaphorePermit<'static>, u64), CaptainError> {
+    let max = limit
+        .min(size.saturating_add(64 * 1024))
+        .min(PAYLOAD_KIB as u64 * 1024);
+    let units =
+        u32::try_from(max.div_ceil(1024)).map_err(|_| sync_error("Invalid transfer size."))?;
+    let permit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(cancelled()),
+        slot = PAYLOADS.acquire_many(units) => slot.map_err(|_|cancelled())?,
+    };
+    Ok((permit, max))
 }
 
 /// Size, modification time in seconds and executable bit of a file on one side.
@@ -502,10 +526,13 @@ pub async fn push_tree(
             let target = target.clone();
             let dir = Arc::clone(&dir);
             let dest = guest_path(guest_root, &rel)?;
-            let max = limits.max_file_bytes;
+            let cancel = cancel.clone();
             tasks.spawn(async move {
+                let (permit, max) = transfer_budget(sig.0, limits.max_file_bytes, &cancel).await?;
                 let read_rel = rel.clone();
-                let bytes = match blocking(move || dir.read(&read_rel, max)).await? {
+                let (_permit, result) =
+                    blocking(move || (permit, dir.read(&read_rel, max))).await?;
+                let bytes = match result {
                     Ok(bytes) => bytes,
                     // why: a file removed or turned into a link since the scan is simply not sent
                     Err(err)
@@ -632,8 +659,9 @@ pub async fn pull_tree(
             let target = target.clone();
             let dir = Arc::clone(&dir);
             let source = guest_path(guest_root, &rel)?;
-            let max = limits.max_file_bytes;
+            let cancel = cancel.clone();
             tasks.spawn(async move {
+                let (permit, max) = transfer_budget(sig.0, limits.max_file_bytes, &cancel).await?;
                 let bytes = target
                     .driver
                     .download(&target.ctx, &target.vm_id, &source, max)
@@ -641,6 +669,7 @@ pub async fn pull_tree(
                 let size = bytes.len() as u64;
                 let write_rel = rel.clone();
                 let host_sig = blocking(move || {
+                    let _permit = permit;
                     dir.write(&write_rel, &bytes, sig.2)?;
                     Ok::<_, CaptainError>(dir.stat(&write_rel))
                 })
@@ -734,6 +763,21 @@ pub async fn pull_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn large_sync_files_share_a_cancellable_budget() -> Result<(), CaptainError> {
+        let cancel = CancelToken::new();
+        let max = SyncLimits::default().max_file_bytes;
+        let (large, admitted) = transfer_budget(max, max, &cancel).await?;
+        assert_eq!(admitted, max);
+        assert!(PAYLOADS.try_acquire().is_err());
+        cancel.cancel();
+        assert!(transfer_budget(1, max, &cancel).await.is_err());
+        drop(large);
+        let (_slot, small) = transfer_budget(100, max, &CancelToken::new()).await?;
+        assert!(small >= 100 && small < max);
+        Ok(())
+    }
 
     #[test]
     fn only_plain_paths_outside_skipped_folders_are_synced() {
