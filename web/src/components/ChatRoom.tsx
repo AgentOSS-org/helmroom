@@ -46,7 +46,7 @@ import {
   olderWindowStart,
   tailCountAtBottom,
 } from "../lib/chatWindow";
-import { draftAfterSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
+import { draftAfterFailedSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
 import {
   collectCrewDescendants,
   countOpenCrew,
@@ -59,7 +59,9 @@ import {
   SILENT_RECEIPT_SHORT_LABEL,
 } from "../lib/silentReply";
 import { THINKING_LANE } from "../lib/paintLanes";
-import { dropRoomUi, getRoomUi, setRoomUi, useRoomUi } from "../lib/roomUiState";
+import { revokePendingPreview } from "../lib/pendingAttachment";
+import { messageRowKey } from "../lib/pendingChat";
+import { EVERY_ROOM, dropRoomUi, getRoomUi, setRoomUi, useRoomUi } from "../lib/roomUiState";
 import { createListHeights, useSkippingRows } from "../lib/rowHeights";
 import { getRoomRunState, useRoomRunState, useRoomRunValue } from "../lib/runStateStore";
 import {
@@ -156,7 +158,6 @@ interface Props {
   readonly planUsage: readonly PlanUsageSummary[];
   readonly providerMode: string;
   readonly syncingModels: boolean;
-  readonly openChatterSignal?: number;
   readonly onRefreshModels: () => Promise<void>;
   readonly onRefreshRoom?: () => Promise<void>;
   readonly onNavigateCaptain: () => void;
@@ -180,7 +181,7 @@ interface Props {
     readonly mission_id: string;
     readonly target_worker_id?: string | null;
     readonly body: string;
-    readonly attachments?: readonly string[];
+    readonly attachments?: readonly ChatAttachment[];
   }) => Promise<void>;
   readonly onUploadAttachment?:
     | ((missionId: string, file: File) => Promise<ChatAttachment>)
@@ -263,9 +264,14 @@ const READING_PLACE: readonly string[] = [
   "lastSeenThreadId",
 ];
 
+/** The message never left, so no answer to it will come. */
+function stopAwaitingReply(roomKey: string): void {
+  setRoomUi(roomKey, "awaitingReply", null);
+}
+
 /** Names what a row shows. A card that was answered or updated is a new row to anything that keeps row heights. */
 function rowIdOf(m: ChatMessage): string {
-  return m.card ? `${m.id}:${m.card.status}:${m.card.updated_at}` : m.id;
+  return m.card ? `${m.id}:${m.card.status}:${m.card.updated_at}` : messageRowKey(m);
 }
 
 /** Captains and the open Captain's crew, each by id. */
@@ -552,6 +558,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     <div
       className={`msg-row ${isHuman ? "msg-row-human" : "msg-row-agent"}`}
       data-row-id={rowIdOf(m)}
+      data-sending={m.sending ? "true" : undefined}
     >
       {!isHuman && (
         <AvatarPortrait
@@ -893,27 +900,30 @@ const LiveModelStatePill = memo(function LiveModelStatePill({
       };
     }
     if (isLiveQueued && runStatus) {
-      const cleanDetail = runStatus.detail.replace(/\.+$/, "");
+      const detail = runStatus.detail || "Queued";
+      const cleanDetail = detail.replace(/\.+$/, "");
       return {
         tone: "queued" as const,
-        label: busyElapsed ? `${cleanDetail} · ${busyElapsed}` : runStatus.detail,
-        tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runStatus.detail}`,
+        label: busyElapsed ? `${cleanDetail} · ${busyElapsed}` : detail,
+        tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${detail}`,
       };
     }
     if (isLiveRunning && runStatus) {
-      const cleanDetail = runStatus.detail.replace(/\.+$/, "");
+      // why: the daemon leaves the words out of a report about a Captain that was not open, so a room can open before they come
+      const detail = runStatus.detail || "Working...";
+      const cleanDetail = detail.replace(/\.+$/, "");
       const qSuffix = queuedTurns > 0 ? ` (+${queuedTurns})` : "";
       if (runHealth?.isStalled) {
         return {
           tone: "stalled" as const,
           label: `${runHealth.shortLabel}${qSuffix}`,
-          tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runHealth.label} · ${runStatus.detail}`,
+          tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runHealth.label} · ${detail}`,
         };
       }
       return {
         tone: "busy" as const,
-        label: busyElapsed ? `${cleanDetail} · ${busyElapsed}${qSuffix}` : `${runStatus.detail}${qSuffix}`,
-        tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runHealth?.label ?? runStatus.detail}`,
+        label: busyElapsed ? `${cleanDetail} · ${busyElapsed}${qSuffix}` : `${detail}${qSuffix}`,
+        tooltip: `${providerLabel(activeProvider)} · ${activeModelLabel} · ${runHealth?.label ?? detail}`,
       };
     }
     if (isThinking) {
@@ -1709,7 +1719,7 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
           const targetName = resolveMessageRecipientLabel(m, roomCaptain, directory);
           const peerTarget = buildPeerTargetForMessage(m, roomCaptain, directory);
           return (
-            <Fragment key={m.id}>
+            <Fragment key={messageRowKey(m)}>
               {divider && (
                 <div className="chat-divider" role="separator" aria-label={divider}>
                   <span className="chat-divider-label">{divider}</span>
@@ -1773,7 +1783,7 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
           const isExpanded = Boolean(expandedCheckpoints[m.id]);
           const hasSummary = isCompacted && m.body.trim().length > 0;
           return (
-            <Fragment key={m.id}>
+            <Fragment key={messageRowKey(m)}>
               {divider && (
                 <div className="chat-divider" role="separator" aria-label={divider}>
                   <span className="chat-divider-label">{divider}</span>
@@ -1822,7 +1832,7 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
           );
         }
         return (
-          <Fragment key={m.id}>
+          <Fragment key={messageRowKey(m)}>
             {divider && (
               <div className="chat-divider" role="separator" aria-label={divider}>
                 <span className="chat-divider-label">{divider}</span>
@@ -1839,7 +1849,7 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
               activeWorkerName={activeWorkerName}
               activeWorkerAvatar={activeWorkerAvatar}
               isPinned={Boolean(pinnedMessageIds?.has(m.id))}
-              onPinMessage={onPinMessage}
+              onPinMessage={m.sending ? undefined : onPinMessage}
             />
           </Fragment>
         );
@@ -1866,11 +1876,14 @@ interface ChatComposerProps {
     readonly mission_id: string;
     readonly target_worker_id?: string | null;
     readonly body: string;
-    readonly attachments?: readonly string[];
+    readonly attachments?: readonly ChatAttachment[];
   }) => Promise<void>;
   /** Only called when `hasCancelTurn` is set. */
   readonly onCancelTurn: (mode?: CancelTurnMode) => Promise<void>;
+  /** Told as soon as a message is on its way and in the room, before the daemon has answered. */
   readonly onAfterSend: (roomKey: string) => void;
+  /** Told when a message could not be sent and has been taken out of the room again. */
+  readonly onSendFailed: (roomKey: string) => void;
   readonly onComposerError: (msg: string | null, needsPlan: boolean) => void;
   readonly onClipboardPaste: (e: ClipboardEvent<HTMLTextAreaElement>) => void;
   readonly onClipboardKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
@@ -1893,6 +1906,7 @@ export const ChatComposer = memo(function ChatComposer({
   onSendChat,
   onCancelTurn,
   onAfterSend,
+  onSendFailed,
   onComposerError,
   onClipboardPaste,
   onClipboardKeyDown,
@@ -1928,8 +1942,8 @@ export const ChatComposer = memo(function ChatComposer({
     const sentAttachments = roomPending.filter(
       (item) => item.status === "ready" && item.uploaded !== null,
     );
-    const readyPaths = sentAttachments.map((item) => item.uploaded!.rel_path);
-    if ((!trimmed && readyPaths.length === 0) || isRoomSending(targetRoomKey) || uploadingNow) {
+    const uploaded = sentAttachments.map((item) => item.uploaded!);
+    if ((!trimmed && uploaded.length === 0) || isRoomSending(targetRoomKey) || uploadingNow) {
       return;
     }
     const tooLarge = messageTooLargeError(trimmed);
@@ -1940,20 +1954,30 @@ export const ChatComposer = memo(function ChatComposer({
     onComposerError(null, false);
     setRoomSending(targetRoomKey, true);
     try {
-      await onSendChat({
+      const sent = onSendChat({
         mission_id: missionId,
         target_worker_id: activeWorkerId,
         body: trimmed,
-        ...(readyPaths.length > 0 ? { attachments: readyPaths } : {}),
+        ...(uploaded.length > 0 ? { attachments: uploaded } : {}),
       });
-      setRoomDraft(targetRoomKey, draftAfterSend(getRoomDraft(targetRoomKey), sentDraft));
-      for (const item of sentAttachments) {
-        removeRoomAttachment(targetRoomKey, item.localId);
+      // why: the message is in the room now, so it leaves the box in the same frame and is never seen twice
+      setRoomDraft(targetRoomKey, "");
+      updateRoomAttachments(targetRoomKey, (items) =>
+        items.filter((item) => !sentAttachments.includes(item)),
+      );
+      onAfterSend(targetRoomKey);
+      try {
+        await sent;
+      } catch (eObj) {
+        setRoomDraft(targetRoomKey, draftAfterFailedSend(getRoomDraft(targetRoomKey), sentDraft));
+        updateRoomAttachments(targetRoomKey, (items) => [...sentAttachments, ...items]);
+        onSendFailed(targetRoomKey);
+        throw eObj;
       }
+      sentAttachments.forEach(revokePendingPreview);
       if (interruptActive && hasCancelTurn) {
         await onCancelTurn("deliver_queued");
       }
-      onAfterSend(targetRoomKey);
     } catch (eObj) {
       const msg = eObj instanceof Error ? eObj.message : "Failed to send message.";
       onComposerError(
@@ -2089,7 +2113,6 @@ export const ChatRoom = memo(function ChatRoom({
   planUsage,
   providerMode,
   syncingModels,
-  openChatterSignal = 0,
   onRefreshModels,
   onRefreshRoom,
   onNavigateCaptain,
@@ -2232,7 +2255,7 @@ export const ChatRoom = memo(function ChatRoom({
     "peekChatterOpen",
     false,
   );
-  const [chatterWidth, setChatterWidth] = useState<number>(() => {
+  const [savedChatterWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("captain.chatterWidth"));
       if (Number.isFinite(saved) && saved >= 280 && saved <= 920) {
@@ -2243,6 +2266,13 @@ export const ChatRoom = memo(function ChatRoom({
     }
     return 340;
   });
+  // why: rooms that stay drawn out of sight must have the width the reader chose in another one
+  const [chosenChatterWidth, setChatterWidth] = useRoomUi<number | null>(
+    EVERY_ROOM,
+    "chatterWidth",
+    null,
+  );
+  const chatterWidth = chosenChatterWidth ?? savedChatterWidth;
   const [resizingChatter, setResizingChatter] = useState(false);
   const chatterResizeOriginRef = useRef<{ startX: number; startW: number } | null>(null);
   const chatStageRef = useRef<HTMLDivElement | null>(null);
@@ -2288,7 +2318,6 @@ export const ChatRoom = memo(function ChatRoom({
   const modelAnchorRef = useRef<HTMLDivElement | null>(null);
   const telemetryAnchorRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const lastChatterSignalRef = useRef(0);
 
   // why: never render previous room messages while the newly selected room is loading
   const roomMessagesReady =
@@ -2509,13 +2538,6 @@ export const ChatRoom = memo(function ChatRoom({
   );
 
   useEffect(() => {
-    if (openChatterSignal > 0 && openChatterSignal !== lastChatterSignalRef.current) {
-      lastChatterSignalRef.current = openChatterSignal;
-      setPeekChatterOpen(true);
-    }
-  }, [openChatterSignal, setPeekChatterOpen]);
-
-  useEffect(() => {
     if (awaitingReply && agentReplyCount > awaitingReply.replyCount) {
       setAwaitingReply(null);
     }
@@ -2535,6 +2557,11 @@ export const ChatRoom = memo(function ChatRoom({
     [threadItems, threadStart, threadEnd],
   );
   const hiddenLocalThreadCount = threadStart;
+  const drawnRowCount = visibleThreadItems.length + (peekChatterOpen ? chatterVisibleCount : 0);
+  // what decides whether the room may stay drawn once it is left; see RoomPanes
+  useLayoutEffect(() => {
+    setRoomUi(currentRoomKey, "drawnRows", drawnRowCount);
+  }, [currentRoomKey, drawnRowCount]);
   const hiddenNewerCount = threadItems.length - threadEnd;
   const canLoadOlderThread = roomMessagesReady && (hiddenLocalThreadCount > 0 || hasMoreMessages);
 
@@ -2614,7 +2641,9 @@ export const ChatRoom = memo(function ChatRoom({
   }
 
   const lastChatterId = agentChatter[agentChatter.length - 1]?.id ?? "";
-  const lastThreadId = threadItems[threadItems.length - 1]?.id ?? "";
+  // why: a message keeps its row while the daemon confirms it, and that is no new message to anyone
+  const lastThreadItem = threadItems[threadItems.length - 1];
+  const lastThreadId = lastThreadItem ? messageRowKey(lastThreadItem) : "";
 
   const keepReaderPlace = useCallback((change: () => void) => {
     const el = scrollContainerRef.current;
@@ -4225,6 +4254,7 @@ export const ChatRoom = memo(function ChatRoom({
             onSendChat={stableSendChat}
             onCancelTurn={stableCancelTurn}
             onAfterSend={stableAfterSend}
+            onSendFailed={stopAwaitingReply}
             onComposerError={handleComposerError}
             onClipboardPaste={clipboardPaste.onPaste}
             onClipboardKeyDown={clipboardPaste.onKeyDown}

@@ -131,6 +131,8 @@ describe("laying the newest messages over the held ones", () => {
   });
 });
 
+const ROOM: RoomRef = { missionId: "m-1", workerId: null };
+
 /** A daemon with one room whose messages the test adds to, and answers that come when told to. */
 function fakeRoom(count: number) {
   const store = createRoomStore();
@@ -141,7 +143,8 @@ function fakeRoom(count: number) {
   const reader = createChatReader({
     store,
     isOpen: (key) => key === open,
-    read: (_room, limit) => {
+    // a daemon up to 1.3.0, which takes no notice of `afterId`
+    read: (_room, { limit }) => {
       limits.push(limit);
       return new Promise((resolve) => {
         waiting.push(() => resolve({ messages: all.slice(-limit), has_more: all.length > limit }));
@@ -153,42 +156,48 @@ function fakeRoom(count: number) {
       await Promise.resolve();
     }
   };
+  const answer = async () => {
+    waiting.shift()?.();
+    await settle();
+  };
   return {
     store,
     reader,
     limits,
+    /** Opens the room, and lets the reader find out that this daemon knows no `afterId`. */
+    async load() {
+      for (let i = 0; i < 2; i += 1) {
+        void reader.refresh(ROOM);
+        await answer();
+      }
+      limits.length = 0;
+    },
     say(n: number) {
       all = [...all, ...messages(n, all.length)];
     },
     leave: () => void (open = "elsewhere"),
-    async answer() {
-      waiting.shift()?.();
-      await settle();
-    },
+    answer,
     inFlight: () => waiting.length,
     shown: () => store.get("m-1:captain")?.messages ?? [],
   };
 }
-const ROOM: RoomRef = { missionId: "m-1", workerId: null };
 
-describe("reading a room after something was said in it", () => {
+describe("reading a room of an older daemon after something was said in it", () => {
   it("opens a room with a page, and reads only the newest 8 from then on", async () => {
     const room = fakeRoom(100);
-    void room.reader.refresh(ROOM);
-    await room.answer();
+    await room.load();
     assert.equal(room.shown().length, CHAT_PAGE_SIZE);
     room.say(1);
     void room.reader.refresh(ROOM);
     await room.answer();
-    assert.deepEqual(room.limits, [CHAT_PAGE_SIZE, CHAT_TAIL_SIZE]);
+    assert.deepEqual(room.limits, [CHAT_TAIL_SIZE]);
     assert.equal(room.shown().length, CHAT_PAGE_SIZE + 1);
     assert.equal(room.shown().at(-1)?.id, "c-100");
   });
 
   it("has one read under way at a time, and one more for everything said meanwhile", async () => {
     const room = fakeRoom(100);
-    void room.reader.refresh(ROOM);
-    await room.answer();
+    await room.load();
     for (let i = 0; i < 5; i += 1) {
       room.say(1);
       void room.reader.refresh(ROOM);
@@ -198,26 +207,24 @@ describe("reading a room after something was said in it", () => {
     assert.equal(room.inFlight(), 1, "one further read for the four that came during the first");
     await room.answer();
     assert.equal(room.inFlight(), 0);
-    assert.deepEqual(room.limits, [CHAT_PAGE_SIZE, CHAT_TAIL_SIZE, CHAT_TAIL_SIZE]);
+    assert.deepEqual(room.limits, [CHAT_TAIL_SIZE, CHAT_TAIL_SIZE]);
     assert.equal(room.shown().at(-1)?.id, "c-104");
   });
 
   it("reads a whole page when the newest 8 do not reach the messages it has", async () => {
     const room = fakeRoom(100);
-    void room.reader.refresh(ROOM);
-    await room.answer();
+    await room.load();
     room.say(20);
     void room.reader.refresh(ROOM);
     await room.answer();
     await room.answer();
-    assert.deepEqual(room.limits, [CHAT_PAGE_SIZE, CHAT_TAIL_SIZE, CHAT_PAGE_SIZE]);
+    assert.deepEqual(room.limits, [CHAT_TAIL_SIZE, CHAT_PAGE_SIZE]);
     assert.deepEqual(ids(room.shown()), ids(messages(80, 40)), "nothing is missing in between");
   });
 
   it("starts over from the newest page when even a page does not reach back far enough", async () => {
     const room = fakeRoom(100);
-    void room.reader.refresh(ROOM);
-    await room.answer();
+    await room.load();
     room.say(200);
     void room.reader.refresh(ROOM);
     await room.answer();
@@ -229,8 +236,7 @@ describe("reading a room after something was said in it", () => {
 
   it("reads back to the oldest card when cards may have changed where they stand", async () => {
     const room = fakeRoom(100);
-    void room.reader.refresh(ROOM);
-    await room.answer();
+    await room.load();
     const card = { id: "k-1" } as NonNullable<ChatMessage["card"]>;
     const held = room.store.get("m-1:captain")!;
     room.store.put("m-1:captain", {
@@ -239,7 +245,7 @@ describe("reading a room after something was said in it", () => {
     });
     void room.reader.refresh(ROOM, "cards");
     await room.answer();
-    assert.deepEqual(room.limits, [CHAT_PAGE_SIZE, 20]);
+    assert.deepEqual(room.limits, [20]);
   });
 
   it("drops the further read of a room that was left meanwhile", async () => {

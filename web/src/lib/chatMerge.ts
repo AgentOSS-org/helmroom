@@ -105,10 +105,31 @@ export function mergeNewest(held: ChatPage, page: ChatPage): ChatPage | null {
   };
 }
 
-/** Adds one message at the end, unless it is there already. */
-export function appendMessage(
+/**
+ * Puts one message where it belongs by its time: the newest at the end, and one already held in its own
+ * place, for a card that was answered. A message older than all the held ones is left out, since the
+ * ones between are not held either.
+ */
+export function insertMessage(
   held: readonly ChatMessage[],
   message: ChatMessage,
 ): readonly ChatMessage[] {
-  return held.some((m) => m.id === message.id) ? held : [...held, message];
+  const at = held.findIndex((m) => m.id === message.id);
+  if (at !== -1) {
+    const cur = held[at]!;
+    if (sameChatMessage(cur, message)) {
+      return held;
+    }
+    const out = held.slice();
+    out[at] = cur.client_key ? { ...message, client_key: cur.client_key } : message;
+    return out;
+  }
+  let place = held.length;
+  while (place > 0 && held[place - 1]!.created_at > message.created_at) {
+    place -= 1;
+  }
+  if (place === 0 && held.length > 0) {
+    return held;
+  }
+  return [...held.slice(0, place), message, ...held.slice(place)];
 }

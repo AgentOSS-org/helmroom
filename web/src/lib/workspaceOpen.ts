@@ -98,6 +98,21 @@ export function describeFolderElsewhere(path: string, captainName: string): Work
   };
 }
 
+/** A message was not taken, and the reader has since gone to another room. */
+export function describeUnsentMessage(
+  captainName: string,
+  toCrewmate: boolean,
+  err: unknown,
+): WorkspaceNotice {
+  const where = toCrewmate ? `a crewmate of ${captainName}` : captainName;
+  return {
+    tone: "error",
+    title: `Your message to ${where} was not sent.`,
+    detail: `It is back in the message box of that room. ${extractErrorMessage(err, "The Helmroom daemon did not take it.")}`,
+    canBrowse: false,
+  };
+}
+
 /** The daemon could not be asked, or failed while reading. */
 export function describeOpenFailure(path: string, err: unknown): WorkspaceNotice {
   return {

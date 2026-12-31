@@ -574,6 +574,7 @@ const PlaneNode = memo(function PlaneNode({
                 name={name}
                 size={node.kind === "captain" ? 44 : 36}
                 isCaptain={node.kind === "captain"}
+                scaled
               />
               {node.depth >= 2 && (
                 <span className="plane-orb-depth mono" title={`Nested sub-crewmate at depth ${node.depth}`}>
@@ -617,6 +618,7 @@ const PlaneNode = memo(function PlaneNode({
                 name={name}
                 size={28}
                 isCaptain={node.kind === "captain"}
+                scaled
               />
               <div className="plane-node-ident">
                 <div className="plane-node-title-row">

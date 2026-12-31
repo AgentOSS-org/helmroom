@@ -24,6 +24,10 @@ export function messageBytes(message: ChatMessage): number {
 }
 
 export interface RoomChat extends ChatPage {
+  /** Messages sent from here that the daemon has not confirmed yet. `messages` never holds one of them. */
+  readonly pending: readonly ChatMessage[];
+  /** What the room shows: its messages, and the unconfirmed ones below them. */
+  readonly shown: readonly ChatMessage[];
   readonly bytes: number;
   /** True while a page of older messages is being read. */
   readonly loadingOlder: boolean;
@@ -31,13 +35,28 @@ export interface RoomChat extends ChatPage {
 
 type Listener = () => void;
 
+const NONE: readonly ChatMessage[] = [];
+
 export interface RoomStore {
   /** The room's messages, or null when none have been read or they were let go. */
   get(roomKey: string): RoomChat | null;
-  put(roomKey: string, page: ChatPage): void;
+  /** Replaces the room's messages. Its unconfirmed messages stay as they are unless new ones are given. */
+  put(roomKey: string, page: ChatPage, pending?: readonly ChatMessage[]): void;
+  /** Shows a message that is being sent, at once. */
+  say(roomKey: string, message: ChatMessage): void;
+  /** Takes back a message that could not be sent. */
+  unsay(roomKey: string, messageId: string): void;
   setLoadingOlder(roomKey: string, loading: boolean): void;
   /** Says which room is on screen. That room is never let go; the one it replaces is cut to the limits. */
   open(roomKey: string): void;
+  /** Says which rooms are drawn, on screen or out of sight. They are not let go either. */
+  keep(roomKeys: readonly string[]): void;
+  /** Whether the room is on screen or still drawn out of sight. */
+  isKept(roomKey: string): boolean;
+  /** The rooms held now. */
+  keys(): string[];
+  /** Runs `change`, and tells whoever draws a room about it once, however often the room changed. */
+  batch(change: () => void): void;
   forget(matches: (roomKey: string) => boolean): void;
   subscribe(roomKey: string, listener: Listener): () => void;
   readonly bytes: number;
@@ -49,7 +68,32 @@ export function createRoomStore(limits: RoomStoreLimits = ROOM_STORE_LIMITS): Ro
   const rooms = new Map<string, RoomChat>();
   const listeners = new Map<string, Set<Listener>>();
   let openKey = "";
+  let keptKeys: ReadonlySet<string> = new Set();
   let total = 0;
+  let batches = 0;
+  const changedInBatch = new Set<string>();
+
+  function sized(
+    page: ChatPage,
+    pending: readonly ChatMessage[],
+    loadingOlder: boolean,
+  ): RoomChat {
+    let bytes = 0;
+    for (const message of page.messages) {
+      bytes += messageBytes(message);
+    }
+    for (const message of pending) {
+      bytes += messageBytes(message);
+    }
+    return {
+      messages: page.messages,
+      hasMore: page.hasMore,
+      pending,
+      shown: pending.length === 0 ? page.messages : [...page.messages, ...pending],
+      bytes,
+      loadingOlder,
+    };
+  }
 
   /** Keeps the newest messages that fit in one room's limits, or null when not even the newest fits. */
   function cut(room: RoomChat): RoomChat | null {
@@ -69,7 +113,11 @@ export function createRoomStore(limits: RoomStoreLimits = ROOM_STORE_LIMITS): Ro
     if (from === room.messages.length) {
       return null;
     }
-    return { ...room, messages: room.messages.slice(from), hasMore: true, bytes };
+    return sized(
+      { messages: room.messages.slice(from), hasMore: true },
+      room.pending,
+      room.loadingOlder,
+    );
   }
 
   function set(roomKey: string, room: RoomChat | null): void {
@@ -86,41 +134,64 @@ export function createRoomStore(limits: RoomStoreLimits = ROOM_STORE_LIMITS): Ro
       if (total <= limits.totalBytes) {
         return;
       }
-      if (key !== openKey) {
+      if (key !== openKey && !keptKeys.has(key)) {
         set(key, null);
       }
     }
   }
 
   function tell(roomKey: string): void {
+    if (batches > 0) {
+      changedInBatch.add(roomKey);
+      return;
+    }
     for (const listener of Array.from(listeners.get(roomKey) ?? [])) {
       listener();
     }
   }
 
+  function change(roomKey: string, room: RoomChat): void {
+    set(roomKey, roomKey === openKey ? room : cut(room));
+    letGoOldest();
+    tell(roomKey);
+  }
+
   return {
     get: (roomKey) => rooms.get(roomKey) ?? null,
-    put(roomKey, page) {
+    put(roomKey, page, pending) {
       if (roomKey === "") {
         return;
       }
       const held = rooms.get(roomKey);
-      if (held && held.messages === page.messages && held.hasMore === page.hasMore) {
+      const waiting = pending ?? held?.pending ?? NONE;
+      if (
+        held &&
+        held.messages === page.messages &&
+        held.hasMore === page.hasMore &&
+        held.pending === waiting
+      ) {
         return;
       }
-      let bytes = 0;
-      for (const message of page.messages) {
-        bytes += messageBytes(message);
+      change(roomKey, sized(page, waiting, held?.loadingOlder ?? false));
+    },
+    say(roomKey, message) {
+      if (roomKey === "") {
+        return;
       }
-      const room: RoomChat = {
-        messages: page.messages,
-        hasMore: page.hasMore,
-        bytes,
-        loadingOlder: held?.loadingOlder ?? false,
-      };
-      set(roomKey, roomKey === openKey ? room : cut(room));
-      letGoOldest();
-      tell(roomKey);
+      const held = rooms.get(roomKey);
+      // why: a room whose first read is still under way shows the message too, and may well have older ones
+      const page = held ?? { messages: NONE, hasMore: true };
+      change(
+        roomKey,
+        sized(page, [...(held?.pending ?? NONE), message], held?.loadingOlder ?? false),
+      );
+    },
+    unsay(roomKey, messageId) {
+      const held = rooms.get(roomKey);
+      const left = held?.pending.filter((m) => m.id !== messageId);
+      if (held && left && left.length !== held.pending.length) {
+        change(roomKey, sized(held, left.length === 0 ? NONE : left, held.loadingOlder));
+      }
     },
     setLoadingOlder(roomKey, loading) {
       const held = rooms.get(roomKey);
@@ -144,6 +215,25 @@ export function createRoomStore(limits: RoomStoreLimits = ROOM_STORE_LIMITS): Ro
         set(roomKey, opened);
       }
       letGoOldest();
+    },
+    keep(roomKeys) {
+      keptKeys = new Set(roomKeys);
+      letGoOldest();
+    },
+    isKept: (roomKey) => roomKey === openKey || keptKeys.has(roomKey),
+    keys: () => Array.from(rooms.keys()),
+    batch(run) {
+      batches += 1;
+      try {
+        run();
+      } finally {
+        batches -= 1;
+        if (batches === 0) {
+          const changed = Array.from(changedInBatch);
+          changedInBatch.clear();
+          changed.forEach(tell);
+        }
+      }
     },
     forget(matches) {
       for (const key of Array.from(rooms.keys())) {

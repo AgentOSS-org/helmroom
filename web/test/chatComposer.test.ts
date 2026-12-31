@@ -18,7 +18,9 @@ const renders = installRenderCounter();
 const { act, createElement, useState } = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { ChatComposer } = await import("../src/components/ChatRoom");
-const { getRoomDraft } = await import("../src/lib/chatComposerStore");
+const { getRoomAttachments, getRoomDraft, updateRoomAttachments } = await import(
+  "../src/lib/chatComposerStore"
+);
 const { TYPING_ATTRIBUTE, TYPING_HOLD_MS, watchTyping } = await import("../src/lib/typingPause");
 renders.watch("ChatComposer", ChatComposer);
 
@@ -43,6 +45,7 @@ async function mountComposer(over: Partial<ComposerProps> = {}) {
   const pastes: unknown[] = [];
   const keys: unknown[] = [];
   const afterSend: string[] = [];
+  const failed: string[] = [];
   const props: ComposerProps = {
     roomKey,
     missionId: "m-1",
@@ -62,6 +65,9 @@ async function mountComposer(over: Partial<ComposerProps> = {}) {
     onCancelTurn: async () => {},
     onAfterSend: (key) => {
       afterSend.push(key);
+    },
+    onSendFailed: (key) => {
+      failed.push(key);
     },
     onComposerError: (msg) => {
       errors.push(msg);
@@ -117,6 +123,7 @@ async function mountComposer(over: Partial<ComposerProps> = {}) {
     pastes,
     keys,
     afterSend,
+    failed,
     redrawParent: () => redrawParent(),
     unmount,
   };
@@ -358,13 +365,14 @@ describe("sending never locks the message box", () => {
     assert.equal(c.box.disabled, false, "the text box is never disabled by a pending send");
     assert.equal(c.sendButton.disabled, true);
     assert.equal(c.sendButton.getAttribute("aria-label"), "Sending message");
-    assert.equal(c.box.value, "first", "the draft stays until the daemon has it");
+    assert.equal(c.box.value, "", "the message is in the room by now, so the box is free for the next one");
+    assert.deepEqual(c.afterSend, [c.roomKey]);
 
     await act(async () => {
-      typeText(c.box, " and more");
+      typeText(c.box, "and more");
       pressBackspace(c.box, 1);
     });
-    assert.equal(c.box.value, "first and mor");
+    assert.equal(c.box.value, "and mor");
     await act(async () => {
       pressEnter(c.box);
     });
@@ -373,9 +381,69 @@ describe("sending never locks the message box", () => {
     await act(async () => {
       finish();
     });
-    assert.equal(c.box.value, "and mor", "only the sent part is cleared");
+    assert.equal(c.box.value, "and mor", "what was typed meanwhile stays");
     assert.equal(c.sendButton.getAttribute("aria-label"), "Send message");
     assert.deepEqual(layoutWork(c.form), []);
+  });
+
+  it("puts the text back above what was typed meanwhile when a send fails", async () => {
+    let fail: (why: Error) => void = () => {};
+    const c = await mountComposer({
+      onSendChat: () =>
+        new Promise<void>((_resolve, reject) => {
+          fail = reject;
+        }),
+    });
+    await act(async () => {
+      typeText(c.box, "first");
+    });
+    await act(async () => {
+      pressEnter(c.box);
+    });
+    await act(async () => {
+      typeText(c.box, "second");
+    });
+    await act(async () => {
+      fail(new Error("The daemon went away."));
+    });
+    assert.equal(c.box.value, "first\nsecond");
+    assert.deepEqual(c.failed, [c.roomKey]);
+    assert.deepEqual(c.errors, [null, "The daemon went away."]);
+  });
+
+  it("takes the attached files along with the message, and gives them back when it fails", async () => {
+    const file = {
+      localId: "att-1",
+      name: "plan.md",
+      mimeType: "text/markdown",
+      sizeBytes: 3,
+      previewUrl: null,
+      status: "ready" as const,
+      uploaded: { rel_path: "chat/plan.md", name: "plan.md", mime_type: "text/markdown", size_bytes: 3 },
+      error: null,
+    };
+    let fail: (why: Error) => void = () => {};
+    const sent: SendPayload[] = [];
+    const c = await mountComposer({
+      onSendChat: (payload) => {
+        sent.push(payload);
+        return new Promise<void>((_resolve, reject) => {
+          fail = reject;
+        });
+      },
+    });
+    await act(async () => {
+      updateRoomAttachments(c.roomKey, () => [file]);
+    });
+    await act(async () => {
+      pressEnter(c.box);
+    });
+    assert.deepEqual(sent[0]?.attachments, [file.uploaded]);
+    assert.equal(getRoomAttachments(c.roomKey).length, 0);
+    await act(async () => {
+      fail(new Error("no"));
+    });
+    assert.deepEqual(getRoomAttachments(c.roomKey), [file]);
   });
 
   it("keeps the draft when a send fails or times out, reports why, and can send again", async () => {

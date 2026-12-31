@@ -201,6 +201,20 @@ export function setWorkerRunState(workerId: string, status: AgentRunStatus): voi
   commit(captainStates, withStatus(workerStates, workerId, status));
 }
 
+/** Forgets the status of a crewmate that has finished or is gone. */
+export function forgetWorkerRunState(workerId: string): void {
+  if (workerStates[workerId] !== undefined) {
+    const { [workerId]: _gone, ...rest } = workerStates;
+    commit(captainStates, rest);
+  }
+  for (const [missionId, crew] of heldCrews) {
+    if (crew[workerId] !== undefined) {
+      const { [workerId]: _gone, ...rest } = crew;
+      heldCrews.set(missionId, rest);
+    }
+  }
+}
+
 /** Forgets everything, for when the console closes. */
 export function resetRunStates(): void {
   heldCrews.clear();

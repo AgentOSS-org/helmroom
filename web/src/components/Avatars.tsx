@@ -1,4 +1,13 @@
-import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+  type KeyboardEvent,
+} from "react";
 import {
   HUB_PLATES,
   PLATE_COLORS,
@@ -12,7 +21,7 @@ import {
   type PlateColorId,
   type PlateId,
 } from "../lib/hubPlates";
-import type { PlateInk } from "../lib/hubPlateArt";
+import { PLATE_IMAGE_MAX_SIZE, PLATE_TICKS, plateImages, plateInk } from "../lib/plateImages";
 import "../styles/captain-edit.css";
 
 /** Every built-in icon, for callers that pick one at random. */
@@ -256,19 +265,6 @@ export const CaptainLogo = HelmroomLogo;
 /** Below this the corner ticks blur into the tile. */
 const TICKS_MIN_SIZE = 28;
 
-function plateInk(ink: PlateInk, color: PlateColor): string {
-  switch (ink) {
-    case "f":
-      return color.figure;
-    case "g":
-      return color.tile;
-    case "s":
-      return color.support;
-    case "h":
-      return color.hub;
-  }
-}
-
 function HubPlateArt({
   plate,
   color,
@@ -287,7 +283,7 @@ function HubPlateArt({
       )}
       {ticks && (
         <path
-          d="M6 10.8V9.8A3.8 3.8 0 0 1 9.8 6H10.8M34 29.2V30.2A3.8 3.8 0 0 1 30.2 34H29.2"
+          d={PLATE_TICKS}
           stroke={color.tick}
           strokeWidth="1.8"
           strokeLinecap="round"
@@ -313,16 +309,76 @@ function HubPlateArt({
   );
 }
 
+/** A built-in icon: drawn on the page at first, and shown as a picture from the moment that is ready. */
+function PlatePortrait({
+  avatarId,
+  name,
+  size,
+  isCaptain,
+  scaled,
+}: {
+  readonly avatarId: string;
+  readonly name: string;
+  readonly size: number;
+  readonly isCaptain: boolean;
+  readonly scaled: boolean;
+}) {
+  // why: the ticks come from the logo and mark command, so a Captain wears them and a crewmate does not
+  const ticks = isCaptain && size >= TICKS_MIN_SIZE;
+  const look = useMemo(() => ({ ...parsePlateAvatar(avatarId), size, ticks }), [avatarId, size, ticks]);
+  const asPicture = !scaled && size <= PLATE_IMAGE_MAX_SIZE;
+  const url = useSyncExternalStore(
+    plateImages.subscribe,
+    () => (asPicture ? plateImages.get(look) : null),
+    () => null,
+  );
+  const missing = asPicture && url === null;
+  useEffect(() => {
+    if (missing) {
+      plateImages.want(look);
+    }
+  }, [missing, look]);
+  if (url !== null) {
+    return (
+      <img
+        src={url}
+        width={size}
+        height={size}
+        alt={name}
+        decoding="sync"
+        draggable={false}
+        className="avatar-svg"
+      />
+    );
+  }
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="2 2 36 36"
+      fill="none"
+      role="img"
+      aria-label={name}
+      className="avatar-svg"
+    >
+      <HubPlateArt plate={look.plate} color={look.color} ticks={ticks} />
+    </svg>
+  );
+}
+
 export function AvatarPortrait({
   avatarId,
   name,
   size = 30,
   isCaptain = false,
+  scaled = false,
 }: {
   readonly avatarId?: string;
   readonly name: string;
   readonly size?: number;
   readonly isCaptain?: boolean;
+  /** True where the page can be zoomed around the icon, which only a drawing survives without a blur. */
+  readonly scaled?: boolean;
 }) {
   const emoji = extractEmojiGlyph(avatarId);
   if (emoji) {
@@ -349,20 +405,14 @@ export function AvatarPortrait({
       </span>
     );
   }
-  const { plate, color } = parsePlateAvatar(avatarId ?? name);
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="2 2 36 36"
-      fill="none"
-      role="img"
-      aria-label={name}
-      className="avatar-svg"
-    >
-      {/* why: the ticks come from the logo and mark command, so a Captain wears them and a crewmate does not */}
-      <HubPlateArt plate={plate} color={color} ticks={isCaptain && size >= TICKS_MIN_SIZE} />
-    </svg>
+    <PlatePortrait
+      avatarId={avatarId ?? name}
+      name={name}
+      size={size}
+      isCaptain={isCaptain}
+      scaled={scaled}
+    />
   );
 }
 

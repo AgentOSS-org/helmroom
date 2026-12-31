@@ -67,9 +67,9 @@ describe("opening a room", () => {
   const host = win.document.body.appendChild(win.document.createElement("div"));
   const root = createRoot(host as unknown as Element);
 
-  const title = () => host.querySelector(".chat-title")?.textContent ?? "";
-  const thread = () => host.querySelector(".chat-thread")?.textContent ?? "";
-  const loading = () => host.querySelector('[data-chat-loading-room="1"]') !== null;
+  const title = () => host.querySelector('.room-pane[data-place="here"] .chat-title')?.textContent ?? "";
+  const thread = () => host.querySelector('.room-pane[data-place="here"] .chat-thread')?.textContent ?? "";
+  const loading = () => host.querySelector('.room-pane[data-place="here"] [data-chat-loading-room="1"]') !== null;
   const captain = (id: string): FakeElement =>
     host.querySelector(`.captain-row-wrap[data-mission-id="${id}"] .captain-row`)!;
   const crew = (id: string): FakeElement =>
@@ -135,13 +135,13 @@ describe("opening a room", () => {
     click(captain("m-1"));
     await settle(() => daemon.chatReads().length > 0, "the read of the room");
     assert.deepEqual(reads().sort(), ["chat", "missions/m-1/workspace"]);
-    assert.equal(daemon.chatReads()[0]!.limit, 8);
+    assert.equal(daemon.chatReads()[0]!.afterId, "one-90");
   });
 
   it("reads one small page when a crewmate of the open Captain is opened, and nothing else", async () => {
-    for (const [id, said] of [
-      ["w-1-1", "crew-a says 6"],
-      ["w-1-2", "crew-b says 6"],
+    for (const [id, said, newest] of [
+      ["w-1-1", "crew-a says 6", "crew-a-6"],
+      ["w-1-2", "crew-b says 6", "crew-b-6"],
     ] as const) {
       const shown = click(crew(id));
       assert.equal(shown.title, `Crew ${id}`);
@@ -150,7 +150,7 @@ describe("opening a room", () => {
       await settle(() => daemon.chatReads().length > 0, "the read of the room");
       assert.deepEqual(reads(), ["chat"]);
       assert.deepEqual(daemon.chatReads(), [
-        { missionId: "m-1", workerId: id, limit: 8, beforeId: null },
+        { missionId: "m-1", workerId: id, limit: 60, beforeId: null, afterId: newest },
       ]);
       assert.equal(draws.count("room"), 1);
     }

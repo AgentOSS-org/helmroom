@@ -21,6 +21,7 @@ Helmroom can now run a room that improves something step by step against a bench
 ### Changed
 - Opening a crewmate’s room uses less data. Busy crews also send fewer updates while you’re reading another room.
 - **Smoother and quicker to use with a busy crew:** Scrolling and typing stay smooth while many agents are working, and switching between Captains and crewmates shows the room right away without anything jumping around. Going back to a room also brings you back to where you were reading.
+- **Rooms and messages appear right away:** A message you send is in the chat the moment you press Enter, and the rooms you use most open without waiting. Long crew lists also scroll smoothly.
 - **Help that fits on one screen.** `helmroom --help` now shows the commands most people need, grouped by what they are for, and `helmroom help --all` lists every command. You can type `helmroom captain` where you used to type `helmroom mission`, and everything you already use keeps working.
 
 ## [1.3.0] - 2026-12-30
