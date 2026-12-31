@@ -39,19 +39,22 @@ export function pageProbe() {
     CaptainSidebar: "aside.left-rail",
     CrewRail: "aside.right-rail",
   };
+  /** The first match in the room on screen, or else in the page. Rooms left a moment ago stay in the page out of sight. */
+  B.find = (selector) =>
+    document.querySelector(`.room-pane[data-place="here"] ${selector}`) ?? document.querySelector(selector);
   let propsKey = null;
   const lastProps = {};
   let inputSinceCommit = false;
   let lastPlaceholder = null;
   // why: the message box may draw for a keystroke or because its room turned busy or idle (the hint text says which); any other draw is one a live report or a parent forced on it
   const noteComposerRender = () => {
-    const placeholder = document.querySelector("textarea.composer-input")?.placeholder ?? null;
+    const placeholder = B.find("textarea.composer-input")?.placeholder ?? null;
     const why = placeholder !== lastPlaceholder ? "busyFlag" : inputSinceCommit ? "keystroke" : "other";
     lastPlaceholder = placeholder;
     B.composerRenders[why] += 1;
   };
   const readProps = (selector) => {
-    const el = document.querySelector(selector);
+    const el = B.find(selector);
     if (!el) {
       return null;
     }
@@ -107,7 +110,7 @@ export function pageProbe() {
       }
     }
     B.composerRenders = { keystroke: 0, busyFlag: 0, other: 0 };
-    lastPlaceholder = document.querySelector("textarea.composer-input")?.placeholder ?? null;
+    lastPlaceholder = B.find("textarea.composer-input")?.placeholder ?? null;
     inputSinceCommit = false;
   };
 
@@ -297,8 +300,7 @@ export function pageProbe() {
         if (done) {
           return;
         }
-        // why: rooms left a moment ago stay in the page out of sight, and the one on screen comes first
-        const heading = document.querySelector(".chat-title");
+        const heading = B.find(".chat-title");
         const title = heading?.textContent ?? "";
         const rows = heading?.closest(".chat-pane")?.querySelectorAll(".chat-thread .msg-row").length ?? 0;
         if (title === expectTitle && (!expectRows || rows > 0)) {

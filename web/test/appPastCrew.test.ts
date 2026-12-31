@@ -68,7 +68,7 @@ describe("Past crew is counted from the open Captain's whole crew", () => {
   const host = win.document.body.appendChild(win.document.createElement("div"));
   const root = createRoot(host as unknown as Element);
 
-  const title = () => host.querySelector(".chat-title")?.textContent ?? null;
+  const title = () => host.querySelector('.room-pane[data-place="here"] .chat-title')?.textContent ?? null;
   const pastSection = (): FakeElement | null => host.querySelector(".crew-past-section");
   const pastCount = () => pastSection()?.querySelector(".crew-past-count")?.textContent ?? null;
   const pastLoaded = () => pastSection()?.getAttribute("data-past-crew-loaded") ?? null;

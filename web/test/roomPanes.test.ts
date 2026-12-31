@@ -157,12 +157,52 @@ describe("the rooms kept drawn", () => {
     assert.ok(page.hidden("c"));
   });
 
-  it("stand in the page after the room on screen, so whatever looks for the room finds that one", async () => {
+  it("each stand in one place in the page, with only the room on screen marked as here", async () => {
     const page = await openPage();
-    for (const key of ["a", "b", "c", "a", "b"]) {
+    for (const key of ["a", "b", "c"]) {
       await page.open(key);
-      assert.equal(page.host.querySelector(".chat-pane")!.getAttribute("data-room"), key);
     }
+    const order = () => page.host.querySelectorAll(".chat-pane").map((el) => el.getAttribute("data-room"));
+    for (const key of ["a", "b", "c", "a"]) {
+      await page.open(key);
+      assert.deepEqual(order(), ["a", "b", "c"], "a browser lays out again what is moved");
+      const here = page.host.querySelectorAll('.room-pane[data-place="here"] .chat-pane');
+      assert.deepEqual(here.map((el) => el.getAttribute("data-room")), [key]);
+    }
+    await page.open(null);
+    assert.equal(page.host.querySelectorAll('.room-pane[data-place="away"]').length, 3);
+  });
+
+  it("are hidden by their frame alone where the browser can remember their layout", async () => {
+    const asked: string[] = [];
+    (globalThis as { CSS?: unknown }).CSS = {
+      supports: (property: string, value: string) => asked.push(`${property}: ${value}`) > 0,
+    };
+    try {
+      const page = await openPage();
+      await page.open("a");
+      await page.open("b");
+      assert.ok(!page.hidden("a"), "nothing makes the browser forget the layout");
+      assert.equal(page.pane("a")!.parentElement!.getAttribute("data-place"), "away");
+      assert.deepEqual([...page.running], ["b"], "and the room still runs nothing");
+      await page.open("a");
+      assert.ok(!page.hidden("a") && !page.hidden("b"));
+      assert.equal(page.pane("b")!.parentElement!.getAttribute("data-place"), "away");
+      assert.deepEqual([...new Set(asked)], ["content-visibility: hidden"]);
+    } finally {
+      delete (globalThis as { CSS?: unknown }).CSS;
+    }
+  });
+
+  it("let go of the keyboard, so that no key presses something out of sight", async () => {
+    const page = await openPage();
+    await page.open("a");
+    const scroll = page.pane("a")!.querySelector(".chat-scroll")!;
+    await act(async () => scroll.focus());
+    assert.equal(win.document.activeElement, scroll);
+    await page.open("b");
+    assert.notEqual(win.document.activeElement, scroll);
+    assert.notEqual(win.document.activeElement, page.box("b"));
   });
 
   it("hand the keyboard to the new room's message box only when it was in the old one's", async () => {

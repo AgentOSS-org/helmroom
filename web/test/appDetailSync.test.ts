@@ -86,7 +86,7 @@ describe("the open room's detail is read when something only it carries changed"
     host
       .querySelectorAll(".crew-tree-row")
       .find((row) => row.querySelector(".crew-node-name")?.textContent === `Crew ${workerId}`) ?? null;
-  const contextShown = () => host.querySelector(".telemetry-ctx")?.textContent ?? null;
+  const contextShown = () => host.querySelector('.room-pane[data-place="here"] .telemetry-ctx')?.textContent ?? null;
   const captainLabel = () =>
     host.querySelector(`[data-mission-id="${OPEN}"] .captain-status-text`)?.textContent ?? null;
 
@@ -95,7 +95,7 @@ describe("the open room's detail is read when something only it carries changed"
       root.render(createElement(App));
     });
     await settle(
-      () => host.querySelector(".chat-title") !== null && crewRow("w-1-6") !== null,
+      () => host.querySelector('.room-pane[data-place="here"] .chat-title') !== null && crewRow("w-1-6") !== null,
       "the console to load",
     );
     // why: until the stream says it is open the console reads the room again every 3 seconds while anyone is busy
@@ -112,7 +112,7 @@ describe("the open room's detail is read when something only it carries changed"
 
   it("reads the detail once as the room opens", () => {
     assert.equal(detailReads(), 1);
-    assert.equal(host.querySelector(".chat-title")?.textContent, "Captain m-1");
+    assert.equal(host.querySelector('.room-pane[data-place="here"] .chat-title')?.textContent, "Captain m-1");
     assert.equal(contextShown(), "0%");
   });
 
@@ -253,10 +253,10 @@ describe("the open room's detail is read when something only it carries changed"
       crewRow("w-1-n3")?.querySelector(".crew-node-btn")?.click();
     });
     await settle(
-      () => host.querySelector(".task-banner")?.textContent.includes("Build part 3 of the thing") === true,
+      () => host.querySelector('.room-pane[data-place="here"] .task-banner')?.textContent.includes("Build part 3 of the thing") === true,
       "the crewmate's task",
     );
-    assert.equal(host.querySelector(".chat-title")?.textContent, "Crew w-1-n3");
+    assert.equal(host.querySelector('.room-pane[data-place="here"] .chat-title')?.textContent, "Crew w-1-n3");
   });
 
   it("reads it when the turn of the crewmate whose room is open ends, so that room's usage is current", async () => {

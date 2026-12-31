@@ -1,4 +1,4 @@
-import { Activity, useLayoutEffect, useRef, type ReactNode } from "react";
+import { Activity, useInsertionEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { CHAT_WINDOW_TAIL_MAX } from "../lib/chatWindow";
 import type { RoomStore } from "../lib/roomStore";
 import { getRoomUi } from "../lib/roomUiState";
@@ -44,6 +44,15 @@ function isMessageBox(el: Element | null): boolean {
   return (el?.closest(".composer-input") ?? null) !== null;
 }
 
+/** Whether the browser can put part of a page out of sight and still remember where everything in it goes. */
+function remembersLayout(): boolean {
+  return (
+    typeof CSS !== "undefined" &&
+    typeof CSS.supports === "function" &&
+    CSS.supports("content-visibility", "hidden")
+  );
+}
+
 /**
  * Shows one room and keeps the ones opened just before it drawn out of sight, so that going back to one
  * only has to show it. A room out of sight is as it was when it was left: it runs no timers, listens for
@@ -83,6 +92,15 @@ export function RoomPanes({
   const shown = panes.current;
   const keptKeys = shown.map((p) => p.roomKey).join("\n");
 
+  // why: React puts a room out of sight with `display: none`, and the browser then forgets where everything in it goes. Working that out again takes WebKitGTK about 45 ms for a room with long messages. The frame around the room hides it instead (see `.room-pane` in console.css). This runs in the same step as React's own change, before the browser acts on it.
+  useInsertionEffect(() => {
+    if (remembersLayout()) {
+      for (const room of document.querySelectorAll<HTMLElement>('.room-pane[data-place="away"] > *')) {
+        room.style.removeProperty("display");
+      }
+    }
+  }, [roomKey]);
+
   useLayoutEffect(() => {
     rooms.keep(keptKeys === "" ? [] : keptKeys.split("\n"));
   }, [rooms, keptKeys]);
@@ -90,22 +108,32 @@ export function RoomPanes({
 
   // why: the message box keeps the keyboard when a shortcut opens another room, as if it were one box
   useLayoutEffect(() => {
+    const active = document.activeElement as HTMLElement | null;
+    if ((active?.closest('.room-pane[data-place="away"]') ?? null) !== null) {
+      // why: a key must not press a button in a room that is out of sight
+      active!.blur();
+    }
     if (wasTyping.current && roomKey !== null) {
       wasTyping.current = false;
-      // the room on screen comes first in the page
       document
-        .querySelector<HTMLElement>(".room-stage .chat-pane .composer-input")
+        .querySelector<HTMLElement>('.room-pane[data-place="here"] .composer-input')
         ?.focus({ preventScroll: true });
     }
   }, [roomKey]);
 
   return (
     <>
-      {shown.map((p) => (
-        <Activity key={p.slot} mode={p.roomKey === roomKey ? "visible" : "hidden"}>
-          {p.room}
-        </Activity>
-      ))}
+      {/* why: the rooms stand in the page in the order of their places, because moving one makes the browser lay it out again */}
+      {[...shown]
+        .sort((a, b) => a.slot - b.slot)
+        .map((p) => {
+          const here = p.roomKey === roomKey;
+          return (
+            <div key={p.slot} className="room-pane" data-place={here ? "here" : "away"}>
+              <Activity mode={here ? "visible" : "hidden"}>{p.room}</Activity>
+            </div>
+          );
+        })}
     </>
   );
 }

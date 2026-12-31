@@ -53,7 +53,7 @@ describe("live events in the console", () => {
   const host = win.document.body.appendChild(win.document.createElement("div"));
   const root = createRoot(host as unknown as Element);
 
-  const thread = () => host.querySelector(".chat-thread")?.textContent ?? "";
+  const thread = () => host.querySelector('.room-pane[data-place="here"] .chat-thread')?.textContent ?? "";
   const emit = async (type: string, payload: Readonly<Record<string, unknown>>) => {
     await act(async () => {
       daemon.stream().emit(type, payload);

@@ -75,7 +75,7 @@ describe("the running console reads only the crews that changed", () => {
       root.render(createElement(App));
     });
     await settle(
-      () => host.querySelectorAll(".captain-row-wrap").length === CAPTAINS && host.querySelector(".chat-title") !== null,
+      () => host.querySelectorAll(".captain-row-wrap").length === CAPTAINS && host.querySelector('.room-pane[data-place="here"] .chat-title') !== null,
       "the console to load",
     );
   });
@@ -89,7 +89,7 @@ describe("the running console reads only the crews that changed", () => {
   it("reads the whole fleet once as it loads, as a light read", () => {
     assert.deepEqual(daemon.crewReads(), [{ missionId: null, lite: true }]);
     assert.deepEqual(daemon.fleetCrewReads(), [{ lite: true, terminalLimit: 48, activeOnly: false }]);
-    assert.equal(host.querySelector(".chat-title")?.textContent, "Captain m-1");
+    assert.equal(host.querySelector('.room-pane[data-place="here"] .chat-title')?.textContent, "Captain m-1");
     const stream = daemon.stream();
     for (const type of ["worker.spawned", "worker.running", "worker.ready_for_review", "worker.failed", "worker.aborted", "worker.destroyed"]) {
       assert.equal(stream.listensFor(type), true, `listens for ${type}`);

@@ -27,14 +27,15 @@ describe("sending a message", () => {
   let app: Awaited<ReturnType<typeof openConsole>>;
   const emit = (type: string, payload: Readonly<Record<string, unknown>>) =>
     app.act(async () => daemon.stream().emit(type, payload));
-  const box = () => app.host.querySelector(".chat-pane .composer-input") as unknown as FakeTextControl;
+  const box = () => app.room()?.querySelector(".composer-input") as unknown as FakeTextControl;
   const send = async (text: string) => {
     await app.act(async () => typeText(box(), text));
     await app.act(async () => void pressEnter(box()));
   };
   /** The rows of the open room that say `text`. */
   const rows = (text: string) =>
-    app.host
+    app
+      .room()!
       .querySelector(".chat-thread")!
       .querySelectorAll(".msg-row")
       .filter((r) => r.textContent.includes(text));
@@ -125,7 +126,7 @@ describe("sending a message", () => {
     answer();
     await app.settle(() => rows("will not make it").length === 0, "the message to go");
     assert.equal(box().value, "will not make it");
-    assert.ok(app.host.querySelector(".chat-pane")!.textContent.includes("The disk is full"));
+    assert.ok(app.room()!.textContent.includes("The disk is full"));
     daemon.failSends(null);
     await app.act(async () => setRoomDraft("m-1:captain", ""));
   });

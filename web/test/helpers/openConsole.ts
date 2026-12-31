@@ -37,16 +37,20 @@ export async function openConsole(win: FakeWindow) {
     });
   }
 
+  /** The room on screen; the ones left just before it are in the page too, out of sight. */
+  const room = () => host.querySelector('.room-pane[data-place="here"]');
+
   await act(async () => root.render(react.createElement(App)));
   return {
     act,
     host,
     settle,
     wait,
+    room,
     close: () => act(async () => root.unmount()),
     /** The text of the messages in the room on screen. */
-    thread: () => host.querySelector(".chat-thread")?.textContent ?? "",
-    title: () => host.querySelector(".chat-title")?.textContent ?? null,
+    thread: () => room()?.querySelector(".chat-thread")?.textContent ?? "",
+    title: () => room()?.querySelector(".chat-title")?.textContent ?? null,
     openCaptain: (missionId: string) =>
       act(async () => void host.querySelector(`[data-mission-id="${missionId}"] .captain-row`)?.click()),
     openCrewmate: (workerId: string) =>

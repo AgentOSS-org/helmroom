@@ -49,7 +49,7 @@ renders.watch("ChatRoom", ChatRoom);
 describe("rooms that are ready before they are opened, and after they are left", () => {
   let app: Awaited<ReturnType<typeof openConsole>>;
   const panes = () => app.host.querySelectorAll(".chat-thread");
-  const loading = () => app.host.querySelector('[data-chat-loading-room="1"]') !== null;
+  const loading = () => (app.room()?.querySelector('[data-chat-loading-room="1"]') ?? null) !== null;
   const captain = (id: string) => app.host.querySelector(`[data-mission-id="${id}"]`)!;
   const crewmate = (id: string) => app.host.querySelector(`[data-row-id="${id}"]`)!;
   /** Which rooms were read, as `Captain/crewmate`. */

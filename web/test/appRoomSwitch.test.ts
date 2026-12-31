@@ -67,9 +67,9 @@ describe("opening a room", () => {
   const host = win.document.body.appendChild(win.document.createElement("div"));
   const root = createRoot(host as unknown as Element);
 
-  const title = () => host.querySelector(".chat-title")?.textContent ?? "";
-  const thread = () => host.querySelector(".chat-thread")?.textContent ?? "";
-  const loading = () => host.querySelector('[data-chat-loading-room="1"]') !== null;
+  const title = () => host.querySelector('.room-pane[data-place="here"] .chat-title')?.textContent ?? "";
+  const thread = () => host.querySelector('.room-pane[data-place="here"] .chat-thread')?.textContent ?? "";
+  const loading = () => host.querySelector('.room-pane[data-place="here"] [data-chat-loading-room="1"]') !== null;
   const captain = (id: string): FakeElement =>
     host.querySelector(`.captain-row-wrap[data-mission-id="${id}"] .captain-row`)!;
   const crew = (id: string): FakeElement =>

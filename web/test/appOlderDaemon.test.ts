@@ -54,7 +54,7 @@ describe("the console with an older daemon", () => {
       await app.settle(() => app.thread().includes(`${body};`), body, 50);
     }
     assert.ok(app.thread().includes("old 85;"));
-    assert.equal(app.host.querySelector(".chat-thread")!.querySelectorAll(".msg-row").filter((r) => r.textContent.includes("two;")).length, 1);
+    assert.equal(app.room()!.querySelector(".chat-thread")!.querySelectorAll(".msg-row").filter((r) => r.textContent.includes("two;")).length, 1);
   });
 
   it("does not ask for newer messages by name again once the daemon has shown it cannot", async () => {
@@ -87,10 +87,10 @@ describe("the console with an older daemon", () => {
   });
 
   it("shows a sent message at once, and once", async () => {
-    const box = () => app.host.querySelector(".chat-pane .composer-input") as unknown as FakeTextControl;
+    const box = () => app.room()?.querySelector(".composer-input") as unknown as FakeTextControl;
     await app.act(async () => typeText(box(), "sent to an old one"));
     await app.act(async () => void pressEnter(box()));
-    const rows = () => app.host.querySelector(".chat-thread")!.querySelectorAll(".msg-row").filter((r) => r.textContent.includes("sent to an old one"));
+    const rows = () => app.room()!.querySelector(".chat-thread")!.querySelectorAll(".msg-row").filter((r) => r.textContent.includes("sent to an old one"));
     assert.equal(rows().length, 1);
     await emit("chat.message", {
       mission_id: "m-1",

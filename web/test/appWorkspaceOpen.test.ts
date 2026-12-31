@@ -103,7 +103,7 @@ describe("a path clicked in a chat room", () => {
   const host = win.document.body.appendChild(win.document.createElement("div"));
   const root = createRoot(host as unknown as Element);
 
-  const title = () => host.querySelector(".chat-title")?.textContent ?? null;
+  const title = () => host.querySelector('.room-pane[data-place="here"] .chat-title')?.textContent ?? null;
   const notice = (): FakeElement | null => host.querySelector("[data-workspace-notice]");
   const noticeTone = () => notice()?.getAttribute("data-workspace-notice") ?? null;
   const noticeRole = () => notice()?.getAttribute("role") ?? null;
@@ -130,7 +130,7 @@ describe("a path clicked in a chat room", () => {
   const fileShown = (path: string) => host.querySelector(`[data-workspace-file="${path}"]`) !== null;
   const linkTo = (path: string): FakeElement | null =>
     host
-      .querySelectorAll(".md-file-link")
+      .querySelectorAll('.room-pane[data-place="here"] .md-file-link')
       .find((el) => el.getAttribute("title") === `Open ${path} in Workspace`) ?? null;
   const paneCloseButton = (): FakeElement | null =>
     host
@@ -587,7 +587,7 @@ describe("a path clicked in a chat room", () => {
     /** Asks for the live models, which this stand-in daemon has no route for, so the console reports a failure. */
     async function failModelSync(): Promise<void> {
       if (host.querySelector(".mp-sync-btn") === null) {
-        await click(host.querySelector(".model-trigger"), "the model chooser");
+        await click(host.querySelector('.room-pane[data-place="here"] .model-trigger'), "the model chooser");
       }
       await click(host.querySelector(".mp-sync-btn"), "the button that syncs the models");
       await settle(() => loadError() !== null, "the failure to be reported");

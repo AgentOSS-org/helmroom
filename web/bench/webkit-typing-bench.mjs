@@ -125,7 +125,7 @@ function pageDriver(cfg) {
       await pause(50);
     }
   };
-  const box = () => document.querySelector("textarea.composer-input");
+  const box = () => __bench.find("textarea.composer-input");
   const setDraft = (text) => {
     const el = box();
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(el, text);

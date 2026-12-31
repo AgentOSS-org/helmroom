@@ -140,7 +140,7 @@ describe("a live status report draws only the row of the agent that sent it", ()
     await settle(
       () =>
         host.querySelectorAll(".captain-row-wrap").length === CAPTAINS &&
-        host.querySelector(".chat-title") !== null &&
+        host.querySelector('.room-pane[data-place="here"] .chat-title') !== null &&
         crewRows().length > OPEN_CREW - 1,
       "the console to load",
     );
@@ -296,7 +296,7 @@ describe("a live status report draws only the row of the agent that sent it", ()
     await act(async () => {
       captainRow("m-2")?.querySelector(".captain-row")?.click();
     });
-    await settle(() => host.querySelector(".chat-title")?.textContent === "Captain m-2", "the other room");
+    await settle(() => host.querySelector('.room-pane[data-place="here"] .chat-title')?.textContent === "Captain m-2", "the other room");
     assert.ok(draws().App > 0 && draws().CrewRail > 0, "opening a room does draw the console, so the zeros above are real");
     assert.deepEqual(store.getWorkerRunStates(), {}, "no status of the first Captain's crew is on screen");
     assert.equal(crewRows().length, 1 + 2);
@@ -305,7 +305,7 @@ describe("a live status report draws only the row of the agent that sent it", ()
       captainRow("m-1")?.querySelector(".captain-row")?.click();
     });
     await settle(
-      () => host.querySelector(".chat-title")?.textContent === "Captain m-1" && crewPill("w-1-2") === "Tool",
+      () => host.querySelector('.room-pane[data-place="here"] .chat-title')?.textContent === "Captain m-1" && crewPill("w-1-2") === "Tool",
       "the first room and its crew statuses",
     );
     assert.equal(crewPill("w-1-1"), null, "a crewmate the daemon reports nothing for shows no status");
