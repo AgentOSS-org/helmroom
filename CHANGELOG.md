@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-31
+
 ### New
 - **Read what a hillclimb is learning.** The Brief now shows every insight, disproven myth and piece of research with its full title. Click one to read the whole write-up, the idea it came from, the research behind it and the benchmarks that measured it.
 - **One set of Hillclimb roles for all your Captains.** Choose default models for each specialist role once in Settings (or with `helmroom progress roles --global`). Every Hillclimb Captain inherits them until you customize that Captain's Crew menu, and **Reset to global** restores the defaults at any time.
