@@ -138,6 +138,7 @@ import {
   type ReasoningEffort,
   type RespondChatCardRequest,
   type RoleRoutingConfig,
+  type RoleRoutingSource,
   type Worker,
   type WorkerDefaults,
 } from "../api/types";
@@ -228,10 +229,14 @@ interface Props {
   readonly onOpenSandboxControls?: (() => void) | undefined;
   readonly missionProgress?: MissionProgress | null | undefined;
   readonly missionRoleRouting?: RoleRoutingConfig | null | undefined;
+  readonly missionRoleRoutingSource?: RoleRoutingSource | null | undefined;
+  readonly defaultRoleRouting?: RoleRoutingConfig | null | undefined;
   readonly routingCrew?: readonly Worker[] | undefined;
   readonly onSaveRoleRouting?:
     | ((config: RoleRoutingConfig, missionId: string) => Promise<void>)
     | undefined;
+  readonly onSaveDefaultRoleRouting?: ((config: RoleRoutingConfig) => Promise<void>) | undefined;
+  readonly onResetRoleRouting?: (() => Promise<void>) | undefined;
   readonly onEnableHillclimb?: (() => Promise<void>) | undefined;
 }
 
@@ -2160,9 +2165,13 @@ export const ChatRoom = memo(function ChatRoom({
   onOpenSandboxControls,
   missionProgress = null,
   missionRoleRouting = null,
+  missionRoleRoutingSource = null,
+  defaultRoleRouting = null,
   routingCrew,
   onRespondCard,
   onSaveRoleRouting,
+  onSaveDefaultRoleRouting,
+  onResetRoleRouting,
   onEnableHillclimb,
 }: Props) {
   const roomOpen = mission !== null;
@@ -3756,11 +3765,16 @@ export const ChatRoom = memo(function ChatRoom({
                 onSaveDefaults={onSaveCrewDefaults}
                 onResetProjectDefaults={onResetProjectCrewDefaults}
                 missionId={activeMission.id}
+                captainName={activeMission.captain_name}
                 hillclimbEnabled={isHillclimbRoom}
                 captainProvider={activeMission.captain_provider}
                 crew={routingCrew ?? missionCrew}
                 roleRouting={missionRoleRouting}
+                roleRoutingSource={missionRoleRoutingSource}
+                defaultRoleRouting={defaultRoleRouting}
                 onSaveRoleRouting={onSaveRoleRouting}
+                onSaveDefaultRoleRouting={onSaveDefaultRoleRouting}
+                onResetRoleRouting={onResetRoleRouting}
                 openSignal={roleRoutingOpenSignal}
               />
             )}
@@ -3892,6 +3906,7 @@ export const ChatRoom = memo(function ChatRoom({
         hillclimbEnabled={!activeWorker && isHillclimbRoom}
         captainName={activeMission.captain_name}
         roleRouting={missionRoleRouting}
+        roleRoutingSource={missionRoleRoutingSource}
         sheetOpen={progressSheetOpen}
         onToggleSheet={() => setProgressSheetOpen((v) => !v)}
         onOpenRoleRouting={
@@ -3908,6 +3923,9 @@ export const ChatRoom = memo(function ChatRoom({
           onClose={() => setProgressSheetOpen(false)}
           crew={missionCrew}
           roleRouting={missionRoleRouting}
+          roleRoutingSource={missionRoleRoutingSource}
+          sharedDir={sharedDir}
+          resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
           onSelectWorker={onNavigateWorker}
           onOpenWorkspaceFile={onOpenWorkspaceFile}
           onOpenRoleRouting={

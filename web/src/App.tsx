@@ -35,6 +35,7 @@ import type {
   ProviderStatus,
   RespondChatCardRequest,
   RoleRoutingConfig,
+  RoleRoutingSource,
   SandboxDetectResponse,
   SandboxInstance,
   SandboxKindInfo,
@@ -106,6 +107,7 @@ import {
   type LiveEventHandler,
 } from "./lib/eventStream";
 import { createSentEchoes, makePendingMessage } from "./lib/pendingChat";
+import { roleRoutingSourceOf } from "./lib/progress";
 import { applyMapRunEvents, seedMapRunStates, useMapAnyBusy } from "./lib/mapRunStates";
 import {
   ROOM_STORE_LIMITS,
@@ -289,6 +291,7 @@ const LiveChatRoom = memo(function LiveChatRoom({
   | "sharedDir"
   | "missionProgress"
   | "missionRoleRouting"
+  | "missionRoleRoutingSource"
 > & {
   readonly rooms: RoomStore;
   readonly views: CaptainViews;
@@ -308,6 +311,7 @@ const LiveChatRoom = memo(function LiveChatRoom({
       sharedDir={sharedDir}
       missionProgress={view.progress}
       missionRoleRouting={view.roleRouting}
+      missionRoleRoutingSource={view.roleRoutingSource}
     />
   );
 });
@@ -524,6 +528,7 @@ export function App() {
   const [providerStatuses, setProviderStatuses] = useState<readonly ProviderStatus[]>([]);
   const [planUsage, setPlanUsage] = useState<readonly PlanUsageSummary[]>([]);
   const [workerDefaults, setWorkerDefaults] = useState<WorkerDefaults>(INITIAL_WORKER_DEFAULTS);
+  const [defaultRoleRouting, setDefaultRoleRouting] = useState<RoleRoutingConfig | null>(null);
   const [liveModels, setLiveModels] = useState<readonly LiveModelInfo[]>([]);
   const [refreshingUsage, setRefreshingUsage] = useState(false);
   const [syncingModels, setSyncingModels] = useState(false);
@@ -600,6 +605,7 @@ export function App() {
   const sandboxInstancesSeqRef = useRef(0);
   const missionProgressSeqRef = useRef<Map<string, number>>(new Map());
   const missionRoleRoutingSeqRef = useRef<Map<string, number>>(new Map());
+  const defaultRoleRoutingSeqRef = useRef(0);
   const [fileModalOpen, setFileModalOpen] = useState(false);
   const [editingFile, setEditingFile] = useState<SharedFile | null>(null);
   const [leftRailCollapsed, setLeftRailCollapsed] = useState<boolean>(() => {
@@ -1590,7 +1596,10 @@ export function App() {
         if (seq < (missionRoleRoutingSeqRef.current.get(missionId) ?? 0)) {
           return;
         }
-        captainViews.update(missionId, { roleRouting: res.config ?? null });
+        captainViews.update(missionId, {
+          roleRouting: res.config ?? null,
+          roleRoutingSource: roleRoutingSourceOf(res),
+        });
         if (sseLiveRef.current) {
           reading.answered();
         }
@@ -1604,6 +1613,21 @@ export function App() {
     },
     [client, captainViews],
   );
+
+  /** Reads the global Hillclimb roles, which Settings edits and a Captain's Crew menu compares with. */
+  const refreshDefaultRoleRouting = useCallback(async () => {
+    const seq = ++defaultRoleRoutingSeqRef.current;
+    try {
+      const res = await client.getDefaultRoleRouting();
+      if (seq === defaultRoleRoutingSeqRef.current) {
+        setDefaultRoleRouting((prev) => keepIfSameJson(prev, res.config));
+      }
+    } catch (eObj) {
+      if (seq === defaultRoleRoutingSeqRef.current && isNotFound(eObj)) {
+        setDefaultRoleRouting(null);
+      }
+    }
+  }, [client]);
 
   /** Reads everything about a room again, for after something was changed in it or events may have been missed. */
   const refreshActiveRoom = useCallback(
@@ -2391,6 +2415,19 @@ export function App() {
       }
     }, 120);
 
+    const onRoleRoutingUpdated: LiveEventHandler = (ev) => {
+      // why: an event about no Captain is about the global roles, which reach every Captain without its own
+      const about = ev?.mission_id ?? null;
+      captainViews.markStale(about, "roleRouting");
+      if (!about) {
+        void refreshDefaultRoleRouting();
+      }
+      const curMissionId = desiredMissionIdRef.current;
+      if (curMissionId && (!about || about === curMissionId)) {
+        void refreshMissionRoleRouting(curMissionId);
+      }
+    };
+
     const onSchedulesChanged = once(() => void refreshSchedules(), 250);
     const onSkillsUpdated = once(() => void refreshSkills(), 300);
     // why: a proposal changes no skill until it is approved, and then an event of its own says so; only the Skills page reads proposals
@@ -2454,6 +2491,10 @@ export function App() {
       onProgressChanged,
       "progress.updated",
       "progress.cleared",
+    );
+    on(
+      onRoleRoutingUpdated,
+      "role_routing.updated",
     );
     on(
       onContextEvent,
@@ -2569,6 +2610,8 @@ export function App() {
     refreshActiveChatOnly,
     refreshMissionDetail,
     refreshMissionProgress,
+    refreshMissionRoleRouting,
+    refreshDefaultRoleRouting,
     refreshMissionWorkspace,
     refreshPins,
     refreshPlanUsage,
@@ -2931,6 +2974,15 @@ export function App() {
   ]);
   const sandboxLoadError = sandboxProfilesError ?? sandboxInstancesError;
   const sandboxesInUse = sandboxProfiles.length > 0 || sandboxInstances.length > 0;
+  // why: only Settings and a Hillclimb room show the global roles, so nobody else pays for the read
+  const showsDefaultRoles =
+    (settingsOpen && settingsSection === "defaults") || Boolean(selectedMission?.hillclimb_enabled);
+  useEffect(() => {
+    if (auth?.authenticated && showsDefaultRoles) {
+      void refreshDefaultRoleRouting();
+    }
+  }, [auth?.authenticated, showsDefaultRoles, refreshDefaultRoleRouting]);
+
   const sandboxSettingsVisible = settingsOpen && settingsSection === "sandboxes";
 
   const openSandboxControls = useCallback(() => setSandboxControlsOpen(true), []);
@@ -3777,18 +3829,45 @@ export function App() {
     [client, refreshActiveRoom],
   );
 
+  /** Shows the roles a save has just answered. A read that was already under way is too old to replace them. */
+  const showSavedRoles = useCallback(
+    (missionId: string, roleRouting: RoleRoutingConfig, roleRoutingSource: RoleRoutingSource) => {
+      const seqs = missionRoleRoutingSeqRef.current;
+      seqs.set(missionId, (seqs.get(missionId) ?? 0) + 1);
+      captainViews.update(missionId, { roleRouting, roleRoutingSource });
+    },
+    [captainViews],
+  );
+
   const handleSaveRoleRouting = useCallback(
     async (config: RoleRoutingConfig, missionId: string) => {
       const res = await client.putMissionRoleRouting(missionId, config);
-      // why: a read that began before the save would bring the roles as they were before it
-      missionRoleRoutingSeqRef.current.set(
-        missionId,
-        (missionRoleRoutingSeqRef.current.get(missionId) ?? 0) + 1,
-      );
-      captainViews.update(missionId, { roleRouting: res.config });
+      showSavedRoles(missionId, res.config, "captain");
     },
-    [client, captainViews],
+    [client, showSavedRoles],
   );
+
+  const handleSaveDefaultRoleRouting = useCallback(
+    async (config: RoleRoutingConfig) => {
+      const res = await client.putDefaultRoleRouting(config);
+      defaultRoleRoutingSeqRef.current += 1;
+      setDefaultRoleRouting(res.config);
+      for (const m of missionsRef.current) {
+        if (captainViews.get(m.id).roleRoutingSource === "global") {
+          showSavedRoles(m.id, res.config, "global");
+        }
+      }
+    },
+    [client, captainViews, showSavedRoles],
+  );
+
+  const handleResetRoleRouting = useCallback(async () => {
+    const mid = desiredMissionIdRef.current;
+    if (mid) {
+      const res = await client.deleteMissionRoleRouting(mid);
+      showSavedRoles(mid, res.config, "global");
+    }
+  }, [client, showSavedRoles]);
 
   const handleEnableHillclimb = useCallback(async () => {
     const mid = desiredMissionIdRef.current;
@@ -4423,6 +4502,8 @@ export function App() {
               setWorkerDefaults(saved);
               await refreshWorkspace();
             }}
+            defaultRoleRouting={defaultRoleRouting}
+            onSaveDefaultRoleRouting={handleSaveDefaultRoleRouting}
             onResetProjectWorkerDefaults={async (projectId) => {
               const updated = await client.resetProjectWorkerDefaults(projectId);
               setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
@@ -4618,7 +4699,10 @@ export function App() {
                     onSendChat={handleSendChat}
                     routingCrew={missionWorkers}
                     onRespondCard={handleRespondCard}
+                    defaultRoleRouting={defaultRoleRouting}
                     onSaveRoleRouting={handleSaveRoleRouting}
+                    onSaveDefaultRoleRouting={handleSaveDefaultRoleRouting}
+                    onResetRoleRouting={handleResetRoleRouting}
                     onEnableHillclimb={handleEnableHillclimb}
                   />
                 </RoomPanes>

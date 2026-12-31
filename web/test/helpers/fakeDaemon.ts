@@ -225,6 +225,8 @@ export interface FakeDaemon {
     progress: MissionProgress | null,
     roleRouting: RoleRoutingConfig | null,
   ) => void;
+  /** Sets the global specialist roles. Until then their routes answer 404, as an older daemon does. */
+  readonly setDefaultRoles: (config: RoleRoutingConfig) => void;
   /** Sets what one Captain's shared workspace holds. Until this is called for a Captain, its workspace routes answer 404. */
   readonly setWorkspace: (missionId: string, workspace: FakeWorkspace) => void;
   /** The shared files the console asked to read, as `<Captain id>:<path>`, in order. */
@@ -259,7 +261,40 @@ export function installFakeDaemon(
     string,
     { readonly progress: MissionProgress | null; readonly roleRouting: RoleRoutingConfig | null }
   >();
+  let defaultRoles: RoleRoutingConfig | null = null;
+  const ownRoles = new Map<string, RoleRoutingConfig>();
   const workspaces = new Map<string, FakeWorkspace>();
+
+  /** Answers the role routes the way a daemon that knows global roles does. */
+  const answerRoles = (path: string, method: string, body: unknown): Response | null => {
+    if (!defaultRoles) {
+      return null;
+    }
+    const stamp = { updated_by: "human", updated_at: 1_800_000_000 };
+    if (path === "/v1/settings/role-routing") {
+      if (method === "PUT") {
+        defaultRoles = body as RoleRoutingConfig;
+      }
+      return json({ config: defaultRoles, ...stamp });
+    }
+    const missionId = /^\/v1\/missions\/([^/]+)\/role-routing$/.exec(path)?.[1];
+    if (!missionId) {
+      return null;
+    }
+    if (method === "PUT") {
+      ownRoles.set(missionId, body as RoleRoutingConfig);
+    } else if (method === "DELETE") {
+      ownRoles.delete(missionId);
+    }
+    const own = ownRoles.get(missionId);
+    return json({
+      mission_id: missionId,
+      config: own ?? defaultRoles,
+      source: own ? "captain" : "global",
+      has_override: own !== undefined,
+      ...stamp,
+    });
+  };
 
   const notFound = (message: string, hint = "") =>
     json({ error: { code: "E_NOT_FOUND", message, hint } }, 404);
@@ -359,6 +394,10 @@ export function installFakeDaemon(
     }
     if (method === "POST" && path === "/v1/events/focus") {
       return knowsLiveReads ? new Response(null, { status: 204 }) : notFound("No such route.");
+    }
+    const roles = answerRoles(path, method, body);
+    if (roles) {
+      return roles;
     }
     if (method !== "GET") {
       return json({});
@@ -583,6 +622,9 @@ export function installFakeDaemon(
     },
     setHillclimb: (missionId, progress, roleRouting) => {
       hillclimbs.set(missionId, { progress, roleRouting });
+    },
+    setDefaultRoles: (config) => {
+      defaultRoles = config;
     },
     setWorkspace: (missionId, workspace) => {
       workspaces.set(missionId, workspace);

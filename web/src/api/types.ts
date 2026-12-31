@@ -1352,6 +1352,11 @@ export interface ProgressLearning {
   readonly idea_id?: string | null;
   readonly finding_ids?: readonly string[];
   readonly details?: string | null;
+  /** The full write-up, as a path in the Captain's shared workspace. */
+  readonly file_path?: string | null;
+  readonly benchmark_ids?: readonly string[];
+  readonly found_by?: string | null;
+  readonly found_by_role?: WorkerRole | null;
 }
 
 export interface ProgressSplit {
@@ -1457,11 +1462,29 @@ export interface RoleRoutingConfig {
   readonly approved_free_models: readonly string[];
 }
 
+/** Where a Captain's specialist roles come from: the defaults in Settings, or its own. */
+export type RoleRoutingSource = "global" | "captain";
+
 export interface MissionRoleRoutingResponse {
   readonly mission_id: string;
   readonly config: RoleRoutingConfig;
   readonly updated_by: string | null;
   readonly updated_at: number | null;
+  /** Left out by a daemon that knows no global default. */
+  readonly source?: RoleRoutingSource;
+  readonly has_override?: boolean;
+}
+
+/** The specialist roles every Hillclimb Captain starts with until it has its own. */
+export interface DefaultRoleRoutingResponse {
+  readonly config: RoleRoutingConfig;
+  readonly updated_by: string | null;
+  readonly updated_at: number | null;
+}
+
+/** What the console reads of `GET /v1/workspace`. */
+export interface WorkspaceResponse {
+  readonly default_role_routing?: RoleRoutingConfig;
 }
 
 export interface MissionProgress {

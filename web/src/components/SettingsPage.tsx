@@ -23,6 +23,7 @@ import {
   type ProviderPlan,
   type ProviderStatus,
   type ReasoningEffort,
+  type RoleRoutingConfig,
   type SandboxDetectResponse,
   type SandboxInstance,
   type SandboxKindInfo,
@@ -33,6 +34,7 @@ import {
 } from "../api/types";
 import { InlineConnectDrawer } from "./InlineConnectDrawer";
 import { Modal, isModalOpen } from "./Modal";
+import { RoleRoutingEditor } from "./RoleRoutingEditor";
 import { ProjectSandboxRow, SandboxPickerField } from "./SandboxPicker";
 import { SettingsSandboxesSection } from "./SettingsSandboxesSection";
 import {
@@ -48,6 +50,7 @@ import {
   writeManualDesktopRestartVersion,
   writeReloadGuardVersion,
 } from "../utils/daemonSync";
+import { EMPTY_ROLE_ROUTING, countConfiguredRoles } from "../lib/progress";
 import type { SandboxErrorText, SandboxSettingsRequest } from "../utils/sandboxes";
 import {
   INACTIVITY_PRESETS,
@@ -98,6 +101,9 @@ interface Props {
     readonly max_concurrent_workers: number;
   }) => Promise<void>;
   readonly onResetProjectWorkerDefaults?: ((projectId: string) => Promise<void>) | undefined;
+  /** The global Hillclimb roles; null while they have not been read, or when the daemon knows none. */
+  readonly defaultRoleRouting?: RoleRoutingConfig | null | undefined;
+  readonly onSaveDefaultRoleRouting?: ((config: RoleRoutingConfig) => Promise<void>) | undefined;
   readonly sandboxProfiles: readonly SandboxProfile[];
   readonly sandboxKinds: readonly SandboxKindInfo[];
   readonly sandboxInstances: readonly SandboxInstance[];
@@ -233,6 +239,122 @@ function authMethodBadge(acc: ProviderAccount): { readonly text: string; readonl
   }
 }
 
+/** The specialist roles every Hillclimb Captain starts with, until it is given its own from its Crew menu. */
+function DefaultRolesCard({
+  saved,
+  crewDefaults,
+  liveModels,
+  planUsage,
+  onSave,
+}: {
+  readonly saved: RoleRoutingConfig | null;
+  readonly crewDefaults: WorkerDefaults;
+  readonly liveModels: readonly LiveModelInfo[];
+  readonly planUsage: readonly PlanUsageSummary[];
+  readonly onSave: (config: RoleRoutingConfig) => Promise<void>;
+}) {
+  const [draft, setDraft] = useState<RoleRoutingConfig>(saved ?? EMPTY_ROLE_ROUTING);
+  const [dirty, setDirty] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  // why: the roles are read after the page opens, and a Captain's Crew menu can change them; an edit under way is kept
+  useEffect(() => {
+    if (!dirty) {
+      setDraft(saved ?? EMPTY_ROLE_ROUTING);
+    }
+  }, [saved, dirty]);
+
+  async function handleSave(e: FormEvent) {
+    e.preventDefault();
+    if (busy || !dirty) {
+      return;
+    }
+    setErr(null);
+    setStatus(null);
+    setBusy(true);
+    try {
+      await onSave(draft);
+      setDirty(false);
+      const count = countConfiguredRoles(draft);
+      setStatus(
+        count === 0
+          ? "Saved. Hillclimb Captains without their own roles now use the crew default for every role."
+          : `Saved. Hillclimb Captains without their own roles now start with ${count === 1 ? "this role" : `these ${count} roles`}.`,
+      );
+    } catch (eObj) {
+      setErr(eObj instanceof Error ? eObj.message : "Failed saving the Hillclimb roles.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="sp-section" data-default-hillclimb-roles>
+      <div className="sp-sec-head">
+        <div>
+          <div className="sp-sec-label">Default Hillclimb specialist roles</div>
+          <p className="sp-sec-hint">
+            Set these once. Every Hillclimb Captain starts with them, until you give a Captain its own
+            roles from the Crew menu in its header.
+          </p>
+        </div>
+      </div>
+      <form className="sp-card sp-form" onSubmit={(e) => void handleSave(e)}>
+        {saved === null ? (
+          <p className="rr-hint" role="status">
+            The global roles have not loaded yet. If this stays, restart Helmroom to finish an update.
+          </p>
+        ) : (
+          <>
+            <RoleRoutingEditor
+              value={draft}
+              onChange={(next) => {
+                setDraft(next);
+                setDirty(true);
+                setStatus(null);
+              }}
+              crewDefaults={crewDefaults}
+              liveModels={liveModels}
+              planUsage={planUsage}
+            />
+            {err && <div className="m-banner m-banner-err">{err}</div>}
+            {status && (
+              <div className="m-banner m-banner-ok" role="status">
+                {status}
+              </div>
+            )}
+            <div className="modal-actions">
+              {dirty && (
+                <button
+                  type="button"
+                  className="btn-pill btn-pill-ghost"
+                  disabled={busy}
+                  onClick={() => {
+                    setDirty(false);
+                    setErr(null);
+                  }}
+                >
+                  Discard changes
+                </button>
+              )}
+              <button
+                type="submit"
+                className="btn-pill btn-pill-accent"
+                data-action="save-default-roles"
+                disabled={busy || !dirty}
+              >
+                {busy ? "Saving..." : "Save Hillclimb roles"}
+              </button>
+            </div>
+          </>
+        )}
+      </form>
+    </section>
+  );
+}
+
 export function SettingsPage({
   section,
   theme,
@@ -262,6 +384,8 @@ export function SettingsPage({
   onUpdateDaemonConfig,
   onSaveWorkerDefaults,
   onResetProjectWorkerDefaults,
+  defaultRoleRouting = null,
+  onSaveDefaultRoleRouting,
   sandboxProfiles,
   sandboxKinds,
   sandboxInstances,
@@ -1462,6 +1586,16 @@ export function SettingsPage({
                   </button>
                 </div>
               </form>
+
+              {onSaveDefaultRoleRouting && (
+                <DefaultRolesCard
+                  saved={defaultRoleRouting}
+                  crewDefaults={workerDefaults}
+                  liveModels={liveModels}
+                  planUsage={planUsage}
+                  onSave={onSaveDefaultRoleRouting}
+                />
+              )}
 
               {projects.length > 0 && (
                 <section className="sp-section">
