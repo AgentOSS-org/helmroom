@@ -5,6 +5,7 @@ import { installFakeDaemon } from "./helpers/fakeDaemon";
 import { FakeEvent, installFakeDom } from "./helpers/fakeDom";
 import { makeMessage, makeMission, makeWorker } from "./helpers/fixtures";
 import { openConsole } from "./helpers/openConsole";
+import { installRenderCounter } from "./helpers/renderCounter";
 
 // why: a click on a Captain used to empty the chat, show "Loading conversation..." and build the whole room again;
 // this file runs the whole console and checks that a room is read before the click and is still there after the next one
@@ -28,6 +29,7 @@ crews.set(
 );
 
 const win = installFakeDom();
+const renders = installRenderCounter();
 const daemon = installFakeDaemon(missions, crews);
 for (const m of missions) {
   daemon.setChat(
@@ -40,6 +42,9 @@ for (const m of missions) {
 for (const n of [2, 3]) {
   daemon.setChat("m-1", [makeMessage(`c-w-${n}`, "m-1", { room_worker_id: `w-1-${n}`, body: `crew ${n};`, created_at: NOW_SECS - 100 })], `w-1-${n}`);
 }
+
+const { ChatRoom } = await import("../src/components/ChatRoom");
+renders.watch("ChatRoom", ChatRoom);
 
 describe("rooms that are ready before they are opened, and after they are left", () => {
   let app: Awaited<ReturnType<typeof openConsole>>;
@@ -132,6 +137,20 @@ describe("rooms that are ready before they are opened, and after they are left",
       await app.wait(100);
       assert.equal(panes().length, 3);
     }
+  });
+
+  it("does not draw a room again to show it, when nothing in it has changed", async () => {
+    for (const n of [2, 3, 2, 3]) {
+      await app.openCaptain(`m-${n}`);
+      await app.wait(300);
+    }
+    renders.reset();
+    for (const n of [2, 3, 2]) {
+      await app.openCaptain(`m-${n}`);
+      await app.wait(300);
+      assert.ok(app.thread().includes(`m-${n} says 3;`));
+    }
+    assert.equal(renders.count("ChatRoom"), 0);
   });
 
   it("draws only part of a crew of ninety, and still opens and marks the crewmate that is clicked", async () => {

@@ -78,6 +78,8 @@ import {
   type WorkersByMission,
 } from "./lib/fleetSync";
 import { createFrameBatcher } from "./lib/frameBatcher";
+import { useKeyedMemo } from "./lib/keyedMemo";
+import { useStableCallback } from "./lib/stableCallback";
 import { watchLiveBeat } from "./lib/liveBeat";
 import {
   createCaptainViews,
@@ -2723,7 +2725,8 @@ export function App() {
   );
 
   // why: the room header gets plain strings, so a VM list that was read again without a change redraws nothing
-  const roomSandbox = useMemo(
+  const roomSandbox = useKeyedMemo(
+    desiredRoomKey,
     () =>
       describeRoomSandbox({
         mission: selectedMission,
@@ -2750,7 +2753,7 @@ export function App() {
   const roomAgentProvider = activeWorker ? activeWorker.provider : selectedMission?.captain_provider;
   const roomAgentAccountId = activeWorker ? activeWorker.account_id : selectedMission?.account_id;
   // why: what stands between this room's agent and its VM is said before the first message, not after a turn has failed on it
-  const roomSandboxNotes = useMemo((): readonly SandboxRoomNote[] => {
+  const roomSandboxNotes = useKeyedMemo(desiredRoomKey, (): readonly SandboxRoomNote[] => {
     if (roomSandbox.placement !== "microvm" || !roomSandbox.provider) {
       return EMPTY_SANDBOX_ROOM_NOTES;
     }
@@ -2943,7 +2946,7 @@ export function App() {
     return { activeCount, nextRunAt };
   }, [schedules, selectedMissionId, activeWorkerId]);
 
-  const roomAttachedSkills = useMemo(() => {
+  const roomAttachedSkills = useKeyedMemo(desiredRoomKey, () => {
     if (!selectedMissionId) {
       return [] as readonly SkillSummary[];
     }
@@ -2960,9 +2963,10 @@ export function App() {
           (activeWorkerId !== null && a.scope === "worker" && a.target_id === activeWorkerId),
       );
     });
-  }, [skills, selectedProject, selectedMissionId, activeWorkerId]);
+  }, [skills, selectedProject]);
 
-  const roomSkillNames = useMemo(
+  const roomSkillNames = useKeyedMemo(
+    desiredRoomKey,
     () => roomAttachedSkills.map((s) => s.name || s.slug),
     [roomAttachedSkills],
   );
@@ -3056,22 +3060,19 @@ export function App() {
     openSettings("sandboxes");
   }, [openSettings]);
 
-  const handlePinChatMessage = useCallback(
-    (msg: ChatMessage) => {
-      openRoomPins();
-      setPinDraft({
-        title: derivePinTitleFromMessage(msg.body, msg.sender_name),
-        body: msg.body,
-        scope: "mission",
-        project_id: selectedProject?.id ?? null,
-        mission_id: selectedMissionId,
-        worker_id: activeWorkerId,
-        source_message_id: msg.id,
-        source_sender: msg.sender_name,
-      });
-    },
-    [openRoomPins, selectedMissionId, selectedProject, activeWorkerId],
-  );
+  const handlePinChatMessage = useStableCallback((msg: ChatMessage) => {
+    openRoomPins();
+    setPinDraft({
+      title: derivePinTitleFromMessage(msg.body, msg.sender_name),
+      body: msg.body,
+      scope: "mission",
+      project_id: selectedProject?.id ?? null,
+      mission_id: selectedMissionId,
+      worker_id: activeWorkerId,
+      source_message_id: msg.id,
+      source_sender: msg.sender_name,
+    });
+  });
 
   async function handleAuthSubmit(e: FormEvent) {
     e.preventDefault();
@@ -3252,12 +3253,13 @@ export function App() {
     [handleOpenFile],
   );
 
-  const resolveSelectedWorkspaceRawUrl = useMemo(
+  const resolveSelectedWorkspaceRawUrl = useKeyedMemo(
+    selectedMissionId ?? "",
     () =>
       selectedMissionId
         ? (relPath: string) => client.workspaceFileRawUrl(selectedMissionId, relPath)
         : undefined,
-    [client, selectedMissionId],
+    [client],
   );
 
   const handleUploadAttachment = useCallback(
