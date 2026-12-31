@@ -7,12 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- **Hillclimb Mode, 3-Tab Progress Sheet & Interactive Chat Cards:** Added an opt-in, one-way **Hillclimb** room mode for benchmark-driven and iterative experimentation missions, with zero overhead on standard rooms:
-  - **One-way opt-in & visual indicators:** Toggle **Hillclimb** from any Captain header (with confirmation; permanent once enabled via `POST /v1/missions/{id}/hillclimb` and `helmroom progress enable-hillclimb`, or automatically enabled when progress is published). Active Hillclimb rooms carry a locked header indicator, a left-sidebar badge on the Captain row, and a composer-bar badge with a subtle frame accent.
-  - **3-tab pop-down evidence sheet (`Benchmarks`, `Ideas`, `Brief`):** Compact progress banner (`helmroom progress show|set|clear`) expanding into **Benchmarks** (overlay curves + table with `Group by: Skill | Origin`, inline provenance for how/who/when/trust, and a solo `[Graph]` popup modal), **Ideas** (1:1 lineage graph, Open Gaps strip, `Regressed` filter, kill bars, and claimed crewmate links), and **Brief** (current implementation + unified Learnings across AHAs, myths, and research findings).
-  - **Specialist roles & multi-model routing in `Crew:` popover:** Available only in Hillclimb rooms, operators pick which exact models or wildcards (`Any free`, `Any cheap`, `Any standard`, `Any connected`) agents may spin up per role (`scout`, `researcher`, `implementer`, `reviewer`, `evaluator`), with a **Free models** policy toggle (**Any free** vs **Only approved**) and cross-provider reviewer preference (stored operator-only in `mission_role_routing`, migrations `032`–`035`). Configured role models are surfaced directly in the Hillclimb briefing and via `helmroom progress roles` so agents choose which models to spawn themselves with explicit diversification across providers for researchers and implementers.
-  - **Interactive inline chat cards & sealed holdout vaults:** Captains and crewmates can publish inline `decision`, `notice`, `media_compare`, and `ab_pick` cards (`helmroom card post|list|update`) that record human clicks and wake the room, while sealed holdout `vault_path` splits are enforced server-side and redacted from worker reads.
+Helmroom can now run a room that improves something step by step against a benchmark, and you decide where each Captain's crew runs.
+
+### New
+- **Hillclimb rooms.** Turn on Hillclimb in a Captain's header for work that is measured and repeated. A sheet at the top shows the benchmarks, the ideas tried and the brief. It cannot be turned off again for that room.
+- **Choose models for each role.** In a Hillclimb room, the Crew menu sets which models agents may start as scout, researcher, implementer, reviewer or evaluator, and whether every free model is allowed.
+- **Cards in the chat.** Captains and crew can post decisions, notices, media comparisons and A/B picks. Your click is saved and wakes the room.
+- **Choose where a Captain's crew runs.** The new Switchboard turns sandbox VMs on or off for each Captain, sets which VM providers to use and in what order, spreads work across them or moves on when one fails, and limits how many VMs there are. On the command line: `helmroom sandbox policy show` and `helmroom sandbox policy set`.
 
 ## [1.3.0] - 2026-12-30
 

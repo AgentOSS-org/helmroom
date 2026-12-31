@@ -5,11 +5,11 @@ use helmroom_core::clock::Timestamp;
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::progress::{
     BannerSlot, CardId, CardKind, CardResponseRecord, CardStatus, ChatCard, ChatCardPayload,
-    MissionProgress, MissionProgressPayload, MissionRoleRoutingResponse, PostChatCardRequest,
-    ProgressTone, RespondChatCardRequest, RespondChatCardResponse, RoleCandidateModel,
-    RoleProfileOverride, RoleRoutingConfig, RoleRoutingDecision, UpdateChatCardRequest,
-    UpdateRoleProfilesRequest, UpsertMissionProgressRequest, is_path_inside_vault,
-    resolve_role_routing,
+    MAX_ROLE_PROFILE_OVERRIDES, MissionProgress, MissionProgressPayload,
+    MissionRoleRoutingResponse, PostChatCardRequest, ProgressTone, RespondChatCardRequest,
+    RespondChatCardResponse, RoleCandidateModel, RoleProfileOverride, RoleRoutingConfig,
+    RoleRoutingDecision, UpdateChatCardRequest, UpdateRoleProfilesRequest,
+    UpsertMissionProgressRequest, is_path_inside_vault, resolve_role_routing,
 };
 use helmroom_core::provider::ProviderPlan;
 use helmroom_core::security::sanitize_user_text;
@@ -787,8 +787,15 @@ impl CaptainStore {
         req: &UpdateRoleProfilesRequest,
     ) -> Result<MissionProgress, CaptainError> {
         require_progress_write(principal, mission_id)?;
+        if req.role_profiles.len() > MAX_ROLE_PROFILE_OVERRIDES {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_ROLE_PROFILE_OVERRIDES} role profile overrides are allowed."),
+                "Provide at most one override per specialist role.",
+            ));
+        }
         let mut seen = std::collections::HashSet::new();
-        let mut clean_profiles = Vec::with_capacity(req.role_profiles.len());
+        let mut clean_profiles = Vec::new();
         for rp in &req.role_profiles {
             let valid = rp.validate()?;
             if seen.insert(valid.role) {
@@ -1515,11 +1522,14 @@ impl CaptainStore {
         })
     }
 
-    pub(crate) fn hydrate_chat_cards(&self, workspace_id: &WorkspaceId, msgs: &mut [ChatMessage]) {
+    pub(crate) fn hydrate_chat_cards_on_conn(
+        conn: &Connection,
+        workspace_id: &WorkspaceId,
+        msgs: &mut [ChatMessage],
+    ) {
         if msgs.is_empty() {
             return;
         }
-        let conn = self.read_conn();
         let mut by_msg: HashMap<String, ChatCard> = HashMap::new();
         for chunk in msgs.chunks(80) {
             let placeholders = (0..chunk.len()).map(|_| "?").collect::<Vec<_>>().join(", ");

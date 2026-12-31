@@ -8699,10 +8699,13 @@ impl CaptainStore {
         if has_more {
             out.truncate(take);
         }
+        // Hydrate cards on the already-held reader connection (never re-acquire read_conn()),
+        // then release the reader guard before attachment filesystem hydration.
+        Self::hydrate_chat_cards_on_conn(&conn, &principal.workspace_id, &mut out);
+        drop(conn);
         for msg in &mut out {
             self.hydrate_chat_attachments(msg);
         }
-        self.hydrate_chat_cards(&principal.workspace_id, &mut out);
         out.reverse();
         Ok((out, has_more))
     }
