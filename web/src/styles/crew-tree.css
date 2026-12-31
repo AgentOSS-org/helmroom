@@ -16,6 +16,17 @@
   padding-bottom: 3px;
 }
 
+/* why: a long crew draws only the rows in view and works out the rest of its length by counting, so every row
+   in one list has the same height whatever its badges hold */
+.windowed-rows > .crew-tree-row {
+  box-sizing: border-box;
+  height: var(--row-height);
+}
+
+.windowed-rows .crew-node-info {
+  overflow: hidden;
+}
+
 .crew-tree-guides {
   display: flex;
   align-items: stretch;

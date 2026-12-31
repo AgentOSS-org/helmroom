@@ -176,6 +176,11 @@ export function isNotFound(err: unknown): boolean {
   return err instanceof CaptainApiError && err.status === 404;
 }
 
+/** True when the daemon does not know the request at all: an older one answers a newer route with 404, or 405 when it knows the path for something else. */
+export function isUnknownRoute(err: unknown): boolean {
+  return err instanceof CaptainApiError && (err.status === 404 || err.status === 405);
+}
+
 function daemonUnreachableError(): CaptainApiError {
   return new CaptainApiError(
     "E_UNREACHABLE",
@@ -731,14 +736,24 @@ export class CaptainClient {
     );
   }
 
+  /** Reads one crewmate with its whole prompt. Daemons up to 1.3.0 answer 405. */
+  getWorker(workerId: string): Promise<{ readonly worker: Worker }> {
+    return this.request("GET", `/v1/workers/${encodeURIComponent(workerId)}`);
+  }
+
   destroyWorker(workerId: string): Promise<DestroyWorkerResponse> {
     return this.request("DELETE", `/v1/workers/${encodeURIComponent(workerId)}`);
   }
 
+  /**
+   * Reads the newest messages of a room; with `beforeId` the ones just before that message, and with
+   * `afterId` the ones after it, oldest first. Daemons up to 1.3.0 ignore `afterId` and answer with the
+   * newest messages, that message among them.
+   */
   listChat(
     missionId: string,
     workerId: string | null,
-    opts?: { readonly limit?: number; readonly beforeId?: string },
+    opts?: { readonly limit?: number; readonly beforeId?: string; readonly afterId?: string },
   ): Promise<{ readonly messages: readonly ChatMessage[]; readonly has_more?: boolean }> {
     const parts = [`mission_id=${encodeURIComponent(missionId)}`];
     if (workerId) {
@@ -749,6 +764,8 @@ export class CaptainClient {
     }
     if (opts?.beforeId) {
       parts.push(`before_id=${encodeURIComponent(opts.beforeId)}`);
+    } else if (opts?.afterId) {
+      parts.push(`after_id=${encodeURIComponent(opts.afterId)}`);
     }
     return this.request("GET", `/v1/chat?${parts.join("&")}`);
   }
@@ -1765,7 +1782,25 @@ export class CaptainClient {
     );
   }
 
-  eventsUrl(): string {
-    return `${this.baseUrl}/v1/events`;
+  /**
+   * Where the live events come from. `batchMs` asks for events that happen that close together to come
+   * as one, and `focusMission` says whose agents are watched word by word. A daemon that knows neither
+   * ignores both.
+   */
+  eventsUrl(opts?: { readonly batchMs?: number; readonly focusMission?: string | null }): string {
+    const params = new URLSearchParams();
+    if (opts?.batchMs) {
+      params.set("batch_ms", String(opts.batchMs));
+    }
+    if (opts?.focusMission) {
+      params.set("focus_mission", opts.focusMission);
+    }
+    const qs = params.toString();
+    return `${this.baseUrl}/v1/events${qs ? `?${qs}` : ""}`;
+  }
+
+  /** Tells an open event stream which Captain is on screen now, or that none is. */
+  async focusEvents(streamId: string, missionId: string | null): Promise<void> {
+    await this.request("POST", "/v1/events/focus", { stream_id: streamId, mission_id: missionId });
   }
 }

@@ -367,6 +367,144 @@ export function replaceMission(prev: readonly Mission[], mission: Mission): read
   return out;
 }
 
+/** Rows that events brought whole, with when each came, so a read that began earlier cannot put an older row back. */
+export interface RowPatches<T extends { readonly id: string }> {
+  /** Notes a row that came when the read counter stood at `seq`. */
+  note(row: T, seq: number): void;
+  /** Forgets a row that was removed. */
+  drop(id: string): void;
+  /** The rows that came after a read which began at `seq`. */
+  since(seq: number): readonly T[];
+}
+
+/** Most rows remembered; a read never takes long enough for more to matter. */
+const MAX_ROW_PATCHES = 512;
+
+export function createRowPatches<T extends { readonly id: string }>(): RowPatches<T> {
+  const rows = new Map<string, { readonly row: T; readonly seq: number }>();
+  return {
+    note(row, seq) {
+      // why: put back in at the end, so the one noted longest ago is the first to be forgotten
+      rows.delete(row.id);
+      rows.set(row.id, { row, seq });
+      if (rows.size > MAX_ROW_PATCHES) {
+        rows.delete(rows.keys().next().value!);
+      }
+    },
+    drop: (id) => void rows.delete(id),
+    since: (seq) =>
+      Array.from(rows.values())
+        .filter((held) => held.seq > seq)
+        .map((held) => held.row),
+  };
+}
+
+/** The rows a read brought, with those that events have brought since it began in place of its own. */
+export function overlayRows<T extends { readonly id: string }>(
+  read: readonly T[],
+  newer: readonly T[],
+): readonly T[] {
+  if (newer.length === 0) {
+    return read;
+  }
+  const left = new Map(newer.map((row) => [row.id, row]));
+  const out = read.map((row) => {
+    const fresh = left.get(row.id);
+    left.delete(row.id);
+    return fresh ?? row;
+  });
+  return [...out, ...left.values()];
+}
+
+/** The order the daemon lists a crew in. */
+function crewOrder(a: Worker, b: Worker): number {
+  return a.depth - b.depth || a.created_at - b.created_at;
+}
+
+/** Puts single crewmates, as events brought them, into the crews held. */
+export function patchWorkers(prev: WorkersByMission, rows: readonly Worker[]): WorkersByMission {
+  const crews = new Map<string, readonly Worker[]>();
+  for (const row of rows) {
+    const crew = crews.get(row.mission_id) ?? prev.get(row.mission_id) ?? [];
+    const at = crew.findIndex((w) => w.id === row.id);
+    const next = crew.slice();
+    if (at !== -1 && crew[at]!.depth === row.depth) {
+      next[at] = row;
+    } else {
+      if (at !== -1) {
+        next.splice(at, 1);
+      }
+      let place = next.length;
+      while (place > 0 && crewOrder(next[place - 1]!, row) > 0) {
+        place -= 1;
+      }
+      next.splice(place, 0, row);
+    }
+    crews.set(row.mission_id, next);
+  }
+  return applyMissionWorkers(prev, crews);
+}
+
+/** Gives one crewmate its whole prompt, which light reads and events leave out. */
+export function withPrompt(
+  prev: WorkersByMission,
+  missionId: string,
+  workerId: string,
+  prompt: string,
+): WorkersByMission {
+  const crew = prev.get(missionId);
+  if (!crew?.some((w) => w.id === workerId && w.prompt !== prompt)) {
+    return prev;
+  }
+  return new Map(prev).set(
+    missionId,
+    crew.map((w) => (w.id === workerId ? { ...w, prompt } : w)),
+  );
+}
+
+/**
+ * Lets go of the prompts of all crewmates but those `keeps` names.
+ * why: a prompt can be many pages, is shown only in its crewmate's room, and is read again in a moment when that room is opened
+ */
+export function dropPrompts(
+  prev: WorkersByMission,
+  keeps: (worker: Worker) => boolean,
+): WorkersByMission {
+  let next: Map<string, readonly Worker[]> | null = null;
+  for (const [missionId, crew] of prev) {
+    if (crew.some((w) => w.prompt.length > 0 && !keeps(w))) {
+      next ??= new Map(prev);
+      next.set(
+        missionId,
+        crew.map((w) => (w.prompt.length > 0 && !keeps(w) ? { ...w, prompt: "" } : w)),
+      );
+    }
+  }
+  return next ?? prev;
+}
+
+/** Puts single Captains, as events brought them, into the list held. A new one goes where the list's order has it. */
+export function patchMissions(
+  prev: readonly Mission[],
+  rows: readonly Mission[],
+): readonly Mission[] {
+  let next = prev;
+  for (const row of rows) {
+    const held = next.find((m) => m.id === row.id);
+    if (held && (held.sort_order ?? 0) === (row.sort_order ?? 0)) {
+      next = replaceMission(next, row);
+      continue;
+    }
+    const rest = next.filter((m) => m.id !== row.id);
+    let place = rest.length;
+    while (place > 0 && (rest[place - 1]!.sort_order ?? 0) > (row.sort_order ?? 0)) {
+      place -= 1;
+    }
+    next = [...rest.slice(0, place), row, ...rest.slice(place)];
+  }
+  return next;
+}
+
 export type FleetSyncScope =
   | { readonly kind: "fleet" }
   | { readonly kind: "mission-workers"; readonly missionId: string };

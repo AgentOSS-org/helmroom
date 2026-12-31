@@ -1185,6 +1185,13 @@ export interface ChatMessage {
   readonly attachments?: readonly ChatAttachment[];
   readonly card?: ChatCard | null;
   readonly created_at: number;
+  /**
+   * Set by the console and never by the daemon, on a message sent from here: the id its row was first
+   * drawn under. The row keeps it once the daemon has given the message its own id.
+   */
+  readonly client_key?: string;
+  /** Set by the console while the daemon has not yet confirmed the message. */
+  readonly sending?: boolean;
 }
 
 export type ProgressTone = "neutral" | "ok" | "warn" | "danger" | "accent";
@@ -1732,6 +1739,32 @@ export interface SseEventPayload {
   readonly summary?: string;
   readonly created_at?: number;
   readonly run_status?: AgentRunStatus | null;
+  /**
+   * The rooms a chat event put a message in, as `<Captain id>:captain` or `<Captain id>:<crewmate id>`.
+   * The first is the message's own room; a second holds the sender's copy. Daemons up to 1.3.0 send
+   * none of the fields from here on.
+   */
+  readonly rooms?: readonly string[];
+  /** The message itself, unless its text is too long to come along; then `body_len` says how long. */
+  readonly message?: ChatMessage;
+  /** The id of the sender's copy of `message`, which is the same message in the second of `rooms`. */
+  readonly mirror_id?: string;
+  readonly body_len?: number;
+  /** The crewmate a `worker.*` event is about, without its prompt. */
+  readonly worker?: Worker;
+  /** The Captain a `mission.*` event is about, as the Captain list has it. */
+  readonly mission?: Mission;
+}
+
+/** The first event of a stream that can be told which Captain is open. */
+export interface StreamReadyPayload {
+  readonly stream_id?: string;
+}
+
+/** Several events that happened close together, in order. */
+export interface EventBatchPayload {
+  readonly seq?: number;
+  readonly events?: readonly SseEventPayload[];
 }
 
 export interface RunHealthInfo {

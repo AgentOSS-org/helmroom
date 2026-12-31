@@ -72,7 +72,9 @@ describe("Past crew is counted from the open Captain's whole crew", () => {
   const pastSection = (): FakeElement | null => host.querySelector(".crew-past-section");
   const pastCount = () => pastSection()?.querySelector(".crew-past-count")?.textContent ?? null;
   const pastLoaded = () => pastSection()?.getAttribute("data-past-crew-loaded") ?? null;
-  const pastRows = () => host.querySelectorAll(".crew-past-list .crew-tree-row").length;
+  // why: a long list draws only the rows in view, and says how many it holds
+  const pastRows = () =>
+    Number(host.querySelector(".crew-past-list .windowed-rows")?.getAttribute("data-row-count") ?? 0);
   const pastListShown = () => host.querySelector(".crew-past-list") !== null;
   const loadingShown = () => host.querySelector('[data-past-crew-loading="true"]') !== null;
   const liveCount = () => host.querySelector(".rail-tab-count")?.textContent ?? null;

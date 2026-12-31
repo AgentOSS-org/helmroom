@@ -14,10 +14,15 @@ const DEFAULT_PACED_GAP_MS = 5000;
  * - A crewmate that joined, was spun down, merged, failed or was removed changes who is in the crew. The light
  *   crew read that every crewmate event already causes brings the rows; the detail adds the new
  *   crewmate's prompt and drops run states of crewmates that are gone, and neither is urgent.
+ * - An event that brought the Captain's or the crewmate's own row (`carriesRow`) needs no read. The
+ *   prompt of a new crewmate is read when its room is opened.
  * - Any other crewmate event (a turn starting or ending, a profile or parent change) changes only
  *   what the light crew read carries, and the live status arrives on its own. It needs no detail read.
  */
-export function detailNeedForEvent(eventType: string): DetailNeed {
+export function detailNeedForEvent(eventType: string, carriesRow = false): DetailNeed {
+  if (carriesRow) {
+    return "none";
+  }
   if (!eventType.startsWith("worker.")) {
     return "now";
   }

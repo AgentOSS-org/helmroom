@@ -187,3 +187,12 @@ describe("pacing the open room's detail reads", () => {
     assert.equal(clock.pending(), 0);
   });
 });
+
+describe("an event that brings the row it is about", () => {
+  it("asks for no read of the Captain's detail", () => {
+    for (const kind of ["worker.spawned", "worker.updated", "mission.updated", "mission.created"]) {
+      assert.equal(detailNeedForEvent(kind, true), "none", kind);
+    }
+    assert.notEqual(detailNeedForEvent("worker.spawned"), "none");
+  });
+});

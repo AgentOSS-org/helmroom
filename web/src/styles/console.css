@@ -641,6 +641,13 @@ summary:focus-visible {
   flex-shrink: 0;
 }
 
+/* why: an icon shown as a picture must not join a text selection, which its drawing never did */
+img.avatar-svg {
+  -webkit-user-select: none;
+  user-select: none;
+  pointer-events: none;
+}
+
 .captain-row-meta {
   flex: 1;
   min-width: 0;
@@ -1943,6 +1950,17 @@ summary:focus-visible {
 .msg-bubble-human {
   background: var(--surface-active);
   border-color: var(--line-strong);
+}
+
+/* why: most messages are taken within a few milliseconds, and only one that is not should look unfinished */
+.msg-row[data-sending] .msg-bubble {
+  animation: msg-sending 160ms linear 400ms forwards;
+}
+
+@keyframes msg-sending {
+  to {
+    opacity: 0.62;
+  }
 }
 
 .msg-meta {
@@ -7383,20 +7401,19 @@ summary:focus-visible {
   min-width: 260px;
   max-width: min(86%, 560px);
   padding: 10px 14px;
-  border-color: rgba(249, 115, 22, 0.48);
+  /* why: this card is painted again on every beat of its live indicators, and a blurred glow cost more than the rest of it */
+  border-color: rgba(249, 115, 22, 0.56);
   contain: none;
   overflow: visible;
   border-left: 3px solid #f97316;
   background: linear-gradient(135deg, rgba(249, 115, 22, 0.1), var(--surface) 68%);
   color: var(--ink);
-  box-shadow: 0 4px 18px rgba(249, 115, 22, 0.08);
 }
 
 .msg-bubble-queued {
-  border-color: rgba(139, 92, 246, 0.45);
+  border-color: rgba(139, 92, 246, 0.54);
   border-left: 3px solid #8b5cf6;
   background: linear-gradient(135deg, rgba(139, 92, 246, 0.11), var(--surface) 68%);
-  box-shadow: 0 4px 16px rgba(139, 92, 246, 0.08);
 }
 
 .model-state-stalled {
@@ -7416,10 +7433,9 @@ summary:focus-visible {
 }
 
 .msg-bubble-stalled {
-  border-color: rgba(245, 158, 11, 0.52);
+  border-color: rgba(245, 158, 11, 0.6);
   border-left: 3px solid var(--warn);
   background: linear-gradient(135deg, rgba(245, 158, 11, 0.12), var(--surface) 70%);
-  box-shadow: 0 4px 18px rgba(245, 158, 11, 0.09);
 }
 
 .thinking-card-head {

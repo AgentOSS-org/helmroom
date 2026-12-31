@@ -6,6 +6,9 @@ import { useCallback, useSyncExternalStore } from "react";
 type Listener = () => void;
 type Fields = Map<string, unknown>;
 
+/** Stands for all rooms at once, for a value they share, such as how wide a panel in them is. */
+export const EVERY_ROOM = "*";
+
 /** Most rooms whose state is kept. */
 const MAX_ROOMS = 80;
 
@@ -21,7 +24,7 @@ function fieldsOf(roomKey: string): Fields {
       if (rooms.size <= MAX_ROOMS) {
         break;
       }
-      if (key !== roomKey && !listeners.has(key)) {
+      if (key !== roomKey && key !== EVERY_ROOM && !listeners.has(key)) {
         rooms.delete(key);
       }
     }

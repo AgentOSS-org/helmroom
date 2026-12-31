@@ -69,7 +69,11 @@ describe("live events in the console", () => {
     await act(async () => {
       daemon.stream().onopen?.();
     });
-    await settle(() => true, "the reads after the stream opened", 500);
+    await settle(
+      () => daemon.chatReads().some((r) => r.missionId === "m-2"),
+      "the other Captain to be read ahead",
+      500,
+    );
   });
 
   after(async () => {
@@ -78,13 +82,13 @@ describe("live events in the console", () => {
     });
   });
 
-  it("reads only the newest 8 messages when something is said in the open room", async () => {
+  it("asks only for what is newer than the last message when something is said in the open room", async () => {
     daemon.forget();
     say(1);
     await emit("chat.message", inOpenRoom);
     await settle(() => thread().includes("line 121;"), "the new message");
     assert.deepEqual(daemon.chatReads(), [
-      { missionId: "m-1", workerId: null, limit: 8, beforeId: null },
+      { missionId: "m-1", workerId: null, limit: 60, beforeId: null, afterId: "c-120" },
     ]);
     assert.ok(thread().includes("line 119;"), "what was there stays");
   });
@@ -105,20 +109,22 @@ describe("live events in the console", () => {
     assert.equal(daemon.chatReads().length, 1, "the read under way is waited for");
     open();
     await settle(() => thread().includes("line 126;"), "every message");
-    assert.equal(daemon.chatReads().length, 2);
-    assert.ok(daemon.chatReads().every((r) => r.limit === 8));
+    // both ask from the last message held when the first of them was announced
+    assert.deepEqual(daemon.chatReads().map((r) => r.afterId), ["c-121", "c-121"]);
   });
 
-  it("reads a whole page only when more was said than the small read reaches back", async () => {
+  it("reads a whole page only when more was said than one read of newer messages brings", async () => {
     daemon.forget();
     say(20);
     await emit("chat.message", inOpenRoom);
     await settle(() => thread().includes("line 146;"), "the newest message");
-    assert.deepEqual(
-      daemon.chatReads().map((r) => r.limit),
-      [8, 60],
-    );
+    assert.deepEqual(daemon.chatReads().map((r) => r.afterId), ["c-126"]);
     assert.ok(thread().includes("line 130;"), "nothing between is missing");
+    daemon.forget();
+    say(70);
+    await emit("chat.message", inOpenRoom);
+    await settle(() => thread().includes("line 216;"), "the newest message");
+    assert.deepEqual(daemon.chatReads().map((r) => r.afterId), ["c-146", null]);
   });
 
   it("reads nothing for messages in other rooms, of this Captain or another", async () => {
@@ -139,7 +145,7 @@ describe("live events in the console", () => {
       actor_type: "captain",
       actor_id: "captain:m-1",
     });
-    await settle(() => thread().includes("line 147;"), "the copy");
+    await settle(() => thread().includes("line 217;"), "the copy");
     assert.equal(daemon.chatReads().length, 1);
   });
 

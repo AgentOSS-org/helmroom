@@ -32,6 +32,7 @@ import {
   useCaptainRunState,
   useRunHealthTick,
 } from "../lib/runStateStore";
+import { roomKeyOf } from "../lib/chatReader";
 import { LEFT_RAIL_LANE } from "../lib/paintLanes";
 import { useStableCallback } from "../lib/stableCallback";
 
@@ -333,6 +334,7 @@ export const CaptainRow = memo(function CaptainRow({
   return (
     <div
       data-mission-id={m.id}
+      data-warm-room={roomKeyOf({ missionId: m.id, workerId: null })}
       data-project-id={groupProjectId ?? ""}
       data-drop-position={dropPosition ?? undefined}
       className={[
