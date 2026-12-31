@@ -241,6 +241,14 @@ async fn boat_requests_match_the_api_field_for_field() {
             ("DELETE", _, Some("")) => {
                 MockReply::json(202, &json!({ "ok": true, "type": "sandbox.deleted" }))
             }
+            ("PATCH", "/api/v1/sandboxes/bx_9876wxyz", _) => MockReply::json(
+                200,
+                &json!({
+                    "ok": true,
+                    "type": "sandbox.updated",
+                    "sandbox": boat_sandbox("bx_9876wxyz", "hr-nova-cap", "cloning"),
+                }),
+            ),
             _ => boat_error(404, "not_found", &json!({})),
         }
     })
@@ -353,8 +361,14 @@ async fn boat_requests_match_the_api_field_for_field() {
             "type": "default",
             "labels": { "helmroom.mission": "m-1" },
             "network": { "mode": "deny" },
-        })
+        }),
+        "boat's fork call takes no name, so none is sent with it"
     );
+    // The copy is named in a call of its own, and reported under the name that was asked for.
+    assert_eq!(copy.name, "hr-nova-cap");
+    let rename = server.only("PATCH", "/api/v1/sandboxes/bx_9876wxyz");
+    assert_eq!(rename.json(), json!({ "name": "hr-nova-cap" }));
+    assert_eq!(rename.header("authorization"), Some(bearer.as_str()));
 
     let port = driver
         .expose_port(&ctx, BOAT_VM, 3_000, false)
@@ -381,6 +395,64 @@ async fn boat_requests_match_the_api_field_for_field() {
     assert!(
         server.requests().is_empty(),
         "verbs outside boat's capabilities fail closed without a request"
+    );
+}
+
+#[tokio::test]
+async fn a_boat_copy_that_cannot_be_renamed_is_still_a_copy() {
+    let server = mock_server(|r| match (r.method.as_str(), r.path.as_str()) {
+        ("POST", path) if path.ends_with("/fork") => {
+            let named = if path.contains("bx_named0001") {
+                "try-new-schema"
+            } else {
+                "swift-otter"
+            };
+            MockReply::json(
+                202,
+                &json!({
+                    "ok": true,
+                    "type": "sandbox.forking",
+                    "id": "bx_9876wxyz",
+                    "status": "forking",
+                    "sandbox": boat_sandbox("bx_9876wxyz", named, "cloning"),
+                }),
+            )
+        }
+        ("PATCH", _) => boat_error(409, "sandbox_busy", &json!({})),
+        _ => boat_error(404, "not_found", &json!({})),
+    })
+    .await;
+    let driver = BoatDriver::new();
+    let ctx = boat_ctx(&server, &Value::Null);
+    let spec = CreateSpec {
+        name: "try-new-schema".to_string(),
+        ..CreateSpec::default()
+    };
+
+    let copy = driver.fork(&ctx, BOAT_VM, &spec).await.expect("fork");
+    assert_eq!(copy.vm_id, "bx_9876wxyz");
+    assert_eq!(
+        copy.name, "swift-otter",
+        "a refused rename leaves the copy with the name boat chose, and the fork still succeeds"
+    );
+    assert_eq!(
+        server.calls("PATCH", "/api/v1/sandboxes/bx_9876wxyz").len(),
+        1
+    );
+
+    // A copy boat already named as asked needs no second call.
+    server.clear();
+    let copy = driver
+        .fork(&ctx, "bx_named0001", &spec)
+        .await
+        .expect("fork");
+    assert_eq!(copy.name, "try-new-schema");
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|request| request.method != "PATCH"),
+        "a copy that already has its name was renamed again"
     );
 }
 

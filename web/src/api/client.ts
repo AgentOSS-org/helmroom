@@ -68,6 +68,7 @@ import type {
   SandboxProbePreviewResponse,
   SandboxProbeResponse,
   SandboxProfile,
+  MissionSandboxPolicy,
   SandboxSnapshotResponse,
   ScheduleKind,
   ScheduleRun,
@@ -179,6 +180,13 @@ function daemonUnreachableError(): CaptainApiError {
   );
 }
 
+/** The code of a request its caller cancelled. Such an answer is never shown: whoever cancelled no longer wants it. */
+export const REQUEST_CANCELLED_CODE = "E_CANCELLED";
+
+function requestCancelledError(): CaptainApiError {
+  return new CaptainApiError(REQUEST_CANCELLED_CODE, "The request was cancelled.", "", 0);
+}
+
 export class CaptainClient {
   private readonly baseUrl: string;
   private readonly bearerToken: string;
@@ -202,6 +210,7 @@ export class CaptainClient {
     path: string,
     body?: unknown,
     timeoutMs = 25_000,
+    cancel?: AbortSignal,
   ): Promise<T> {
     const headers: Record<string, string> = {
       "X-Helmroom-Protocol": PROTOCOL_VERSION,
@@ -219,6 +228,13 @@ export class CaptainClient {
       typeof window !== "undefined"
         ? window.setTimeout(() => controller.abort(), timeoutMs)
         : null;
+    // why: the caller gave up on the answer, which is not the daemon being slow, so it gets its own error
+    const onCancel = () => controller.abort();
+    if (cancel?.aborted) {
+      controller.abort();
+    } else {
+      cancel?.addEventListener("abort", onCancel);
+    }
     const init: RequestInit = {
       method,
       headers,
@@ -232,6 +248,9 @@ export class CaptainClient {
     try {
       res = await fetch(`${this.baseUrl}${path}`, init);
     } catch (eObj) {
+      if (cancel?.aborted) {
+        throw requestCancelledError();
+      }
       if (eObj instanceof Error && eObj.name === "AbortError") {
         throw new CaptainApiError(
           "E_TIMEOUT",
@@ -245,6 +264,7 @@ export class CaptainClient {
       if (timer !== null) {
         window.clearTimeout(timer);
       }
+      cancel?.removeEventListener("abort", onCancel);
     }
 
     const text = await res.text();
@@ -1508,13 +1528,17 @@ export class CaptainClient {
     return this.request("GET", "/v1/sandboxes/detect");
   }
 
-  /** Checks settings against their provider without saving anything. */
-  probeSandboxPreview(payload: ProbeSandboxPreviewRequest): Promise<SandboxProbePreviewResponse> {
+  /** Checks settings against their provider without saving anything. `cancel` drops the check when its answer is no longer wanted. */
+  probeSandboxPreview(
+    payload: ProbeSandboxPreviewRequest,
+    cancel?: AbortSignal,
+  ): Promise<SandboxProbePreviewResponse> {
     return this.request(
       "POST",
       "/v1/sandboxes/profiles/probe-preview",
       payload,
       SANDBOX_PROBE_TIMEOUT_MS,
+      cancel,
     );
   }
 
@@ -1635,6 +1659,10 @@ export class CaptainClient {
       undefined,
       SANDBOX_ACTION_TIMEOUT_MS,
     );
+  }
+
+  updateSandboxPolicy(missionId: string, policy: MissionSandboxPolicy): Promise<Mission> {
+    return this.request("PATCH", `/v1/missions/${encodeURIComponent(missionId)}/sandbox-policy`, policy);
   }
 
   updateWorkerSandbox(workerId: string, sandboxProfileId: string | null): Promise<Worker> {

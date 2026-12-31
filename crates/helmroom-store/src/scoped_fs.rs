@@ -275,6 +275,15 @@ impl ScopedDir {
         false
     }
 
+    /// Says whether a folder is at the path. Links are followed only while they stay inside.
+    pub(crate) fn is_dir(&self, rel: &str) -> bool {
+        let Ok(path) = plain_rel(rel) else {
+            return false;
+        };
+        self.with_local_links(path, true, |p| self.dir.metadata(p).map_err(classify))
+            .is_ok_and(|meta| meta.is_dir())
+    }
+
     /// Lists a folder (`""` for this directory itself), leaving out links and names that are not UTF-8.
     pub(crate) fn list(&self, rel_dir: &str) -> Result<Vec<ScopedEntry>, ScopedFsError> {
         let path = if rel_dir.is_empty() {

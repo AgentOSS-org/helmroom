@@ -21,6 +21,8 @@ export class FakeEvent {
   eventPhase = 0;
   defaultPrevented = false;
   propagationStopped = false;
+  /** True once a listener asked that no later listener hear the event, not even one on the same object. */
+  immediatePropagationStopped = false;
   [extra: string]: unknown;
 
   constructor(type: string, init: Readonly<Record<string, unknown>> = {}) {
@@ -47,6 +49,7 @@ export class FakeEvent {
 
   stopImmediatePropagation(): void {
     this.propagationStopped = true;
+    this.immediatePropagationStopped = true;
   }
 }
 
@@ -56,6 +59,9 @@ function callListeners(
   phase: "capture" | "bubble" | "target",
 ): void {
   for (const entry of owner.listeners.slice()) {
+    if (ev.immediatePropagationStopped) {
+      return;
+    }
     if (entry.type !== ev.type) {
       continue;
     }

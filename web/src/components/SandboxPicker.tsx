@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Project, SandboxProfile } from "../api/types";
 import {
+  NO_SANDBOX_LABEL,
   buildSandboxPickerOptions,
   describeSandboxError,
   disabledSandboxProfileWarning,
@@ -46,7 +47,10 @@ interface SandboxPickerFieldProps {
   /** The text of the entry that stands for no profile at this level. */
   readonly inheritLabel: string;
   readonly onChange: (next: string | null) => void;
-  /** "row" matches the compact Captain dialogs; "field" matches the labelled forms. */
+  /**
+   * "row" matches the compact Captain dialogs, where the picker takes a row of its own under its label;
+   * "field" matches the labelled forms.
+   */
   readonly variant?: "field" | "row";
   readonly disabled?: boolean;
   readonly hint?: string;
@@ -66,7 +70,7 @@ export function SandboxPickerField({
   variant = "field",
   disabled = false,
   hint,
-  emptyText = "Runs on the Helmroom host.",
+  emptyText = "Runs on this machine.",
   onOpenSandboxSettings,
 }: SandboxPickerFieldProps) {
   if (profiles.length === 0 && !value) {
@@ -96,7 +100,7 @@ export function SandboxPickerField({
       className={variant === "row" ? "capy-row-select sbx-row-select" : "m-select"}
       value={value ?? ""}
       disabled={disabled}
-      // why: the compact Captain dialogs clip a long choice, so the full text stays readable on hover
+      // why: a choice longer than the picker is cut at its end, so the full text stays readable on hover
       title={current?.label}
       onChange={(e) => onChange(e.target.value === "" ? null : e.target.value)}
     >
@@ -111,7 +115,9 @@ export function SandboxPickerField({
   if (variant === "row") {
     return (
       <div className="sbx-picker-row-wrap" data-sandbox-picker="row">
-        <div className="capy-field-row">
+        {/* why: beside its label the picker had room for some twenty characters, and the sandbox at the end of
+            "what this inherits" was what got cut off; under its label it has the whole width of the dialog */}
+        <div className="capy-field-row sbx-picker-full-row" data-sandbox-picker-layout="full-row">
           <label htmlFor={id} className="capy-row-label">
             {label}
           </label>
@@ -135,7 +141,7 @@ export function SandboxPickerField({
 }
 
 /** The text of the entry that stands for no profile on a project. */
-export const PROJECT_NO_SANDBOX_LABEL = "No sandbox (Helmroom host)";
+export const PROJECT_NO_SANDBOX_LABEL = NO_SANDBOX_LABEL;
 
 interface ProjectSandboxRowProps {
   readonly project: Pick<Project, "id" | "name" | "sandbox_profile_id">;

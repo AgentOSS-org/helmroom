@@ -1857,7 +1857,7 @@ fn migration_028_swaps_the_indexes_keeps_every_row_and_is_idempotent() -> Upgrad
     assert!(!upgraded.contains(&"idx_shared_files_mission".to_string()));
     assert!(!upgraded.contains(&"idx_shared_file_reads_mission".to_string()));
     assert!(upgraded.contains(&"idx_chat_workspace_recent".to_string()));
-    assert_eq!(schema_version(&db_path)?, 33);
+    assert_eq!(schema_version(&db_path)?, 34);
     let recorded: i64 = Connection::open(&db_path)
         .expect("raw sqlite")
         .query_row(
@@ -1885,7 +1885,7 @@ fn migration_028_swaps_the_indexes_keeps_every_row_and_is_idempotent() -> Upgrad
         .expect("forget v28");
     drop(CaptainStore::open(&db_path).expect("apply v28 a second time"));
     assert_eq!(index_names(&db_path)?, upgraded);
-    assert_eq!(schema_version(&db_path)?, 33);
+    assert_eq!(schema_version(&db_path)?, 34);
     assert_eq!(table_rows(&db_path, "shared_files")?, 40);
     assert_eq!(table_rows(&db_path, "shared_file_reads")?, 40);
     assert_eq!(table_rows(&db_path, "chat_messages")?, 40);
@@ -1931,7 +1931,7 @@ fn an_upgrade_over_several_versions_takes_one_backup() -> UpgradeResult<()> {
         mission.id
     );
     drop(store);
-    assert_eq!(schema_version(&db_path)?, 33);
+    assert_eq!(schema_version(&db_path)?, 34);
     assert_eq!(backup_names(dir.path())?, vec!["captain.db.pre-v27.bak"]);
     assert_eq!(
         schema_version(&dir.path().join("captain.db.pre-v27.bak"))?,
@@ -2002,7 +2002,7 @@ fn migration_029_adds_sandboxes_keeps_every_row_and_is_idempotent() -> UpgradeRe
     assert!(!store.has_any_sandbox_profile());
     drop(store);
 
-    assert_eq!(schema_version(&db_path)?, 33);
+    assert_eq!(schema_version(&db_path)?, 34);
     let tables = table_names(&db_path)?;
     assert!(tables.contains(&"sandbox_profiles".to_string()));
     assert!(tables.contains(&"sandbox_instances".to_string()));
@@ -2032,7 +2032,7 @@ fn migration_029_adds_sandboxes_keeps_every_row_and_is_idempotent() -> UpgradeRe
         .execute("DELETE FROM schema_migrations WHERE version = 29", [])
         .expect("forget v29");
     drop(CaptainStore::open(&db_path).expect("apply v29 a second time"));
-    assert_eq!(schema_version(&db_path)?, 33);
+    assert_eq!(schema_version(&db_path)?, 34);
     assert_eq!(table_rows(&db_path, "missions")?, 1);
     assert_eq!(table_rows(&db_path, "sandbox_profiles")?, 0);
     Ok(())
@@ -2171,7 +2171,7 @@ fn migration_030_rebuilds_skill_proposals_keeps_every_row_and_is_idempotent() ->
     assert_eq!(before.len(), 3);
 
     let store = CaptainStore::open(&db_path).expect("upgrade v29 database");
-    assert_eq!(schema_version(&db_path)?, 33);
+    assert_eq!(schema_version(&db_path)?, 34);
     assert_eq!(
         skill_proposal_rows(&db_path, PRE_V30_PROPOSAL_COLUMNS)?,
         before,
@@ -2307,14 +2307,52 @@ fn migration_030_rebuilds_skill_proposals_keeps_every_row_and_is_idempotent() ->
         .execute("DELETE FROM schema_migrations WHERE version = 30", [])
         .expect("forget v30");
     drop(CaptainStore::open(&db_path).expect("apply v30 a second time"));
-    assert_eq!(schema_version(&db_path)?, 33);
+    assert_eq!(schema_version(&db_path)?, 34);
     assert_eq!(skill_proposal_rows(&db_path, v30_columns)?, recorded);
     assert_eq!(std::fs::read(&notes_path)?, b"- newer edit\n");
     Ok(())
 }
 
 #[test]
-fn migration_031_progress_and_cards_upgrades_cleanly_and_cascades_on_mission_delete()
+fn migration_031_infers_legacy_and_keeps_saved_policy_on_replay() -> UpgradeResult<()> {
+    use helmroom_core::{MissionSandboxPolicy, SandboxPolicyMode};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("captain.db");
+    let op = Principal::operator(WorkspaceId::default_workspace(), "dub");
+    let store = CaptainStore::open(&path)?;
+    let mission = store.create_mission(&op, "Nova", "Ship", "", "main", ProviderPlan::Claude)?;
+    drop(store);
+    Connection::open(&path)?.execute_batch(
+        "ALTER TABLE missions DROP COLUMN sandbox_policy_json;
+        DELETE FROM schema_migrations WHERE version >= 31;",
+    )?;
+    let store = CaptainStore::open(&path)?;
+    assert_eq!(
+        store.get_mission(&op, &mission.id)?.sandbox_policy.mode,
+        SandboxPolicyMode::Inherit
+    );
+    let saved = store.set_mission_sandbox_policy(
+        &op,
+        &mission.id,
+        MissionSandboxPolicy {
+            mode: SandboxPolicyMode::Off,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(saved.sandbox_profile_id, None);
+    drop(store);
+    Connection::open(&path)?.execute("DELETE FROM schema_migrations WHERE version >= 31", [])?;
+    let store = CaptainStore::open(&path)?;
+    assert_eq!(
+        store.get_mission(&op, &mission.id)?.sandbox_policy.mode,
+        SandboxPolicyMode::Off
+    );
+    assert_eq!(schema_version(&path)?, 34);
+    Ok(())
+}
+
+#[test]
+fn migration_032_progress_and_cards_upgrades_cleanly_and_cascades_on_mission_delete()
 -> Result<(), Box<dyn std::error::Error>> {
     use helmroom_core::progress::{
         BannerSlot, CardKind, ChatCardPayload, MissionProgressPayload, PostChatCardRequest,
@@ -2330,12 +2368,12 @@ fn migration_031_progress_and_cards_upgrades_cleanly_and_cascades_on_mission_del
         raw.execute_batch(
             "DROP TABLE IF EXISTS chat_cards;
              DROP TABLE IF EXISTS mission_progress;
-             DELETE FROM schema_migrations WHERE version >= 31;",
+             DELETE FROM schema_migrations WHERE version >= 32;",
         )?;
     }
 
     let store = CaptainStore::open(&db_path)?;
-    assert_eq!(schema_version(&db_path)?, 33);
+    assert_eq!(schema_version(&db_path)?, 34);
 
     let ws = WorkspaceId::default_workspace();
     let op = Principal::operator(ws, "operator:tester");
@@ -2420,14 +2458,14 @@ fn migration_031_progress_and_cards_upgrades_cleanly_and_cascades_on_mission_del
 }
 
 #[test]
-fn migration_032_worker_roles_upgrades_cleanly_and_persists_specialist_roles()
+fn migration_033_worker_roles_upgrades_cleanly_and_persists_specialist_roles()
 -> Result<(), Box<dyn std::error::Error>> {
     use helmroom_core::types::WorkerRole;
 
     let dir = tempfile::tempdir()?;
     let db_path = dir.path().join("captain.db");
     let store = CaptainStore::open(&db_path)?;
-    assert_eq!(schema_version(&db_path)?, 33);
+    assert_eq!(schema_version(&db_path)?, 34);
 
     let ws = WorkspaceId::default_workspace();
     let op = Principal::operator(ws, "operator:tester");
@@ -2483,7 +2521,7 @@ fn migration_032_worker_roles_upgrades_cleanly_and_persists_specialist_roles()
 }
 
 #[test]
-fn migration_033_role_routing_is_idempotent_and_operator_owned()
+fn migration_034_role_routing_is_idempotent_and_operator_owned()
 -> Result<(), Box<dyn std::error::Error>> {
     use helmroom_core::progress::{
         ModelSelector, RoleEntry, RoleRouting, RoleRoutingConfig, RoleStrategy,
@@ -2499,12 +2537,12 @@ fn migration_033_role_routing_is_idempotent_and_operator_owned()
         let raw = Connection::open(&db_path)?;
         raw.execute_batch(
             "DROP TABLE IF EXISTS mission_role_routing;
-             DELETE FROM schema_migrations WHERE version >= 33;",
+             DELETE FROM schema_migrations WHERE version >= 34;",
         )?;
     }
 
     let store = CaptainStore::open(&db_path)?;
-    assert_eq!(schema_version(&db_path)?, 33);
+    assert_eq!(schema_version(&db_path)?, 34);
 
     let ws = WorkspaceId::default_workspace();
     let op = Principal::operator(ws, "operator:tester");
@@ -2537,11 +2575,11 @@ fn migration_033_role_routing_is_idempotent_and_operator_owned()
     assert_eq!(saved.config.roles.len(), 1);
     assert_eq!(saved.config.approved_free_models.len(), 1);
 
-    // Re-running migration 33 must be 100% idempotent and preserve saved config
+    // Re-running migration 34 must be 100% idempotent and preserve saved config
     drop(store);
-    Connection::open(&db_path)?.execute("DELETE FROM schema_migrations WHERE version = 33", [])?;
+    Connection::open(&db_path)?.execute("DELETE FROM schema_migrations WHERE version = 34", [])?;
     let reopened = CaptainStore::open(&db_path)?;
-    assert_eq!(schema_version(&db_path)?, 33);
+    assert_eq!(schema_version(&db_path)?, 34);
     let loaded = reopened.get_mission_role_routing(&op, &mission.id)?;
     assert_eq!(loaded.config, saved.config);
     Ok(())

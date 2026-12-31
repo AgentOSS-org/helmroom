@@ -5,7 +5,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::clock::Timestamp;
 use crate::error::{CaptainError, ErrorCode};
 use crate::provider::{LiveModelInfo, ProviderPlan, ProviderStatus, ReasoningEffort};
-use crate::sandbox::SandboxProfileId;
+use crate::sandbox::{
+    MissionSandboxPolicy, SandboxPolicyFallback, SandboxPolicyMode, SandboxPolicyScope,
+    SandboxPoolRouting, SandboxProfileId,
+};
 use crate::security::sanitize_user_text;
 use crate::types::{
     AccountId, AgentRunStatus, AuditEntry, ChatMessage, ChatRelation, Event, InboxId, InboxItem,
@@ -106,6 +109,38 @@ where
     D: Deserializer<'de>,
 {
     Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// A missing limit keeps the existing value. Explicit null clears it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdateMissionSandboxPolicyRequest {
+    pub mode: Option<SandboxPolicyMode>,
+    pub profile_ids: Option<Vec<SandboxProfileId>>,
+    pub routing: Option<SandboxPoolRouting>,
+    pub scope: Option<SandboxPolicyScope>,
+    #[serde(deserialize_with = "deserialize_double_option")]
+    pub max_parallel: Option<Option<u32>>,
+    pub fallback: Option<SandboxPolicyFallback>,
+}
+
+impl UpdateMissionSandboxPolicyRequest {
+    pub fn apply(self, current: MissionSandboxPolicy) -> MissionSandboxPolicy {
+        let mode = self.mode.unwrap_or(current.mode);
+        let base = if mode == current.mode {
+            current
+        } else {
+            MissionSandboxPolicy::default()
+        };
+        MissionSandboxPolicy {
+            mode,
+            profile_ids: self.profile_ids.unwrap_or(base.profile_ids),
+            routing: self.routing.unwrap_or(base.routing),
+            scope: self.scope.unwrap_or(base.scope),
+            max_parallel: self.max_parallel.unwrap_or(base.max_parallel),
+            fallback: self.fallback.unwrap_or(base.fallback),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

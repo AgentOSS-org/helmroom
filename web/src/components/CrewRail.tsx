@@ -2,6 +2,7 @@ import {
   memo,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type FormEvent,
   type PointerEvent as ReactPointerEvent,
@@ -38,6 +39,11 @@ import {
   useWorkerRunState,
 } from "../lib/runStateStore";
 import { useStableCallback } from "../lib/stableCallback";
+import {
+  isListedWorkspaceFolder,
+  workspaceFolderChain,
+  type WorkspaceFolderReveal,
+} from "../lib/workspaceOpen";
 
 interface Props {
   readonly mission: Mission | null;
@@ -72,6 +78,10 @@ interface Props {
   readonly onOpenFile: (path: string) => void;
   readonly onDownloadFile?: ((path: string) => Promise<void> | void) | undefined;
   readonly onRefreshWorkspace?: () => void;
+  /** A folder to show in the Workspace list: its tab opens, the folders above it open, and its row is scrolled to and marked. */
+  readonly revealFolder?: WorkspaceFolderReveal | null;
+  /** Called once the request above has been taken, so it is not carried out again when the panel is next opened. */
+  readonly onFolderRevealed?: (() => void) | undefined;
   readonly onCollapseRightRail?: (() => void) | undefined;
   readonly resizingRightRail?: boolean;
   readonly onResizeRightRailDown?: ((e: ReactPointerEvent<HTMLDivElement>) => void) | undefined;
@@ -147,6 +157,8 @@ function countTreeFiles(node: WorkspaceTreeNode): number {
 }
 
 const MAX_TREE_GUIDE_DEPTH = 5;
+/** How long a folder shown on request keeps its mark. */
+const REVEAL_MARK_MS = 2600;
 
 interface TreeEntry {
   readonly worker: Worker;
@@ -737,6 +749,8 @@ export const CrewRail = memo(function CrewRail({
   onOpenFile,
   onDownloadFile,
   onRefreshWorkspace,
+  revealFolder = null,
+  onFolderRevealed,
   onCollapseRightRail,
   resizingRightRail = false,
   onResizeRightRailDown,
@@ -773,6 +787,16 @@ export const CrewRail = memo(function CrewRail({
   const [newFolderPath, setNewFolderPath] = useState("");
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [folderErr, setFolderErr] = useState<string | null>(null);
+  /** The folder a click elsewhere asked to see; `seq` tells one request for it from the next. */
+  const [shownFolder, setShownFolder] = useState<{
+    readonly path: string;
+    readonly seq: number;
+  } | null>(null);
+  const railRef = useRef<HTMLElement | null>(null);
+  const revealSeqRef = useRef(0);
+  const scrolledToSeqRef = useRef(0);
+  const missionIdRef = useRef(mission?.id);
+  missionIdRef.current = mission?.id;
 
   useEffect(() => {
     setRoleFilter("all");
@@ -784,7 +808,64 @@ export const CrewRail = memo(function CrewRail({
     setLoadingDirs({});
     setRemoteSearch(null);
     setSearchingRemote(false);
+    setShownFolder(null);
   }, [mission?.id]);
+
+  /** Reads one folder's own entries, once. */
+  const loadWorkspaceDir = useStableCallback((dir: string) => {
+    if (!onLoadWorkspaceDir || lazyEntriesByDir[dir] || loadingDirs[dir]) {
+      return;
+    }
+    const askedFor = mission?.id;
+    setLoadingDirs((prev) => ({ ...prev, [dir]: true }));
+    void onLoadWorkspaceDir(dir)
+      .then((res) => {
+        // why: an answer that arrives after a switch of Captain lists another workspace's folder
+        if (missionIdRef.current === askedFor) {
+          setLazyEntriesByDir((prev) => ({ ...prev, [dir]: res }));
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        setLoadingDirs((prev) => {
+          const next = { ...prev };
+          delete next[dir];
+          return next;
+        });
+      });
+  });
+
+  useEffect(() => {
+    if (!revealFolder || revealFolder.missionId !== mission?.id) {
+      return;
+    }
+    onFolderRevealed?.();
+    setTab("workspace");
+    const chain = workspaceFolderChain(revealFolder.path);
+    const target = chain[chain.length - 1];
+    if (target === undefined) {
+      return;
+    }
+    setWorkspaceFilter("");
+    setCollapsedFolders((prev) => {
+      const next = { ...prev };
+      for (const dir of chain) {
+        next[dir] = false;
+      }
+      return next;
+    });
+    revealSeqRef.current += 1;
+    setShownFolder({ path: target, seq: revealSeqRef.current });
+    // why: a large workspace is read a folder at a time, so each folder on the way has to be read to show the next; a small one is listed whole, and only a folder that listing leaves out needs reading
+    const unread = workspaceLazy
+      ? chain
+      : isListedWorkspaceFolder(target, sharedFiles, sharedFolders)
+        ? []
+        : [target];
+    for (const dir of unread) {
+      loadWorkspaceDir(dir);
+    }
+  }, [revealFolder, mission?.id]);
 
   const normalizedFilter = workspaceFilter.trim().toLowerCase();
 
@@ -821,34 +902,65 @@ export const CrewRail = memo(function CrewRail({
     };
   }, [workspaceLazy, onSearchWorkspace, normalizedFilter]);
 
+  // why: once the whole listing names a folder, that listing is the one kept current; the folder's own read, kept, would bring the folder back after it is deleted
+  useEffect(() => {
+    if (workspaceLazy) {
+      return;
+    }
+    const superseded = Object.keys(lazyEntriesByDir).filter((dir) => sharedFolders.includes(dir));
+    if (superseded.length === 0) {
+      return;
+    }
+    setLazyEntriesByDir((prev) => {
+      const next = { ...prev };
+      for (const dir of superseded) {
+        delete next[dir];
+      }
+      return next;
+    });
+  }, [workspaceLazy, sharedFolders, lazyEntriesByDir]);
+
+  /** The folders read one at a time whose entries the list has to add to what it was given. */
+  const folderReads = useMemo(() => {
+    const entries = Object.entries(lazyEntriesByDir);
+    if (workspaceLazy || entries.length === 0) {
+      return entries;
+    }
+    // why: a small workspace is listed whole and that listing stays current, so only a folder it leaves out, such as `dist`, is added from its own read
+    const listed = new Set(sharedFolders);
+    return entries.filter(([dir]) => !listed.has(dir));
+  }, [workspaceLazy, sharedFolders, lazyEntriesByDir]);
+
   const combinedLazyFiles = useMemo(() => {
-    if (!workspaceLazy) {
+    if (folderReads.length === 0) {
       return sharedFiles;
     }
     const byPath = new Map<string, SharedFileMeta>();
     for (const f of sharedFiles) {
       byPath.set(f.path, f);
     }
-    for (const entry of Object.values(lazyEntriesByDir)) {
+    for (const [, entry] of folderReads) {
       for (const f of entry.files) {
         byPath.set(f.path, f);
       }
     }
     return Array.from(byPath.values());
-  }, [workspaceLazy, sharedFiles, lazyEntriesByDir]);
+  }, [sharedFiles, folderReads]);
 
   const combinedLazyFolders = useMemo(() => {
-    if (!workspaceLazy) {
+    if (folderReads.length === 0) {
       return sharedFolders;
     }
     const set = new Set<string>(sharedFolders);
-    for (const entry of Object.values(lazyEntriesByDir)) {
+    for (const [dir, entry] of folderReads) {
+      // why: a folder that was read exists, even when it holds nothing and no listing names it
+      set.add(dir);
       for (const d of entry.folders) {
         set.add(d);
       }
     }
     return Array.from(set);
-  }, [workspaceLazy, sharedFolders, lazyEntriesByDir]);
+  }, [sharedFolders, folderReads]);
 
   const filteredSharedFiles = useMemo(() => {
     if (!normalizedFilter) {
@@ -963,6 +1075,26 @@ export const CrewRail = memo(function CrewRail({
     }
   }, [activeWorker?.id]);
 
+  // why: the row is drawn only after the folders above it have been read, so this runs again until it is there
+  useEffect(() => {
+    if (shownFolder === null || tab !== "workspace") {
+      return;
+    }
+    const rows = railRef.current?.querySelectorAll("[data-workspace-folder]") ?? [];
+    const row = Array.from(rows).find(
+      (el) => el.getAttribute("data-workspace-folder") === shownFolder.path,
+    );
+    if (!row) {
+      return;
+    }
+    if (scrolledToSeqRef.current !== shownFolder.seq) {
+      scrolledToSeqRef.current = shownFolder.seq;
+      row.scrollIntoView({ block: "center" });
+    }
+    const timer = window.setTimeout(() => setShownFolder(null), REVEAL_MARK_MS);
+    return () => window.clearTimeout(timer);
+  }, [shownFolder, tab, workspaceTree, collapsedFolders]);
+
   const toggleCrewBranch = useStableCallback((workerId: string) => {
     setCollapsedCrewNodes((prev) => ({
       ...prev,
@@ -1009,7 +1141,7 @@ export const CrewRail = memo(function CrewRail({
     activeWorker && !isTerminalWorkerState(activeWorker.state) ? activeWorker : null;
 
   return (
-    <aside className="right-rail" aria-label="Crew and Shared Workspace">
+    <aside ref={railRef} className="right-rail" aria-label="Crew and Shared Workspace">
       {resizeHandle}
       <div className="rail-tabs" role="tablist">
         <button
@@ -1419,7 +1551,7 @@ export const CrewRail = memo(function CrewRail({
           )}
 
           <div className="rail-scroll">
-            {sharedFiles.length === 0 && sharedFolders.length === 0 ? (
+            {combinedLazyFiles.length === 0 && combinedLazyFolders.length === 0 ? (
               <div className="rail-empty">
                 Drop shared notes, HTML previews, SVGs, images, or folders here so{" "}
                 {mission.captain_name} and nested crewmates can collaborate.
@@ -1518,29 +1650,8 @@ export const CrewRail = memo(function CrewRail({
                       ...prev,
                       [node.path]: nextCollapsed,
                     }));
-                    if (
-                      !nextCollapsed &&
-                      workspaceLazy &&
-                      onLoadWorkspaceDir &&
-                      !lazyEntriesByDir[node.path] &&
-                      !loadingDirs[node.path]
-                    ) {
-                      setLoadingDirs((prev) => ({ ...prev, [node.path]: true }));
-                      void onLoadWorkspaceDir(node.path)
-                        .then((res) => {
-                          setLazyEntriesByDir((prev) => ({
-                            ...prev,
-                            [node.path]: res,
-                          }));
-                        })
-                        .catch(() => undefined)
-                        .finally(() => {
-                          setLoadingDirs((prev) => {
-                            const next = { ...prev };
-                            delete next[node.path];
-                            return next;
-                          });
-                        });
+                    if (!nextCollapsed && workspaceLazy) {
+                      loadWorkspaceDir(node.path);
                     }
                   };
                   return (
@@ -1548,6 +1659,7 @@ export const CrewRail = memo(function CrewRail({
                       <div
                         className="ws-folder-row"
                         data-workspace-folder={node.path}
+                        data-revealed={shownFolder?.path === node.path ? "true" : undefined}
                         style={depth > 0 ? { paddingLeft: `${depth * 14 + 6}px` } : undefined}
                       >
                         <button

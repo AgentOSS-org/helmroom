@@ -1,12 +1,16 @@
 import type {
   CreateSandboxProfileRequest,
   Mission,
+  MissionSandboxPolicy,
   Project,
   SandboxCapabilities,
+  SandboxDetectResponse,
+  SandboxExposedPortResponse,
   SandboxInstance,
   SandboxKind,
   SandboxKindInfo,
   SandboxProfile,
+  SandboxRunNote,
   SandboxState,
   SandboxTopology,
   UpdateSandboxProfileRequest,
@@ -35,32 +39,64 @@ export const SANDBOX_KINDS: readonly SandboxKind[] = [
   "custom_cli",
 ];
 
-const SANDBOX_KIND_LABELS: Record<SandboxKind, string> = {
-  local: "Local host",
-  rackbay: "Rackbay",
-  boxd: "boxd",
-  boat: "boat",
-  e2b: "E2B",
-  daytona: "Daytona",
-  fly_sprites: "Fly Sprites",
-  custom_cli: "Custom CLI",
-};
-
 export function isSandboxKind(raw: string): raw is SandboxKind {
   return (SANDBOX_KINDS as readonly string[]).includes(raw);
 }
 
-/** A daemon newer than this console may report a kind this table does not know; it is then shown as it came. */
-export function sandboxKindLabel(kind: string): string {
-  return isSandboxKind(kind) ? SANDBOX_KIND_LABELS[kind] : kind;
+/** The name people know each provider by, as on its card. It is the one name the console uses for it. */
+export const SANDBOX_PROVIDER_TITLES: Record<SandboxKind, string> = {
+  local: "This machine",
+  rackbay: "Rackbay",
+  boxd: "boxd.sh",
+  boat: "boat.dev",
+  e2b: "E2B",
+  daytona: "Daytona",
+  fly_sprites: "Fly Sprites",
+  custom_cli: "Custom CLI driver",
+};
+
+/** The name people know a provider by, such as `boat.dev`. A kind this console does not know is shown as it came. */
+export function sandboxProviderTitle(kind: string): string {
+  return isSandboxKind(kind) ? SANDBOX_PROVIDER_TITLES[kind] : kind;
 }
 
+// why: profiles made before these names changed still carry the old automatic name, and they are no more "custom" than the new ones
+const EARLIER_AUTO_NAMES: Partial<Record<SandboxKind, readonly string[]>> = {
+  local: ["local host"],
+  custom_cli: ["custom cli"],
+};
+
+/** Whether a profile is still called after its provider, as an automatic name is: "boat.dev", "boat.dev 2". */
+export function sandboxProfileNamedAfterProvider(
+  profile: Pick<SandboxProfile, "name" | "kind">,
+): boolean {
+  const name = profile.name.trim().toLowerCase();
+  if (name.startsWith(sandboxProviderTitle(profile.kind).toLowerCase())) {
+    return true;
+  }
+  const earlier = isSandboxKind(profile.kind) ? (EARLIER_AUTO_NAMES[profile.kind] ?? []) : [];
+  return earlier.some((auto) => name.startsWith(auto));
+}
+
+/**
+ * A profile in a few words, without saying its provider twice.
+ *
+ * A profile that kept its automatic name is that name (`boat.dev`, `boat.dev 2`); one a person named leads with the
+ * provider (`boat.dev · Staging`), so the provider is what survives when the text is cut short.
+ */
+export function sandboxProfileLabel(profile: Pick<SandboxProfile, "name" | "kind">): string {
+  return sandboxProfileNamedAfterProvider(profile)
+    ? profile.name
+    : `${sandboxProviderTitle(profile.kind)} · ${profile.name}`;
+}
+
+// why: providers call a resting VM paused, hibernated or stopped; the console treats all three alike (Resume wakes it), so it uses one word for them
 const SANDBOX_STATE_LABELS: Record<SandboxState, string> = {
   starting: "Starting",
   running: "Running",
   paused: "Paused",
-  hibernated: "Hibernated",
-  stopped: "Stopped",
+  hibernated: "Paused",
+  stopped: "Paused",
   destroying: "Destroying",
   destroyed: "Destroyed",
   failed: "Failed",
@@ -250,8 +286,13 @@ export interface SandboxActionGate {
   readonly reason: string;
 }
 
-function isRestingState(state: string): boolean {
+/** True for a VM that is paused, hibernated or stopped: it serves nothing until it is resumed. */
+export function isRestingSandboxState(state: string): boolean {
   return state === "paused" || state === "hibernated" || state === "stopped";
+}
+
+function isRestingState(state: string): boolean {
+  return isRestingSandboxState(state);
 }
 
 export function gateSandboxAction(
@@ -339,7 +380,7 @@ export function sandboxControlsNote(kind: string, caps: SandboxCapabilities): st
     caps.pause_resume || caps.fork || caps.snapshot || caps.snapshot_restore || caps.expose_port;
   return any
     ? null
-    : "This driver has not reported what it can do. Probe its profile in Settings → Sandboxes to turn its controls on.";
+    : "This driver has not reported what it can do. Test its profile's connection in Settings → Sandboxes to turn its controls on.";
 }
 
 /** The only port a backend can expose, when it has just one. */
@@ -352,7 +393,7 @@ export function sandboxExposePortNote(kind: string): string | null {
     return "Fly Sprites can only expose port 8080.";
   }
   if (kind === "e2b" || kind === "boxd") {
-    return `${sandboxKindLabel(kind)} serves an exposed port to anyone who has its address.`;
+    return `${sandboxProviderTitle(kind)} serves an exposed port to anyone who has its address.`;
   }
   return null;
 }
@@ -387,10 +428,24 @@ function assignedProfileId(
  */
 export function resolveEffectiveSandboxProfile(
   worker: Pick<Worker, "sandbox_profile_id"> | null | undefined,
-  mission: Pick<Mission, "sandbox_profile_id"> | null | undefined,
+  mission: Pick<Mission, "sandbox_profile_id" | "sandbox_policy"> | null | undefined,
   project: Pick<Project, "sandbox_profile_id"> | null | undefined,
   profiles: readonly SandboxProfile[],
 ): EffectiveSandboxProfile {
+  const policy = mission?.sandbox_policy;
+  if (policy && !assignedProfileId(worker)) {
+    if (policy.mode === "off" || (policy.mode === "on" &&
+        (worker ? policy.scope === "captain_only" : policy.scope === "crew_only"))) {
+      return { profile: null, source: "host" };
+    }
+    if (policy.mode === "on") {
+      const id = policy.profile_ids.find((id) => profiles.some((p) => p.id === id && p.enabled)) ?? policy.profile_ids[0];
+      const profile = profiles.find((p) => p.id === id);
+      return profile
+        ? { profile, source: "mission" }
+        : { profile: null, source: "mission", missingProfileId: id ?? "unknown" };
+    }
+  }
   const levels: readonly (readonly [SandboxProfileSource, string | null])[] = [
     ["worker", assignedProfileId(worker)],
     ["mission", assignedProfileId(mission)],
@@ -419,7 +474,7 @@ export interface SandboxPlacementInfo {
 }
 
 export function disabledSandboxProfileWarning(profileName: string): string {
-  return `Sandbox profile "${profileName}" is disabled, so this agent cannot run. It is never moved to the host on its own.`;
+  return `Sandbox profile "${profileName}" is disabled, so this agent cannot run. It is never moved to this machine on its own.`;
 }
 
 export function describeSandboxPlacement(effective: EffectiveSandboxProfile): SandboxPlacementInfo {
@@ -498,12 +553,201 @@ export function findAgentSandboxInstance(
   );
 }
 
+/** The kinds whose provider answers nothing without a credential. */
+const SECRET_REQUIRED_KINDS: readonly SandboxKind[] = [
+  "rackbay",
+  "boat",
+  "e2b",
+  "daytona",
+  "fly_sprites",
+];
+
+/** True when a kind's provider refuses every call without a credential. */
+export function sandboxKindNeedsSecret(kind: string): boolean {
+  return (SECRET_REQUIRED_KINDS as readonly string[]).includes(kind);
+}
+
+/** What a provider calls its credential. */
+export function sandboxCredentialNoun(kind: string): string {
+  return kind === "boat" || kind === "e2b" || kind === "daytona" ? "API key" : "token";
+}
+
+/** Why a provider call failed, read from the daemon's two-line message. */
+export type SandboxFailureKind = "credential" | "outage" | "unreachable" | "timed_out" | "other";
+
+/**
+ * Splits what the daemon says about a provider into the sentence for a person and the technical line under it.
+ *
+ * The daemon writes two lines: a plain lead, then `<what> failed: HTTP <code> ...`. A daemon from before that
+ * wrote one line with the provider's raw answer at its end; the answer is then cut off the lead and kept as the
+ * detail, so no JSON or markup is ever shown as the headline.
+ */
+export function splitSandboxProviderMessage(raw: string | null | undefined): {
+  readonly lead: string;
+  readonly detail: string;
+} {
+  const text = (raw ?? "").trim();
+  const at = text.indexOf("\n");
+  if (at !== -1) {
+    return { lead: text.slice(0, at).trim(), detail: text.slice(at + 1).trim() };
+  }
+  const wire = /^(.*?\bHTTP \d{3}\b[^:{<[]*):\s*[{<[]/s.exec(text);
+  if (wire?.[1]) {
+    return { lead: `${wire[1].trim()}.`, detail: text };
+  }
+  return { lead: text, detail: "" };
+}
+
+/** Tells a refused credential from a provider that is down, one that cannot be reached, and one that is slow. */
+export function sandboxFailureKind(raw: string | null | undefined): SandboxFailureKind {
+  const { lead, detail } = splitSandboxProviderMessage(raw);
+  const status = /\bHTTP (\d{3})\b/.exec(detail.length > 0 ? detail : lead)?.[1];
+  if (status === "401" || status === "403") {
+    return "credential";
+  }
+  if (status !== undefined && status.startsWith("5")) {
+    return "outage";
+  }
+  if (/ rejected this (API key|token|credential)\.$/.test(lead) || / denied access for /.test(lead)) {
+    return "credential";
+  }
+  if (lead.startsWith("Could not reach ")) {
+    return "unreachable";
+  }
+  if (lead.endsWith(" did not respond in time.")) {
+    return "timed_out";
+  }
+  return "other";
+}
+
+/** How far a profile is from starting a VM, judged by what is stored and what the last test said. */
+export type SandboxProfileReadiness =
+  | "ready"
+  | "untested"
+  | "needs_key"
+  | "key_rejected"
+  | "unavailable"
+  | "unreachable"
+  | "check_failed";
+
+/**
+ * Whether a profile is known to work.
+ *
+ * `needs_key` is the case that cannot work: no credential is stored, and the daemon was seen to have none in the
+ * variable the profile reads. While the host was not looked at, the same profile is only `untested`.
+ */
+export function sandboxProfileReadiness(
+  profile: Pick<
+    SandboxProfile,
+    "kind" | "has_secret" | "auth_env_var" | "last_probe_ok" | "last_probe_detail" | "last_probed_at"
+  >,
+  detect: SandboxDetectResponse | null | undefined = null,
+): SandboxProfileReadiness {
+  if (profile.last_probe_ok === true && profile.last_probed_at !== null) {
+    return "ready";
+  }
+  if (profile.last_probe_ok === false && profile.last_probed_at !== null) {
+    switch (sandboxFailureKind(profile.last_probe_detail)) {
+      case "credential":
+        return "key_rejected";
+      case "outage":
+        return "unavailable";
+      case "unreachable":
+      case "timed_out":
+        return "unreachable";
+      case "other":
+        return "check_failed";
+    }
+  }
+  if (!profile.has_secret && sandboxKindNeedsSecret(profile.kind)) {
+    const detection = detect?.providers.find((p) => p.kind === profile.kind) ?? null;
+    const ownVariable = profile.auth_env_var.trim();
+    // why: the host reports only each kind's usual variable, so one of the person's own choosing is taken on trust
+    const readsUsualVariable = ownVariable.length === 0 || ownVariable === detection?.auth_env_var;
+    if (detection !== null && readsUsualVariable && !detection.auth_env_present) {
+      return "needs_key";
+    }
+  }
+  return "untested";
+}
+
+function capitalized(text: string): string {
+  return text.length > 0 ? `${text[0]?.toUpperCase() ?? ""}${text.slice(1)}` : text;
+}
+
+/** A profile's readiness in the few words a pill or a badge has room for. */
+export function sandboxProfileReadinessText(
+  readiness: SandboxProfileReadiness,
+  kind: string,
+): { readonly label: string; readonly tone: SandboxTone } {
+  const noun = sandboxCredentialNoun(kind) === "API key" ? "key" : "token";
+  switch (readiness) {
+    case "ready":
+      return { label: "Ready (next turn)", tone: "muted" };
+    case "untested":
+      return { label: "Untested", tone: "warn" };
+    case "needs_key":
+      return { label: `Needs ${noun}`, tone: "danger" };
+    case "key_rejected":
+      return { label: `${capitalized(noun)} rejected`, tone: "danger" };
+    case "unavailable":
+      return { label: "Unavailable", tone: "warn" };
+    case "unreachable":
+      return { label: "Unreachable", tone: "warn" };
+    case "check_failed":
+      return { label: "Check failed", tone: "warn" };
+  }
+}
+
+/** The same readiness as one sentence, for a tooltip or the line under a status. */
+export function sandboxProfileReadinessNote(
+  readiness: SandboxProfileReadiness,
+  profile: Pick<SandboxProfile, "kind" | "name" | "auth_env_var">,
+): string {
+  const provider = sandboxProviderTitle(profile.kind);
+  const noun = sandboxCredentialNoun(profile.kind);
+  switch (readiness) {
+    case "ready":
+      return `${provider} accepted the ${noun}. A VM starts on the next turn.`;
+    case "untested":
+      return `This profile was saved without a test, so nobody knows yet whether ${provider} accepts it. A VM is tried on the next turn; test the connection in Settings → Sandboxes to find out first.`;
+    case "needs_key":
+      return `No ${noun} is stored for this profile, and the daemon has none in its environment. Add one in Settings → Sandboxes before the next turn.`;
+    case "key_rejected":
+      return `${provider} rejected the ${noun} the last time it was tested. Replace it in Settings → Sandboxes before the next turn.`;
+    case "unavailable":
+      return `${provider} was having trouble the last time it was tested. A VM is tried again on the next turn.`;
+    case "unreachable":
+      return `${provider} could not be reached the last time it was tested. Check the profile's address in Settings → Sandboxes.`;
+    case "check_failed":
+      return `The last test of this profile failed. Open Settings → Sandboxes to see why.`;
+  }
+}
+
 export interface RoomSandboxStatus {
   /** False when there is nothing worth a pill: no profiles, no VMs, and the agent runs on the host. */
   readonly visible: boolean;
   readonly label: string;
   readonly tone: SandboxTone;
   readonly title: string;
+  /** Where the agent runs; a live turn can only change what is said about a MicroVM. */
+  readonly placement?: SandboxPlacement;
+  /** The provider's name as the label begins with, such as `boat.dev`. */
+  readonly provider?: string;
+  /** The profile the agent runs in; only for a MicroVM. */
+  readonly profileId?: string;
+  /** True when the VM cannot reach Helmroom: its agents work alone. */
+  readonly solo?: boolean;
+}
+
+/** Something about a room's sandbox to read before the first message is sent. */
+export interface SandboxRoomNote {
+  readonly key: "solo" | "account";
+  readonly tone: SandboxTone;
+  /** A few words for the room's header. */
+  readonly label: string;
+  /** The whole of it. Backticks mark a command. */
+  readonly text: string;
 }
 
 const HIDDEN_ROOM_SANDBOX_STATUS: RoomSandboxStatus = {
@@ -513,13 +757,36 @@ const HIDDEN_ROOM_SANDBOX_STATUS: RoomSandboxStatus = {
   title: "",
 };
 
-/** The one-line sandbox status of a Captain's or crewmate's room. */
+/** What every surface says about a profile whose VMs cannot call Helmroom back. */
+export const SANDBOX_SOLO_MODE_TEXT =
+  "Solo mode — agents in this VM can work and reply, but cannot spawn crewmates or message others until a Callback URL is set.";
+
+/** True for a MicroVM profile with no address to call Helmroom back on: its agents cannot use the `helmroom` CLI. */
+export function isSoloSandboxProfile(
+  profile: Pick<SandboxProfile, "kind" | "callback_url"> | null | undefined,
+): boolean {
+  return Boolean(profile) && profile?.kind !== "local" && (profile?.callback_url ?? "").trim() === "";
+}
+
+/** The input of the profile dialog that holds the address a VM calls Helmroom back on. */
+export const SANDBOX_CALLBACK_INPUT_ID = "sbx-callback";
+
+/** A request to open Settings → Sandboxes on one profile's edit dialog, with one of its inputs focused. */
+export interface SandboxSettingsRequest {
+  readonly profileId: string;
+  /** The `id` of the input to land on, e.g. `SANDBOX_CALLBACK_INPUT_ID`; the dialog opens whatever hides it. */
+  readonly focusInputId?: string | undefined;
+}
+
+/** The one-line sandbox status of a Captain's or crewmate's room, before a live turn has its say. */
 export function describeRoomSandbox(args: {
-  readonly mission: Pick<Mission, "id" | "sandbox_profile_id"> | null;
+  readonly mission: Pick<Mission, "id" | "sandbox_profile_id" | "sandbox_policy"> | null;
   readonly worker: Pick<Worker, "id" | "sandbox_profile_id"> | null;
   readonly project: Pick<Project, "sandbox_profile_id"> | null;
   readonly profiles: readonly SandboxProfile[];
   readonly instances: readonly SandboxInstance[];
+  /** What the host has for each provider; without it a profile with no key is only `Untested`. */
+  readonly detect?: SandboxDetectResponse | null;
 }): RoomSandboxStatus {
   const { mission, worker, project, profiles, instances } = args;
   if (!mission) {
@@ -527,6 +794,26 @@ export function describeRoomSandbox(args: {
   }
   const effective = resolveEffectiveSandboxProfile(worker, mission, project, profiles);
   const info = describeSandboxPlacement(effective);
+  const policy = mission.sandbox_policy;
+  if (!worker && policy?.mode === "on" && (policy.scope !== "captain_and_crew" || policy.profile_ids.length > 1)) {
+    const labels = policy.profile_ids.map((id) => profiles.find((p) => p.id === id)?.name ?? id);
+    const prefix = policy.scope === "crew_only" ? "Crew: " : policy.scope === "captain_only" ? "Captain: " : "";
+    const usable = profiles.some((p) => policy.profile_ids.includes(p.id) && p.enabled);
+    return {
+      visible: true,
+      label: prefix + (labels.length > 2 ? `${labels[0]} +${labels.length - 1}` : labels.join(" + ")),
+      title: prefix + labels.join(", ") + (usable ? "" : " · No enabled profiles"),
+      tone: usable ? "muted" : "danger",
+      placement: info.placement,
+      ...(effective.profile
+        ? {
+            provider: sandboxProviderTitle(effective.profile.kind),
+            profileId: effective.profile.id,
+            solo: isSoloSandboxProfile(effective.profile),
+          }
+        : {}),
+    };
+  }
   const crewVms = liveSandboxInstances(instances, mission.id);
   const vmCount = `${crewVms.length} ${crewVms.length === 1 ? "VM" : "VMs"}`;
 
@@ -536,6 +823,7 @@ export function describeRoomSandbox(args: {
       label: "Sandbox · Unknown profile",
       tone: "warn",
       title: info.warning ?? "",
+      placement: "missing",
     };
   }
   const profile = effective.profile;
@@ -543,56 +831,154 @@ export function describeRoomSandbox(args: {
     if (crewVms.length > 0) {
       return {
         visible: true,
-        label: `Host · ${vmCount}`,
+        label: `This machine · ${vmCount}`,
         tone: "muted",
-        title: `This agent runs on the Helmroom host. This Captain still has ${vmCount}.`,
+        title: `This agent runs on this machine. This Captain still has ${vmCount}.`,
+        placement: "host",
       };
     }
     return profiles.length > 0
       ? {
           visible: true,
-          label: "Host",
+          label: "This machine",
           tone: "muted",
-          title: "This agent runs on the Helmroom host. Click to put it in a MicroVM sandbox.",
+          title: "This agent runs on this machine. Click to put it in a MicroVM sandbox.",
+          placement: "host",
         }
       : HIDDEN_ROOM_SANDBOX_STATUS;
   }
   if (info.placement === "local_opt_out") {
     return {
       visible: true,
-      label: crewVms.length > 0 ? `Host (opt-out) · ${vmCount}` : "Host (opt-out)",
+      // why: a profile for this machine is a choice to stay here whatever is set above, and "always" says that apart from an agent that merely has no profile
+      label: crewVms.length > 0 ? `This machine (always) · ${vmCount}` : "This machine (always)",
       tone: "muted",
-      title: `Profile "${profile.name}" keeps this agent on the Helmroom host.`,
+      title: `Profile "${profile.name}" keeps this agent on this machine, whatever is set above it.`,
+      placement: "local_opt_out",
     };
   }
-  const kind = sandboxKindLabel(profile.kind);
+  const provider = sandboxProviderTitle(profile.kind);
+  const base = {
+    visible: true,
+    provider,
+    profileId: profile.id,
+    solo: isSoloSandboxProfile(profile),
+  } as const;
   if (info.placement === "disabled") {
     return {
-      visible: true,
-      label: `${kind} · Disabled`,
+      ...base,
+      label: `${provider} · Disabled`,
       tone: "danger",
       title: info.warning ?? "",
+      placement: "disabled",
     };
   }
   const vm = findAgentSandboxInstance(instances, profile, mission.id, worker?.id ?? null);
   if (!vm) {
+    const readiness = sandboxProfileReadiness(profile, args.detect);
+    const text = sandboxProfileReadinessText(readiness, profile.kind);
     return {
-      visible: true,
-      label: `${kind} · Ready`,
-      tone: "muted",
-      title: `Ready: a ${kind} VM from profile "${profile.name}" starts on the next turn.`,
+      ...base,
+      label: `${provider} · ${text.label}`,
+      tone: text.tone,
+      title: sandboxProfileReadinessNote(readiness, profile),
+      placement: "microvm",
     };
   }
   const state = sandboxStateLabel(vm.state);
   return {
-    visible: true,
-    label: `${kind} · ${state}`,
+    ...base,
+    label: `${provider} · ${state}`,
     tone: sandboxStateTone(vm.state),
     title:
       vm.state === "failed" && vm.last_error
-        ? `${kind} VM ${vm.provider_vm_name || vm.provider_vm_id} failed: ${vm.last_error}`
-        : `${kind} VM ${vm.provider_vm_name || vm.provider_vm_id} is ${state.toLowerCase()} (profile "${profile.name}").`,
+        ? `${provider} VM ${vm.provider_vm_name || vm.provider_vm_id} failed: ${vm.last_error}`
+        : `${provider} VM ${vm.provider_vm_name || vm.provider_vm_id} is ${state.toLowerCase()} (profile "${profile.name}").`,
+    placement: "microvm",
   };
+}
+
+/** What a turn in progress, or the last one that could not start its VM, says about the sandbox. */
+export interface SandboxRunView {
+  readonly label: string;
+  readonly tone: SandboxTone;
+  /** One sentence for a tooltip or a status line. */
+  readonly note: string;
+  readonly failed: boolean;
+}
+
+/** Reads the daemon's note on the MicroVM side of a turn; null when it has none, or names a stage this console does not know. */
+export function describeSandboxRun(
+  note: SandboxRunNote | null | undefined,
+  provider: string,
+): SandboxRunView | null {
+  if (!note) {
+    return null;
+  }
+  switch (note.stage) {
+    case "starting_vm":
+      if (note.detail) return { label: "Waiting for a VM slot", tone: "busy", note: note.detail, failed: false };
+      return {
+        label: "Starting",
+        tone: "busy",
+        note: `Starting a VM in ${provider}…`,
+        failed: false,
+      };
+    case "copying":
+      return {
+        label: "Starting",
+        tone: "busy",
+        note: `The VM is up. Copying the workspace into it…`,
+        failed: false,
+      };
+    case "running":
+      return {
+        label: "Running",
+        tone: "ok",
+        note: `This turn is running in a ${provider} VM.`,
+        failed: false,
+      };
+    case "failed": {
+      const said = (note.detail ?? "").trim();
+      // why: the daemon leads its words with its own name for the provider, which the label already carries
+      const reason = said.replace(/^[^:]{1,40}:\s*/, "");
+      return {
+        label: "VM start failed",
+        tone: "danger",
+        note:
+          reason.length > 0
+            ? `The last turn could not start a VM (${reason}). Nothing ran on this machine instead. Send the message again to retry.`
+            : "The last turn could not start a VM. Nothing ran on this machine instead. Send the message again to retry.",
+        failed: true,
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * The room's sandbox status with a live turn taken into account.
+ *
+ * The list of VMs is read on a slower beat than a turn moves, so while a turn starts a VM, runs in it, or has
+ * just failed to start one, the turn's own word wins over what the list last said.
+ */
+export function applySandboxRunNote(
+  status: RoomSandboxStatus,
+  note: SandboxRunNote | null | undefined,
+): RoomSandboxStatus {
+  if (status.placement !== "microvm" || !status.provider) {
+    return status;
+  }
+  const provider = note?.provider ? sandboxProviderTitle(note.provider) : status.provider;
+  const run = describeSandboxRun(note, provider);
+  if (!run) {
+    return status;
+  }
+  const label = `${provider} · ${run.label}`;
+  return label === status.label && !run.failed
+    ? status
+    : { ...status, label, tone: run.tone, title: run.note };
 }
 
 // why: every field is compared, so a change made within the same second as the last one is never mistaken for none
@@ -680,8 +1066,9 @@ export function buildSandboxPickerOptions(
   const options: SandboxPickerOption[] = [{ value: "", label: inheritLabel, disabled: false }];
   for (const p of profiles) {
     const isCurrent = p.id === currentId;
-    const kind = sandboxKindLabel(p.kind);
-    const base = p.kind === "local" ? `${p.name} · Helmroom host (opt out)` : `${p.name} · ${kind}`;
+    // why: the provider leads, so it is what stays readable when a narrow picker cuts the text short
+    // why: the entry for "no profile" also ends on this machine, so the profile that keeps an agent here says it does so always
+    const base = p.kind === "local" ? `${sandboxProfileLabel(p)} (always)` : sandboxProfileLabel(p);
     options.push({
       value: p.id,
       label: p.enabled ? base : `${base} (disabled)`,
@@ -694,26 +1081,34 @@ export function buildSandboxPickerOptions(
   return options;
 }
 
-/** What "no profile here" means for a Captain, spelled out with what it then inherits. */
+/** The choice that stands for no profile where nothing is set above it either. */
+export const NO_SANDBOX_LABEL = "No sandbox (this machine)";
+
+/**
+ * What "no profile here" means for a Captain, spelled out with what it then inherits.
+ *
+ * The answer leads and where it comes from follows, as in `boat.dev (from Atlas API)`: a narrow picker cuts a long
+ * choice at its end, and the sandbox is the part a person must be able to read.
+ */
 export function captainInheritLabel(
   project: Pick<Project, "name" | "sandbox_profile_id"> | null | undefined,
   profiles: readonly SandboxProfile[],
 ): string {
   if (!project) {
-    return "No sandbox (Helmroom host)";
+    return NO_SANDBOX_LABEL;
   }
   const inherited = resolveEffectiveSandboxProfile(null, null, project, profiles);
-  return `Inherit from project (${project.name}): ${effectiveSandboxSummary(inherited)}`;
+  return `${effectiveSandboxSummary(inherited)} (from ${project.name})`;
 }
 
 /** What "no profile here" means for a crewmate, spelled out with what it then inherits. */
 export function crewmateInheritLabel(
-  mission: Pick<Mission, "sandbox_profile_id"> | null | undefined,
+  mission: Pick<Mission, "sandbox_profile_id" | "sandbox_policy"> | null | undefined,
   project: Pick<Project, "sandbox_profile_id"> | null | undefined,
   profiles: readonly SandboxProfile[],
 ): string {
-  const inherited = resolveEffectiveSandboxProfile(null, mission, project, profiles);
-  return `Inherit from Captain: ${effectiveSandboxSummary(inherited)}`;
+  const inherited = resolveEffectiveSandboxProfile({}, mission, project, profiles);
+  return `${effectiveSandboxSummary(inherited)} (from its Captain)`;
 }
 
 /**
@@ -724,30 +1119,31 @@ export function crewmateInheritLabel(
  */
 export function spawnInheritLabel(
   parentWorker: Pick<Worker, "name" | "sandbox_profile_id"> | null | undefined,
-  mission: Pick<Mission, "sandbox_profile_id"> | null | undefined,
+  mission: Pick<Mission, "sandbox_profile_id" | "sandbox_policy"> | null | undefined,
   project: Pick<Project, "sandbox_profile_id"> | null | undefined,
   profiles: readonly SandboxProfile[],
 ): string {
   if (parentWorker && assignedProfileId(parentWorker) !== null) {
     const copied = resolveEffectiveSandboxProfile(parentWorker, null, null, profiles);
-    return `Same as ${parentWorker.name}: ${effectiveSandboxSummary(copied)}`;
+    return `${effectiveSandboxSummary(copied)} (same as ${parentWorker.name})`;
   }
   return crewmateInheritLabel(mission, project, profiles);
 }
 
-/** A few words for where an agent ends up, such as `Rack one · Rackbay` or `Helmroom host`. */
+/** A few words for where an agent ends up, such as `boat.dev`, `Rackbay · Rack one` or `This machine`. */
 export function effectiveSandboxSummary(effective: EffectiveSandboxProfile): string {
   if (effective.missingProfileId !== undefined) {
     return `unknown profile ${effective.missingProfileId}`;
   }
   const profile = effective.profile;
   if (!profile) {
-    return "Helmroom host";
+    return "This machine";
   }
+  const base = sandboxProfileLabel(profile);
+  // why: a profile for this machine is no sandbox whether it is switched on or off, so it has nothing to add
   if (profile.kind === "local") {
-    return `${profile.name} · Helmroom host`;
+    return base;
   }
-  const base = `${profile.name} · ${sandboxKindLabel(profile.kind)}`;
   return profile.enabled ? base : `${base} (disabled)`;
 }
 
@@ -1625,15 +2021,37 @@ export function sandboxSecretStatus(
       };
 }
 
+/**
+ * What the last test of a profile said, in a word or two.
+ *
+ * A provider that answered and refused the credential is `Key rejected`, never `Unreachable`: the network is
+ * fine, and the key is what needs replacing.
+ */
 export function sandboxProbeStatus(
-  profile: Pick<SandboxProfile, "last_probe_ok" | "last_probe_detail" | "last_probed_at">,
+  profile: Pick<SandboxProfile, "last_probe_ok" | "last_probe_detail" | "last_probed_at"> & {
+    readonly kind?: string;
+  },
 ): { readonly tone: SandboxTone; readonly label: string } {
   if (profile.last_probe_ok === null || profile.last_probed_at === null) {
-    return { tone: "muted", label: "Never probed" };
+    return { tone: "muted", label: "Not tested yet" };
   }
-  return profile.last_probe_ok
-    ? { tone: "ok", label: "Reachable" }
-    : { tone: "danger", label: "Unreachable" };
+  if (profile.last_probe_ok) {
+    return { tone: "ok", label: "Reachable" };
+  }
+  switch (sandboxFailureKind(profile.last_probe_detail)) {
+    case "credential":
+      return {
+        tone: "danger",
+        label: sandboxCredentialNoun(profile.kind ?? "boat") === "API key" ? "Key rejected" : "Token rejected",
+      };
+    case "outage":
+      return { tone: "warn", label: "Unavailable" };
+    case "unreachable":
+    case "timed_out":
+      return { tone: "danger", label: "Unreachable" };
+    case "other":
+      return { tone: "danger", label: "Check failed" };
+  }
 }
 
 const CAPABILITY_CHIPS: readonly {
@@ -1652,8 +2070,8 @@ const CAPABILITY_CHIPS: readonly {
   { key: "expose_port", label: "Ports", title: "A port inside a VM can be given an address." },
   {
     key: "host_bound_secrets",
-    label: "Host-bound secrets",
-    title: "The backend can keep secrets on the host side of the VM.",
+    label: "Secrets",
+    title: "The backend can keep secrets outside the VM.",
   },
   {
     key: "desktop_stream",
@@ -1722,7 +2140,7 @@ export function validateSandboxPort(raw: string, kind: string): string | null {
   }
   const fixed = sandboxFixedExposePort(kind);
   if (fixed !== null && port !== fixed) {
-    return `${sandboxKindLabel(kind)} can only expose port ${fixed}.`;
+    return `${sandboxProviderTitle(kind)} can only expose port ${fixed}.`;
   }
   return null;
 }
@@ -1754,11 +2172,18 @@ export function validateSandboxSnapshotId(raw: string): string | null {
 }
 
 export interface SandboxErrorText {
+  /** One plain sentence. Never the provider's raw answer. */
   readonly message: string;
   /** What to do about it; empty when the daemon gave no advice. */
   readonly hint: string;
   /** The profile or VM is in use, or the request collides with another one. */
   readonly conflict: boolean;
+  /** The technical line behind the sentence, such as the HTTP status the provider answered with; shown on request. */
+  readonly detail?: string;
+  /** Why the provider call failed, when the daemon's words tell. */
+  readonly failure?: SandboxFailureKind;
+  /** False when the daemon may have done the work without saying so, as after a request that gave up waiting. */
+  readonly definite?: boolean;
 }
 
 function stringField(source: object, key: string): string {
@@ -1778,7 +2203,7 @@ function numberField(source: object, key: string): number {
  */
 export function describeSandboxError(err: unknown, fallback: string): SandboxErrorText {
   if (typeof err !== "object" || err === null) {
-    return { message: fallback, hint: "", conflict: false };
+    return { message: fallback, hint: "", conflict: false, definite: false };
   }
   const status = numberField(err, "status");
   const code = stringField(err, "code");
@@ -1791,11 +2216,16 @@ export function describeSandboxError(err: unknown, fallback: string): SandboxErr
       conflict: false,
     };
   }
+  const { lead, detail } = splitSandboxProviderMessage(message);
   return {
-    message: message.length > 0 ? message : fallback,
+    message: lead.length > 0 ? lead : fallback,
     // why: the client fills in this stock advice when the daemon sent none, and it would mislead here
     hint: hint === "Check daemon connectivity in Settings." ? "" : hint,
     conflict: status === 409,
+    ...(detail.length > 0 ? { detail } : {}),
+    failure: sandboxFailureKind(message),
+    // why: no answer (0) and a request that gave up waiting (504) say nothing about what the daemon did; any other status is its answer
+    definite: status !== 0 && status !== 504,
   };
 }
 
@@ -1832,12 +2262,12 @@ export interface SandboxProfileUsage {
 export function countSandboxProfileUsage(
   profileId: string,
   projects: readonly Pick<Project, "sandbox_profile_id">[],
-  missions: readonly Pick<Mission, "sandbox_profile_id">[],
+  missions: readonly Pick<Mission, "sandbox_profile_id" | "sandbox_policy">[],
   workers: Iterable<Pick<Worker, "sandbox_profile_id">>,
   instances: readonly Pick<SandboxInstance, "profile_id" | "state">[],
 ): SandboxProfileUsage {
   const projectCount = projects.filter((p) => p.sandbox_profile_id === profileId).length;
-  const captainCount = missions.filter((m) => m.sandbox_profile_id === profileId).length;
+  const captainCount = missions.filter((m) => m.sandbox_profile_id === profileId || m.sandbox_policy?.profile_ids.includes(profileId)).length;
   let crewmateCount = 0;
   for (const w of workers) {
     if (w.sandbox_profile_id === profileId) {
@@ -1878,6 +2308,52 @@ export function formatSandboxProfileUsage(usage: SandboxProfileUsage): string {
   return parts.length > 0 ? parts.join(" · ") : "Not in use";
 }
 
+/** One thing that points at a profile: something assigned to it, or a VM it started. */
+export interface SandboxProfileUser {
+  readonly type: "project" | "captain" | "crewmate" | "vm";
+  readonly id: string;
+  /** As a person would say it: `Project Atlas API`, `Captain Nova`, `VM vm-41`. */
+  readonly label: string;
+}
+
+/**
+ * Everything that points at a profile, and nothing that does not: projects, Captains and crewmates assigned to
+ * it, then the VMs it started. A profile with any of these cannot be deleted.
+ */
+export function sandboxProfileUsers(
+  profileId: string,
+  projects: readonly Pick<Project, "id" | "name" | "sandbox_profile_id">[],
+  missions: readonly Pick<Mission, "id" | "captain_name" | "sandbox_profile_id" | "sandbox_policy">[],
+  workers: Iterable<Pick<Worker, "id" | "name" | "sandbox_profile_id">>,
+  instances: readonly Pick<
+    SandboxInstance,
+    "id" | "profile_id" | "state" | "provider_vm_name" | "provider_vm_id"
+  >[],
+): readonly SandboxProfileUser[] {
+  const all: SandboxProfileUser[] = [];
+  for (const p of projects) {
+    if (p.sandbox_profile_id === profileId) {
+      all.push({ type: "project", id: p.id, label: `Project ${p.name}` });
+    }
+  }
+  for (const m of missions) {
+    if (m.sandbox_profile_id === profileId || m.sandbox_policy?.profile_ids.includes(profileId)) {
+      all.push({ type: "captain", id: m.id, label: `Captain ${m.captain_name}` });
+    }
+  }
+  for (const w of workers) {
+    if (w.sandbox_profile_id === profileId) {
+      all.push({ type: "crewmate", id: w.id, label: `Crewmate ${w.name}` });
+    }
+  }
+  for (const i of instances) {
+    if (i.profile_id === profileId && i.state !== "destroyed") {
+      all.push({ type: "vm", id: i.id, label: `VM ${i.provider_vm_name || i.provider_vm_id}` });
+    }
+  }
+  return all;
+}
+
 /**
  * The names of what points at a profile, such as `Captain Nova`, for the notice that says why it cannot be deleted.
  *
@@ -1886,7 +2362,7 @@ export function formatSandboxProfileUsage(usage: SandboxProfileUsage): string {
 export function listSandboxProfileUsers(
   profileId: string,
   projects: readonly Pick<Project, "name" | "sandbox_profile_id">[],
-  missions: readonly Pick<Mission, "captain_name" | "sandbox_profile_id">[],
+  missions: readonly Pick<Mission, "captain_name" | "sandbox_profile_id" | "sandbox_policy">[],
   workers: Iterable<Pick<Worker, "name" | "sandbox_profile_id">>,
   instances: readonly Pick<
     SandboxInstance,
@@ -1894,29 +2370,110 @@ export function listSandboxProfileUsers(
   >[],
   limit = 6,
 ): { readonly names: readonly string[]; readonly more: number } {
-  const all: string[] = [];
-  for (const p of projects) {
-    if (p.sandbox_profile_id === profileId) {
-      all.push(`Project ${p.name}`);
-    }
-  }
-  for (const m of missions) {
-    if (m.sandbox_profile_id === profileId) {
-      all.push(`Captain ${m.captain_name}`);
-    }
-  }
-  for (const w of workers) {
-    if (w.sandbox_profile_id === profileId) {
-      all.push(`Crewmate ${w.name}`);
-    }
-  }
-  for (const i of instances) {
-    if (i.profile_id === profileId && i.state !== "destroyed") {
-      all.push(`VM ${i.provider_vm_name || i.provider_vm_id}`);
-    }
-  }
+  const all = sandboxProfileUsers(
+    profileId,
+    projects.map((p, idx) => ({ ...p, id: String(idx) })),
+    missions.map((m, idx) => ({ ...m, id: String(idx) })),
+    [...workers].map((w, idx) => ({ ...w, id: String(idx) })),
+    instances.map((i, idx) => ({ ...i, id: String(idx) })),
+  ).map((user) => user.label);
   const shown = Math.max(0, limit);
   return { names: all.slice(0, shown), more: Math.max(0, all.length - shown) };
+}
+
+/** An address with the secret parts of its query hidden, for showing on a screen someone else may see. */
+export interface MaskedSandboxUrl {
+  /** What to draw. The full address is still what Copy and Open use. */
+  readonly display: string;
+  /** True when something was hidden. */
+  readonly masked: boolean;
+}
+
+const SECRET_QUERY_NAME = /token|key|secret|sig|auth|pass|code|session|jwt/i;
+
+/** Draws the values of `name=value` pairs that are named like a secret, or long enough to be one, as dots. */
+function maskSecretPairs(pairs: string): { readonly shown: string; readonly masked: boolean } {
+  let masked = false;
+  const shown = pairs
+    .split("&")
+    .map((pair) => {
+      const eq = pair.indexOf("=");
+      if (eq === -1) {
+        return pair;
+      }
+      const name = pair.slice(0, eq);
+      const value = pair.slice(eq + 1);
+      if (value.length > 0 && (SECRET_QUERY_NAME.test(name) || value.length >= 16)) {
+        masked = true;
+        return `${name}=••••`;
+      }
+      return pair;
+    })
+    .join("&");
+  return { shown, masked };
+}
+
+/**
+ * Hides the access token a provider puts in a link.
+ *
+ * A private port address carries its token as a query value, and some carry it after the `#` or as a password
+ * before the host. Each value that is named like a secret, or is long enough to be one, is drawn as dots; the
+ * address itself is never changed, so Copy and Open still use the real one.
+ */
+export function maskSandboxUrl(url: string): MaskedSandboxUrl {
+  let masked = false;
+  let head = url;
+  let query = "";
+  let fragment = "";
+  const hashAt = head.indexOf("#");
+  if (hashAt !== -1) {
+    fragment = head.slice(hashAt + 1);
+    head = head.slice(0, hashAt);
+  }
+  const queryAt = head.indexOf("?");
+  if (queryAt !== -1) {
+    query = head.slice(queryAt + 1);
+    head = head.slice(0, queryAt);
+  }
+  // why: `https://user:password@host` shows the password to anyone looking at the screen
+  const userinfo = /^([a-z][a-z0-9+.-]*:\/\/[^/@:]*):[^/@]+@/i.exec(head);
+  if (userinfo) {
+    head = `${userinfo[1]}:••••@${head.slice(userinfo[0].length)}`;
+    masked = true;
+  }
+  let display = head;
+  if (queryAt !== -1) {
+    const shown = maskSecretPairs(query);
+    masked = masked || shown.masked;
+    display += `?${shown.shown}`;
+  }
+  if (hashAt !== -1) {
+    // why: only a fragment written as pairs can be read for names; any other is a place on the page
+    const shown = fragment.includes("=") ? maskSecretPairs(fragment) : { shown: fragment, masked: false };
+    masked = masked || shown.masked;
+    display += `#${shown.shown}`;
+  }
+  return masked ? { display, masked: true } : { display: url, masked: false };
+}
+
+/**
+ * The exposed ports of one VM with a new answer added: one row per port, newest answer kept, lowest port first.
+ *
+ * Exposing a port again replaces its row, so a fresh link is never listed beside the stale one.
+ */
+export function upsertSandboxExposedPort(
+  ports: readonly SandboxExposedPortResponse[],
+  next: SandboxExposedPortResponse,
+): readonly SandboxExposedPortResponse[] {
+  return [...ports.filter((port) => port.port !== next.port), next].sort((a, b) => a.port - b.port);
+}
+
+/** The profiles a profile's users can be moved to before it is deleted: every other enabled one. */
+export function sandboxMoveTargets(
+  profiles: readonly SandboxProfile[],
+  fromId: string,
+): readonly SandboxProfile[] {
+  return profiles.filter((profile) => profile.id !== fromId && profile.enabled);
 }
 
 /** A number of seconds in a few words, such as `15 min` or `1 d 6 h`; empty when it is not a positive whole number. */
@@ -1942,4 +2499,35 @@ export function formatSandboxDuration(secs: number | null | undefined): string {
     parts.push(`${rest} s`);
   }
   return parts.slice(0, 2).join(" ");
+}
+
+
+export function captainPolicy(
+  mission: Mission | null,
+  profiles: readonly SandboxProfile[],
+): MissionSandboxPolicy {
+  if (mission?.sandbox_policy) return mission.sandbox_policy;
+  const id = mission?.sandbox_profile_id;
+  const remote = id && !profiles.some((p) => p.id === id && p.kind === "local");
+  return {
+    mode: !id ? "inherit" : remote ? "on" : "off",
+    profile_ids: remote ? [id] : [],
+    scope: "captain_and_crew",
+    routing: "failover_order",
+    max_parallel: null,
+    fallback: "fail_closed",
+  };
+}
+
+export function movePoolProfile(
+  policy: MissionSandboxPolicy,
+  from: string,
+  to: SandboxProfile | null,
+): MissionSandboxPolicy {
+  const ids = new Set(
+    policy.profile_ids.flatMap((id) => (id !== from ? [id] : to && to.kind !== "local" ? [to.id] : [])),
+  );
+  return ids.size
+    ? { ...policy, profile_ids: [...ids] }
+    : { ...captainPolicy(null, []), mode: to ? "off" : "inherit" };
 }

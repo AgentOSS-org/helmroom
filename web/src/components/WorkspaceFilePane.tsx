@@ -23,6 +23,7 @@ import {
   type ImageZoom,
 } from "../utils/fileViewer";
 import { AvatarPortrait } from "./Avatars";
+import { DismissButton } from "./DismissButton";
 import { MarkdownBody, svgMarkupToDataUri } from "./MarkdownBody";
 import { PdfViewer } from "./PdfViewer";
 import { SpreadsheetViewer } from "./SpreadsheetViewer";
@@ -368,8 +369,10 @@ export function WorkspaceFilePane({
     }
   }, [file]);
 
+  // why: the pane is on screen while its file is still being read, and Escape has to close it then too
+  const paneShown = file !== null || loading;
   useEffect(() => {
-    if (!file) {
+    if (!paneShown) {
       return;
     }
     function onKey(e: globalThis.KeyboardEvent) {
@@ -379,7 +382,25 @@ export function WorkspaceFilePane({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [file, onClose]);
+  }, [paneShown, onClose]);
+
+  const hasErr = err !== null;
+  useEffect(() => {
+    if (!hasErr) {
+      return;
+    }
+    function onKey(e: globalThis.KeyboardEvent) {
+      if (e.key !== "Escape") {
+        return;
+      }
+      // why: the error lies over edits it could not save, so Escape takes the error first and leaves the pane and the edits in it
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      setErr(null);
+    }
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [hasErr]);
 
   const isSameFile = file !== null && lastPathRef.current === `${file.mission_id}:${file.path}`;
   const activeDraft = file === null ? "" : isSameFile ? draft : file.content;
@@ -923,7 +944,8 @@ export function WorkspaceFilePane({
 
       {err && (
         <div className="file-pane-err" role="alert">
-          {err}
+          <span className="file-pane-err-text">{err}</span>
+          <DismissButton label="Dismiss error" onDismiss={() => setErr(null)} />
         </div>
       )}
 

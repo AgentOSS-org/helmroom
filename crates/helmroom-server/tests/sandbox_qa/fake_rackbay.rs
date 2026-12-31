@@ -28,6 +28,13 @@ pub struct FakeState {
     pub destroyed: Vec<String>,
     /// When set, creating a VM fails with this message.
     pub fail_create: Option<String>,
+    /// When set, creating a VM is answered with this status, content type and body, as a proxy in front of a provider would.
+    pub create_reply: Option<(u16, String, Vec<u8>)>,
+    /// When above zero, creating a VM and the first file call after it each take this many milliseconds.
+    pub slow_ms: u64,
+    slow_file_due: bool,
+    /// When true, a copy is named by the rack and not as asked, like a provider whose fork call takes no name.
+    pub fork_ignores_name: bool,
 }
 
 #[derive(Debug)]
@@ -260,6 +267,9 @@ async fn handle(state: Arc<Mutex<FakeState>>, request: Recorded) -> MockReply {
         ("GET", ["v1", "capacity"]) => MockReply::json(200, &json!({ "ok": true })),
         ("POST", ["v1", "vms"]) => {
             let mut guard = state.lock();
+            if let Some((status, content_type, body)) = guard.create_reply.clone() {
+                return MockReply::bytes(status, &content_type, body);
+            }
             if let Some(message) = guard.fail_create.clone() {
                 return error(409, "E_CAPACITY_EXCEEDED", &message);
             }
@@ -279,7 +289,12 @@ async fn handle(state: Arc<Mutex<FakeState>>, request: Recorded) -> MockReply {
             let record = vm_record(&id, &name, &body);
             guard.created_with.push(body.clone());
             guard.vms.insert(id, record.clone());
-            MockReply::json(201, &record)
+            guard.slow_file_due = guard.slow_ms > 0;
+            MockReply::chunks(
+                201,
+                "application/json",
+                vec![(guard.slow_ms, record.to_string().into_bytes())],
+            )
         }
         ("GET", ["v1", "vms", id]) => match state.lock().vms.get(*id) {
             Some(record) => MockReply::json(200, record),
@@ -310,7 +325,17 @@ async fn handle(state: Arc<Mutex<FakeState>>, request: Recorded) -> MockReply {
                     set_state("running");
                     exec(&state, &body).await
                 }
-                "files" => files(&body),
+                "files" => {
+                    let wait_ms = {
+                        let mut guard = state.lock();
+                        let due = std::mem::take(&mut guard.slow_file_due);
+                        if due { guard.slow_ms } else { 0 }
+                    };
+                    if wait_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                    }
+                    files(&body)
+                }
                 "pause" => MockReply::json(200, &set_state("paused")),
                 "resume" => MockReply::json(200, &set_state("running")),
                 "restore" => MockReply::json(200, &set_state("running")),
@@ -320,7 +345,11 @@ async fn handle(state: Arc<Mutex<FakeState>>, request: Recorded) -> MockReply {
                     let fork_id = format!("vm-{:04}", guard.next_id);
                     let mut record = guard.vms.get(*id).expect("vm").clone();
                     record["id"] = json!(fork_id);
-                    record["name"] = json!(body["name"].as_str().unwrap_or(&fork_id));
+                    record["name"] = if guard.fork_ignores_name {
+                        json!(format!("copy-of-{id}"))
+                    } else {
+                        json!(body["name"].as_str().unwrap_or(&fork_id))
+                    };
                     record["state"] = json!("running");
                     guard
                         .created_with

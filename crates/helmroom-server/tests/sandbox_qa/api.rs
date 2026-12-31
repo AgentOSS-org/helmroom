@@ -753,6 +753,14 @@ async fn the_sandbox_is_inherited_from_project_to_captain_to_crewmate() {
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert!(
+        text.contains("is still in use by 1 Captain."),
+        "the refusal names what uses the profile: {text}"
+    );
+    assert!(
+        !text.contains("(s)") && !text.contains(" 0 "),
+        "the refusal counts nothing that is not there: {text}"
+    );
 
     // Clearing each level falls back to the next one, and finally to the host.
     let (status, cleared) = daemon
@@ -1024,4 +1032,120 @@ async fn unsafe_endpoints_commands_and_paths_are_refused() {
         status.is_client_error(),
         "port out of range gave {status}: {text}"
     );
+}
+
+#[tokio::test]
+async fn policy_patch_validates_order_scopes_overrides_and_secondary_usage()
+-> Result<(), Box<dyn std::error::Error>> {
+    let d = daemon::start(RuntimeMode::SimulatedDemo).await;
+    let a = id_of(
+        &d.create_profile(&rackbay_profile("First", "https://rack.example.test", ""))
+            .await,
+    );
+    let b = id_of(
+        &d.create_profile(&rackbay_profile("Second", "https://rack.example.test", ""))
+            .await,
+    );
+    let local = id_of(
+        &d.create_profile(&json!({"name":"Local","kind":"local"}))
+            .await,
+    );
+    let mission = d.create_mission("Switchboard", Some(&local)).await;
+    assert_eq!(mission["sandbox_policy"]["mode"], "off");
+    let id = id_of(&mission);
+    let mid = MissionId::parse(&id)?;
+    let ws = WorkspaceId::default_workspace();
+    let path = format!("/v1/missions/{id}/sandbox-policy");
+    let worker =
+        d.state
+            .store
+            .spawn_worker(&operator(), &mid, "Scout", "Look", ProviderPlan::Claude)?;
+    let token = d.mint(&id, None).await;
+    assert_eq!(
+        d.call(
+            Method::PATCH,
+            &path,
+            Some(&token),
+            Some(&json!({"mode":"off"}))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    for ids in [json!([]), json!([a, a]), json!([a, local])] {
+        assert_eq!(
+            d.patch(&path, &json!({"mode":"on","profile_ids":ids}))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        d.patch(&path, &json!({"mode":"on","profile_ids":["sbx-missing"]}))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        d.patch(&path, &json!({"max_parallel":0})).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let resolve = |worker: Option<&WorkerId>| {
+        d.state
+            .sandboxes
+            .resolve_for_turn(&ws, &mid, worker)
+            .map(|p| p.map(|p| p.id.as_str().to_owned()))
+    };
+    for (scope, cap, crew) in [
+        ("crew_only", false, true),
+        ("captain_only", true, false),
+        ("captain_and_crew", true, true),
+    ] {
+        let (status, saved) = d
+            .patch(
+                &path,
+                &json!({"mode":"on","profile_ids":[a,b],"scope":scope,"max_parallel":4}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["sandbox_profile_id"], a);
+        assert_eq!(resolve(None)?, cap.then(|| a.clone()));
+        assert_eq!(resolve(Some(&worker.id))?, crew.then(|| a.clone()));
+    }
+    let (status, _) = d
+        .call(
+            Method::DELETE,
+            &format!("/v1/sandboxes/profiles/{b}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, saved) = d.patch(&path, &json!({"routing":"balance_load"})).await;
+    assert_eq!(saved["sandbox_policy"]["max_parallel"], 4);
+    let (_, saved) = d.patch(&path, &json!({"max_parallel":null})).await;
+    assert_eq!(saved["sandbox_policy"]["max_parallel"], Value::Null);
+    d.state.store.set_worker_sandbox_profile(
+        &operator(),
+        &worker.id,
+        Some(&SandboxProfileId::parse(&b)?),
+        true,
+    )?;
+    for mode in ["off", "inherit"] {
+        let (_, saved) = d.patch(&path, &json!({"mode":mode})).await;
+        assert_eq!(saved["sandbox_profile_id"], Value::Null);
+        assert_eq!(resolve(None)?, None);
+        assert_eq!(resolve(Some(&worker.id))?.as_deref(), Some(b.as_str()));
+    }
+    let (status, saved) = d
+        .call(
+            Method::PUT,
+            &format!("/v1/missions/{id}/sandbox"),
+            None,
+            Some(&json!({"sandbox_profile_id":a})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["sandbox_policy"]["profile_ids"], json!([a]));
+    Ok(())
 }

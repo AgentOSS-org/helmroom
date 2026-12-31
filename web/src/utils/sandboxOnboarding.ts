@@ -1,21 +1,25 @@
 // Setting up a sandbox with little typing: which providers to offer, what the host already has for each, the
 // few choices each one needs, and the requests those choices turn into. Everything here is a pure function.
 
-import type {
-  CreateSandboxProfileRequest,
-  Mission,
-  ProbeSandboxPreviewRequest,
-  Project,
-  ProviderAccount,
-  SandboxDetectResponse,
-  SandboxKind,
-  SandboxKindInfo,
-  SandboxProfile,
-  SandboxProviderDetection,
+import {
+  PROVIDER_PLANS,
+  type CreateSandboxProfileRequest,
+  type Mission,
+  type ProbeSandboxPreviewRequest,
+  type Project,
+  type ProviderAccount,
+  type ProviderPlan,
+  type SandboxDetectResponse,
+  type SandboxKind,
+  type SandboxKindInfo,
+  type SandboxProfile,
+  type SandboxProviderDetection,
+  type Worker,
 } from "../api/types";
 import {
   SANDBOX_CUSTOM_CLI_PREFIX,
   SANDBOX_NAME_MAX_CHARS,
+  SANDBOX_PROVIDER_TITLES,
   buildCreateSandboxProfileRequest,
   emptySandboxProfileForm,
   formatSandboxDuration,
@@ -23,8 +27,12 @@ import {
   readSandboxNativeSettings,
   sandboxCapabilitiesForKind,
   sandboxCapabilityChips,
+  sandboxCredentialNoun,
   sandboxKindFields,
-  sandboxKindLabel,
+  sandboxKindNeedsSecret,
+  sandboxProfileLabel,
+  sandboxProfileNamedAfterProvider,
+  sandboxProviderTitle,
   sandboxRackbayCpuClass,
   sandboxSecretIntent,
   validateSandboxProfileForm,
@@ -32,6 +40,14 @@ import {
   type SandboxProfileFormField,
   type SandboxProfileFormValues,
 } from "./sandboxes";
+
+// why: these began here and moved beside the labels they belong with; everything that imported them from here still can
+export {
+  sandboxCredentialNoun,
+  sandboxKindNeedsSecret,
+  sandboxProfileNamedAfterProvider,
+  sandboxProviderTitle,
+};
 
 export interface SandboxProviderCard {
   readonly kind: SandboxKind;
@@ -46,66 +62,75 @@ export interface SandboxProviderCard {
 export const SANDBOX_PROVIDER_CARDS: readonly SandboxProviderCard[] = [
   {
     kind: "boat",
-    title: "boat.dev",
+    title: SANDBOX_PROVIDER_TITLES.boat,
     tagline: "Ubuntu MicroVMs with fast resume, fork & preview URLs.",
     group: "primary",
   },
   {
     kind: "boxd",
-    title: "boxd.sh",
+    title: SANDBOX_PROVIDER_TITLES.boxd,
     tagline: "Cloud MicroVMs via your local `boxd` CLI.",
     group: "primary",
   },
   {
     kind: "e2b",
-    title: "E2B",
+    title: SANDBOX_PROVIDER_TITLES.e2b,
     tagline: "Fast cloud sandboxes for AI code execution.",
     group: "primary",
   },
   {
     kind: "daytona",
-    title: "Daytona",
+    title: SANDBOX_PROVIDER_TITLES.daytona,
     tagline: "Stateful cloud & self-hosted dev sandboxes.",
     group: "primary",
   },
   {
     kind: "fly_sprites",
-    title: "Fly Sprites",
+    title: SANDBOX_PROVIDER_TITLES.fly_sprites,
     tagline: "Auto-sleeping MicroVMs on Fly.io.",
     group: "primary",
   },
   {
     kind: "rackbay",
-    title: "Rackbay",
+    title: SANDBOX_PROVIDER_TITLES.rackbay,
     tagline: "Self-hosted MicroVM rack on your hardware.",
     group: "primary",
   },
   {
     kind: "custom_cli",
-    title: "Custom CLI driver",
+    title: SANDBOX_PROVIDER_TITLES.custom_cli,
     tagline: "Bring your own driver program.",
     group: "utility",
   },
   {
     kind: "local",
-    title: "Local host opt-out",
-    tagline: "Run specific agents on this machine instead of a project sandbox.",
+    title: SANDBOX_PROVIDER_TITLES.local,
+    tagline: "Keep chosen agents out of a sandbox their project uses.",
     group: "utility",
   },
 ];
 
-/** The cards of one group, in the order they are shown. */
-export function sandboxProviderCards(group: "primary" | "utility"): readonly SandboxProviderCard[] {
-  return SANDBOX_PROVIDER_CARDS.filter((card) => card.group === group);
-}
-
-/** The name people know a provider by, such as `boat.dev`. A kind this console does not know is shown as it came. */
-export function sandboxProviderTitle(kind: string): string {
-  return SANDBOX_PROVIDER_CARDS.find((card) => card.kind === kind)?.title ?? sandboxKindLabel(kind);
+/**
+ * The cards of one group, in the order they are shown.
+ *
+ * A provider the host is already set up for comes first, so the quickest start is the first thing on the page;
+ * the others keep their usual order behind it.
+ */
+export function sandboxProviderCards(
+  group: "primary" | "utility",
+  detect: SandboxDetectResponse | null = null,
+): readonly SandboxProviderCard[] {
+  const cards = SANDBOX_PROVIDER_CARDS.filter((card) => card.group === group);
+  if (group !== "primary" || detect === null) {
+    return cards;
+  }
+  const ready = (card: SandboxProviderCard) =>
+    sandboxReadyBadge(findSandboxDetection(detect, card.kind)) !== null;
+  return [...cards.filter(ready), ...cards.filter((card) => !ready(card))];
 }
 
 const PROFILE_BASE_NAMES: Record<SandboxKind, string> = {
-  local: "Local host",
+  local: "This machine",
   rackbay: "Rackbay",
   boxd: "boxd.sh",
   boat: "boat.dev",
@@ -428,15 +453,6 @@ export function sandboxReadyBadge(
     : null;
 }
 
-/** The kinds whose provider answers nothing without a credential. */
-const SECRET_REQUIRED_KINDS: readonly SandboxKind[] = [
-  "rackbay",
-  "boat",
-  "e2b",
-  "daytona",
-  "fly_sprites",
-];
-
 export type SandboxCredentialSource = "typed" | "stored" | "env" | "missing" | "unknown" | "none";
 
 /**
@@ -468,11 +484,6 @@ export function sandboxCredentialSource(
     return "unknown";
   }
   return detection.auth_env_present ? "env" : "missing";
-}
-
-/** True when a kind's provider refuses every call without a credential. */
-export function sandboxKindNeedsSecret(kind: string): boolean {
-  return (SECRET_REQUIRED_KINDS as readonly string[]).includes(kind);
 }
 
 /** The form a provider starts with: its defaults, and whatever the host already has filled in. */
@@ -554,11 +565,6 @@ export function checkSandboxConnectForm(
   return { errors, ok: Object.keys(errors).length === 0 };
 }
 
-/** What a provider calls its credential. */
-export function sandboxCredentialNoun(kind: string): string {
-  return kind === "boat" || kind === "e2b" || kind === "daytona" ? "API key" : "token";
-}
-
 /**
  * The body that creates a profile from the quick-connect form.
  *
@@ -625,17 +631,8 @@ export const SANDBOX_FORWARDED_ACCOUNT_ENV_VARS: readonly string[] = [
   "OPENROUTER_API_KEY",
 ];
 
-export type SandboxAccountReadinessState = "ready" | "host_only" | "no_accounts";
-
-export interface SandboxAccountReadiness {
-  readonly state: SandboxAccountReadinessState;
-  /** Enabled accounts that carry a key or token a VM receives. */
-  readonly readyCount: number;
-  /** Enabled accounts that sign in through this machine only. */
-  readonly hostOnlyCount: number;
-}
-
 type AccountAuthFacts = Pick<ProviderAccount, "enabled" | "env_var_name" | "has_secret">;
+type ProviderAccountFacts = AccountAuthFacts & Pick<ProviderAccount, "provider">;
 
 /** True when an account hands its agent a key or token that the daemon passes into a VM. */
 export function accountWorksInSandbox(account: AccountAuthFacts): boolean {
@@ -647,24 +644,343 @@ export function accountWorksInSandbox(account: AccountAuthFacts): boolean {
 }
 
 /**
- * Whether any connected account can sign an agent in inside a VM.
+ * How one provider's accounts fare inside a VM.
  *
- * `host_only` is the case worth a note: accounts exist, but each one signs in through this machine, and that
- * sign-in is never copied into a VM. Only what an account is and how it signs in is read, never a secret.
+ * `host_only` is a sign-in kept in a folder on this machine. `unsupported_env` is a stored token under a
+ * variable name the daemon does not pass into a VM. `missing` is a provider an agent needs with no account at all.
+ */
+export type SandboxProviderReadinessState = "ready" | "host_only" | "unsupported_env" | "missing";
+
+export interface SandboxProviderReadiness {
+  readonly provider: ProviderPlan;
+  /** The provider's name, such as `Claude`. */
+  readonly label: string;
+  readonly state: SandboxProviderReadinessState;
+  /** What follows the name: `ready for MicroVMs`, `signed in on this machine only`. Backticks mark a name to show as code. */
+  readonly status: string;
+  /** What to do about it; empty when nothing needs doing. Backticks mark a command. */
+  readonly fix: string;
+  /** True when the agents this was asked about run on this provider. */
+  readonly needed: boolean;
+}
+
+export type SandboxAccountReadinessState = "ready" | "needs_attention" | "no_accounts";
+
+export interface SandboxAccountReadiness {
+  readonly state: SandboxAccountReadinessState;
+  /** Enabled accounts that carry a key or token a VM receives. */
+  readonly readyCount: number;
+  /** Enabled accounts that do not. */
+  readonly hostOnlyCount: number;
+  /** Every provider that has an enabled account or that an agent needs, in the usual order. */
+  readonly providers: readonly SandboxProviderReadiness[];
+  /** The providers standing in the way: the needed ones when any were named, else every one that is not ready. */
+  readonly blocked: readonly SandboxProviderReadiness[];
+}
+
+/** What to say when no account is connected at all. */
+export const SANDBOX_NO_ACCOUNTS_TEXT = "No agent accounts connected yet";
+
+function providerPlanLabel(provider: ProviderPlan): string {
+  return PROVIDER_PLANS.find((plan) => plan.id === provider)?.label ?? provider;
+}
+
+/**
+ * True when the console's own connect dialog can give a VM a credential for this provider.
+ *
+ * Claude takes a setup token, and OpenCode, OpenCode Go and OpenRouter a key; the daemon passes each into a VM.
+ * Codex, Gemini and Grok are signed in through their CLI on this machine, so one more account from that dialog
+ * would be one more that a VM cannot use.
+ */
+export function sandboxAccountConnectHelps(provider: ProviderPlan): boolean {
+  switch (provider) {
+    case "claude":
+    case "opencode":
+    case "opencode-go":
+    case "openrouter":
+      return true;
+    case "codex":
+    case "gemini":
+    case "grok":
+      return false;
+  }
+}
+
+/** A provider's name with its article: `a Claude`, `an OpenRouter`. */
+export function sandboxProviderWithArticle(label: string): string {
+  return `${/^[aeiou]/i.test(label) ? "an" : "a"} ${label}`;
+}
+
+/** The program an agent of the provider runs, in a VM as on this machine. */
+function providerCliName(provider: ProviderPlan): string {
+  switch (provider) {
+    case "claude":
+      return "claude";
+    case "codex":
+      return "codex";
+    case "gemini":
+      return "agy";
+    case "grok":
+      return "grok";
+    case "opencode":
+    case "opencode-go":
+      return "opencode";
+    case "openrouter":
+      return "pi";
+  }
+}
+
+/** The variable a VM is given a provider's token as, for the providers whose token is stored under a name. */
+const SANDBOX_TOKEN_VARIABLE: Partial<Record<ProviderPlan, string>> = {
+  codex: "OPENAI_API_KEY",
+  grok: "XAI_API_KEY",
+  opencode: "OPENCODE_API_KEY",
+  "opencode-go": "OPENCODE_API_KEY",
+  openrouter: "OPENROUTER_API_KEY",
+};
+
+/**
+ * What to do about a provider whose accounts cannot sign an agent in inside a VM.
+ *
+ * `scope` words the same advice for every agent of the provider (`its agents`) or for one (`this agent`).
+ */
+// why: each provider signs in its own way, and the advice has to name a thing Helmroom accepts and the console can do. A Claude or Gemini API key is refused, so neither is ever asked for, and a provider that only signs in on this machine is never answered with "add an account".
+function providerSandboxFix(
+  provider: ProviderPlan,
+  label: string,
+  state: Exclude<SandboxProviderReadinessState, "ready">,
+  scope: "provider" | "agent",
+): string {
+  const run = scope === "agent" ? "run this agent on this machine" : "run its agents on this machine";
+  const Run = `${run.charAt(0).toUpperCase()}${run.slice(1)}`;
+  if (provider === "claude") {
+    return scope === "agent"
+      ? `Add a Claude setup token (\`claude setup-token\`), or ${run}.`
+      : "For Claude, add a setup token (`claude setup-token`).";
+  }
+  const variable = SANDBOX_TOKEN_VARIABLE[provider];
+  if (state === "unsupported_env" && variable) {
+    return `Store the token as \`${variable}\`, which a MicroVM is given, or ${run}.`;
+  }
+  if (!sandboxAccountConnectHelps(provider)) {
+    const image = `use a VM image where \`${providerCliName(provider)}\` is already signed in`;
+    return scope === "agent"
+      ? `${Run}, or ${image}.`
+      : `${label} signs in through its CLI on this machine, which a MicroVM cannot use. ${Run}, or ${image}.`;
+  }
+  return scope === "agent"
+    ? `Add a transferable token account or ${run}.`
+    : `Add ${sandboxProviderWithArticle(label)} account, or ${run}.`;
+}
+
+function providerReadiness(
+  provider: ProviderPlan,
+  accounts: readonly ProviderAccountFacts[],
+  needed: boolean,
+): SandboxProviderReadiness {
+  const label = providerPlanLabel(provider);
+  const own = accounts.filter((account) => account.provider === provider);
+  const base = { provider, label, needed };
+  const working = own.filter(accountWorksInSandbox).length;
+  if (working > 0) {
+    // why: the daemon picks the account with the most quota left, so a provider is only sure to sign in inside a VM when each of its accounts can
+    const status =
+      working === own.length
+        ? "ready for MicroVMs"
+        : `ready for MicroVMs (${working} of ${own.length} accounts)`;
+    return { ...base, state: "ready", status, fix: "" };
+  }
+  if (own.length === 0) {
+    return {
+      ...base,
+      state: "missing",
+      status: "no account connected",
+      fix: providerSandboxFix(provider, label, "missing", "provider"),
+    };
+  }
+  // why: a stored token under another variable name is not a sign-in on this machine, and saying it was would send people to the wrong fix
+  const stored = own.find(
+    (account) => account.has_secret && account.env_var_name.trim().length > 0,
+  );
+  if (stored) {
+    return {
+      ...base,
+      state: "unsupported_env",
+      status: `its token is stored as \`${stored.env_var_name.trim()}\`, which a MicroVM is not given`,
+      fix: providerSandboxFix(provider, label, "unsupported_env", "provider"),
+    };
+  }
+  return {
+    ...base,
+    state: "host_only",
+    status: "signed in on this machine only",
+    fix: providerSandboxFix(provider, label, "host_only", "provider"),
+  };
+}
+
+/**
+ * Which connected accounts can sign an agent in inside a VM, provider by provider.
+ *
+ * One usable account never speaks for another provider: a Codex key does not make a Claude Captain ready. Pass
+ * `needed` to judge the providers of the agents that will run in the VM; without it every connected provider is
+ * judged. Only what an account is and how it signs in is read, never a secret.
  */
 export function sandboxAccountReadiness(
-  accounts: readonly AccountAuthFacts[],
+  accounts: readonly ProviderAccountFacts[],
+  options: { readonly needed?: readonly ProviderPlan[] } = {},
 ): SandboxAccountReadiness {
   const enabled = accounts.filter((account) => account.enabled);
   const readyCount = enabled.filter(accountWorksInSandbox).length;
-  const hostOnlyCount = enabled.length - readyCount;
+  const needed = options.needed ?? [];
+  const providers = PROVIDER_PLANS.map((plan) => plan.id)
+    .filter(
+      (provider) =>
+        needed.includes(provider) || enabled.some((account) => account.provider === provider),
+    )
+    .map((provider) => providerReadiness(provider, enabled, needed.includes(provider)));
+  const blocked = providers.filter(
+    (entry) => entry.state !== "ready" && (needed.length === 0 || entry.needed),
+  );
   let state: SandboxAccountReadinessState = "ready";
   if (enabled.length === 0) {
     state = "no_accounts";
-  } else if (readyCount === 0) {
-    state = "host_only";
+  } else if (blocked.length > 0) {
+    state = "needs_attention";
   }
-  return { state, readyCount, hostOnlyCount };
+  return { state, readyCount, hostOnlyCount: enabled.length - readyCount, providers, blocked };
+}
+
+/**
+ * The providers of the agents an assignment would put into a VM: the Captain's own, or those of every Captain
+ * that is directly in the project and has not been archived.
+ */
+export function sandboxTargetProviders(
+  target: Pick<SandboxAssignTarget, "type" | "id"> | null,
+  missions: readonly Pick<Mission, "id" | "project_id" | "captain_provider" | "status">[],
+): readonly ProviderPlan[] {
+  if (!target) {
+    return [];
+  }
+  const found = missions.filter(
+    (mission) =>
+      mission.status !== "archived" &&
+      (target.type === "captain" ? mission.id === target.id : mission.project_id === target.id),
+  );
+  return [...new Set(found.map((mission) => mission.captain_provider))];
+}
+
+function assignedId(id: string | null | undefined): string | null {
+  return id !== null && id !== undefined && id.length > 0 ? id : null;
+}
+
+/**
+ * The providers of the agents a profile's VMs run: each Captain assigned to it or following a project that is,
+ * and each crewmate assigned to it or following such a Captain. Archived Captains and their crews are left out.
+ */
+export function sandboxProfileAgentProviders(
+  profileId: string,
+  projects: readonly Pick<Project, "id" | "sandbox_profile_id">[],
+  missions: readonly Pick<
+    Mission,
+    "id" | "project_id" | "captain_provider" | "status" | "sandbox_profile_id"
+  >[],
+  workers: Iterable<Pick<Worker, "mission_id" | "provider" | "sandbox_profile_id">>,
+): readonly ProviderPlan[] {
+  const ofProject = new Map(projects.map((p) => [p.id, assignedId(p.sandbox_profile_id)]));
+  const ofCaptain = new Map<string, string | null>();
+  const found = new Set<ProviderPlan>();
+  for (const mission of missions) {
+    if (mission.status === "archived") {
+      continue;
+    }
+    const effective =
+      assignedId(mission.sandbox_profile_id) ??
+      (mission.project_id ? (ofProject.get(mission.project_id) ?? null) : null);
+    ofCaptain.set(mission.id, effective);
+    if (effective === profileId) {
+      found.add(mission.captain_provider);
+    }
+  }
+  for (const worker of workers) {
+    if (!ofCaptain.has(worker.mission_id)) {
+      continue;
+    }
+    const effective = assignedId(worker.sandbox_profile_id) ?? ofCaptain.get(worker.mission_id);
+    if (effective === profileId) {
+      found.add(worker.provider);
+    }
+  }
+  return PROVIDER_PLANS.map((plan) => plan.id).filter((id) => found.has(id));
+}
+
+/** Why one agent cannot sign in inside its VM, and what to do about it. */
+export interface SandboxAgentAccountNote {
+  readonly provider: ProviderPlan;
+  /** The provider's name, such as `Claude`. */
+  readonly label: string;
+  readonly state: Exclude<SandboxProviderReadinessState, "ready">;
+  /** A few words for a pill, such as `Codex sign-in not in VM`. */
+  readonly pill: string;
+  /** One sentence. Backticks mark a name to show as code. */
+  readonly text: string;
+  /** What to do. Backticks mark a command. */
+  readonly fix: string;
+}
+
+/**
+ * The accounts the daemon chooses among for one agent: the account the agent is pinned to when it is there and
+ * enabled, else every enabled account. Accounts of other providers are passed through as they are.
+ */
+export function sandboxAgentAccounts<
+  T extends Pick<ProviderAccount, "id" | "provider" | "enabled">,
+>(
+  agent: { readonly provider: ProviderPlan; readonly accountId?: string | null | undefined },
+  accounts: readonly T[],
+): readonly T[] {
+  const pinned = agent.accountId
+    ? accounts.find(
+        (account) =>
+          account.enabled && account.provider === agent.provider && account.id === agent.accountId,
+      )
+    : undefined;
+  if (!pinned) {
+    return accounts;
+  }
+  return accounts.filter((account) => account.provider !== agent.provider || account === pinned);
+}
+
+/**
+ * What stands between one agent and signing in inside a VM; null when nothing does.
+ *
+ * An agent pinned to an account is judged by that account alone. One that is not is only stopped when none of its
+ * provider's accounts carries a token a VM is given: the daemon picks among them when the turn starts.
+ */
+export function sandboxAgentAccountNote(
+  agent: { readonly provider: ProviderPlan; readonly accountId?: string | null | undefined },
+  accounts: readonly (ProviderAccountFacts & Pick<ProviderAccount, "id">)[],
+  sandboxName: string,
+): SandboxAgentAccountNote | null {
+  const judged = sandboxAgentAccounts(agent, accounts).filter(
+    (account) => account.enabled && account.provider === agent.provider,
+  );
+  const readiness = providerReadiness(agent.provider, judged, true);
+  if (readiness.state === "ready") {
+    return null;
+  }
+  const { provider, label, state } = readiness;
+  const fix = providerSandboxFix(provider, label, state, "agent");
+  let pill = `${label} sign-in not in VM`;
+  let text = `This ${label} account is signed in on this machine only, so it cannot be used inside ${sandboxName}.`;
+  if (state === "missing") {
+    pill = `No ${label} account`;
+    text = `No ${label} account is connected, so this agent cannot sign in inside ${sandboxName}.`;
+  } else if (state === "unsupported_env") {
+    const variable =
+      judged.find((account) => account.has_secret)?.env_var_name.trim() ?? "another variable";
+    pill = `${label} token not in VM`;
+    text = `This ${label} account stores its token as \`${variable}\`, which a MicroVM is not given, so it cannot be used inside ${sandboxName}.`;
+  }
+  return { provider, label, state, pill, text, fix };
 }
 
 export interface SandboxProfileFact {
@@ -925,18 +1241,9 @@ export function splitSandboxInlineCode(text: string): readonly SandboxTextPart[]
     .filter((part) => part.text.length > 0);
 }
 
-/** Whether a profile is still called after its provider, as an automatic name is: "boat.dev", "boat.dev 2". */
-export function sandboxProfileNamedAfterProvider(
-  profile: Pick<SandboxProfile, "name" | "kind">,
-): boolean {
-  return profile.name.toLowerCase().startsWith(sandboxProviderTitle(profile.kind).toLowerCase());
-}
-
 /** Which profile a dialog is about, for the line under its title, without saying the provider twice. */
 export function sandboxProfileCaption(profile: Pick<SandboxProfile, "name" | "kind">): string {
-  return sandboxProfileNamedAfterProvider(profile)
-    ? profile.name
-    : `${profile.name} · ${sandboxProviderTitle(profile.kind)}`;
+  return sandboxProfileLabel(profile);
 }
 
 /** What a provider card says while the host has nothing ready for it: the one thing the person will be asked for. */
@@ -960,18 +1267,62 @@ export function sandboxProviderRequirement(kind: SandboxKind): string {
 }
 
 /**
+ * True when a boxd profile cannot be tested: it would run the `boxd` program from the daemon's PATH, and the host
+ * was seen not to have it. A program of the person's own choosing is taken on trust, as is a host never looked at.
+ */
+export function sandboxBoxdCliMissing(
+  form: Pick<SandboxProfileFormValues, "kind" | "cliCommand">,
+  detection: SandboxProviderDetection | null,
+): boolean {
+  return (
+    form.kind === "boxd" &&
+    form.cliCommand.trim().length === 0 &&
+    detection !== null &&
+    !detection.cli_installed
+  );
+}
+
+/** What the saved-profile step leads with, said once. */
+export function sandboxConnectedHeadline(
+  profile: Pick<SandboxProfile, "kind">,
+  verified: boolean,
+): { readonly headline: string; readonly detail: string } {
+  const provider = sandboxProviderTitle(profile.kind);
+  if (profile.kind === "local") {
+    return {
+      headline: "Profile added",
+      detail: "An agent with this profile runs on this machine, whatever its project says.",
+    };
+  }
+  if (!verified) {
+    return {
+      headline: `${provider} profile saved, not tested`,
+      detail: "Use Test connection on its card once the provider is ready.",
+    };
+  }
+  // why: boxd signs in through its own program, so there is no key of Helmroom's to speak of
+  const accepted =
+    profile.kind === "boxd" || profile.kind === "custom_cli"
+      ? `${provider} answered`
+      : `${provider} ${sandboxCredentialNoun(profile.kind) === "API key" ? "key" : "token"} accepted`;
+  return {
+    headline: accepted,
+    detail: "Your VM image also needs the agent CLI (e.g. `claude` / `codex`) installed.",
+  };
+}
+
+/**
  * The few abilities a provider card names, as short pills.
  *
- * A card has little room: restoring a snapshot is left to the `Snapshot` pill, and the longest label is cut to
- * one word.
+ * A card has little room, so restoring a snapshot is left to the `Snapshot` pill.
  */
 export function sandboxProviderHighlights(
   kind: SandboxKind,
   kinds: readonly SandboxKindInfo[] = [],
 ): readonly { readonly key: string; readonly label: string; readonly title: string }[] {
-  return sandboxCapabilityChips(sandboxCapabilitiesForKind(kind, kinds))
-    .filter((chip) => chip.key !== "snapshot_restore")
-    .map((chip) => (chip.key === "host_bound_secrets" ? { ...chip, label: "Secrets" } : chip));
+  return sandboxCapabilityChips(sandboxCapabilitiesForKind(kind, kinds)).filter(
+    (chip) => chip.key !== "snapshot_restore",
+  );
 }
 
 /**
@@ -997,7 +1348,17 @@ export interface SandboxCredentialCopy {
   readonly placeholder: string;
   /** Where the credential comes from. Text between backticks is shown as code. */
   readonly helper: string;
+  /** The provider's own site, where the credential is made. Opened in the browser, never inside the console. */
+  readonly link?: { readonly href: string; readonly label: string };
+  /** A command that makes the credential, offered with a Copy button. */
+  readonly command?: string;
 }
+
+/** The documented way to install the boxd CLI on macOS and Linux. Other systems are covered on boxd's own site. */
+export const SANDBOX_BOXD_INSTALL_COMMAND = "curl -fsSL https://boxd.sh/downloads/install.sh | sh";
+/** The documented way to sign the boxd CLI in. */
+export const SANDBOX_BOXD_LOGIN_COMMAND = "boxd auth login";
+export const SANDBOX_BOXD_SITE_URL = "https://boxd.sh";
 
 /** The words around a kind's credential field. */
 export function sandboxCredentialCopy(kind: SandboxKind): SandboxCredentialCopy {
@@ -1006,7 +1367,9 @@ export function sandboxCredentialCopy(kind: SandboxKind): SandboxCredentialCopy 
       return {
         label: "API key",
         placeholder: "boat_...",
-        helper: "Generate in boat.dev dashboard or run `boat api-key create helmroom`",
+        helper: "Create one in your boat.dev dashboard, or run `boat api-key create helmroom`.",
+        link: { href: "https://boat.dev", label: "boat.dev" },
+        command: "boat api-key create helmroom",
       };
     case "e2b":
       return {
@@ -1036,7 +1399,7 @@ export function sandboxCredentialCopy(kind: SandboxKind): SandboxCredentialCopy 
       return {
         label: "API token",
         placeholder: "boxd token",
-        helper: "Only needed when the boxd CLI on this machine is not signed in.",
+        helper: "Only needed when the boxd CLI on this machine is not signed in. It never replaces the CLI itself.",
       };
     case "custom_cli":
       return {

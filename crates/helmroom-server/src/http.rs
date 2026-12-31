@@ -88,6 +88,7 @@ pub struct AppConfig {
     pub data_dir: PathBuf,
     pub assets_dir: Option<PathBuf>,
     pub secure_cookies: bool,
+    pub no_terminal: bool,
     pub allow_unbootstrapped_loopback: bool,
 }
 
@@ -101,6 +102,7 @@ pub struct AppState {
     pub usage_refresher: Arc<LiveUsageRefresher>,
     /// Sandbox profiles and the VMs agents run in. Shared with the supervisor.
     pub sandboxes: Arc<SandboxManager>,
+    pub terminals: Arc<crate::terminal::TerminalManager>,
     pub config: AppConfig,
     pub mcp_hmac_key: [u8; 32],
     pub inflight: Arc<Semaphore>,
@@ -148,7 +150,9 @@ impl AppState {
         let usage_refresher = Arc::clone(supervisor.usage_refresher());
         let sandboxes = Arc::new(SandboxManager::new(Arc::clone(&store), &config.data_dir));
         supervisor.attach_sandboxes(Arc::clone(&sandboxes));
+        let terminals = Arc::clone(&supervisor.terminals);
         Ok(Self {
+            terminals,
             store,
             supervisor,
             usage_refresher,
@@ -366,6 +370,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn(json_error_layer))
         .layer(middleware::from_fn(tauri_cors_layer))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .merge(crate::terminal_api::routes(Arc::clone(&state)))
         .with_state(state)
 }
 
@@ -502,6 +507,9 @@ fn is_tauri_origin(origin: &str) -> bool {
 }
 
 async fn tauri_cors_layer(req: Request, next: Next) -> Response {
+    if req.uri().path().starts_with("/v1/terminals") {
+        return crate::terminal_api::forbidden();
+    }
     let allowed_origin = req
         .headers()
         .get(header::ORIGIN)
@@ -626,7 +634,7 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
         })
 }
 
-fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     let mut legacy_val: Option<String> = None;
     for part in raw.split(';') {
@@ -858,6 +866,26 @@ async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Resp
 async fn openapi_json() -> Response {
     let mut paths = serde_json::Map::new();
     let entries: &[(&str, serde_json::Value)] = &[
+        (
+            "/v1/terminals",
+            json!({"get":{"summary":"List private local operator terminals for a mission"},"post":{"summary":"Start a host shell in an approved mission directory"}}),
+        ),
+        (
+            "/v1/terminals/{id}",
+            json!({"delete":{"summary":"Stop a terminal or discard its history"}}),
+        ),
+        (
+            "/v1/terminals/{id}/restart",
+            json!({"post":{"summary":"Restart an exited host shell"}}),
+        ),
+        (
+            "/v1/terminals/{id}/ticket",
+            json!({"post":{"summary":"Issue a single-use terminal attachment ticket"}}),
+        ),
+        (
+            "/v1/terminals/{id}/ws",
+            json!({"get":{"summary":"Attach via the helmroom.pty.v1 WebSocket protocol"}}),
+        ),
         (
             "/healthz",
             json!({ "get": { "summary": "Daemon liveness check" } }),
@@ -2187,6 +2215,7 @@ async fn auth_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     let has_operator = state.store.has_any_operator(&ws).unwrap_or(false);
     let current = resolve_request_principal(&state, &headers, false).ok();
     ok_json(json!({
+        "terminal_enabled": crate::terminal_api::enabled(&state),
         "bootstrapped": has_operator,
         "authenticated": current.is_some(),
         "actor_type": current.as_ref().map(|p| p.actor_type.as_str()),
@@ -2237,7 +2266,10 @@ async fn auth_bootstrap(
     let res =
         tokio::task::spawn_blocking(move || store.create_operator(&ws, &handle, &password)).await;
     match res {
-        Ok(Ok(op)) => ok_json(op),
+        Ok(Ok(op)) => {
+            state.terminals.bootstrapped();
+            ok_json(op)
+        }
         Ok(Err(err)) => err_response(err),
         Err(_) => err_response(CaptainError::new(
             ErrorCode::Internal,
@@ -2353,6 +2385,7 @@ async fn auth_login(
 async fn auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Some(cookie) = extract_session_cookie(&headers) {
         let _ = state.store.revoke_session_cookie(&cookie);
+        state.terminals.revoke(&helmroom_store::hash_token(&cookie));
     }
     let mut out_headers = HeaderMap::new();
     out_headers.insert(PROTOCOL_HEADER, HeaderValue::from(PROTOCOL_VERSION));
@@ -2573,17 +2606,19 @@ async fn create_mission_on_pool(
                 },
                 None => mission,
             };
-            let intro = if mission.title == mission.captain_name {
-                format!(
-                    "Hi, I am {}. Ready to coordinate and spin up specialist crewmates whenever you are.",
-                    mission.captain_name
-                )
-            } else {
-                format!(
-                    "Hi, I am {}. Ready to coordinate \"{}\" and spin up specialist crewmates whenever you are.",
-                    mission.captain_name, mission.title
-                )
-            };
+            // why: a Captain in a VM with no callback URL has no way back to Helmroom, so it must not promise a crew
+            let solo_sandbox = state
+                .store
+                .resolve_effective_sandbox_profile(&mission.workspace_id, &mission.id, None)
+                .ok()
+                .flatten()
+                .filter(|profile| {
+                    !profile.kind.is_local()
+                        && profile.enabled
+                        && profile.callback_url.trim().is_empty()
+                })
+                .map(|profile| profile.kind.display_name());
+            let intro = captain_intro(&mission.captain_name, &mission.title, solo_sandbox);
             let _ = state.store.append_chat_reply(
                 &mission.workspace_id,
                 &mission.id,
@@ -2596,6 +2631,30 @@ async fn create_mission_on_pool(
             ok_json(mission)
         }
         Err(err) => err_response(err),
+    }
+}
+
+/// The first message in a new Captain's room. `solo_sandbox` names the provider when the Captain runs in a VM that cannot call back.
+fn captain_intro(captain_name: &str, title: &str, solo_sandbox: Option<&str>) -> String {
+    let about = if title == captain_name {
+        String::new()
+    } else {
+        format!(" \"{title}\"")
+    };
+    match solo_sandbox {
+        Some(provider) => {
+            let work = if about.is_empty() {
+                String::new()
+            } else {
+                format!(" on{about}")
+            };
+            format!(
+                "Hi, I am {captain_name}. I run in a MicroVM ({provider}) in Solo mode: I can work{work} and reply here, but I cannot spawn crewmates or message others until a Callback URL is set on the sandbox profile."
+            )
+        }
+        None => format!(
+            "Hi, I am {captain_name}. Ready to coordinate{about} and spin up specialist crewmates whenever you are."
+        ),
     }
 }
 
@@ -6244,7 +6303,15 @@ async fn serve_console_index(State(state): State<Arc<AppState>>) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(STRICT_CSP),
+        if crate::terminal_api::enabled(&state) {
+            HeaderValue::from_str(&STRICT_CSP.replace(
+                "connect-src 'self'",
+                &format!("connect-src 'self' ws://{}", state.config.listen),
+            ))
+            .unwrap_or_else(|_| HeaderValue::from_static(STRICT_CSP))
+        } else {
+            HeaderValue::from_static(STRICT_CSP)
+        },
     );
     headers.insert(
         header::CACHE_CONTROL,
@@ -6552,6 +6619,7 @@ mod model_validation_tests {
             data_dir: tmp.path().to_path_buf(),
             assets_dir: None,
             secure_cookies: false,
+            no_terminal: false,
             allow_unbootstrapped_loopback: true,
         };
         let (_tx, rx) = tokio::sync::watch::channel(false);
@@ -6568,5 +6636,34 @@ mod model_validation_tests {
         .expect("catalog model");
         // A lookup always fills the cache, so a cold cache proves none happened.
         assert!(state.model_cache.get_fresh().is_none());
+    }
+}
+
+#[cfg(test)]
+mod captain_intro_tests {
+    use super::captain_intro;
+
+    #[test]
+    fn a_captain_on_this_machine_offers_a_crew() {
+        assert_eq!(
+            captain_intro("Atlas", "Atlas", None),
+            "Hi, I am Atlas. Ready to coordinate and spin up specialist crewmates whenever you are."
+        );
+        assert_eq!(
+            captain_intro("Atlas", "Ship v2", None),
+            "Hi, I am Atlas. Ready to coordinate \"Ship v2\" and spin up specialist crewmates whenever you are."
+        );
+    }
+
+    #[test]
+    fn a_solo_mode_captain_never_promises_a_crew() {
+        let plain = captain_intro("Atlas", "Atlas", Some("boat"));
+        assert_eq!(
+            plain,
+            "Hi, I am Atlas. I run in a MicroVM (boat) in Solo mode: I can work and reply here, but I cannot spawn crewmates or message others until a Callback URL is set on the sandbox profile."
+        );
+        let titled = captain_intro("Atlas", "Ship v2", Some("E2B"));
+        assert!(titled.contains("I can work on \"Ship v2\" and reply here"));
+        assert!(!titled.contains("Ready to coordinate"));
     }
 }

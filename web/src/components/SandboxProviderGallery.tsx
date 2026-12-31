@@ -40,9 +40,14 @@ function offered(card: SandboxProviderCard, kinds: readonly SandboxKindInfo[]): 
   return kinds.length === 0 || kinds.some((k) => k.kind === card.kind);
 }
 
-/** The provider chooser: one card per MicroVM provider, and a slim row for the two kinds that are not one. */
+/**
+ * The provider chooser: one card per MicroVM provider, and a slim row for the two kinds that are not one.
+ *
+ * A provider the machine already has a key or a program for is shown first and marked ready.
+ */
 export function SandboxProviderGallery({ kinds, detect, onChoose, disabled = false }: GalleryProps) {
-  const primary = sandboxProviderCards("primary").filter((card) => offered(card, kinds));
+  // why: a provider this machine is already set up for leads the list, so the quickest start is the first card
+  const primary = sandboxProviderCards("primary", detect).filter((card) => offered(card, kinds));
   const utility = sandboxProviderCards("utility").filter((card) => offered(card, kinds));
 
   return (
@@ -55,7 +60,7 @@ export function SandboxProviderGallery({ kinds, detect, onChoose, disabled = fal
             <div key={card.kind} role="listitem" className="sbx-gallery-cell">
               <button
                 type="button"
-                className="sbx-provider-card"
+                className={`sbx-provider-card ${badge ? "sbx-provider-card-ready" : ""}`}
                 data-sandbox-provider={card.kind}
                 data-sandbox-ready={badge ? "true" : undefined}
                 disabled={disabled}
@@ -105,6 +110,7 @@ export function SandboxProviderGallery({ kinds, detect, onChoose, disabled = fal
                   type="button"
                   className="sbx-utility-card"
                   data-sandbox-provider={card.kind}
+                  data-sandbox-ready={badge ? "true" : undefined}
                   disabled={disabled}
                   onClick={() => onChoose(card.kind)}
                 >

@@ -126,15 +126,19 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (
         31,
-        include_str!("../migrations/031_mission_progress_and_cards.sql"),
+        include_str!("../migrations/031_mission_sandbox_policy.sql"),
     ),
-    (32, include_str!("../migrations/032_worker_roles.sql")),
-    (33, include_str!("../migrations/033_role_routing.sql")),
+    (
+        32,
+        include_str!("../migrations/032_mission_progress_and_cards.sql"),
+    ),
+    (33, include_str!("../migrations/033_worker_roles.sql")),
+    (34, include_str!("../migrations/034_role_routing.sql")),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
 
-const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id";
+pub(crate) const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, sandbox_policy_json, EXISTS (SELECT 1 FROM sandbox_profiles p WHERE p.id = missions.sandbox_profile_id AND p.kind = 'local')";
 
 const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, role";
 
@@ -478,7 +482,8 @@ impl CaptainStore {
                     29 => table_has_column(&tx, "missions", "sandbox_profile_id")?,
                     // why: the rebuild copies only the pre-v30 columns, so running it twice would blank the recorded base revisions
                     30 => table_has_column(&tx, "skill_proposals", "base_fingerprint")?,
-                    32 => table_has_column(&tx, "workers", "role")?,
+                    31 => table_has_column(&tx, "missions", "sandbox_policy_json")?,
+                    33 => table_has_column(&tx, "workers", "role")?,
                     _ => false,
                 };
                 if !skip_sql {
@@ -872,25 +877,39 @@ impl CaptainStore {
         &self,
         raw_cookie: &str,
     ) -> Result<Option<Principal>, CaptainError> {
+        Ok(self
+            .resolve_session_cookie_digest(&hash_token(raw_cookie))?
+            .map(|(principal, _, _)| principal))
+    }
+
+    /// Resolve the same cookie by its digest so long-lived transports need
+    /// only retain a fingerprint. Return stable ownership and remaining TTL.
+    pub fn resolve_session_cookie_digest(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(Principal, String, std::time::Duration)>, CaptainError> {
         let now = self.clock.now().unix_secs();
-        let token_hash = hash_token(raw_cookie);
         let conn = self.read_conn();
-        let row: Option<(String, String, i64, Option<i64>)> = conn
+        let row: Option<(String, String, String, i64)> = conn
             .query_row(
-                "SELECT workspace_id, handle, expires_at, revoked_at FROM operator_sessions WHERE token_hash = ?1",
-                params![token_hash],
+                "SELECT s.workspace_id, s.handle, s.operator_id, s.expires_at
+                 FROM operator_sessions s JOIN operators o
+                   ON o.id = s.operator_id AND o.workspace_id = s.workspace_id
+                 WHERE s.token_hash = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2",
+                params![token_hash, now],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(map_sql_err)?;
-        let Some((ws_raw, handle, expires_at, revoked_at)) = row else {
+        let Some((ws_raw, handle, id, expires_at)) = row else {
             return Ok(None);
         };
-        if revoked_at.is_some() || expires_at <= now {
-            return Ok(None);
-        }
         let ws = WorkspaceId::parse(&ws_raw)?;
-        Ok(Some(Principal::operator(ws, handle)))
+        Ok(Some((
+            Principal::operator(ws, handle),
+            id,
+            std::time::Duration::from_secs(expires_at.abs_diff(now)),
+        )))
     }
 
     pub fn revoke_session_cookie(&self, raw_cookie: &str) -> Result<(), CaptainError> {
@@ -1390,6 +1409,7 @@ impl CaptainStore {
             created_at: now,
             updated_at: now,
             sandbox_profile_id: None,
+            sandbox_policy: Default::default(),
         })
     }
 
@@ -7186,11 +7206,7 @@ impl CaptainStore {
         }
 
         let Some((content, sz, updated_by, updated_at)) = db_row else {
-            return Err(CaptainError::new(
-                ErrorCode::NotFound,
-                format!("Shared file '{rel}' not found."),
-                "List files in the mission shared workspace first.",
-            ));
+            return Err(shared_file_absent_error(&disk_root, &rel));
         };
         read_by.dedup();
         Ok(SharedFile {
@@ -7248,12 +7264,9 @@ impl CaptainStore {
             )
             .optional()
             .map_err(map_sql_err)?;
+        drop(conn);
         let Some(content) = db_content else {
-            return Err(CaptainError::new(
-                ErrorCode::NotFound,
-                format!("Shared file '{rel}' not found."),
-                "List files in the mission shared workspace first.",
-            ));
+            return Err(shared_file_absent_error(&disk_root, &rel));
         };
         Ok((content.into_bytes(), mime_type))
     }
@@ -9838,7 +9851,9 @@ fn read_cache_telemetry(
     })
 }
 
-fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, CaptainError>> {
+pub(crate) fn map_mission_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<Mission, CaptainError>> {
     let id_s: String = r.get(0)?;
     let ws_s: String = r.get(1)?;
     let proj_s: Option<String> = r.get(2)?;
@@ -9866,7 +9881,9 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
     let context_tokens: i64 = r.get(24).unwrap_or(0);
     let sort_order: i64 = r.get(25).unwrap_or(0);
     let cache = read_cache_telemetry(r, 26)?;
-    let sandbox_s: Option<String> = r.get(31).unwrap_or(None);
+    let sandbox_s: Option<String> = r.get(31)?;
+    let policy_json: String = r.get(32)?;
+    let is_local: bool = r.get(33)?;
     Ok((|| {
         let captain_provider = ProviderPlan::parse(&prov_s)?;
         let captain_model = if raw_model.trim().is_empty() {
@@ -9910,6 +9927,11 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
             last_turn_cache_write_tokens: cache.write_tokens,
             last_turn_input_tokens: cache.input_tokens,
             sandbox_profile_id: parse_stored_sandbox_profile_id(sandbox_s.as_deref()),
+            sandbox_policy: crate::sandbox::decode_policy(
+                &policy_json,
+                sandbox_s.as_deref(),
+                is_local,
+            )?,
             status: MissionStatus::parse(&status_s)?,
             created_at: Timestamp::from_unix_secs(created),
             updated_at: Timestamp::from_unix_secs(updated),
@@ -10577,6 +10599,23 @@ fn read_open_file_range(
 /// `None` means the file is not on disk as a regular file inside the workspace, so only a recorded copy can answer.
 fn open_shared_disk_file(disk_root: &Path, rel: &str) -> Option<OpenedFile> {
     ScopedDir::open(disk_root).ok()?.open_regular(rel).ok()
+}
+
+/// The error for a shared path that has no file to read: a folder is there, or nothing is.
+fn shared_file_absent_error(disk_root: &Path, rel: &str) -> CaptainError {
+    // why: a folder is a real place in the workspace, and "not found" sent its reader looking for a file that was never missing
+    if ScopedDir::open(disk_root).is_ok_and(|dir| dir.is_dir(rel)) {
+        return CaptainError::new(
+            ErrorCode::InvalidInput,
+            format!("'{rel}' is a folder in the shared workspace, not a file."),
+            "List the mission shared workspace and read a file inside this folder.",
+        );
+    }
+    CaptainError::new(
+        ErrorCode::NotFound,
+        format!("Shared file '{rel}' not found."),
+        "List files in the mission shared workspace first.",
+    )
 }
 
 pub fn parse_http_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {

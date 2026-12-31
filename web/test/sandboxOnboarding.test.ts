@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { describe, it } from "node:test";
+import { PROVIDER_PLANS } from "../src/api/types";
 import type {
+  ProviderPlan,
   SandboxDetectResponse,
   SandboxKind,
   SandboxKindInfo,
@@ -11,8 +13,12 @@ import type {
 import {
   SANDBOX_BOAT_DEFAULT_TYPE,
   SANDBOX_BOAT_SIZES,
+  SANDBOX_BOXD_INSTALL_COMMAND,
+  SANDBOX_BOXD_LOGIN_COMMAND,
+  SANDBOX_BOXD_SITE_URL,
   SANDBOX_EXTRA_INPUT_ID,
   SANDBOX_FORWARDED_ACCOUNT_ENV_VARS,
+  SANDBOX_NO_ACCOUNTS_TEXT,
   SANDBOX_PROVIDER_CARDS,
   accountWorksInSandbox,
   autoSandboxProfileName,
@@ -23,10 +29,15 @@ import {
   newSandboxProviderForm,
   nextSandboxProfileName,
   resolveSandboxBoatSize,
+  sandboxAccountConnectHelps,
   sandboxAccountReadiness,
+  sandboxAgentAccountNote,
+  sandboxAgentAccounts,
   sandboxAssignTargetLabel,
   sandboxAssignTargets,
+  sandboxBoxdCliMissing,
   sandboxCliDisplayName,
+  sandboxConnectedHeadline,
   sandboxCredentialCopy,
   sandboxCredentialEnvVar,
   sandboxCredentialNoun,
@@ -39,6 +50,7 @@ import {
   sandboxFirstErrorInputId,
   sandboxKindNeedsSecret,
   sandboxKindSettings,
+  sandboxProfileAgentProviders,
   sandboxProfileBaseName,
   sandboxProfileCaption,
   sandboxProfileFacts,
@@ -50,6 +62,7 @@ import {
   sandboxProviderTitle,
   sandboxReadyBadge,
   sandboxStrayFormError,
+  sandboxTargetProviders,
   sandboxTopologyChoiceLabel,
   splitSandboxInlineCode,
   withSandboxProfileName,
@@ -177,12 +190,36 @@ describe("the provider gallery", () => {
       sandboxProviderCards("utility").map((card) => [card.kind, card.title, card.tagline]),
       [
         ["custom_cli", "Custom CLI driver", "Bring your own driver program."],
-        [
-          "local",
-          "Local host opt-out",
-          "Run specific agents on this machine instead of a project sandbox.",
-        ],
+        ["local", "This machine", "Keep chosen agents out of a sandbox their project uses."],
       ],
+    );
+  });
+
+  it("never says host or opt-out on a card", () => {
+    for (const card of SANDBOX_PROVIDER_CARDS) {
+      assert.doesNotMatch(`${card.title} ${card.tagline}`, /\bhost\b|opt-out/i, card.kind);
+    }
+  });
+
+  it("puts a provider the host is already set up for first, and keeps the rest in their order", () => {
+    const found: SandboxDetectResponse = {
+      providers: [
+        detection("e2b", { auth_env_present: true, ready_hint: "E2B_API_KEY is set" }),
+        detection("boat"),
+        detection("rackbay", { auth_env_present: true, ready_hint: "RACKBAY_TOKEN is set" }),
+      ],
+    };
+    assert.deepEqual(
+      sandboxProviderCards("primary", found).map((card) => card.kind),
+      ["e2b", "rackbay", "boat", "boxd", "daytona", "fly_sprites"],
+    );
+    assert.deepEqual(
+      sandboxProviderCards("primary", { providers: [] }).map((card) => card.kind),
+      sandboxProviderCards("primary").map((card) => card.kind),
+    );
+    assert.deepEqual(
+      sandboxProviderCards("utility", found).map((card) => card.kind),
+      ["custom_cli", "local"],
     );
   });
 
@@ -272,10 +309,10 @@ describe("the provider gallery", () => {
     assert.equal(sandboxProfileNamedAfterProvider({ name: "Staging", kind: "boat" }), false);
 
     assert.equal(sandboxProfileCaption({ name: "boat.dev 2", kind: "boat" }), "boat.dev 2");
-    assert.equal(sandboxProfileCaption({ name: "Staging", kind: "boat" }), "Staging · boat.dev");
+    assert.equal(sandboxProfileCaption({ name: "Staging", kind: "boat" }), "boat.dev · Staging");
     assert.equal(
       sandboxProfileCaption({ name: "Lab rack", kind: "rackbay" }),
-      "Lab rack · Rackbay",
+      "Rackbay · Lab rack",
     );
   });
 });
@@ -337,7 +374,7 @@ describe("naming a profile without asking", () => {
     assert.equal(sandboxProfileBaseName("daytona"), "Daytona");
     assert.equal(sandboxProfileBaseName("fly_sprites"), "Fly Sprites");
     assert.equal(sandboxProfileBaseName("rackbay"), "Rackbay");
-    assert.equal(sandboxProfileBaseName("local"), "Local host");
+    assert.equal(sandboxProfileBaseName("local"), "This machine");
   });
 
   it("calls a custom driver by its program", () => {
@@ -869,8 +906,12 @@ describe("where the credential comes from", () => {
     assert.deepEqual(sandboxCredentialCopy("boat"), {
       label: "API key",
       placeholder: "boat_...",
-      helper: "Generate in boat.dev dashboard or run `boat api-key create helmroom`",
+      helper: "Create one in your boat.dev dashboard, or run `boat api-key create helmroom`.",
+      link: { href: "https://boat.dev", label: "boat.dev" },
+      command: "boat api-key create helmroom",
     });
+    // why: a token signs the boxd program in, and is never a way around installing it
+    assert.match(sandboxCredentialCopy("boxd").helper, /never replaces the CLI/);
     assert.equal(sandboxCredentialCopy("e2b").placeholder, "e2b_...");
     assert.equal(sandboxCredentialCopy("boxd").label, "API token");
     assert.equal(sandboxCredentialCopy("local").label, "");
@@ -1073,7 +1114,7 @@ describe("the requests a quick connect sends", () => {
     const body = buildSandboxConnectRequest(form("local"), { kinds: KINDS, profiles: [], verify: true });
     assert.equal("verify_on_create" in body, false);
     assert.deepEqual(body, {
-      name: "Local host",
+      name: "This machine",
       kind: "local",
       topology: "shared_captain",
       network_isolated: false,
@@ -1238,31 +1279,312 @@ describe("accounts that can sign in inside a VM", () => {
     assert.equal(accountWorksInSandbox(account({ env_var_name: "anthropic_api_key" })), false);
   });
 
-  it("is ready as soon as one enabled account brings a key", () => {
+  const seat = (
+    provider: ProviderPlan,
+    overrides: Partial<Parameters<typeof accountWorksInSandbox>[0]> & { readonly id?: string } = {},
+  ) => ({ id: `acc-${provider}`, provider, ...account(), ...overrides });
+  const hostOnly = { env_var_name: "", has_secret: false };
+  const lines = (readiness: ReturnType<typeof sandboxAccountReadiness>) =>
+    readiness.providers.map(
+      (entry) => `${entry.label} ${entry.state === "ready" ? "✓" : "✗"} ${entry.status}`,
+    );
+
+  it("judges every provider on its own, so a usable account of one never speaks for another", () => {
+    const readiness = sandboxAccountReadiness([
+      seat("claude", hostOnly),
+      seat("codex", { env_var_name: "OPENAI_API_KEY" }),
+    ]);
+    assert.equal(readiness.state, "needs_attention");
+    assert.deepEqual(lines(readiness), [
+      "Claude ✗ signed in on this machine only",
+      "Codex ✓ ready for MicroVMs",
+    ]);
     assert.deepEqual(
-      sandboxAccountReadiness([account(), account({ env_var_name: "", has_secret: false })]),
-      { state: "ready", readyCount: 1, hostOnlyCount: 1 },
+      readiness.blocked.map((entry) => entry.provider),
+      ["claude"],
+    );
+    assert.equal(readiness.readyCount, 1);
+    assert.equal(readiness.hostOnlyCount, 1);
+  });
+
+  it("is ready when each connected provider has an account that brings a key or token", () => {
+    const readiness = sandboxAccountReadiness([
+      seat("claude", { env_var_name: "CLAUDE_CODE_OAUTH_TOKEN" }),
+      seat("codex", { env_var_name: "OPENAI_API_KEY" }),
+      seat("codex", { ...hostOnly, enabled: false }),
+    ]);
+    assert.equal(readiness.state, "ready");
+    assert.deepEqual(lines(readiness), ["Claude ✓ ready for MicroVMs", "Codex ✓ ready for MicroVMs"]);
+    assert.deepEqual(readiness.blocked, []);
+  });
+
+  it("says how many accounts of a provider are ready when only some of them are", () => {
+    // why: the daemon picks the account with the most quota left, so one usable account among several is not a promise
+    const readiness = sandboxAccountReadiness([
+      seat("claude", { env_var_name: "CLAUDE_CODE_OAUTH_TOKEN" }),
+      seat("claude", hostOnly),
+      seat("claude", hostOnly),
+    ]);
+    assert.equal(readiness.state, "ready");
+    assert.deepEqual(lines(readiness), ["Claude ✓ ready for MicroVMs (1 of 3 accounts)"]);
+  });
+
+  it("never reads as ready when no account is connected or enabled", () => {
+    for (const accounts of [[], [seat("claude", { enabled: false })]]) {
+      const readiness = sandboxAccountReadiness(accounts);
+      assert.equal(readiness.state, "no_accounts");
+      assert.deepEqual(readiness.providers, []);
+      assert.equal(readiness.readyCount, 0);
+    }
+    assert.equal(SANDBOX_NO_ACCOUNTS_TEXT, "No agent accounts connected yet");
+  });
+
+  it("asks a Claude user for a setup token, and never for an API key", () => {
+    const [claude] = sandboxAccountReadiness([seat("claude", hostOnly)]).blocked;
+    assert.equal(claude?.fix, "For Claude, add a setup token (`claude setup-token`).");
+    for (const provider of PROVIDER_PLANS.map((plan) => plan.id)) {
+      const [entry] = sandboxAccountReadiness([seat(provider, hostOnly)]).blocked;
+      assert.ok(entry, provider);
+      if (provider === "claude" || provider === "gemini") {
+        // why: Helmroom refuses a Claude or Gemini API key, so asking for one would send people into a refusal
+        assert.doesNotMatch(entry.fix, /API key/i, provider);
+      }
+      assert.notEqual(entry.fix, "", provider);
+    }
+  });
+
+  it("says a stored token under another variable is stored, not that it is a sign-in on this machine", () => {
+    const [codex] = sandboxAccountReadiness([
+      seat("codex", { env_var_name: "MY_OPENAI_TOKEN", has_secret: true }),
+    ]).blocked;
+    assert.equal(codex?.state, "unsupported_env");
+    assert.equal(
+      codex?.status,
+      "its token is stored as `MY_OPENAI_TOKEN`, which a MicroVM is not given",
     );
   });
 
-  it("is worth a note when every enabled account signs in on this machine only", () => {
+  it("judges the providers of the agents an assignment would move, even one with no account at all", () => {
+    const accounts = [seat("codex", { env_var_name: "OPENAI_API_KEY" }), seat("claude", hostOnly)];
+    const forCodex = sandboxAccountReadiness(accounts, { needed: ["codex"] });
+    assert.equal(forCodex.state, "ready");
+    assert.deepEqual(forCodex.blocked, []);
+    // why: the list still shows Claude, so nobody takes the answer for the whole workspace
+    assert.deepEqual(lines(forCodex), [
+      "Claude ✗ signed in on this machine only",
+      "Codex ✓ ready for MicroVMs",
+    ]);
+
+    const forGrok = sandboxAccountReadiness(accounts, { needed: ["grok"] });
+    assert.equal(forGrok.state, "needs_attention");
     assert.deepEqual(
-      sandboxAccountReadiness([
-        account({ env_var_name: "", has_secret: false }),
-        account({ env_var_name: "CLAUDE_CONFIG_DIR", has_secret: false }),
-        account({ enabled: false }),
-      ]),
-      { state: "host_only", readyCount: 0, hostOnlyCount: 2 },
+      forGrok.blocked.map((entry) => [entry.provider, entry.state, entry.status]),
+      [["grok", "missing", "no account connected"]],
     );
   });
 
-  it("says nothing when no account is connected or enabled", () => {
-    assert.deepEqual(sandboxAccountReadiness([]), {
-      state: "no_accounts",
-      readyCount: 0,
-      hostOnlyCount: 0,
+  const captain = (id: string, provider: ProviderPlan, over: Record<string, unknown> = {}) => ({
+    id,
+    project_id: null as string | null,
+    captain_provider: provider,
+    status: "active" as const,
+    sandbox_profile_id: null as string | null,
+    ...over,
+  });
+
+  it("reads the providers an assignment would put into a VM", () => {
+    const missions = [
+      captain("m-1", "claude", { project_id: "p-1" }),
+      captain("m-2", "codex", { project_id: "p-1" }),
+      captain("m-3", "grok", { project_id: "p-1", status: "archived" }),
+      captain("m-4", "gemini", { project_id: "p-2" }),
+    ];
+    assert.deepEqual(sandboxTargetProviders({ type: "captain", id: "m-2" }, missions), ["codex"]);
+    assert.deepEqual(sandboxTargetProviders({ type: "project", id: "p-1" }, missions), [
+      "claude",
+      "codex",
+    ]);
+    assert.deepEqual(sandboxTargetProviders({ type: "project", id: "p-9" }, missions), []);
+    assert.deepEqual(sandboxTargetProviders(null, missions), []);
+  });
+
+  it("reads the providers of every agent a profile runs, through projects and Captains", () => {
+    const projects = [
+      { id: "p-1", sandbox_profile_id: "sbx-1" },
+      { id: "p-2", sandbox_profile_id: null },
+    ];
+    const missions = [
+      captain("m-1", "claude", { project_id: "p-1" }),
+      captain("m-2", "codex", { project_id: "p-1", sandbox_profile_id: "sbx-2" }),
+      captain("m-3", "grok", { project_id: "p-2", sandbox_profile_id: "sbx-1" }),
+      captain("m-4", "opencode", { project_id: "p-1", status: "archived" }),
+    ];
+    const workers = [
+      { mission_id: "m-1", provider: "gemini" as const, sandbox_profile_id: null },
+      { mission_id: "m-2", provider: "openrouter" as const, sandbox_profile_id: null },
+      { mission_id: "m-2", provider: "opencode-go" as const, sandbox_profile_id: "sbx-1" },
+      { mission_id: "m-4", provider: "opencode" as const, sandbox_profile_id: "sbx-1" },
+    ];
+    assert.deepEqual(sandboxProfileAgentProviders("sbx-1", projects, missions, workers), [
+      "claude",
+      "gemini",
+      "grok",
+      "opencode-go",
+    ]);
+    assert.deepEqual(sandboxProfileAgentProviders("sbx-2", projects, missions, workers), [
+      "codex",
+      "openrouter",
+    ]);
+    assert.deepEqual(sandboxProfileAgentProviders("sbx-9", projects, missions, workers), []);
+  });
+
+  it("tells one agent why its account cannot sign in inside its VM", () => {
+    const accounts = [
+      seat("claude", { id: "acc-token", env_var_name: "CLAUDE_CODE_OAUTH_TOKEN" }),
+      seat("claude", { id: "acc-host", ...hostOnly }),
+      seat("codex", hostOnly),
+      seat("grok", { env_var_name: "MY_XAI", has_secret: true }),
+    ];
+    assert.equal(sandboxAgentAccountNote({ provider: "claude" }, accounts, "boat.dev"), null);
+    assert.equal(
+      sandboxAgentAccountNote({ provider: "claude", accountId: "acc-token" }, accounts, "boat.dev"),
+      null,
+    );
+    // why: an agent held to one account is judged by that account, whatever the others bring
+    assert.deepEqual(
+      sandboxAgentAccountNote({ provider: "claude", accountId: "acc-host" }, accounts, "boat.dev"),
+      {
+        provider: "claude",
+        label: "Claude",
+        state: "host_only",
+        pill: "Claude sign-in not in VM",
+        text: "This Claude account is signed in on this machine only, so it cannot be used inside boat.dev.",
+        fix: "Add a Claude setup token (`claude setup-token`), or run this agent on this machine.",
+      },
+    );
+    // why: the console can only sign Codex in on this machine, so "add an account" would lead in a circle
+    assert.deepEqual(sandboxAgentAccountNote({ provider: "codex" }, accounts, "boat.dev"), {
+      provider: "codex",
+      label: "Codex",
+      state: "host_only",
+      pill: "Codex sign-in not in VM",
+      text: "This Codex account is signed in on this machine only, so it cannot be used inside boat.dev.",
+      fix: "Run this agent on this machine, or use a VM image where `codex` is already signed in.",
     });
-    assert.equal(sandboxAccountReadiness([account({ enabled: false })]).state, "no_accounts");
+    const grok = sandboxAgentAccountNote({ provider: "grok" }, accounts, "E2B");
+    assert.equal(
+      grok?.text,
+      "This Grok account stores its token as `MY_XAI`, which a MicroVM is not given, so it cannot be used inside E2B.",
+    );
+    assert.equal(grok?.pill, "Grok token not in VM");
+    assert.equal(
+      grok?.fix,
+      "Store the token as `XAI_API_KEY`, which a MicroVM is given, or run this agent on this machine.",
+    );
+    const openrouter = sandboxAgentAccountNote({ provider: "openrouter" }, accounts, "E2B");
+    assert.equal(
+      openrouter?.text,
+      "No OpenRouter account is connected, so this agent cannot sign in inside E2B.",
+    );
+    assert.equal(openrouter?.pill, "No OpenRouter account");
+    assert.equal(openrouter?.fix, "Add a transferable token account or run this agent on this machine.");
+    const gemini = sandboxAgentAccountNote({ provider: "gemini" }, accounts, "E2B");
+    assert.equal(
+      gemini?.fix,
+      "Run this agent on this machine, or use a VM image where `agy` is already signed in.",
+    );
+    assert.doesNotMatch(gemini?.fix ?? "", /API key|token/i);
+  });
+
+  it("judges an agent by the account it is pinned to, when that account is there and enabled", () => {
+    const token = seat("claude", { id: "acc-token", env_var_name: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const host = seat("claude", { id: "acc-host", ...hostOnly });
+    const codex = seat("codex", { id: "acc-codex", ...hostOnly });
+    const all = [token, host, codex];
+    assert.deepEqual(sandboxAgentAccounts({ provider: "claude", accountId: "acc-host" }, all), [host, codex]);
+    assert.deepEqual(sandboxAgentAccounts({ provider: "claude" }, all), all);
+    assert.deepEqual(sandboxAgentAccounts({ provider: "claude", accountId: "acc-gone" }, all), all);
+    // why: the daemon passes over a pinned account that is disabled and picks among the rest
+    const off = { ...host, enabled: false };
+    assert.deepEqual(
+      sandboxAgentAccounts({ provider: "claude", accountId: "acc-host" }, [token, off, codex]),
+      [token, off, codex],
+    );
+    // why: an id belongs to one provider, so the same id on another provider's agent pins nothing
+    assert.deepEqual(sandboxAgentAccounts({ provider: "codex", accountId: "acc-host" }, all), all);
+  });
+
+  it("only offers to add an account where the console can add one a VM is given", () => {
+    assert.deepEqual(
+      PROVIDER_PLANS.map((plan) => plan.id).filter(sandboxAccountConnectHelps),
+      ["claude", "opencode", "opencode-go", "openrouter"],
+    );
+    const fixOf = (provider: ProviderPlan, accounts: readonly ReturnType<typeof seat>[]) =>
+      sandboxAccountReadiness(accounts, { needed: [provider] }).blocked[0]?.fix;
+    assert.equal(
+      fixOf("codex", [seat("codex", hostOnly)]),
+      "Codex signs in through its CLI on this machine, which a MicroVM cannot use. Run its agents on this machine, or use a VM image where `codex` is already signed in.",
+    );
+    assert.equal(
+      fixOf("grok", [seat("grok", hostOnly)]),
+      "Grok signs in through its CLI on this machine, which a MicroVM cannot use. Run its agents on this machine, or use a VM image where `grok` is already signed in.",
+    );
+    assert.equal(
+      fixOf("openrouter", [seat("claude", hostOnly)]),
+      "Add an OpenRouter account, or run its agents on this machine.",
+    );
+    assert.equal(
+      fixOf("codex", [seat("codex", { env_var_name: "MY_KEY", has_secret: true })]),
+      "Store the token as `OPENAI_API_KEY`, which a MicroVM is given, or run its agents on this machine.",
+    );
+    assert.equal(fixOf("claude", [seat("claude", hostOnly)]), "For Claude, add a setup token (`claude setup-token`).");
+  });
+});
+
+describe("what the saved-profile step says", () => {
+  it("names what the provider accepted, once, and what the VM image still needs", () => {
+    assert.deepEqual(sandboxConnectedHeadline({ kind: "boat" }, true), {
+      headline: "boat.dev key accepted",
+      detail: "Your VM image also needs the agent CLI (e.g. `claude` / `codex`) installed.",
+    });
+    assert.equal(sandboxConnectedHeadline({ kind: "fly_sprites" }, true).headline, "Fly Sprites token accepted");
+    // why: boxd signs in through its own program, so Helmroom holds no key that was accepted
+    assert.equal(sandboxConnectedHeadline({ kind: "boxd" }, true).headline, "boxd.sh answered");
+  });
+
+  it("says so when the profile was saved without a test, and never calls a local profile connected", () => {
+    assert.deepEqual(sandboxConnectedHeadline({ kind: "e2b" }, false), {
+      headline: "E2B profile saved, not tested",
+      detail: "Use Test connection on its card once the provider is ready.",
+    });
+    assert.deepEqual(sandboxConnectedHeadline({ kind: "local" }, true), {
+      headline: "Profile added",
+      detail: "An agent with this profile runs on this machine, whatever its project says.",
+    });
+    for (const kind of SANDBOX_KINDS) {
+      for (const verified of [true, false]) {
+        const said = sandboxConnectedHeadline({ kind }, verified);
+        assert.doesNotMatch(`${said.headline} ${said.detail}`, /Connected!/, kind);
+      }
+    }
+  });
+});
+
+describe("a boxd profile on a host without the boxd program", () => {
+  it("cannot be tested until the program is there", () => {
+    const missing = detection("boxd", { cli_installed: false });
+    assert.equal(sandboxBoxdCliMissing(form("boxd"), missing), true);
+    assert.equal(sandboxBoxdCliMissing(form("boxd"), detection("boxd", { cli_installed: true })), false);
+    // why: a program of the person's own choosing is not the one the host was asked about, and a host never looked at is not known to lack it
+    assert.equal(sandboxBoxdCliMissing(form("boxd", { cliCommand: "/opt/boxd" }), missing), false);
+    assert.equal(sandboxBoxdCliMissing(form("boxd"), null), false);
+    assert.equal(sandboxBoxdCliMissing(form("boat"), detection("boat")), false);
+  });
+
+  it("gives the documented install and sign-in commands", () => {
+    assert.equal(SANDBOX_BOXD_INSTALL_COMMAND, "curl -fsSL https://boxd.sh/downloads/install.sh | sh");
+    assert.equal(SANDBOX_BOXD_LOGIN_COMMAND, "boxd auth login");
+    assert.equal(SANDBOX_BOXD_SITE_URL, "https://boxd.sh");
   });
 });
 

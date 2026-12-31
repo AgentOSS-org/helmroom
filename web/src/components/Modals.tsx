@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AVATAR_OPTIONS, AvatarPicker, AvatarPortrait } from "./Avatars";
-import { Modal } from "./Modal";
+import { Modal, useModalDialog } from "./Modal";
 import {
   PROVIDER_PLANS,
   REASONING_LABELS,
@@ -80,18 +80,8 @@ export function NewCaptainModal({
     }
   }, [open, initialProjectId, projects]);
 
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  // why: the shared dialog manners (Tab stays inside, Escape closes, the keyboard goes back to the opener) apply to this hand-drawn dialog too
+  const dialogRef = useModalDialog<HTMLFormElement>({ open, onClose });
 
   if (!open) {
     return null;
@@ -150,10 +140,12 @@ export function NewCaptainModal({
       }}
     >
       <form
+        ref={dialogRef}
         className={`capy-captain-modal ${avatarRowOpen ? "capy-captain-modal-expanded" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label="New Captain"
+        tabIndex={-1}
         onSubmit={(e) => void handleSubmit(e)}
       >
         <div className="capy-modal-top">
@@ -325,18 +317,11 @@ export function EditCaptainModal({
     loadedMissionKeyRef.current = key;
   }, [open, mission]);
 
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape" && !busy) {
-        onClose();
-      }
-    }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, busy, onClose]);
+  const dialogRef = useModalDialog<HTMLFormElement>({
+    open: open && mission !== null,
+    onClose,
+    closeDisabled: busy,
+  });
 
   if (!open || !mission) {
     return null;
@@ -400,10 +385,12 @@ export function EditCaptainModal({
       }}
     >
       <form
+        ref={dialogRef}
         className={`capy-captain-modal ${avatarRowOpen ? "capy-captain-modal-expanded" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label="Edit Captain"
+        tabIndex={-1}
         onSubmit={(e) => void handleSubmit(e)}
       >
         <div className="capy-modal-top">

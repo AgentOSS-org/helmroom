@@ -52,6 +52,7 @@ import {
   SILENT_RECEIPT_LABEL,
   SILENT_RECEIPT_SHORT_LABEL,
 } from "../lib/silentReply";
+import { useViewportResizeAnchor } from "../lib/scrollAnchor";
 import { useStableCallback } from "../lib/stableCallback";
 import { formatClockTime, formatFullDateTime } from "../lib/timeFormat";
 import { CrewDefaultsPopover } from "./CrewDefaultsPopover";
@@ -60,8 +61,11 @@ import { MarkdownBody } from "./MarkdownBody";
 import { MissionProgressBanner, MissionProgressSheet } from "./MissionProgressBanner";
 import { Modal } from "./Modal";
 import { PinIcon } from "./PinsPanel";
+import { isTerminalKeyTarget } from "../terminal/terminalShortcut";
+import { TerminalTrigger } from "../terminal/TerminalTrigger";
 import { SandboxIcon, SandboxStateDot } from "./SandboxPicker";
-import type { SandboxTone } from "../utils/sandboxes";
+import { SandboxInlineText } from "./SandboxProviderIcons";
+import type { SandboxRoomNote, SandboxTone } from "../utils/sandboxes";
 import {
   classifyWorkerActivity,
   formatIdleDuration,
@@ -189,6 +193,8 @@ interface Props {
   readonly sandboxPillLabel?: string | undefined;
   readonly sandboxPillTone?: SandboxTone | undefined;
   readonly sandboxPillTitle?: string | undefined;
+  /** What to know about the room's sandbox before the first message: Solo mode, an account that cannot sign in inside the VM. */
+  readonly sandboxNotes?: readonly SandboxRoomNote[] | undefined;
   readonly onOpenSandboxControls?: (() => void) | undefined;
   readonly missionProgress?: MissionProgress | null | undefined;
   readonly missionRoleRouting?: RoleRoutingConfig | null | undefined;
@@ -196,6 +202,7 @@ interface Props {
   readonly onSaveRoleRouting?: ((config: RoleRoutingConfig) => Promise<void>) | undefined;
 }
 
+const NO_SANDBOX_NOTES: readonly SandboxRoomNote[] = [];
 const GAP_DIVIDER_SECS = 45 * 60;
 const CHATTER_WINDOW_STEP = 20;
 
@@ -1858,6 +1865,7 @@ export const ChatRoom = memo(function ChatRoom({
   sandboxPillLabel = "",
   sandboxPillTone = "muted",
   sandboxPillTitle,
+  sandboxNotes = NO_SANDBOX_NOTES,
   onOpenSandboxControls,
   missionProgress = null,
   missionRoleRouting = null,
@@ -2408,6 +2416,13 @@ export const ChatRoom = memo(function ChatRoom({
     return () => observer.disconnect();
   }, [currentRoomKey]);
 
+  // why: the terminal drawer changes how tall the list is without changing what is in it, and the reader must stay where they were
+  useViewportResizeAnchor(scrollContainerRef, currentRoomKey, {
+    pinned: () => isAtBottomRef.current,
+    held: () => pendingScrollAnchorRef.current !== null || draggingSelectRef.current,
+    guard: programmaticScrollRef,
+  });
+
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) {
@@ -2500,6 +2515,9 @@ export const ChatRoom = memo(function ChatRoom({
 
   useEffect(() => {
     function onGlobalKey(e: globalThis.KeyboardEvent) {
+      if (isTerminalKeyTarget(e.target)) {
+        return;
+      }
       if (e.key === "Escape") {
         setModelPopoverOpen(false);
         setTelemetryOpen(false);
@@ -3194,6 +3212,7 @@ export const ChatRoom = memo(function ChatRoom({
                         type="button"
                         className={`chat-meta-pill sbx-meta-pill sbx-meta-pill-${sandboxPillTone}`}
                         data-meta-pill="sandbox"
+                        aria-label={`Sandbox controls for ${activeName} · ${sandboxPillLabel}`}
                         data-sandbox-tone={sandboxPillTone}
                         onClick={onOpenSandboxControls}
                         title={sandboxPillTitle || `Sandbox of ${activeName}`}
@@ -3203,6 +3222,20 @@ export const ChatRoom = memo(function ChatRoom({
                         <span>{sandboxPillLabel}</span>
                       </button>
                     )}
+                    {showSandboxPill &&
+                      sandboxNotes.map((note) => (
+                        <button
+                          key={note.key}
+                          type="button"
+                          className={`chat-meta-pill sbx-meta-pill sbx-meta-pill-${note.tone}`}
+                          data-meta-pill={`sandbox-${note.key}`}
+                          data-sandbox-tone={note.tone}
+                          onClick={onOpenSandboxControls}
+                          title={note.text.replaceAll("`", "")}
+                        >
+                          <span>{note.label}</span>
+                        </button>
+                      ))}
                   </div>
                 )}
                 {!activeWorker && activeMission.goal && (
@@ -3472,6 +3505,28 @@ export const ChatRoom = memo(function ChatRoom({
                 <div>
                   Start a direct conversation with <strong>{activeName}</strong>.
                 </div>
+                {sandboxNotes.map((note) => (
+                  <div
+                    key={note.key}
+                    className={`chat-empty-note chat-empty-note-${note.tone}`}
+                    role="note"
+                    data-sandbox-room-note={note.key}
+                  >
+                    <span>
+                      <SandboxInlineText text={note.text} />
+                    </span>
+                    {onOpenSandboxControls && (
+                      <button
+                        type="button"
+                        className="chatter-inline-hint"
+                        data-action="open-sandbox-controls"
+                        onClick={onOpenSandboxControls}
+                      >
+                        Open sandbox controls →
+                      </button>
+                    )}
+                  </div>
+                ))}
                 {agentChatter.length > 0 && (
                   <button
                     type="button"
@@ -4175,6 +4230,7 @@ export const ChatRoom = memo(function ChatRoom({
                 </div>
               </div>
             )}
+            <TerminalTrigger />
           </div>
         </div>
       </div>

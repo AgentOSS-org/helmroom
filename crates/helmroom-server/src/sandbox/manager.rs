@@ -1,5 +1,8 @@
 //! Owns sandbox profiles and the VMs started from them: who may change what, when a VM is created, woken, forked or destroyed.
 
+mod policy;
+pub use policy::TurnPlacement;
+use policy::{MissionSlots, Reservation, StartError};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +29,7 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::detect::{HostEnvLookup, detect_providers, process_env, usable_env_value};
+use super::http_util::{ProviderFailure, provider_failure};
 use super::secrets::SecretSealer;
 use super::sync::{SyncLimits, SyncReport, SyncState, SyncTarget, pull_tree, push_tree};
 use super::{
@@ -39,6 +43,16 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 /// What a probe of a `local` profile says.
 const LOCAL_PROBE_DETAIL: &str = "Runs on the Helmroom host, so there is nothing to reach.";
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// What getting a VM ready for a turn is doing, reported as it moves on so the room can say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStage {
+    Waiting(usize, u32),
+    /// The VM is being found, woken or created.
+    StartingVm(SandboxKind),
+    /// The VM runs; the workspace and the attached skills are being copied into it.
+    CopyingWorkspace,
+}
 
 /// Everything a turn needs to run inside its VM.
 #[derive(Debug, Clone)]
@@ -80,6 +94,7 @@ pub struct SandboxManager {
     drivers: RwLock<HashMap<SandboxKind, Arc<dyn SandboxDriver>>>,
     /// False until the first profile exists, so a daemon without sandboxes pays one atomic load per turn.
     any_profile: AtomicBool,
+    slots: Mutex<HashMap<MissionId, Arc<MissionSlots>>>,
     owner_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     sync_states: Mutex<HashMap<String, Arc<AsyncMutex<SyncState>>>>,
     limits: SyncLimits,
@@ -158,14 +173,30 @@ fn checked_secret(raw: &str) -> Result<Option<&str>, CaptainError> {
     Ok(Some(secret))
 }
 
-/// What to try when a provider did not answer a profile that was about to be saved.
-fn unverified_profile_hint(kind: SandboxKind) -> &'static str {
+/// What to try when a provider did not accept a profile that was about to be saved.
+// why: the advice follows what went wrong, so an outage or a dead address never sends someone off to make a new key
+fn unverified_profile_hint(kind: SandboxKind, failure: ProviderFailure) -> String {
+    let provider = kind.display_name();
+    match failure {
+        ProviderFailure::Outage => {
+            return format!(
+                "Nothing was saved. {provider} is having trouble on its side, so wait a moment and try again. Your credential may be fine."
+            );
+        }
+        ProviderFailure::Unreachable | ProviderFailure::TimedOut if !kind.uses_cli() => {
+            return format!(
+                "Nothing was saved. Check the API address and that the Helmroom host can reach {provider}, then try again."
+            );
+        }
+        _ => {}
+    }
     match kind {
         SandboxKind::Boat => {
             "Nothing was saved. Check the API key (`boat api-key create helmroom` makes one) and the API address, then try again."
         }
         SandboxKind::Boxd => {
-            "Nothing was saved. Install boxd on the Helmroom host and run `boxd login`, or enter a token, then try again."
+            // why: a token replaces the sign-in, never the program, so installing comes first and the token is not offered in its place
+            "Nothing was saved. Helmroom runs the `boxd` CLI on its host, so install it there first. Then run `boxd auth login`, or enter a token, and try again."
         }
         SandboxKind::E2b => {
             "Nothing was saved. Check the API key from the E2B dashboard and the API address, then try again."
@@ -184,6 +215,7 @@ fn unverified_profile_hint(kind: SandboxKind) -> &'static str {
         }
         SandboxKind::Local => "Nothing was saved. Try again.",
     }
+    .to_string()
 }
 
 impl SandboxManager {
@@ -201,6 +233,7 @@ impl SandboxManager {
             sealer,
             drivers: RwLock::new(HashMap::new()),
             any_profile: AtomicBool::new(any_profile),
+            slots: Mutex::default(),
             owner_locks: Mutex::new(HashMap::new()),
             sync_states: Mutex::new(HashMap::new()),
             limits: SyncLimits::default(),
@@ -328,10 +361,11 @@ impl SandboxManager {
         let report = self.probe_with(&ctx).await;
         let detail: String = report.detail.chars().take(500).collect();
         if !report.ok {
+            let hint = unverified_profile_hint(req.kind, provider_failure(&detail));
             return Err(CaptainError::new(
                 ErrorCode::ProviderUnavailable,
                 detail,
-                unverified_profile_hint(req.kind),
+                hint,
             ));
         }
         // why: the credential is sealed only now, so a profile that is refused leaves no key file and no ciphertext behind
@@ -393,7 +427,8 @@ impl SandboxManager {
             Ok(Ok(report)) => report,
             Ok(Err(err)) => ProbeReport::failed(err.message),
             Err(_) => ProbeReport::failed(format!(
-                "No answer within {} seconds.",
+                "{} did not respond in time.\nNo answer within {} seconds.",
+                ctx.profile.kind.display_name(),
                 PROBE_TIMEOUT.as_secs()
             )),
         };
@@ -610,26 +645,26 @@ impl SandboxManager {
         if !self.has_profiles() {
             return Ok(None);
         }
-        let Some(profile) =
-            self.store
-                .resolve_effective_sandbox_profile(workspace_id, mission_id, worker_id)?
-        else {
-            return Ok(None);
-        };
-        if profile.kind.is_local() {
-            return Ok(None);
-        }
-        if !profile.enabled {
-            return Err(CaptainError::new(
-                ErrorCode::Conflict,
-                format!(
-                    "Sandbox profile \"{}\" is disabled, so this agent cannot run.",
-                    profile.name
-                ),
-                "Enable the profile or assign another one. Helmroom never moves a sandboxed agent onto the host on its own.",
-            ));
-        }
-        Ok(Some(profile))
+        let (_, pool) = self.enabled_pool(workspace_id, mission_id, worker_id)?;
+        Ok(pool.into_iter().next())
+    }
+
+    pub(crate) fn record_host_fallback(
+        &self,
+        profile: &SandboxProfile,
+        mission: &MissionId,
+        worker: Option<&WorkerId>,
+        notice: &str,
+    ) -> Result<(), CaptainError> {
+        self.store.append_chat_reply(
+            &profile.workspace_id,
+            mission,
+            worker,
+            "Sandbox",
+            "system",
+            notice,
+        )?;
+        Ok(())
     }
 
     fn owner_lock(&self, key: String) -> Arc<AsyncMutex<()>> {
@@ -733,10 +768,15 @@ impl SandboxManager {
         }
     }
 
-    fn info_update(info: &VmInfo, touch: bool) -> SandboxInstanceUpdate {
+    fn info_update(current: &SandboxInstance, info: &VmInfo, touch: bool) -> SandboxInstanceUpdate {
+        // why: only a copy is ever named by a person, and that name stays whatever the provider calls the VM; a name equal to the VM id was a stand-in for a reply that carried none
+        let keeps_name = current.forked_from.is_some()
+            && !current.provider_vm_name.is_empty()
+            && current.provider_vm_name != current.provider_vm_id;
         SandboxInstanceUpdate {
             state: Some(info.state),
-            provider_vm_name: Some(info.name.clone()).filter(|name| !name.is_empty()),
+            provider_vm_name: Some(info.name.clone())
+                .filter(|name| !name.is_empty() && !keeps_name),
             preview_url: info.preview_url.clone().map(Some),
             vcpu: info.vcpu,
             memory_mib: info.memory_mib,
@@ -766,7 +806,8 @@ impl SandboxManager {
         mission_id: &MissionId,
         worker_id: Option<&WorkerId>,
         parent_worker_id: Option<&WorkerId>,
-    ) -> Result<(SandboxInstance, Arc<dyn SandboxDriver>, Arc<DriverContext>), CaptainError> {
+        slot: Reservation,
+    ) -> Result<(SandboxInstance, Arc<dyn SandboxDriver>, Arc<DriverContext>), StartError> {
         let driver = self.driver(profile.kind)?;
         let ctx = Arc::new(self.context(profile)?);
         let ws = &profile.workspace_id;
@@ -786,12 +827,29 @@ impl SandboxManager {
             self.store
                 .find_sandbox_instance(ws, &profile.id, mission_id, owner)?
         {
+            // Serialize inspection and wake with manual power operations. Re-read
+            // after acquiring the lock since a pause may have freed this slot.
+            let power = self.owner_lock(existing.id.as_str().to_owned());
+            let _power = power.lock().await;
+            let existing = self.store.get_sandbox_instance(ws, &existing.id)?;
+            if !slot.reserved() && existing.state.needs_wake() {
+                return Err(StartError::Retry);
+            }
             match driver.inspect(&ctx, &existing.provider_vm_id).await {
                 Ok(info) if info.state.is_gone() => {
                     self.store.delete_sandbox_instance(ws, &existing.id)?;
                     self.forget_sync_state(&existing.id);
                 }
                 Ok(info) => {
+                    if info.state.needs_wake() && !slot.reserved() {
+                        self.store.update_sandbox_instance(
+                            ws,
+                            &existing.id,
+                            &Self::info_update(&existing, &info, false),
+                        )?;
+                        self.notify_slots(mission_id);
+                        return Err(StartError::Retry);
+                    }
                     let woken = if info.state.needs_wake() {
                         driver.resume(&ctx, &existing.provider_vm_id).await
                     } else {
@@ -803,16 +861,18 @@ impl SandboxManager {
                     };
                     return match ready {
                         Ok(info) => {
-                            let instance = self.store.update_sandbox_instance(
-                                ws,
-                                &existing.id,
-                                &Self::info_update(&info, true),
-                            )?;
+                            let instance = slot.commit(|| {
+                                self.store.update_sandbox_instance(
+                                    ws,
+                                    &existing.id,
+                                    &Self::info_update(&existing, &info, true),
+                                )
+                            })?;
                             Ok((instance, driver, ctx))
                         }
                         Err(err) => {
                             self.record_failure(&existing, &err);
-                            Err(err)
+                            Err(err.into())
                         }
                     };
                 }
@@ -823,11 +883,15 @@ impl SandboxManager {
                 }
                 Err(err) => {
                     self.record_failure(&existing, &err);
-                    return Err(err);
+                    return Err(err.into());
                 }
             }
         }
 
+        if !slot.reserved() {
+            self.notify_slots(mission_id);
+            return Err(StartError::Retry);
+        }
         let spec = Self::create_spec(profile, mission_id, owner, None)?;
         let source = if owner.is_some() && profile.capabilities.fork {
             let from_parent = match parent_worker_id {
@@ -862,42 +926,55 @@ impl SandboxManager {
             None => (driver.create(&ctx, &spec).await?, None),
         };
         let vm_id = validate_sandbox_vm_ref(&started.vm_id)?.to_string();
-        let ready = match Self::wait_running(driver.as_ref(), &ctx, started).await {
-            Ok(info) => info,
-            Err(err) => {
-                // why: a VM that never came up would otherwise keep running, and billing, with no row pointing at it
-                let _ = driver.destroy(&ctx, &vm_id).await;
-                return Err(err);
-            }
-        };
-        let prepared = Self::prepare_guest(driver.as_ref(), &ctx, &vm_id).await;
-        if let Err(err) = prepared {
-            let _ = driver.destroy(&ctx, &vm_id).await;
-            return Err(err);
-        }
-        let inserted = self.store.insert_sandbox_instance(&NewSandboxInstance {
+        // Publish a starting row as soon as we have a provider id. From here
+        // through boot and guest setup, even an interrupted teardown is visible
+        // and counted until the provider confirms destruction.
+        let row = NewSandboxInstance {
             workspace_id: ws.clone(),
             profile_id: profile.id.clone(),
             mission_id: mission_id.clone(),
             worker_id: owner.cloned(),
             provider_kind: profile.kind,
             provider_vm_id: vm_id.clone(),
-            provider_vm_name: ready.name.clone(),
-            state: ready.state,
-            preview_url: ready.preview_url.clone(),
-            vcpu: ready.vcpu.or(spec.vcpu),
-            memory_mib: ready.memory_mib.or(spec.memory_mib),
-            disk_gib: ready.disk_gib.or(spec.disk_gib),
+            provider_vm_name: started.name.clone(),
+            state: SandboxState::Starting,
+            preview_url: started.preview_url.clone(),
+            vcpu: started.vcpu.or(spec.vcpu),
+            memory_mib: started.memory_mib.or(spec.memory_mib),
+            disk_gib: started.disk_gib.or(spec.disk_gib),
             forked_from,
             detached: false,
-        });
-        match inserted {
-            Ok(instance) => Ok((instance, driver, ctx)),
+        };
+        let instance = match slot.commit(|| self.store.insert_sandbox_instance(&row)) {
+            Ok(instance) => instance,
             Err(err) => {
                 let _ = driver.destroy(&ctx, &vm_id).await;
-                Err(err)
+                return Err(StartError::Permanent(err));
             }
+        };
+        let power = self.owner_lock(instance.id.as_str().to_owned());
+        let _power = power.lock().await;
+        let ready = match Self::wait_running(driver.as_ref(), &ctx, started).await {
+            Ok(info) => info,
+            Err(err) => {
+                self.destroy_row(&instance, driver.as_ref(), &ctx)
+                    .await
+                    .map_err(StartError::Permanent)?;
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = Self::prepare_guest(driver.as_ref(), &ctx, &vm_id).await {
+            self.destroy_row(&instance, driver.as_ref(), &ctx)
+                .await
+                .map_err(StartError::Permanent)?;
+            return Err(StartError::Permanent(err));
         }
+        let updated = self.store.update_sandbox_instance(
+            ws,
+            &instance.id,
+            &Self::info_update(&instance, &ready, true),
+        )?;
+        Ok((updated, driver, ctx))
     }
 
     /// Creates the workspace and state folders inside a new VM.
@@ -928,19 +1005,17 @@ impl SandboxManager {
         Ok(())
     }
 
-    /// Gets the VM ready for a turn and copies the workspace and the attached skills into it.
-    pub async fn begin_turn(
+    #[allow(clippy::too_many_arguments)]
+    async fn copy_workspace(
         &self,
         profile: SandboxProfile,
         mission_id: &MissionId,
-        worker_id: Option<&WorkerId>,
-        parent_worker_id: Option<&WorkerId>,
+        instance: SandboxInstance,
+        driver: Arc<dyn SandboxDriver>,
+        ctx: Arc<DriverContext>,
         skills: &[AttachedSkillRef],
         cancel: &CancelToken,
     ) -> Result<SandboxTurn, CaptainError> {
-        let (instance, driver, ctx) = self
-            .ensure_instance(&profile, mission_id, worker_id, parent_worker_id)
-            .await?;
         let guest_state_dir = profile.guest_state_dir();
         let mut turn = SandboxTurn {
             host_workspace_dir: self.store.shared_workspace_dir(mission_id),
@@ -1227,7 +1302,7 @@ impl SandboxManager {
             Ok(info) => self.store.update_sandbox_instance(
                 &instance.workspace_id,
                 &instance.id,
-                &Self::info_update(&info, false),
+                &Self::info_update(instance, &info, false),
             ),
             Err(err) => {
                 self.record_failure(instance, &err);
@@ -1241,10 +1316,14 @@ impl SandboxManager {
         principal: &Principal,
         id: &SandboxInstanceId,
     ) -> Result<SandboxInstance, CaptainError> {
+        self.get_instance(principal, id)?;
+        let power = self.owner_lock(id.as_str().to_owned());
+        let _power = power.lock().await;
         let (instance, _, driver, ctx) =
             self.prepare_action(principal, id, |caps| caps.pause_resume, "pause")?;
         let result = driver.pause(&ctx, &instance.provider_vm_id).await;
         let updated = self.after_action(&instance, result)?;
+        self.notify_slots(&instance.mission_id);
         self.audit(
             principal,
             "sandbox.instance.pause",
@@ -1259,13 +1338,17 @@ impl SandboxManager {
         principal: &Principal,
         id: &SandboxInstanceId,
     ) -> Result<SandboxInstance, CaptainError> {
+        self.get_instance(principal, id)?;
+        let power = self.owner_lock(id.as_str().to_owned());
+        let _power = power.lock().await;
         let (instance, _, driver, ctx) =
             self.prepare_action(principal, id, |caps| caps.pause_resume, "resume")?;
+        let slot = self.manual_slot(&instance, false)?;
         let result = match driver.resume(&ctx, &instance.provider_vm_id).await {
             Ok(info) => Self::wait_running(driver.as_ref(), &ctx, info).await,
             Err(err) => Err(err),
         };
-        let updated = self.after_action(&instance, result)?;
+        let updated = slot.commit(|| self.after_action(&instance, result))?;
         self.audit(
             principal,
             "sandbox.instance.resume",
@@ -1284,7 +1367,7 @@ impl SandboxManager {
     ) -> Result<SandboxInstance, CaptainError> {
         let (instance, profile, driver, ctx) =
             self.prepare_action(principal, id, |caps| caps.fork, "fork")?;
-        let name = match name.map(str::trim).filter(|n| !n.is_empty()) {
+        let requested_name = match name.map(str::trim).filter(|n| !n.is_empty()) {
             Some(name) => Some(validate_sandbox_vm_ref(name)?.to_ascii_lowercase()),
             None => None,
         };
@@ -1292,25 +1375,30 @@ impl SandboxManager {
             &profile,
             &instance.mission_id,
             instance.worker_id.as_ref(),
-            name,
+            requested_name.clone(),
         )?;
+        let slot = self.manual_slot(&instance, true)?;
         let started = driver.fork(&ctx, &instance.provider_vm_id, &spec).await?;
         let vm_id = validate_sandbox_vm_ref(&started.vm_id)?.to_string();
-        let inserted = self.store.insert_sandbox_instance(&NewSandboxInstance {
-            workspace_id: instance.workspace_id.clone(),
-            profile_id: instance.profile_id.clone(),
-            mission_id: instance.mission_id.clone(),
-            worker_id: instance.worker_id.clone(),
-            provider_kind: instance.provider_kind,
-            provider_vm_id: vm_id.clone(),
-            provider_vm_name: started.name.clone(),
-            state: started.state,
-            preview_url: started.preview_url.clone(),
-            vcpu: started.vcpu.or(instance.vcpu),
-            memory_mib: started.memory_mib.or(instance.memory_mib),
-            disk_gib: started.disk_gib.or(instance.disk_gib),
-            forked_from: Some(instance.id.clone()),
-            detached: true,
+        // why: not every provider names a copy as asked, and the name someone typed is how they will look for it
+        let vm_name = requested_name.unwrap_or_else(|| started.name.clone());
+        let inserted = slot.commit(|| {
+            self.store.insert_sandbox_instance(&NewSandboxInstance {
+                workspace_id: instance.workspace_id.clone(),
+                profile_id: instance.profile_id.clone(),
+                mission_id: instance.mission_id.clone(),
+                worker_id: instance.worker_id.clone(),
+                provider_kind: instance.provider_kind,
+                provider_vm_id: vm_id.clone(),
+                provider_vm_name: vm_name,
+                state: started.state,
+                preview_url: started.preview_url.clone(),
+                vcpu: started.vcpu.or(instance.vcpu),
+                memory_mib: started.memory_mib.or(instance.memory_mib),
+                disk_gib: started.disk_gib.or(instance.disk_gib),
+                forked_from: Some(instance.id.clone()),
+                detached: true,
+            })
         });
         let fork = match inserted {
             Ok(fork) => fork,
@@ -1371,6 +1459,9 @@ impl SandboxManager {
         id: &SandboxInstanceId,
         snapshot_id: &str,
     ) -> Result<SandboxInstance, CaptainError> {
+        self.get_instance(principal, id)?;
+        let power = self.owner_lock(id.as_str().to_owned());
+        let _power = power.lock().await;
         let (instance, _, driver, ctx) = self.prepare_action(
             principal,
             id,
@@ -1378,6 +1469,7 @@ impl SandboxManager {
             "restoring a snapshot",
         )?;
         let snapshot_id = validate_sandbox_vm_ref(snapshot_id.trim())?;
+        let slot = self.manual_slot(&instance, false)?;
         let result = match driver
             .restore(&ctx, &instance.provider_vm_id, snapshot_id)
             .await
@@ -1385,7 +1477,7 @@ impl SandboxManager {
             Ok(info) => Self::wait_running(driver.as_ref(), &ctx, info).await,
             Err(err) => Err(err),
         };
-        let updated = self.after_action(&instance, result)?;
+        let updated = slot.commit(|| self.after_action(&instance, result))?;
         // why: the workspace on this machine stays the truth; with the record of what the guest holds gone, the next turn copies every file in again instead of copying the older guest files out over newer ones
         self.forget_sync_state(&instance.id);
         self.audit(
@@ -1434,14 +1526,7 @@ impl SandboxManager {
                 return Err(err);
             }
         };
-        let _ = self.store.update_sandbox_instance(
-            &instance.workspace_id,
-            &instance.id,
-            &SandboxInstanceUpdate {
-                preview_url: Some(Some(exposed.url.clone())),
-                ..SandboxInstanceUpdate::default()
-            },
-        );
+        // why: `preview_url` is the VM's own address; a port's address goes back to the caller and never replaces it
         self.audit(
             principal,
             "sandbox.instance.expose_port",
@@ -1464,6 +1549,9 @@ impl SandboxManager {
         principal: &Principal,
         id: &SandboxInstanceId,
     ) -> Result<DestroySandboxResponse, CaptainError> {
+        self.get_instance(principal, id)?;
+        let power = self.owner_lock(id.as_str().to_owned());
+        let _power = power.lock().await;
         let (instance, _, driver, ctx) = self.prepare_action(principal, id, |_| true, "destroy")?;
         self.destroy_row(&instance, driver.as_ref(), &ctx).await?;
         self.audit(
@@ -1513,6 +1601,7 @@ impl SandboxManager {
                 self.store
                     .delete_sandbox_instance(&instance.workspace_id, &instance.id)?;
                 self.forget_sync_state(&instance.id);
+                self.notify_slots(&instance.mission_id);
                 Ok(())
             }
             Err(err) => {

@@ -271,13 +271,7 @@ fn too_large(max_bytes: u64) -> CaptainError {
 }
 
 fn unreachable(ctx: &DriverContext, what: &str, detail: &dyn std::fmt::Display) -> CaptainError {
-    CaptainError::new(
-        ErrorCode::ProviderUnavailable,
-        ctx.redact(&format!(
-            "{what} failed: the boat API could not be reached: {detail}"
-        )),
-        "Check the endpoint URL and that the provider is up, then try again.",
-    )
+    http_util::unreachable(ctx, what, detail)
 }
 
 fn part_dir() -> Result<String, CaptainError> {
@@ -529,7 +523,7 @@ impl BoatDriver {
         };
         match tokio::time::timeout(SLOW_REQUEST_TIMEOUT, work).await {
             Ok(result) => result,
-            Err(_) => Err(unreachable(ctx, what, &"no reply in time")),
+            Err(_) => Err(http_util::timed_out(ctx, what, &"no reply in time")),
         }
     }
 
@@ -589,6 +583,34 @@ impl BoatDriver {
             request = request.json(body);
         }
         http_util::json(ctx, what, request, SLOW_REQUEST_TIMEOUT).await
+    }
+
+    /// Gives a sandbox a new display name. Says whether boat took it.
+    // why: a name is a label, so a refusal is logged and never fails the work that asked for it
+    async fn rename(&self, ctx: &DriverContext, vm_id: &str, name: &str) -> bool {
+        let what = "Renaming the boat sandbox";
+        let sent = match self.request(ctx, reqwest::Method::PATCH, &["sandboxes", vm_id], &[]) {
+            Ok(request) => {
+                http_util::ok(
+                    ctx,
+                    what,
+                    request.json(&json!({ "name": name })),
+                    REQUEST_TIMEOUT,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        };
+        match sent {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::debug!(
+                    error = %http_util::lead_line(&err.message),
+                    "boat kept its own name for a sandbox"
+                );
+                false
+            }
+        }
     }
 
     /// Starts the command detached and returns its process id, or `None` when cancelled first.
@@ -1011,7 +1033,20 @@ impl SandboxDriver for BoatDriver {
             if info.vm_id.is_empty() {
                 info.vm_id = fork_id;
             }
-            usable(info)
+            let info = usable(info)?;
+            // why: boat's fork call takes no name, so the copy is named in a second call
+            if spec.name.is_empty() || info.name == spec.name {
+                return Ok(info);
+            }
+            let renamed = self.rename(ctx, &info.vm_id, &spec.name).await;
+            Ok(if renamed {
+                VmInfo {
+                    name: spec.name.clone(),
+                    ..info
+                }
+            } else {
+                info
+            })
         })
     }
 

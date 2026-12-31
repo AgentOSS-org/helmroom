@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use helmroom_core::auth::{ActorType, Principal, Scope};
 use helmroom_core::contract::{PROTOCOL_HEADER, PROTOCOL_VERSION};
-use helmroom_core::error::ErrorEnvelope;
+use helmroom_core::error::{ErrorCode, ErrorEnvelope};
 use helmroom_core::types::{MissionId, WorkerId, WorkspaceId};
 use helmroom_server::{AppConfig, AppState, RuntimeMode, Supervisor, build_router};
 use helmroom_store::CaptainStore;
@@ -39,6 +39,7 @@ impl Server {
             data_dir: tmp.path().to_path_buf(),
             assets_dir: None,
             secure_cookies: false,
+            no_terminal: false,
             allow_unbootstrapped_loopback: true,
         };
         let state = Arc::new(AppState::new(store, supervisor, config, rx)?);
@@ -153,6 +154,65 @@ async fn oversized_json_bodies_get_a_json_413() -> TestResult {
             .json(&json!({ "path": "big.txt", "content": "x".repeat(size) }));
         assert_json_error(req, StatusCode::PAYLOAD_TOO_LARGE).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reading_a_shared_folder_says_it_is_a_folder_not_a_missing_file() -> TestResult {
+    let server = Server::start().await?;
+    let mission = server.create_captain().await?;
+    let shared = server
+        .state
+        .store
+        .shared_workspace_dir(&MissionId::parse(&mission)?);
+    std::fs::create_dir_all(shared.join("flagship/v2-console"))?;
+    std::fs::write(shared.join("flagship/v2-console/PREDICTION.md"), "forecast")?;
+
+    for route in ["file", "raw"] {
+        let read = |path: &str| {
+            let url = format!("/v1/missions/{mission}/workspace/{route}?path={path}");
+            server.request(Method::GET, &url)
+        };
+        let error_of = |path: &'static str| async move {
+            let resp = read(path).send().await?;
+            let status = resp.status();
+            let envelope: ErrorEnvelope = resp.json().await?;
+            Ok::<_, Box<dyn std::error::Error>>((status, envelope.error))
+        };
+
+        let (status, error) = error_of("flagship/v2-console").await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{route}");
+        assert_eq!(error.code, ErrorCode::InvalidInput, "{route}");
+        assert_eq!(
+            error.message,
+            "'flagship/v2-console' is a folder in the shared workspace, not a file."
+        );
+        assert!(!error.hint.is_empty());
+
+        let (status, error) = error_of("flagship/v3-console").await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{route}");
+        assert_eq!(error.code, ErrorCode::NotFound, "{route}");
+        assert_eq!(
+            error.message,
+            "Shared file 'flagship/v3-console' not found."
+        );
+
+        let inside = read("flagship/v2-console/PREDICTION.md").send().await?;
+        assert_eq!(inside.status(), StatusCode::OK, "{route}");
+    }
+
+    // why: the console reveals a clicked folder by finding it among its parent's folders
+    let listing: Value = server
+        .request(
+            Method::GET,
+            &format!("/v1/missions/{mission}/workspace?dir=flagship"),
+        )
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(listing["folders"], json!(["flagship/v2-console"]));
+    assert_eq!(listing["files"], json!([]));
     Ok(())
 }
 

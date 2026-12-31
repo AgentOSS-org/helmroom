@@ -296,9 +296,10 @@
   font-weight: 700;
 }
 
+/* why: white on the brand orange is under 4.5:1, so filled orange takes the primary button's fill and ink */
 .skills-tab-count-pending {
-  background: var(--accent);
-  color: var(--accent-ink);
+  background: var(--cta-bg);
+  color: var(--cta-ink);
 }
 
 .skills-search-input {
@@ -1035,8 +1036,9 @@
 }
 
 .skills-rail-btn-primary:hover:not(:disabled) {
-  background: var(--accent);
-  color: var(--accent-ink);
+  border-color: var(--cta-bg);
+  background: var(--cta-bg);
+  color: var(--cta-ink);
 }
 
 .skills-files-list {

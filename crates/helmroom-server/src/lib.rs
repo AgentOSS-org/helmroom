@@ -14,6 +14,10 @@ pub mod sandbox_api;
 pub mod scheduler;
 pub mod skills_api;
 pub mod supervisor;
+mod terminal;
+#[cfg(windows)]
+pub use terminal::run_pty_child;
+mod terminal_api;
 pub mod updater;
 
 pub use auth_flows::AuthFlowManager;

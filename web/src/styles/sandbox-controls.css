@@ -1,0 +1,587 @@
+/* A room's VM controls, the sandbox picker, and the list of ports a VM has opened.
+   Every colour comes from tokens.css, so dark and light themes need no rules of their own here. */
+
+/* ---------- pickers ---------- */
+
+/* The sandbox picker of the Captain dialogs: the label on its own line and the picker across the whole row,
+   so what the Captain inherits is read in full. */
+.sbx-picker-full-row {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 3px;
+}
+
+.sbx-picker-full-row > .sbx-row-select {
+  width: 100%;
+  max-width: none;
+  text-align: left;
+}
+
+/* ---------- room controls dialog: status ---------- */
+
+.sbx-controls-status-note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.sbx-controls-status-note .sbx-link-btn {
+  font-size: inherit;
+}
+
+.sbx-controls-status[data-sandbox-tone="danger"] .sbx-controls-status-text {
+  color: var(--danger);
+}
+
+/* A warning that can be put right where it is shown: its words, then the buttons that do it. */
+.sbx-controls-fix {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
+.sbx-controls-fix > span:first-child {
+  flex: 1 1 280px;
+  line-height: 1.5;
+}
+
+.sbx-controls-fix-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sbx-controls-fix-actions .btn-pill {
+  background: var(--surface-elevated);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.sbx-controls-solo {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.sbx-controls-solo-label {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.sbx-controls-solo .sbx-link-btn {
+  font-size: inherit;
+}
+
+/* ---------- VM card: addresses and ports ---------- */
+
+/* A VM that rests serves nothing at its addresses, so they step back until it is resumed. */
+.sbx-address-resting .sbx-address-url,
+.sbx-port-row-resting .sbx-port-url {
+  color: var(--ink-quiet);
+}
+
+.sbx-address-wait {
+  font-size: 11.5px;
+  color: var(--ink-quiet);
+  white-space: nowrap;
+}
+
+.sbx-vm-ports {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sbx-ports {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sbx-port-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+  padding: 6px 8px 6px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+}
+
+.modal-body .sbx-port-row {
+  background: var(--surface);
+}
+
+.sbx-port-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.sbx-port-access {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-active);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: default;
+}
+
+/* The warning colour on its own tint reads about 4:1 in the light theme; a share of the ink carries these
+   small words past 4.5:1 in both themes. */
+.sbx-port-access-public {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: color-mix(in srgb, var(--warn) 60%, var(--ink));
+}
+
+.sbx-port-url {
+  flex: 1 1 140px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sbx-port-row .sbx-address-actions {
+  margin-left: auto;
+}
+
+/* ---------- VM card: actions ---------- */
+
+/* Destroy sits apart from the other actions and stays quiet until it is reached for, so the card of a VM that
+   is well shows no red. */
+.sbx-vm-actions .sbx-action-destroy {
+  margin-left: auto;
+}
+
+.sbx-vm-actions .sbx-action-destroy:hover:not(:disabled),
+.sbx-vm-actions .sbx-action-destroy:focus-visible,
+.sbx-vm-actions .sbx-action-destroy[aria-expanded="true"] {
+  background: var(--danger-subtle);
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+  color: var(--danger);
+}
+
+@media (max-width: 720px) {
+  .sbx-vm-actions .sbx-action-destroy {
+    margin-left: 0;
+  }
+}
+
+/* Captain Switchboard */
+.modal-card:has(.sb-switch) {
+  position: relative;
+  max-height: calc(100dvh - 48px);
+}
+.modal-card:has(.sb-switch) .modal-head {
+  padding: 10px 16px 10px 55px;
+  min-height: 52px;
+  align-items: center;
+}
+.modal-card:has(.sb-switch) .modal-title {
+  font-size: 16px;
+  overflow-wrap: anywhere;
+}
+.modal-card:has(.sb-switch) .modal-body {
+  display: flex;
+  padding: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.sb-switch {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  font-size: 14px;
+}
+.sb-avatar {
+  position: absolute;
+  top: 12px;
+  left: 18px;
+  pointer-events: none;
+}
+.sb-scroll {
+  min-width: 0;
+}
+.sb-switch .sb-scroll {
+  overflow: auto;
+  padding: 16px 18px 0;
+}
+.sbx-controls .sb-scroll {
+  display: grid;
+  gap: 12px;
+}
+.sb-board {
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  padding: 0 14px;
+  background: var(--surface);
+}
+.sb-row,
+.sb-row strong,
+.sb-profile,
+.sb-profile label,
+.sb-routing,
+.sb-segments,
+.sb-order,
+.sb-caps,
+.sb-vm-toggle,
+.sb-refresh,
+.sb-footer,
+.sb-confirm,
+.sb-vm-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.sb-row {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  min-height: 44px;
+  padding: 6px 0;
+}
+.sb-row + .sb-row {
+  border-top: 1px solid var(--line);
+}
+.sb-row strong,
+.sb-vm-toggle {
+  font-weight: 600;
+}
+.sb-row strong svg,
+.sb-vm-toggle svg {
+  color: var(--ink-secondary);
+}
+.sb-board button,
+.sb-row select,
+.sb-order button,
+.sb-vm-toggle,
+.sb-link,
+.sb-refresh,
+.sb-apply {
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  cursor: pointer;
+  font: 600 13px var(--font-sans);
+  color: var(--ink);
+  padding: 5px 9px;
+  min-height: 30px;
+}
+.sb-board button:disabled,
+.sb-refresh:disabled {
+  color: var(--ink-secondary);
+  cursor: default;
+}
+.sb-switch button:not(:disabled):hover,
+.sb-row select:hover {
+  background: var(--surface-hover);
+}
+.sb-row select {
+  text-align: right;
+  max-width: 100%;
+  padding-right: 2px;
+}
+.sb-segments {
+  border-radius: 9px;
+  padding: 2px;
+  background: var(--surface-hover);
+  gap: 1px;
+  flex-wrap: wrap;
+}
+.sb-segments button {
+  color: var(--ink-secondary);
+  padding: 4px 12px;
+}
+.sb-segments button[aria-pressed="true"] {
+  color: var(--accent-text);
+  border-color: var(--line-strong);
+  background: var(--surface);
+  box-shadow: 0 1px 3px #0002;
+}
+.sb-description,
+.sb-profiles small,
+.sb-caps small {
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.sb-description {
+  padding: 0 0 12px;
+}
+.sb-pool {
+  align-items: flex-start;
+  padding: 9px 0;
+}
+.sb-pool strong {
+  padding-top: 7px;
+}
+.sb-profiles {
+  width: 68%;
+  display: grid;
+  gap: 3px;
+}
+.sb-profile,
+.sb-routing {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  font-size: 13px;
+  min-height: 30px;
+}
+.sb-profile label {
+  font-weight: 600;
+  cursor: pointer;
+  min-width: 0;
+  flex: 1 1 138px;
+  overflow-wrap: anywhere;
+}
+.sb-profile label svg,
+.sb-vm-label svg {
+  flex-shrink: 0;
+  color: var(--accent-text);
+}
+.sb-profile input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--cta-bg);
+  cursor: pointer;
+}
+.sb-ready,
+.sb-state {
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 550;
+}
+.sb-ready[data-ready="true"],
+.sb-state[data-tone="ok"] {
+  color: var(--ok-text);
+}
+.sb-order,
+.sb-caps {
+  gap: 4px;
+}
+.sb-order button {
+  padding: 0;
+  width: 26px;
+  min-height: 26px;
+  font-size: 16px;
+  border-color: var(--line-strong);
+}
+.sb-order button:disabled {
+  border-color: transparent;
+}
+.sb-routing {
+  border-top: 1px solid var(--line);
+  padding: 7px 0 2px;
+  margin-top: 3px;
+  font-weight: 550;
+}
+.sb-routing button {
+  min-height: 26px;
+  font-size: 12px;
+  padding: 3px 10px;
+}
+.sb-caps {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.sb-caps button,
+.sb-caps input {
+  border: 1px solid var(--line-strong);
+  min-width: 35px;
+}
+.sb-caps input {
+  width: 60px;
+  padding: 5px;
+  color: var(--ink);
+  background: var(--bg);
+  border-color: var(--field-line);
+  border-radius: 6px;
+}
+.sb-caps button[aria-pressed="true"] {
+  color: var(--accent-text);
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+}
+.sb-alert {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  font-size: 13px;
+  color: var(--warn-text);
+  background: color-mix(in srgb, var(--warn) 9%, var(--surface));
+}
+.sb-switch .sbx-controls-summary,
+.sb-switch .sb-description:not(.sb-board *) {
+  margin-top: 10px;
+}
+.sb-switch .sbx-controls-status-text {
+  font-size: 13px;
+}
+.sb-switch .sbx-controls-vms {
+  gap: 0;
+}
+.sb-switch .sbx-controls-vms-head {
+  min-height: 50px;
+}
+.sb-vm-toggle,
+.sb-refresh {
+  padding: 2px;
+  font-size: 14px;
+}
+.sb-refresh {
+  color: var(--ink-secondary);
+  width: 30px;
+  justify-content: center;
+}
+.sb-count {
+  background: var(--surface-active);
+  color: var(--ink-secondary);
+  border-radius: 20px;
+  font: 500 11px var(--font-mono);
+  padding: 4px 6px;
+}
+.sb-switch .sbx-vm-list {
+  gap: 7px;
+  padding-bottom: 14px;
+}
+.sb-switch .sbx-vm {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--surface);
+  border-color: var(--line-strong);
+  font-size: 12px;
+}
+.sb-switch .sbx-vm > * {
+  flex-basis: 100%;
+  min-width: 0;
+}
+.sb-switch .sb-vm-label,
+.sb-switch .sbx-vm-actions,
+.sb-switch .sb-vm-details:not([open]) {
+  flex-basis: auto;
+}
+.sb-vm-label {
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+.sb-vm-label b {
+  font-size: 13px;
+  color: var(--ink);
+  font-weight: 650;
+}
+.sb-switch .sbx-vm-actions {
+  gap: 4px;
+  margin-left: auto;
+  padding: 0;
+}
+.sb-switch .sbx-vm-actions button {
+  color: var(--ink);
+  border-color: var(--line-strong);
+  padding: 4px 7px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+.sb-switch .sbx-vm-actions .sbx-action-destroy {
+  border-color: transparent;
+}
+.sb-vm-details summary {
+  cursor: pointer;
+  color: var(--ink-secondary);
+}
+.sb-vm-details[open] summary {
+  margin-bottom: 8px;
+}
+.sbx-vm:not(:has(.sb-vm-label)) > .sb-vm-details {
+  display: contents;
+}
+.sbx-vm:not(:has(.sb-vm-label)) > .sb-vm-details > summary {
+  display: none;
+}
+.sb-switch .sb-vm-details[open] {
+  order: 1;
+}
+.sb-footer {
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.sb-link,
+.sb-board .sb-link {
+  color: var(--accent-text);
+  padding: 2px;
+  font-size: 12.5px;
+}
+.sb-footer .sb-link {
+  margin-right: auto;
+}
+.sb-apply {
+  padding: 7px 16px;
+  color: var(--cta-ink);
+  background: var(--cta-bg);
+  min-height: 34px;
+}
+.sb-switch .sb-apply:not(:disabled):hover {
+  background: var(--cta-bg-hover);
+}
+.sb-apply:disabled {
+  color: var(--ink-secondary);
+  background: var(--surface-active);
+  cursor: default;
+}
+.sb-confirm {
+  justify-content: flex-end;
+}
+@media (max-width: 580px) {
+  .sb-row {
+    align-items: flex-start;
+    flex-direction: column;
+    padding: 10px 0;
+  }
+  .sb-profiles {
+    width: 100%;
+  }
+  .sb-caps {
+    justify-content: flex-start;
+  }
+  .sb-row select {
+    text-align: left;
+    padding-left: 0;
+  }
+  .sb-switch .sb-scroll {
+    padding: 10px 10px 0;
+  }
+  .sb-footer {
+    padding: 8px 10px;
+  }
+}

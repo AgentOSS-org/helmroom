@@ -2,15 +2,17 @@
 
 use helmroom_core::auth::{ActorType, Principal, Scope};
 use helmroom_core::clock::Timestamp;
+use helmroom_core::contract::UpdateMissionSandboxPolicyRequest;
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::sandbox::{
     CreateSandboxProfileRequest, MAX_SANDBOX_PROFILES_PER_WORKSPACE, SandboxCapabilities,
     SandboxInstance, SandboxInstanceId, SandboxKind, SandboxProfile, SandboxProfileId,
-    SandboxState, SandboxTopology, UpdateSandboxProfileRequest, resolve_sandbox_profile_id,
-    validate_sandbox_auth_env_var, validate_sandbox_cli_command, validate_sandbox_extra_config,
-    validate_sandbox_profile_fields, validate_sandbox_profile_name, validate_synced_rel_path,
+    SandboxState, SandboxTopology, UpdateSandboxProfileRequest, validate_sandbox_auth_env_var,
+    validate_sandbox_cli_command, validate_sandbox_extra_config, validate_sandbox_profile_fields,
+    validate_sandbox_profile_name, validate_synced_rel_path,
 };
-use helmroom_core::types::{MissionId, ProjectId, Worker, WorkerId, WorkspaceId};
+use helmroom_core::types::{MissionId, Worker, WorkerId, WorkspaceId};
+use helmroom_core::{Mission, MissionSandboxPolicy, SandboxPolicyMode};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
 use uuid::Uuid;
@@ -19,6 +21,34 @@ use crate::db::{
     CaptainStore, insert_audit_tx, insert_event_tx, map_sql_err, parse_stored_sandbox_profile_id,
 };
 use crate::scoped_fs::{ScopedDir, ScopedFsError};
+
+pub(crate) fn decode_policy(
+    json: &str,
+    legacy: Option<&str>,
+    local: bool,
+) -> Result<MissionSandboxPolicy, CaptainError> {
+    if json.is_empty() {
+        let mut policy = MissionSandboxPolicy::default();
+        if let Some(raw) = legacy {
+            if local {
+                policy.mode = SandboxPolicyMode::Off;
+            } else {
+                policy.mode = SandboxPolicyMode::On;
+                policy.profile_ids.push(SandboxProfileId::parse(raw)?);
+            }
+        }
+        return Ok(policy);
+    }
+    let policy: MissionSandboxPolicy = serde_json::from_str(json).map_err(|_| {
+        CaptainError::new(
+            ErrorCode::Internal,
+            "Cannot read the saved sandbox policy.",
+            "Repair this Captain's sandbox settings before running a turn.",
+        )
+    })?;
+    policy.validate()?;
+    Ok(policy)
+}
 
 const PROFILE_SELECT_COLS: &str = "id, workspace_id, name, kind, endpoint_url, auth_env_var, cli_command, secret_sealed IS NOT NULL, default_image, default_vcpu, default_memory_mib, default_disk_gib, idle_pause_secs, ttl_secs, topology, network_isolated, callback_url, extra_config_json, enabled, is_default, capabilities_json, last_probe_ok, last_probe_detail, last_probed_at, created_at, updated_at";
 
@@ -110,6 +140,27 @@ fn not_found_profile(id: &SandboxProfileId) -> CaptainError {
         format!("Sandbox profile '{}' not found.", id.as_str()),
         "Run `helmroom sandbox profile list --json` to see the configured profiles.",
     )
+}
+
+/// What still points at a profile, naming only what there is: `1 project and 2 VMs`.
+fn profile_users(projects: i64, missions: i64, workers: i64, instances: i64) -> String {
+    let counted = |n: i64, one: &str, many: &str| {
+        (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }))
+    };
+    let parts: Vec<String> = [
+        counted(projects, "project", "projects"),
+        counted(missions, "Captain", "Captains"),
+        counted(workers, "crewmate", "crewmates"),
+        counted(instances, "VM", "VMs"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    match parts.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
 }
 
 fn not_found_instance(id: &SandboxInstanceId) -> CaptainError {
@@ -811,16 +862,18 @@ impl CaptainStore {
         };
         let instances = count("SELECT COUNT(*) FROM sandbox_instances WHERE profile_id = ?1")?;
         let projects = count("SELECT COUNT(*) FROM projects WHERE sandbox_profile_id = ?1")?;
-        let missions = count("SELECT COUNT(*) FROM missions WHERE sandbox_profile_id = ?1")?;
+        let missions = count("SELECT COUNT(*) FROM missions WHERE sandbox_profile_id = ?1
+            OR EXISTS (SELECT 1 FROM json_each(NULLIF(sandbox_policy_json, ''), '$.profile_ids') WHERE value = ?1)")?;
         let workers = count("SELECT COUNT(*) FROM workers WHERE sandbox_profile_id = ?1")?;
         if instances + projects + missions + workers > 0 {
             return Err(CaptainError::new(
                 ErrorCode::Conflict,
                 format!(
-                    "Sandbox profile '{}' is still in use: {instances} sandbox(es), {projects} project(s), {missions} Captain(s), {workers} crewmate(s).",
-                    profile.name
+                    "Sandbox profile '{}' is still in use by {}.",
+                    profile.name,
+                    profile_users(projects, missions, workers, instances)
                 ),
-                "Destroy its sandboxes and move the projects, Captains and crewmates to another profile first.",
+                "Move them to another profile and destroy its VMs first, then delete it.",
             ));
         }
         tx.execute(
@@ -980,9 +1033,13 @@ impl CaptainStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
         authorize_sandbox_assignment(&tx, principal, profile_id, changes_existing)?;
+        if changes_existing && principal.actor_type != ActorType::System {
+            principal.require_scope(Scope::MissionCreate)?;
+            principal.require_mission_access(mission_id)?;
+        }
         let changed = tx
             .execute(
-                "UPDATE missions SET sandbox_profile_id = ?3, updated_at = ?4 WHERE workspace_id = ?1 AND id = ?2",
+                "UPDATE missions SET sandbox_profile_id = ?3, sandbox_policy_json = '', updated_at = ?4 WHERE workspace_id = ?1 AND id = ?2",
                 params![
                     principal.workspace_id.as_str(),
                     mission_id.as_str(),
@@ -1024,6 +1081,122 @@ impl CaptainStore {
         Ok(())
     }
 
+    pub fn set_mission_sandbox_policy(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        policy: MissionSandboxPolicy,
+    ) -> Result<Mission, CaptainError> {
+        self.change_mission_policy(principal, mission_id, |_| policy)
+    }
+
+    pub fn patch_mission_sandbox_policy(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        patch: UpdateMissionSandboxPolicyRequest,
+    ) -> Result<Mission, CaptainError> {
+        self.change_mission_policy(principal, mission_id, |current| patch.apply(current))
+    }
+
+    fn change_mission_policy(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        change: impl FnOnce(MissionSandboxPolicy) -> MissionSandboxPolicy,
+    ) -> Result<Mission, CaptainError> {
+        if principal.actor_type != ActorType::System {
+            principal.require_scope(Scope::MissionCreate)?;
+            principal.require_mission_access(mission_id)?;
+        }
+        let now = self.clock.now();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        authorize_sandbox_assignment(&tx, principal, None, true)?;
+        let ws = &principal.workspace_id;
+        let select = format!(
+            "SELECT {} FROM missions WHERE workspace_id=?1 AND id=?2",
+            crate::db::MISSION_SELECT_COLS
+        );
+        let read = || {
+            tx.query_row(
+                &select,
+                params![ws.as_str(), mission_id.as_str()],
+                crate::db::map_mission_row,
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .ok_or_else(|| {
+                CaptainError::new(
+                    ErrorCode::NotFound,
+                    "Captain not found.",
+                    "Choose an existing Captain.",
+                )
+            })?
+        };
+        let mut policy = change(read()?.sandbox_policy);
+        policy.validate()?;
+        for id in &policy.profile_ids {
+            let profile = load_profile(&tx, ws, id)?;
+            if profile.kind.is_local() {
+                return Err(CaptainError::new(
+                    ErrorCode::InvalidInput,
+                    "A local profile cannot be in a sandbox pool.",
+                    "Choose a remote profile or turn sandboxes off.",
+                ));
+            }
+        }
+        if policy.mode != SandboxPolicyMode::On {
+            policy = MissionSandboxPolicy {
+                mode: policy.mode,
+                ..Default::default()
+            };
+        }
+        let json = serde_json::to_string(&policy).map_err(|_| {
+            CaptainError::new(
+                ErrorCode::Internal,
+                "Cannot save sandbox policy.",
+                "Try again.",
+            )
+        })?;
+        tx.execute(
+            "UPDATE missions SET sandbox_profile_id=?3, sandbox_policy_json=?4, updated_at=?5 WHERE workspace_id=?1 AND id=?2",
+            params![
+                ws.as_str(),
+                mission_id.as_str(),
+                policy.profile_ids.first().map(SandboxProfileId::as_str),
+                json,
+                now.unix_secs()
+            ],
+        ).map_err(map_sql_err)?;
+        insert_audit_tx(
+            &tx,
+            ws,
+            principal.actor_type,
+            &principal.actor_id,
+            "sandbox.policy.update",
+            mission_id.as_str(),
+            &json,
+            now,
+        )?;
+        insert_event_tx(
+            &tx,
+            ws,
+            Some(mission_id),
+            None,
+            principal.actor_type,
+            &principal.actor_id,
+            "mission.updated",
+            "Changed a Captain's sandbox policy",
+            now,
+        )?;
+        let mission = read()?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(mission)
+    }
+
     /// The sandbox override a crewmate was given directly, if any.
     pub fn worker_sandbox_override(
         &self,
@@ -1052,54 +1225,89 @@ impl CaptainStore {
         mission_id: &MissionId,
         worker_id: Option<&WorkerId>,
     ) -> Result<Option<SandboxProfile>, CaptainError> {
+        let (_, profiles) = self.sandbox_turn_pool(workspace_id, mission_id, worker_id)?;
+        Ok(profiles.into_iter().next())
+    }
+
+    /// A direct worker assignment retains its own fail-closed behavior, but consumes
+    /// the same mission-wide slots. An empty pool means intentional host placement.
+    pub fn sandbox_turn_pool(
+        &self,
+        workspace_id: &WorkspaceId,
+        mission_id: &MissionId,
+        worker_id: Option<&WorkerId>,
+    ) -> Result<(MissionSandboxPolicy, Vec<SandboxProfile>), CaptainError> {
         let conn = self.read_conn();
-        let mission_row: Option<(Option<String>, Option<String>)> = conn
-            .query_row(
-                "SELECT sandbox_profile_id, project_id FROM missions WHERE workspace_id = ?1 AND id = ?2",
-                params![workspace_id.as_str(), mission_id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(map_sql_err)?;
-        let Some((mission_raw, project_raw)) = mission_row else {
-            return Ok(None);
-        };
-        let worker_raw: Option<String> = match worker_id {
-            Some(wid) => conn
-                .query_row(
-                    "SELECT sandbox_profile_id FROM workers WHERE workspace_id = ?1 AND id = ?2",
-                    params![workspace_id.as_str(), wid.as_str()],
-                    |r| r.get::<_, Option<String>>(0),
-                )
-                .optional()
-                .map_err(map_sql_err)?
-                .flatten(),
-            None => None,
-        };
-        let project_default_raw: Option<String> = match project_raw.as_deref().map(ProjectId::parse)
-        {
-            Some(Ok(pid)) => conn
-                .query_row(
-                    "SELECT sandbox_profile_id FROM projects WHERE workspace_id = ?1 AND id = ?2",
-                    params![workspace_id.as_str(), pid.as_str()],
-                    |r| r.get::<_, Option<String>>(0),
-                )
-                .optional()
-                .map_err(map_sql_err)?
-                .flatten(),
-            _ => None,
-        };
-        let worker_override = parse_stored_sandbox_profile_id(worker_raw.as_deref());
-        let mission_override = parse_stored_sandbox_profile_id(mission_raw.as_deref());
-        let project_default = parse_stored_sandbox_profile_id(project_default_raw.as_deref());
-        let Some(chosen) = resolve_sandbox_profile_id(
-            worker_override.as_ref(),
-            mission_override.as_ref(),
-            project_default.as_ref(),
-        ) else {
-            return Ok(None);
-        };
-        load_profile(&conn, workspace_id, chosen).map(Some)
+        let (json,legacy,local,worker,project)=conn.query_row(
+            "SELECT m.sandbox_policy_json, m.sandbox_profile_id, s.kind='local', w.sandbox_profile_id, p.sandbox_profile_id
+             FROM missions m LEFT JOIN sandbox_profiles s ON s.id=m.sandbox_profile_id
+             LEFT JOIN workers w ON w.id=?3 AND w.mission_id=m.id AND w.workspace_id=m.workspace_id
+             LEFT JOIN projects p ON p.id=m.project_id AND p.workspace_id=m.workspace_id
+             WHERE m.workspace_id=?1 AND m.id=?2",
+            params![workspace_id.as_str(),mission_id.as_str(),worker_id.map(WorkerId::as_str)],
+            |r|Ok((
+                r.get::<_,String>(0)?,
+                r.get::<_,Option<String>>(1)?,
+                r.get::<_,Option<bool>>(2)?.unwrap_or(false),
+                r.get::<_,Option<String>>(3)?,
+                r.get::<_,Option<String>>(4)?
+            )),
+        ).optional().map_err(map_sql_err)?.ok_or_else(|| CaptainError::new(
+            ErrorCode::NotFound,
+            "Captain not found.",
+            "Choose an existing Captain."
+        ))?;
+        let mut policy = decode_policy(&json, legacy.as_deref(), local)?;
+        let mut profiles = Vec::new();
+        if let Some(raw) = worker {
+            policy.fallback = Default::default();
+            profiles.push(load_profile(
+                &conn,
+                workspace_id,
+                &SandboxProfileId::parse(&raw)?,
+            )?);
+        } else if json.is_empty() && local {
+            if let Some(raw) = legacy {
+                profiles.push(load_profile(
+                    &conn,
+                    workspace_id,
+                    &SandboxProfileId::parse(&raw)?,
+                )?);
+            }
+        } else if policy.mode == SandboxPolicyMode::Inherit {
+            if let Some(raw) = project {
+                profiles.push(load_profile(
+                    &conn,
+                    workspace_id,
+                    &SandboxProfileId::parse(&raw)?,
+                )?);
+            }
+        } else if policy.mode == SandboxPolicyMode::On && policy.covers(worker_id.is_some()) {
+            for id in &policy.profile_ids {
+                match load_profile(&conn, workspace_id, id) {
+                    Ok(profile) if !profile.kind.is_local() => profiles.push(profile),
+                    Err(err) if err.code != ErrorCode::NotFound => return Err(err),
+                    _ => {}
+                }
+            }
+            if profiles.is_empty() {
+                return Err(CaptainError::new(
+                    ErrorCode::Conflict,
+                    "No remote profiles remain in this Captain's sandbox pool.",
+                    "Choose an enabled remote profile.",
+                ));
+            }
+        }
+        Ok((policy, profiles))
+    }
+
+    pub fn mission_sandbox_policy(
+        &self,
+        ws: &WorkspaceId,
+        mid: &MissionId,
+    ) -> Result<MissionSandboxPolicy, CaptainError> {
+        self.get_mission(&Principal::operator(ws.clone(), "system:sandbox"), mid)
+            .map(|m| m.sandbox_policy)
     }
 
     pub fn new_sandbox_instance_id(&self) -> Result<SandboxInstanceId, CaptainError> {
@@ -1218,6 +1426,21 @@ impl CaptainStore {
             out.push(row.map_err(map_sql_err)??);
         }
         Ok(out)
+    }
+
+    /// Slot accounting must not use the display list's 1000-row limit. An
+    /// unconfirmed destroy can still leave a billable VM at the provider.
+    pub fn occupied_sandbox_slots(
+        &self,
+        ws: &WorkspaceId,
+        mid: &MissionId,
+    ) -> Result<Vec<SandboxInstance>, CaptainError> {
+        let conn = self.read_conn();
+        let mut stmt=conn.prepare(&format!("SELECT {INSTANCE_SELECT_COLS} FROM sandbox_instances WHERE workspace_id=?1 AND mission_id=?2 AND (state IN ('starting','running','destroying') OR (state='failed' AND last_error LIKE 'destroy failed:%'))")).map_err(map_sql_err)?;
+        stmt.query_map(params![ws.as_str(), mid.as_str()], map_instance_row)
+            .map_err(map_sql_err)?
+            .map(|row| row.map_err(map_sql_err)?)
+            .collect()
     }
 
     /// Every sandbox in every workspace, for the daemon's own cleanup.

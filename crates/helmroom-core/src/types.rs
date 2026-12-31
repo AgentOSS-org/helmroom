@@ -345,6 +345,8 @@ pub struct Mission {
     /// The sandbox this Captain and its crewmates run in; `None` inherits, and finally runs on the Helmroom host.
     #[serde(default)]
     pub sandbox_profile_id: Option<SandboxProfileId>,
+    #[serde(default)]
+    pub sandbox_policy: crate::sandbox::MissionSandboxPolicy,
     pub status: MissionStatus,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -751,6 +753,30 @@ pub struct QueuedTurnSummary {
     pub queued_at: Timestamp,
 }
 
+/// Where a turn that runs in a sandbox VM is, or how the VM of the last turn failed to start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxRunNote {
+    /// `starting_vm`, `copying` or `running` while a turn is under way, and `failed` after a turn whose VM could not be made ready.
+    pub stage: String,
+    /// The provider's display name, such as `boat`.
+    pub provider: String,
+    /// For `failed`: one plain line on what went wrong.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+impl SandboxRunNote {
+    pub const STARTING_VM: &'static str = "starting_vm";
+    pub const COPYING: &'static str = "copying";
+    pub const RUNNING: &'static str = "running";
+    pub const FAILED: &'static str = "failed";
+
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        self.stage == Self::FAILED
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRunStatus {
     pub phase: String,
@@ -791,6 +817,10 @@ pub struct AgentRunStatus {
     pub last_turn_cache_write_tokens: u64,
     #[serde(default)]
     pub last_turn_input_tokens: u64,
+    /// Set while a turn runs in a sandbox VM, and after one whose VM could not start. Absent for an agent on this machine.
+    // why: the room shows "Starting", "Running" or "VM start failed" from the same status that says "Last turn failed", so the two can never disagree
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxRunNote>,
 }
 
 impl AgentRunStatus {
@@ -827,6 +857,7 @@ impl AgentRunStatus {
             last_turn_cache_read_tokens: 0,
             last_turn_cache_write_tokens: 0,
             last_turn_input_tokens: 0,
+            sandbox: None,
         }
     }
 

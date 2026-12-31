@@ -23,6 +23,7 @@ import {
   type ProviderPlan,
   type ProviderStatus,
   type ReasoningEffort,
+  type SandboxDetectResponse,
   type SandboxInstance,
   type SandboxKindInfo,
   type SandboxProfile,
@@ -31,7 +32,7 @@ import {
   type WorkerDefaults,
 } from "../api/types";
 import { InlineConnectDrawer } from "./InlineConnectDrawer";
-import { Modal } from "./Modal";
+import { Modal, isModalOpen } from "./Modal";
 import { ProjectSandboxRow, SandboxPickerField } from "./SandboxPicker";
 import { SettingsSandboxesSection } from "./SettingsSandboxesSection";
 import {
@@ -47,7 +48,7 @@ import {
   writeManualDesktopRestartVersion,
   writeReloadGuardVersion,
 } from "../utils/daemonSync";
-import type { SandboxErrorText } from "../utils/sandboxes";
+import type { SandboxErrorText, SandboxSettingsRequest } from "../utils/sandboxes";
 import {
   INACTIVITY_PRESETS,
   setInactiveThresholdMins,
@@ -106,6 +107,24 @@ interface Props {
   readonly onRefreshSandboxes: () => Promise<void>;
   readonly onUpdateProjectSandbox: (projectId: string, profileId: string | null) => Promise<void>;
   readonly onAssignCaptainSandbox: (missionId: string, profileId: string | null) => Promise<void>;
+  readonly onAssignWorkerSandbox?:
+    | ((workerId: string, profileId: string | null) => Promise<void>)
+    | undefined;
+  /** What the host has for each sandbox provider; null while it has not been read. */
+  readonly sandboxDetect?: SandboxDetectResponse | null | undefined;
+  readonly onRefreshSandboxDetect?: (() => Promise<void>) | undefined;
+  readonly onRefreshSandboxProfiles?: (() => Promise<void>) | undefined;
+  readonly onRefreshSandboxInstances?: (() => Promise<void>) | undefined;
+  /** Takes a sandbox profile the daemon just answered with, so the list needs no second read. */
+  readonly onSandboxProfileSaved?: ((profile: SandboxProfile) => void) | undefined;
+  /** Opens a Captain's room and leaves Settings. */
+  readonly onSelectMission?: ((missionId: string) => void) | undefined;
+  /** A request, from a room, to open one sandbox profile's edit dialog. */
+  readonly sandboxEditRequest?: SandboxSettingsRequest | null | undefined;
+  readonly onSandboxEditRequestHandled?: (() => void) | undefined;
+  /** A request, from a room, to open one provider's account dialog. */
+  readonly accountConnectRequest?: ProviderPlan | null | undefined;
+  readonly onAccountConnectRequestHandled?: (() => void) | undefined;
 }
 
 const NAV_ITEMS: readonly { readonly id: SettingsSection; readonly label: string }[] = [
@@ -252,12 +271,26 @@ export function SettingsPage({
   onRefreshSandboxes,
   onUpdateProjectSandbox,
   onAssignCaptainSandbox,
+  onAssignWorkerSandbox,
+  sandboxDetect,
+  onRefreshSandboxDetect,
+  onRefreshSandboxProfiles,
+  onRefreshSandboxInstances,
+  onSandboxProfileSaved,
+  onSelectMission,
+  sandboxEditRequest,
+  onSandboxEditRequestHandled,
+  accountConnectRequest,
+  onAccountConnectRequestHandled,
 }: Props) {
   const [expandedProviders, setExpandedProviders] = useState<Record<string, boolean>>({});
   const inactiveThresholdMins = useInactiveThresholdMins();
   const [connectModalProvider, setConnectModalProvider] = useState<ProviderPlan | null>(null);
   const [confirmDeleteProject, setConfirmDeleteProject] = useState<Project | null>(null);
   const [sandboxModalOpen, setSandboxModalOpen] = useState(false);
+  // True after Sandboxes sent the person to Plans & Usage, so that page offers the way back.
+  const [cameFromSandboxes, setCameFromSandboxes] = useState(false);
+  const navListRef = useRef<HTMLElement | null>(null);
   const [deletingProject, setDeletingProject] = useState(false);
   const [deleteProjectErr, setDeleteProjectErr] = useState<string | null>(null);
   const [confirmDeleteAccount, setConfirmDeleteAccount] = useState<ProviderAccount | null>(null);
@@ -367,6 +400,10 @@ export function SettingsPage({
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (e.key === "Escape") {
+        // why: an open dialog closes itself on Escape (or keeps the key for something inside it), and Settings must stay open behind it
+        if (e.defaultPrevented || isModalOpen()) {
+          return;
+        }
         if (confirmDeleteProject !== null) {
           setConfirmDeleteProject(null);
           return;
@@ -403,7 +440,40 @@ export function SettingsPage({
   }
 
   const connectedPlans = planUsage.filter((p) => p.account_count > 0);
-  const sandboxAccounts = useMemo(() => planUsage.flatMap((p) => p.accounts), [planUsage]);
+  // why: every provider has a plan entry once usage has been read, so an empty list means the accounts are not known yet, not that there are none
+  const sandboxAccounts = useMemo(
+    () => (planUsage.length > 0 ? planUsage.flatMap((p) => p.accounts) : undefined),
+    [planUsage],
+  );
+
+  useEffect(() => {
+    if (section !== "usage") {
+      setCameFromSandboxes(false);
+    }
+  }, [section]);
+
+  // why: in a narrow window the sections are one row that scrolls sideways, and the open one must not sit out of view
+  useEffect(() => {
+    const active = navListRef.current?.querySelector<HTMLElement>('[aria-current="page"]');
+    active?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
+  }, [section]);
+
+  useEffect(() => {
+    if (accountConnectRequest) {
+      setConnectModalProvider(accountConnectRequest);
+      onAccountConnectRequestHandled?.();
+    }
+  }, [accountConnectRequest, onAccountConnectRequestHandled]);
+
+  // why: a named provider opens its connect dialog right here, over the sandbox dialog, so the person never loses the step they were on
+  function openAccountsFromSandboxes(provider?: ProviderPlan) {
+    if (provider) {
+      setConnectModalProvider(provider);
+      return;
+    }
+    setCameFromSandboxes(true);
+    onChangeSection("usage");
+  }
   const defProviderConnected = connectedPlans.some((p) => p.plan === defProvider);
   const defModels = modelsForProvider(defProvider, liveModels, defProviderConnected);
   const defSpec = findModelSpec(defProvider, defModel, liveModels);
@@ -750,12 +820,13 @@ export function SettingsPage({
           <span>Settings</span>
         </button>
 
-        <nav className="settings-nav-list" aria-label="Settings sections">
+        <nav ref={navListRef} className="settings-nav-list" aria-label="Settings sections">
           {NAV_ITEMS.map((item) => (
             <button
               key={item.id}
               type="button"
               className={`settings-nav-item ${section === item.id ? "settings-nav-item-active" : ""}`}
+              aria-current={section === item.id ? "page" : undefined}
               onClick={() => onChangeSection(item.id)}
             >
               {item.label}
@@ -844,6 +915,16 @@ export function SettingsPage({
 
           {section === "usage" && (
             <div className="sp-stack">
+              {cameFromSandboxes && (
+                <button
+                  type="button"
+                  className="sp-breadcrumb"
+                  data-action="back-to-sandboxes"
+                  onClick={() => onChangeSection("sandboxes")}
+                >
+                  ← Back to Sandboxes
+                </button>
+              )}
               <div className="sp-header sp-header-row">
                 <div>
                   <h1 className="sp-title">Plans &amp; Usage</h1>
@@ -1455,7 +1536,7 @@ export function SettingsPage({
                   profiles={sandboxProfiles}
                   value={null}
                   inheritLabel=""
-                  emptyText="Captains in every project run on the Helmroom host."
+                  emptyText="Captains in every project run on this machine."
                   onChange={() => undefined}
                   onOpenSandboxSettings={() => onChangeSection("sandboxes")}
                 />
@@ -1524,11 +1605,20 @@ export function SettingsPage({
               loadError={sandboxLoadError}
               loaded={sandboxesLoaded}
               onRefresh={onRefreshSandboxes}
+              onRefreshProfiles={onRefreshSandboxProfiles}
+              onRefreshInstances={onRefreshSandboxInstances}
+              onProfileSaved={onSandboxProfileSaved}
               onModalOpenChange={setSandboxModalOpen}
               accounts={sandboxAccounts}
               onAssignProject={onUpdateProjectSandbox}
               onAssignCaptain={onAssignCaptainSandbox}
-              onOpenAccounts={() => onChangeSection("usage")}
+              onAssignWorker={onAssignWorkerSandbox}
+              onOpenAccounts={openAccountsFromSandboxes}
+              onSelectMission={onSelectMission}
+              detect={sandboxDetect}
+              onRefreshDetect={onRefreshSandboxDetect}
+              editRequest={sandboxEditRequest}
+              onEditRequestHandled={onSandboxEditRequestHandled}
             />
           )}
 

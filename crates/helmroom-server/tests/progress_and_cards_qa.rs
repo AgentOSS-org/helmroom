@@ -48,6 +48,7 @@ async fn spawn_test_server(mode: RuntimeMode) -> Result<TestServerHandle, String
                 assets_dir: None,
                 secure_cookies: false,
                 allow_unbootstrapped_loopback: true,
+                no_terminal: false,
             },
             rx,
         )
