@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Switching Captains loads less data and opens large workspaces one folder at a time. When you return to a busy room, the Captain and crew show what they’re doing right away.
+- Going back to a Captain or crewmate shows the room from what Helmroom already has, instead of loading it again. More rooms stay ready, and pointing at a Captain gets its room ready before you click.
+
+### Fixed
+- In a Hillclimb room, the bar at the top now says how many crew roles you have set, instead of always asking you to configure them. Role settings that arrive late show up in the open Crew menu without replacing your edits, and its Save button stays in view.
 
 ## [1.4.0] - 2026-12-31
 

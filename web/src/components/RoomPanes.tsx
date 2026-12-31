@@ -4,7 +4,7 @@ import type { RoomStore } from "../lib/roomStore";
 import { getRoomUi } from "../lib/roomUiState";
 
 /** How many rooms stay drawn: the one on screen, and those that were on screen just before it. */
-export const ROOM_PANES = 3;
+export const ROOM_PANES = 6;
 
 /** One room that is drawn. A slot keeps its page elements when another room takes it over. */
 export interface RoomPane {

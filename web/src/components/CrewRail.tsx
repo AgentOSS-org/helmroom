@@ -81,6 +81,8 @@ interface Props {
   readonly onOpenFile: (path: string) => void;
   readonly onDownloadFile?: ((path: string) => Promise<void> | void) | undefined;
   readonly onRefreshWorkspace?: () => void;
+  /** Told whether the shared files are on screen now, each time that changes. */
+  readonly onWorkspaceShown?: ((shown: boolean) => void) | undefined;
   /** A folder to show in the Workspace list: its tab opens, the folders above it open, and its row is scrolled to and marked. */
   readonly revealFolder?: WorkspaceFolderReveal | null;
   /** Called once the request above has been taken, so it is not carried out again when the panel is next opened. */
@@ -97,6 +99,10 @@ interface WorkspaceTreeNode {
   readonly folders: WorkspaceTreeNode[];
   readonly files: SharedFileMeta[];
 }
+
+// why: a part of the panel that is out of sight gets one of these, so that opening a Captain costs nothing for what nobody sees
+const NO_TREE: WorkspaceTreeNode = Object.freeze({ path: "", name: "", folders: [], files: [] });
+const NO_ENTRIES: readonly TreeEntry[] = Object.freeze([]);
 
 function buildWorkspaceTree(
   files: readonly SharedFileMeta[],
@@ -766,6 +772,7 @@ export const CrewRail = memo(function CrewRail({
   onOpenFile,
   onDownloadFile,
   onRefreshWorkspace,
+  onWorkspaceShown,
   revealFolder = null,
   onFolderRevealed,
   onCollapseRightRail,
@@ -830,6 +837,15 @@ export const CrewRail = memo(function CrewRail({
     setSearchingRemote(false);
     setShownFolder(null);
   }
+
+  const workspaceShown = tab === "workspace" && mission !== null;
+  useEffect(() => {
+    if (!workspaceShown) {
+      return;
+    }
+    onWorkspaceShown?.(true);
+    return () => onWorkspaceShown?.(false);
+  }, [workspaceShown, onWorkspaceShown]);
 
   /** Reads one folder's own entries, once. */
   const loadWorkspaceDir = useStableCallback((dir: string) => {
@@ -1007,8 +1023,8 @@ export const CrewRail = memo(function CrewRail({
   const defaultFoldersCollapsed =
     (workspaceLazy || combinedLazyFiles.length > 60) && normalizedFilter.length === 0;
   const workspaceTree = useMemo(
-    () => buildWorkspaceTree(filteredSharedFiles, filteredSharedFolders),
-    [filteredSharedFiles, filteredSharedFolders],
+    () => (tab === "workspace" ? buildWorkspaceTree(filteredSharedFiles, filteredSharedFolders) : NO_TREE),
+    [tab, filteredSharedFiles, filteredSharedFolders],
   );
   const connectedPlanSet = useMemo(
     () => new Set(planUsage.filter((p) => p.account_count > 0).map((p) => p.plan)),
@@ -1064,16 +1080,22 @@ export const CrewRail = memo(function CrewRail({
     [activeTreeEntries, activeWorker?.id],
   );
   const inactiveTreeEntries = useMemo(
-    () => flattenWorkerTree(inactiveWorkers, {}, captainLabel, allWorkersById),
-    [inactiveWorkers, captainLabel, allWorkersById],
+    () =>
+      inactiveOpen
+        ? flattenWorkerTree(inactiveWorkers, EMPTY_RECORD, captainLabel, allWorkersById)
+        : NO_ENTRIES,
+    [inactiveOpen, inactiveWorkers, captainLabel, allWorkersById],
   );
   const inactiveHighlights = useMemo(
     () => computeTreeHighlights(inactiveTreeEntries, activeWorker?.id ?? null),
     [inactiveTreeEntries, activeWorker?.id],
   );
   const pastTreeEntries = useMemo(
-    () => flattenWorkerTree(pastWorkers, {}, captainLabel, allWorkersById),
-    [pastWorkers, captainLabel, allWorkersById],
+    () =>
+      pastOpen
+        ? flattenWorkerTree(pastWorkers, EMPTY_RECORD, captainLabel, allWorkersById)
+        : NO_ENTRIES,
+    [pastOpen, pastWorkers, captainLabel, allWorkersById],
   );
   const pastHighlights = useMemo(
     () => computeTreeHighlights(pastTreeEntries, activeWorker?.id ?? null),
@@ -1323,7 +1345,7 @@ export const CrewRail = memo(function CrewRail({
               )}
             </div>
 
-            {inactiveTreeEntries.length > 0 && (
+            {inactiveWorkers.length > 0 && (
               <div
                 key={`inactive:${mission?.id ?? ""}`}
                 className="crew-inactive-section"
@@ -1406,7 +1428,7 @@ export const CrewRail = memo(function CrewRail({
               </div>
             )}
 
-            {pastTreeEntries.length > 0 && (
+            {pastWorkers.length > 0 && (
               <div
                 key={`past:${mission?.id ?? ""}`}
                 className="crew-past-section"

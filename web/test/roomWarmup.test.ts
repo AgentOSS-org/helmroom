@@ -102,8 +102,10 @@ describe("watchRoomRows", () => {
 
 describe("captainsToWarm", () => {
   it("picks the most recently active Captains, without the one on screen", () => {
-    const missions = Array.from({ length: 12 }, (_, i) => ({ id: `m-${i}`, updated_at: i }));
-    assert.deepEqual(captainsToWarm(missions, "m-10"), ["m-11", "m-9", "m-8", "m-7", "m-6", "m-5", "m-4", "m-3"]);
+    const missions = Array.from({ length: 30 }, (_, i) => ({ id: `m-${i}`, updated_at: i }));
+    const picked = captainsToWarm(missions, "m-28");
+    assert.equal(picked.length, 24);
+    assert.deepEqual([...picked.slice(0, 3), picked.at(-1)], ["m-29", "m-27", "m-26", "m-5"]);
     assert.deepEqual(captainsToWarm(missions.slice(0, 2), null), ["m-1", "m-0"]);
   });
 });

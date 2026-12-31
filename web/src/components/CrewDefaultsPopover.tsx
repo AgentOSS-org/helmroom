@@ -22,7 +22,9 @@ import {
   type WorkerRole,
 } from "../api/types";
 import {
+  countCustomRoles,
   countOffProfileCrew,
+  draftOverSavedRoles,
   formatRoleEntryChip,
   previewNextRoleModel,
   type LiveCrewRoutingRef,
@@ -49,7 +51,9 @@ interface Props {
   readonly captainProvider?: ProviderPlan | undefined;
   readonly crew?: readonly LiveCrewRoutingRef[];
   readonly roleRouting?: RoleRoutingConfig | null | undefined;
-  readonly onSaveRoleRouting?: ((config: RoleRoutingConfig) => Promise<void>) | undefined;
+  readonly onSaveRoleRouting?:
+    | ((config: RoleRoutingConfig, missionId: string) => Promise<void>)
+    | undefined;
   readonly openSignal?: number | undefined;
 }
 
@@ -104,6 +108,8 @@ export function CrewDefaultsPopover({
     roleRouting ?? EMPTY_ROUTING,
   );
   const [routingDirty, setRoutingDirty] = useState(false);
+  /** The saved roles the draft was made from; null while they had not been read. */
+  const draftBaseRef = useRef<RoleRoutingConfig | null>(roleRouting ?? null);
   const [addingRole, setAddingRole] = useState<SpecialistRole | null>(null);
   const [addMode, setAddMode] = useState<"exact" | "wildcard">("exact");
   const [addProvider, setAddProvider] = useState<ProviderPlan>(effectiveDefaults.default_provider);
@@ -123,9 +129,7 @@ export function CrewDefaultsPopover({
 
   const hasProjectOverride = Boolean(project?.worker_defaults);
   const canEditRoleRouting = Boolean(hillclimbEnabled && missionId && onSaveRoleRouting);
-  const activeRoleRuleCount = hillclimbEnabled
-    ? (roleRouting?.roles ?? []).filter((r) => r.entries.length > 0).length
-    : 0;
+  const activeRoleRuleCount = hillclimbEnabled ? countCustomRoles(roleRouting) : 0;
 
   const connectedPlans = useMemo(
     () => planUsage.filter((p) => p.account_count > 0),
@@ -165,6 +169,7 @@ export function CrewDefaultsPopover({
     if (nextMax > 0) {
       setLastFiniteConcurrent(nextMax);
     }
+    draftBaseRef.current = roleRouting ?? null;
     setDraftRouting(roleRouting ?? EMPTY_ROUTING);
     setRoutingDirty(false);
     setAddingRole(null);
@@ -179,6 +184,21 @@ export function CrewDefaultsPopover({
     effectiveDefaults.max_concurrent_workers,
     roleRouting,
   ]);
+
+  // why: right after a room opens its roles may still be on their way, and somewhere else they may be changed while this is open
+  useEffect(() => {
+    const base = draftBaseRef.current;
+    if (!open || !roleRouting || roleRouting === base) {
+      return;
+    }
+    if (!routingDirty) {
+      draftBaseRef.current = roleRouting;
+      setDraftRouting(roleRouting);
+    } else if (base === null) {
+      draftBaseRef.current = roleRouting;
+      setDraftRouting((draft) => draftOverSavedRoles(draft, roleRouting));
+    }
+  }, [open, routingDirty, roleRouting]);
 
   useEffect(() => {
     if (!open) {
@@ -397,8 +417,8 @@ export function CrewDefaultsPopover({
         allow_agent_override: allowOverride,
         max_concurrent_workers: maxConcurrent,
       });
-      if (canEditRoleRouting && routingDirty && onSaveRoleRouting) {
-        await onSaveRoleRouting(draftRouting);
+      if (canEditRoleRouting && routingDirty && onSaveRoleRouting && missionId) {
+        await onSaveRoleRouting(draftRouting, missionId);
       }
       setOpen(false);
     } catch (eObj) {
@@ -1052,9 +1072,8 @@ export function CrewDefaultsPopover({
             </div>
           )}
 
-          {err && <div className="m-banner m-banner-err">{err}</div>}
-
           <div className="crew-def-foot">
+            {err && <div className="m-banner m-banner-err">{err}</div>}
             <button
               type="button"
               className="btn-pill btn-pill-subtle"

@@ -31,10 +31,12 @@ async function settle(done: () => boolean, what: string, lingerMs = 260): Promis
     }
     await act(async () => {
       await sleep(20);
+      win.runFrames();
     });
   }
   await act(async () => {
     await sleep(lingerMs);
+    win.runFrames();
   });
 }
 

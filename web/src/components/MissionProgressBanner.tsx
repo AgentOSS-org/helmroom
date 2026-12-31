@@ -34,6 +34,7 @@ import {
   computeBenchmarkStandings,
   computeMultiBenchmarkBounds,
   computeSparklinePoints,
+  countCustomRoles,
   filterBenchmarks,
   formatChartValue,
   formatDeltaPoints,
@@ -68,6 +69,8 @@ interface BannerProps {
   readonly progress: MissionProgress | null;
   readonly hillclimbEnabled?: boolean | undefined;
   readonly captainName?: string | undefined;
+  /** The Captain's specialist roles, or null while they have not been read. */
+  readonly roleRouting?: RoleRoutingConfig | null | undefined;
   readonly sheetOpen: boolean;
   readonly onToggleSheet: () => void;
   readonly onOpenRoleRouting?: (() => void) | undefined;
@@ -262,6 +265,7 @@ export const MissionProgressBanner = memo(function MissionProgressBanner({
   progress,
   hillclimbEnabled = false,
   captainName,
+  roleRouting,
   sheetOpen,
   onToggleSheet,
   onOpenRoleRouting,
@@ -270,6 +274,7 @@ export const MissionProgressBanner = memo(function MissionProgressBanner({
     if (!hillclimbEnabled) {
       return null;
     }
+    const customRoles = countCustomRoles(roleRouting);
     return (
       <div
         className="progress-banner progress-banner-empty"
@@ -294,7 +299,14 @@ export const MissionProgressBanner = memo(function MissionProgressBanner({
               data-action="open-role-routing-from-empty-banner"
               onClick={onOpenRoleRouting}
             >
-              <span>Configure roles</span>
+              <span>
+                {customRoles > 0
+                  ? `Roles: ${customRoles} custom`
+                  : // why: until the roles have been read nobody knows whether they are set, and asking for it would be wrong for those who did
+                    roleRouting === null
+                    ? "Roles"
+                    : "Configure roles"}
+              </span>
               <span aria-hidden="true">↗</span>
             </button>
           )}
@@ -3241,7 +3253,7 @@ export const MissionProgressSheet = memo(function MissionProgressSheet({
 
   const effectiveTab = tabs.some((t) => t.id === activeTab) ? activeTab : tabs[0]!.id;
   const ourLabel = progress.our_label?.trim() || "Ours";
-  const configuredRoleCount = (roleRouting?.roles ?? []).filter((r) => r.entries.length > 0).length;
+  const configuredRoleCount = countCustomRoles(roleRouting);
 
   const handleJumpToBenchmark = (suiteId: string) => {
     setActiveTab("benchmarks");

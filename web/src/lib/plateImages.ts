@@ -1,5 +1,6 @@
 import type { PlateInk } from "./hubPlateArt";
 import type { HubPlate, PlateColor } from "./hubPlates";
+import { nextFrame } from "./nextFrame";
 
 /** How many pictures are kept. A large fleet draws about a hundred; the rest covers icons being changed. */
 export const PLATE_IMAGES_MAX = 256;
@@ -106,6 +107,8 @@ export interface PlateImagesOptions {
   readonly load: (url: string) => Promise<unknown>;
   /** Runs `work` once the page has painted. */
   readonly later: (work: () => void) => void;
+  /** Resolves when the page may be drawn again to show new pictures; at once when it is left out. */
+  readonly turn?: () => Promise<void>;
   readonly max?: number;
 }
 
@@ -172,6 +175,7 @@ export function createPlateImages(opts: PlateImagesOptions, startScale = 1): Pla
       }
     });
     await Promise.all(loads);
+    await opts.turn?.();
     if (madeIn !== round || !supported) {
       return;
     }
@@ -253,6 +257,7 @@ function createPagePlateImages(): PlateImages {
       render: renderPlate,
       load: decodePicture,
       later: (work) => setTimeout(work, 0),
+      turn: nextFrame,
     },
     inPage ? window.devicePixelRatio || 1 : 1,
   );
