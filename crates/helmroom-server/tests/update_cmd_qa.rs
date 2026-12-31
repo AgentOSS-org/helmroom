@@ -148,6 +148,12 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// The usage line of a help page, up to and including `rest`.
+// why: clap names the program by the file that was started, and on Windows that is `helmroomd.exe`
+fn usage(rest: &str) -> String {
+    format!("Usage: helmroomd{} {rest}", std::env::consts::EXE_SUFFIX)
+}
+
 #[test]
 fn help_groups_the_commands_and_update_lists_the_flags_of_the_cli() -> TestResult {
     let _turn = my_turn();
@@ -155,9 +161,10 @@ fn help_groups_the_commands_and_update_lists_the_flags_of_the_cli() -> TestResul
     let top = Command::new(here.daemon()).arg("--help").output()?;
     assert!(top.status.success(), "{}", text(&top.stderr));
     let page = text(&top.stdout);
+    let first_line = usage("<COMMAND>\n");
     let mut from = 0;
     for heading in [
-        "Usage: helmroomd <COMMAND>",
+        first_line.as_str(),
         "Run:",
         "  serve ",
         "  demo ",
@@ -194,12 +201,28 @@ fn help_groups_the_commands_and_update_lists_the_flags_of_the_cli() -> TestResul
         assert!(all.status.success(), "{}", text(&all.stderr));
         assert_eq!(text(&all.stdout), page, "{words:?}");
     }
+    // why: the page names the program by the file that was started, `helmroomd.exe` on Windows. A Unix program can be started under any name, so here both ways to ask are seen to give that name on every computer that runs the tests
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        let started_as_other = |words: &[&str]| {
+            Command::new(here.daemon())
+                .arg0("bin/hd.exe")
+                .args(words)
+                .output()
+        };
+        let named = text(&started_as_other(&["--help"])?.stdout);
+        assert!(named.contains("Usage: hd.exe <COMMAND>\n"), "{named}");
+        assert_eq!(text(&started_as_other(&["help", "--all"])?.stdout), named);
+    }
 
     let update = here.update(&["--help"])?;
     assert!(update.status.success(), "{}", text(&update.stderr));
     let page = text(&update.stdout);
+    let first_line = usage("update [OPTIONS]\n");
     for flag in [
-        "Usage: helmroomd update [OPTIONS]",
+        first_line.as_str(),
         "--check",
         "--version <VERSION>",
         "--no-restart",

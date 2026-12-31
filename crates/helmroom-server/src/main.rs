@@ -352,12 +352,13 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if asks_for_everything(&args) {
-        let _ = command().print_help();
-        return ExitCode::SUCCESS;
+    let mut asked: Vec<_> = std::env::args_os().collect();
+    // why: `help --all` asks for the page that `--help` prints. clap is given that word and prints the page itself, so there is one page with one way to print it, and it names the program by what it was started as: `helmroomd.exe` on Windows
+    if asked.get(1..).is_some_and(asks_for_everything) {
+        asked.truncate(1);
+        asked.push("--help".into());
     }
-    let cli = match Cli::from_arg_matches(&command().get_matches()) {
+    let cli = match Cli::from_arg_matches(&command().get_matches_from(asked)) {
         Ok(cli) => cli,
         Err(err) => err.exit(),
     };

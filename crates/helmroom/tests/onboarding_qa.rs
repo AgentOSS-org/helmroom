@@ -200,6 +200,12 @@ fn in_order(page: &str, parts: &[&str]) {
     }
 }
 
+/// The usage line of a help page, up to and including `rest`.
+// why: clap names the program by the file that was started, and on Windows that is `helmroom.exe`
+fn usage(rest: &str) -> String {
+    format!("Usage: helmroom{} {rest}", std::env::consts::EXE_SUFFIX)
+}
+
 #[test]
 fn help_fits_on_one_screen_and_help_all_lists_every_command() -> TestResult {
     let home = Home::new("help")?;
@@ -207,10 +213,11 @@ fn help_fits_on_one_screen_and_help_all_lists_every_command() -> TestResult {
     let help = page_of(&["--help"])?;
     assert!(help.status.success(), "{}", err(&help));
     let page = out(&help);
+    let first_line = usage("[OPTIONS] [COMMAND]\n");
     in_order(
         &page,
         &[
-            "Usage: helmroom [OPTIONS] [COMMAND]\n",
+            first_line.as_str(),
             "Get Started:\n",
             "  open ",
             "  setup ",
@@ -258,7 +265,8 @@ fn help_fits_on_one_screen_and_help_all_lists_every_command() -> TestResult {
     in_order(
         &every,
         &[
-            "Usage: helmroom [OPTIONS] [COMMAND]",
+            // why: this page is printed before clap reads the arguments, and it names the program as the first page does
+            first_line.as_str(),
             "Get Started:",
             "  open (up) ",
             "  setup ",
@@ -334,7 +342,7 @@ fn help_fits_on_one_screen_and_help_all_lists_every_command() -> TestResult {
     ] {
         let ran = page_of(&[name, "--help"])?;
         assert!(ran.status.success(), "{name}: {}", err(&ran));
-        assert!(out(&ran).contains("Usage: helmroom "), "{name}");
+        assert!(out(&ran).contains(&usage("")), "{name}: {}", out(&ran));
     }
     // why: completions are for the commands people type, and a hidden one that showed up there would not be hidden
     let completions = out(&page_of(&["completions", "bash"])?);
@@ -344,10 +352,7 @@ fn help_fits_on_one_screen_and_help_all_lists_every_command() -> TestResult {
 
     // why: `help` before a command, after it, and `--help` are three ways people ask for the same page
     let of_captain = out(&page_of(&["captain", "--help"])?);
-    assert!(
-        of_captain.contains("Usage: helmroom captain"),
-        "{of_captain}"
-    );
+    assert!(of_captain.contains(&usage("captain ")), "{of_captain}");
     assert_eq!(out(&page_of(&["help", "captain"])?), of_captain);
     assert_eq!(out(&page_of(&["captain", "help"])?), of_captain);
     let of_create = out(&page_of(&["captain", "create", "--help"])?);
@@ -372,7 +377,7 @@ fn a_bare_helmroom_without_a_terminal_prints_the_help_and_asks_for_a_command() -
     in_order(
         &err(&bare),
         &[
-            "Usage: helmroom",
+            usage("[OPTIONS] [COMMAND]\n").as_str(),
             "Get Started:",
             "  open ",
             "More: project, ",
@@ -382,12 +387,48 @@ fn a_bare_helmroom_without_a_terminal_prints_the_help_and_asks_for_a_command() -
     Ok(())
 }
 
+/// Every help page names the program by the file that was started, also the two pages that are printed before clap reads the arguments.
+// why: on Windows that file is `helmroom.exe`, and tests that expected `helmroom` failed only there. A Unix program can be started under any name, so here the same is seen on every computer that runs the tests
+#[cfg(unix)]
+#[test]
+fn every_help_page_names_the_program_by_the_file_that_was_started() -> TestResult {
+    use std::os::unix::process::CommandExt;
+
+    let home = Home::new("started-as")?;
+    let page_of = |args: &[&str]| home.helmroom().arg0("bin/hr.exe").args(args).output();
+    for args in [
+        &["--help"][..],
+        &["help"],
+        &["help", "--all"],
+        &["--help", "--all"],
+    ] {
+        let page = out(&page_of(args)?);
+        assert!(
+            page.contains("Usage: hr.exe [OPTIONS] [COMMAND]\n"),
+            "{args:?}:\n{page}"
+        );
+    }
+    let of_captain = out(&page_of(&["captain", "--help"])?);
+    assert!(
+        of_captain.contains("Usage: hr.exe captain "),
+        "{of_captain}"
+    );
+    let bare = page_of(&[])?;
+    assert_eq!(bare.status.code(), Some(2));
+    assert!(
+        err(&bare).contains("Usage: hr.exe [OPTIONS] [COMMAND]\n"),
+        "{}",
+        err(&bare)
+    );
+    Ok(())
+}
+
 #[test]
 fn captain_and_mission_are_two_names_of_one_command() -> TestResult {
     let home = Home::new("captain")?;
     let page = |args: &[&str]| home.helmroom().args(args).output().map(|o| out(&o));
     let captain = page(&["captain", "--help"])?;
-    assert!(captain.contains("Usage: helmroom captain"), "{captain}");
+    assert!(captain.contains(&usage("captain ")), "{captain}");
     assert_eq!(captain, page(&["mission", "--help"])?);
     assert_eq!(
         page(&["captain", "create", "--help"])?,
@@ -596,7 +637,7 @@ fn setup_takes_its_answer_as_an_option_and_names_what_to_do_when_it_cannot_go_on
     in_order(
         &page,
         &[
-            "Usage: helmroom setup [OPTIONS]",
+            usage("setup [OPTIONS]\n").as_str(),
             // why: the values stand in the name of the option, and the line ends with what the option does
             "--run <open|demo|doctor>  ",
             "Ask nothing and start this (for scripts and agents)\n",

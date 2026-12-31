@@ -1,7 +1,8 @@
 //! The help pages of `helmroom`: one screen of the commands most people need for `helmroom --help`, every command for `helmroom help --all`, and the few lines a bare `helmroom` prints before it opens the command room.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
+use std::path::Path;
 
 use clap::Command;
 
@@ -170,6 +171,19 @@ pub(crate) fn asks_for_everything(args: &[OsString]) -> bool {
     args.iter().any(is_all)
         && args.iter().any(is_help)
         && args.iter().all(|arg| is_all(arg) || is_help(arg))
+}
+
+/// Gives `cmd` the name this program was started under, the way clap does once it has read the arguments: the name of the file, which is `helmroom.exe` on Windows.
+// why: a page that is printed before clap reads the arguments would call the program `helmroom` there, next to pages that call it `helmroom.exe`
+pub(crate) fn named_as(cmd: Command, started: Option<&OsStr>) -> Command {
+    let name = started
+        .map(Path::new)
+        .and_then(Path::file_name)
+        .and_then(OsStr::to_str);
+    match name {
+        Some(name) => cmd.bin_name(name),
+        None => cmd,
+    }
 }
 
 /// What a bare `helmroom` prints in a terminal before it opens the command room.
@@ -393,6 +407,36 @@ mod tests {
         ] {
             assert!(!asks(args), "{args:?}");
         }
+    }
+
+    #[test]
+    fn a_page_printed_before_the_arguments_are_read_names_the_program_as_clap_does() {
+        // why: clap is asked for the same page under the same name, so this holds whatever rule clap has for the name
+        for started in [
+            "helmroom",
+            "/home/ada/.local/bin/helmroom",
+            "bin/helmroom.exe",
+        ] {
+            let by_clap = crate::command()
+                .try_get_matches_from([started, "-h"])
+                .map_or_else(|page| page.render().to_string(), |_| String::new());
+            let ours = named_as(crate::command(), Some(OsStr::new(started)))
+                .render_help()
+                .to_string();
+            assert_eq!(ours, by_clap, "started as {started}");
+        }
+        let every = named_as(full(Cli::command()), Some(OsStr::new("bin/helmroom.exe")))
+            .render_help()
+            .to_string();
+        assert!(
+            every.contains("\nUsage: helmroom.exe [OPTIONS] [COMMAND]\n"),
+            "{every}"
+        );
+        let unnamed = named_as(crate::command(), None).render_help().to_string();
+        assert!(
+            unnamed.starts_with("Usage: helmroom [OPTIONS] [COMMAND]\n"),
+            "{unnamed}"
+        );
     }
 
     #[test]

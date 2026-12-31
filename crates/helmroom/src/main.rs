@@ -1103,9 +1103,12 @@ async fn set_up(
 }
 
 async fn cli_main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut words = std::env::args_os();
+    // why: two pages below are printed before clap reads the arguments, and they name the program by what it was started as, like every page that clap prints
+    let started = words.next();
+    let args: Vec<_> = words.collect();
     if help::asks_for_everything(&args) {
-        let _ = help::full(Cli::command()).print_help();
+        let _ = help::named_as(help::full(Cli::command()), started.as_deref()).print_help();
         return ExitCode::SUCCESS;
     }
     let mut cli = match Cli::from_arg_matches(&command().get_matches()) {
@@ -1154,7 +1157,7 @@ async fn cli_main() -> ExitCode {
                 data_dir: None,
             });
         } else {
-            let mut cmd = command();
+            let mut cmd = help::named_as(command(), started.as_deref());
             let _ = cmd.write_help(&mut io::stderr());
             let _ = writeln!(io::stderr());
             return ExitCode::from(2);
