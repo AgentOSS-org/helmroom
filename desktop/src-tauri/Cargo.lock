@@ -1366,6 +1366,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-notification",
  "tauri-plugin-shell",
+ "webkit2gtk",
 ]
 
 [[package]]
