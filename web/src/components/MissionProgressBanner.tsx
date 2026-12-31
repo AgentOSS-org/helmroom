@@ -1,24 +1,22 @@
-import { Fragment, memo, useEffect, useId, useMemo, useState } from "react";
-import {
-  WORKER_ROLE_SHORT_LABELS,
-  type BenchmarkSuite,
-  type IdeaStage,
-  type LineageNode,
-  type MissionProgress,
-  type ProgressBrief,
-  type ProgressGap,
-  type ProgressIdea,
-  type ProgressLearning,
-  type ProgressResearch,
-  type ProgressSplit,
-  type ProviderPlan,
-  type RoleRoutingConfig,
-  type SparklineConfig,
-  type WorkerRole,
+import { Fragment, memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type {
+  BenchmarkSuite,
+  IdeaStage,
+  LineageNode,
+  MissionProgress,
+  ProgressGap,
+  ProgressIdea,
+  ProgressSplit,
+  ProviderPlan,
+  RoleRoutingConfig,
+  RoleRoutingSource,
+  SparklineConfig,
+  WorkerRole,
 } from "../api/types";
 import {
   benchmarkActualPoints,
   benchmarkCompetitorLatestScore,
+  benchmarkHasResults,
   benchmarkIsUnauditedHandcrafted,
   benchmarkLastTestedAt,
   benchmarkLatestOurScore,
@@ -30,12 +28,13 @@ import {
   buildProgressSheetTabs,
   buildUnifiedOverlayXAxis,
   collectCompetitorColumns,
+  commonBenchmarkUnit,
   computeBenchmarkBounds,
   computeBenchmarkStandings,
   computeMultiBenchmarkBounds,
   computeSparklinePoints,
-  countCustomRoles,
   filterBenchmarks,
+  findBenchmarkGroup,
   formatChartValue,
   formatDeltaPoints,
   formatRelativeAge,
@@ -44,17 +43,20 @@ import {
   ideaStageLabel,
   isIdeaClaimed,
   isIdeaRegressed,
+  isSealedOnly,
   normalizeIdeaStage,
   resolveBenchmarkGroups,
   resolveBenchmarkSuites,
   resolveOpenGaps,
   resolveOriginGroups,
   resolveSealedSplits,
+  rolesButtonLabel,
   shortBenchmarkLabel,
   toneClassSuffix,
   type ProgressTabId,
   type ResolvedBenchmarkGroup,
 } from "../lib/progress";
+import { BriefTabContent, IdeaWriting, RoleChip, type WritingContext } from "./ProgressBriefTab";
 
 export interface ProgressCrewRef {
   readonly id: string;
@@ -69,8 +71,9 @@ interface BannerProps {
   readonly progress: MissionProgress | null;
   readonly hillclimbEnabled?: boolean | undefined;
   readonly captainName?: string | undefined;
-  /** The Captain's specialist roles, or null while they have not been read. */
+  /** The roles the Captain works with; null while they have not been read. */
   readonly roleRouting?: RoleRoutingConfig | null | undefined;
+  readonly roleRoutingSource?: RoleRoutingSource | null | undefined;
   readonly sheetOpen: boolean;
   readonly onToggleSheet: () => void;
   readonly onOpenRoleRouting?: (() => void) | undefined;
@@ -116,34 +119,67 @@ interface SheetProps {
   readonly onClose: () => void;
   readonly crew?: readonly ProgressCrewRef[];
   readonly roleRouting?: RoleRoutingConfig | null | undefined;
+  readonly roleRoutingSource?: RoleRoutingSource | null | undefined;
+  readonly sharedDir?: string | undefined;
+  readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
   readonly onSelectWorker?: ((workerId: string) => void) | undefined;
   readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
   readonly onOpenRoleRouting?: (() => void) | undefined;
 }
 
-/** High-contrast, restrained palette for overlaid benchmarks & rival lines (no neon gradients). */
-const SERIES_COLORS = [
-  "#f05a28",
-  "#60a5fa",
-  "#34d399",
-  "#a78bfa",
-  "#f59e0b",
-  "#22d3ee",
-  "#f472b6",
-  "#a3e635",
-  "#fb7185",
-  "#94a3b8",
-] as const;
+/** How many overlaid lines get a colour of their own; the ones after that repeat the colours, dashed. */
+const SERIES_COLOR_COUNT = 8;
+const seriesColor = (idx: number): string => `var(--bench-s${(idx % SERIES_COLOR_COUNT) + 1})`;
+/** Rivals start at the second colour, as the first one is always ours. */
+const rivalColor = (idx: number): string =>
+  `var(--bench-s${(idx % (SERIES_COLOR_COUNT - 1)) + 2})`;
 
-const RIVAL_CURVE_COLORS = [
-  "#60a5fa",
-  "#a78bfa",
-  "#22d3ee",
-  "#f59e0b",
-  "#94a3b8",
-  "#f472b6",
-  "#34d399",
-] as const;
+/** Width of a chart in CSS pixels, so its text is drawn at the size it is set in, however wide the sheet is. */
+function useChartWidth(): [(el: HTMLElement | null) => void, number] {
+  const [el, setEl] = useState<HTMLElement | null>(null);
+  const [width, setWidth] = useState(560);
+  useLayoutEffect(() => {
+    if (!el) {
+      return;
+    }
+    const measure = () => {
+      const next = Math.round(el.clientWidth);
+      if (next > 0) {
+        setWidth(Math.max(300, next));
+      }
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [el]);
+  return [setEl, width];
+}
+
+/** Room to the left of a plot for its widest tick, so a value like "2,000 tokens" is never cut. */
+function axisGutter(ticks: readonly number[], unit: string | null | undefined): number {
+  const widest = Math.max(0, ...ticks.map((t) => formatChartValue(t, unit).length));
+  return Math.max(44, Math.ceil(widest * 6.6) + 12);
+}
+
+/** Splits a title into at most `maxLines` lines for a drawing, where text cannot wrap by itself. */
+function wrapTitle(title: string, maxChars: number, maxLines = 3): readonly string[] {
+  const lines: string[] = [];
+  let line = "";
+  for (const word of title.trim().split(/\s+/)) {
+    const next = line ? `${line} ${word}` : word;
+    if (next.length <= maxChars || !line) {
+      line = next;
+      continue;
+    }
+    if (lines.length === maxLines - 1) {
+      return [...lines, `${line}…`];
+    }
+    lines.push(line);
+    line = word;
+  }
+  return line ? [...lines, line] : lines;
+}
 
 function LockIcon({
   size = 11,
@@ -202,17 +238,6 @@ function splitToneClass(split: BenchmarkSuite["split"]): string {
   }
 }
 
-function RoleChip({ role }: { readonly role: WorkerRole }) {
-  if (role === "general") {
-    return null;
-  }
-  return (
-    <span className={`role-tag role-${role}`}>
-      {WORKER_ROLE_SHORT_LABELS[role]}
-    </span>
-  );
-}
-
 function BannerSparkline({ config }: { readonly config: SparklineConfig }) {
   if (config.kind === "pips") {
     const total = Math.max(1, Math.min(24, config.total ?? 12));
@@ -266,6 +291,7 @@ export const MissionProgressBanner = memo(function MissionProgressBanner({
   hillclimbEnabled = false,
   captainName,
   roleRouting,
+  roleRoutingSource,
   sheetOpen,
   onToggleSheet,
   onOpenRoleRouting,
@@ -274,7 +300,6 @@ export const MissionProgressBanner = memo(function MissionProgressBanner({
     if (!hillclimbEnabled) {
       return null;
     }
-    const customRoles = countCustomRoles(roleRouting);
     return (
       <div
         className="progress-banner progress-banner-empty"
@@ -288,7 +313,8 @@ export const MissionProgressBanner = memo(function MissionProgressBanner({
             <span>Hillclimb active</span>
           </span>
           <span className="hc-banner-hint">
-            Ready for {captainName || "this Captain"} to report benchmarks, ideas &amp; brief.
+            Benchmarks, ideas and learnings appear here once {captainName || "this Captain"} reports
+            them.
           </span>
         </div>
         <div className="progress-banner-right">
@@ -299,14 +325,7 @@ export const MissionProgressBanner = memo(function MissionProgressBanner({
               data-action="open-role-routing-from-empty-banner"
               onClick={onOpenRoleRouting}
             >
-              <span>
-                {customRoles > 0
-                  ? `Roles: ${customRoles} custom`
-                  : // why: until the roles have been read nobody knows whether they are set, and asking for it would be wrong for those who did
-                    roleRouting === null
-                    ? "Roles"
-                    : "Configure roles"}
-              </span>
+              <span>{rolesButtonLabel(roleRouting, roleRoutingSource)}</span>
               <span aria-hidden="true">↗</span>
             </button>
           )}
@@ -399,23 +418,27 @@ function MultiBenchmarkOverlayView({
   const colorById = useMemo(() => {
     const m = new Map<string, string>();
     openSuites.forEach((s, idx) => {
-      m.set(s.id, SERIES_COLORS[idx % SERIES_COLORS.length]!);
+      m.set(s.id, seriesColor(idx));
     });
     return m;
   }, [openSuites]);
+
+  const dashedIds = useMemo(
+    () => new Set(openSuites.slice(SERIES_COLOR_COUNT).map((s) => s.id)),
+    [openSuites],
+  );
 
   const activeSuites = useMemo(
     () => openSuites.filter((s) => checkedIds.has(s.id)),
     [openSuites, checkedIds],
   );
 
-  const width = 540;
-  const height = 190;
-  const padL = 36;
-  const padR = 102;
+  const [chartRef, width] = useChartWidth();
+  // why: on a narrow chart the list beside it names the lines, and the plot keeps the room
+  const namesFit = width >= 600;
+  const height = 236;
   const padT = 14;
-  const padB = 22;
-  const plotW = width - padL - padR;
+  const padB = 26;
   const plotH = height - padT - padB;
 
   const xLabels = useMemo(() => buildUnifiedOverlayXAxis(activeSuites), [activeSuites]);
@@ -423,7 +446,19 @@ function MultiBenchmarkOverlayView({
     () => computeMultiBenchmarkBounds(activeSuites, false),
     [activeSuites],
   );
-  const commonUnit = activeSuites[0]?.unit ?? "%";
+  const sharesUnit = (list: readonly BenchmarkSuite[]) =>
+    list.every((s) => (s.unit ?? "") === (list[0]?.unit ?? ""));
+  const commonUnit = sharesUnit(activeSuites) ? (activeSuites[0]?.unit ?? "") : "";
+  const valueWidth = Math.max(
+    0,
+    ...activeSuites.map((s) => {
+      const score = benchmarkLatestOurScore(s);
+      return score === null ? 0 : formatChartValue(score, s.unit).length;
+    }),
+  );
+  const padL = axisGutter(bounds.ticks, commonUnit);
+  const padR = namesFit ? 176 : Math.max(56, Math.ceil(valueWidth * 7) + 22);
+  const plotW = width - padL - padR;
 
   const yFor = (val: number) =>
     padT + (1 - (val - bounds.min) / Math.max(0.0001, bounds.max - bounds.min)) * plotH;
@@ -463,9 +498,10 @@ function MultiBenchmarkOverlayView({
           (lastAxisLabel !== null && xLabels.length >= 3 && last.label !== lastAxisLabel);
         return {
           id: s.id,
-          label: `${shortBenchmarkLabel(s.name, 9)} ${formatChartValue(last.value, s.unit)}`,
+          name: s.name,
+          value: formatChartValue(last.value, s.unit),
           rawY: yFor(last.value),
-          color: colorById.get(s.id) ?? SERIES_COLORS[0],
+          color: colorById.get(s.id) ?? seriesColor(0),
           isStale,
         };
       })
@@ -476,14 +512,23 @@ function MultiBenchmarkOverlayView({
     let lastY = -999;
     for (const item of raw) {
       let y = item.rawY;
-      if (y - lastY < 11.5) {
-        y = lastY + 11.5;
+      if (y - lastY < 15) {
+        y = lastY + 15;
       }
       y = Math.max(padT + 5, Math.min(padT + plotH - 2, y));
       placed.push({ ...item, y });
       lastY = y;
     }
-    return placed;
+    // why: labels pushed past the bottom edge are walked back up, so the last lines do not pile up on one spot
+    let limit = padT + plotH;
+    return placed
+      .reverse()
+      .map((item) => {
+        const y = Math.min(item.y, limit);
+        limit = y - 15;
+        return { ...item, y };
+      })
+      .reverse();
   }, [activeSuites, bounds, colorById, freshestTs, lastAxisLabel, xLabels.length, padT, plotH]);
 
   const hoveredSuite = hoveredId ? openSuites.find((s) => s.id === hoveredId) ?? null : null;
@@ -495,7 +540,7 @@ function MultiBenchmarkOverlayView({
     const ours = standings.find((r) => r.isOurs);
     const rival = standings.find((r) => !r.isOurs);
     const testedTs = benchmarkLastTestedAt(hoveredSuite);
-    const parts: string[] = [shortBenchmarkLabel(hoveredSuite.name, 24)];
+    const parts: string[] = [hoveredSuite.name];
     if (score !== null) {
       parts.push(formatChartValue(score, hoveredSuite.unit));
     }
@@ -525,17 +570,20 @@ function MultiBenchmarkOverlayView({
             <h3 className="progress-panel-title">{groupName}</h3>
             {groupNote && <span className="progress-panel-sub">{groupNote}</span>}
           </div>
-          <span className="bench-hud-readout mono">
-            {hoveredHud ?? `${activeSuites.length} overlaid · click name to solo vs rivals`}
-          </span>
         </div>
+        <p className="bench-hud-readout">
+          {hoveredHud ??
+            (sharesUnit(openSuites)
+              ? "Select a benchmark to compare it with its rivals."
+              : "Only benchmarks with the same unit are drawn together. Select one to compare it with its rivals.")}
+        </p>
 
         {activeSuites.length === 0 ? (
           <div className="bench-empty-box">
-            Check one or more benchmarks on the right to plot them here.
+            Tick one or more benchmarks in the list to draw them here.
           </div>
         ) : (
-          <div className="progress-chart-wrap">
+          <div className="progress-chart-wrap" ref={chartRef}>
             <svg
               className="progress-chart-svg"
               viewBox={`0 0 ${width} ${height}`}
@@ -554,8 +602,8 @@ function MultiBenchmarkOverlayView({
                       className="progress-chart-grid"
                     />
                     <text
-                      x={padL - 5}
-                      y={y + 3}
+                      x={padL - 8}
+                      y={y + 4}
                       textAnchor="end"
                       className="progress-chart-axis"
                     >
@@ -566,7 +614,7 @@ function MultiBenchmarkOverlayView({
               })}
 
               {activeSuites.map((suite) => {
-                const color = colorById.get(suite.id) ?? SERIES_COLORS[0];
+                const color = colorById.get(suite.id) ?? seriesColor(0);
                 const pts = suite.our_points ?? [];
                 const actual = pts.filter((p) => !p.projected);
                 const coords = actual.map((p, i) => ({
@@ -593,7 +641,8 @@ function MultiBenchmarkOverlayView({
                         d={pathD}
                         fill="none"
                         stroke={color}
-                        strokeWidth={focused ? 2.6 : 1.75}
+                        strokeWidth={focused ? 2.8 : 2}
+                        strokeDasharray={dashedIds.has(suite.id) ? "5 4" : undefined}
                         strokeLinecap="round"
                         strokeLinejoin="round"
                       />
@@ -603,7 +652,7 @@ function MultiBenchmarkOverlayView({
                         key={`${suite.id}-${idx}`}
                         cx={c.x}
                         cy={c.y}
-                        r={focused ? 3.2 : idx === coords.length - 1 ? 2.8 : 2.1}
+                        r={focused ? 4.5 : idx === coords.length - 1 ? 4 : 2.5}
                         fill={color}
                       >
                         <title>
@@ -619,23 +668,26 @@ function MultiBenchmarkOverlayView({
               {endLabels.map((lbl) => {
                 const dimmed = hoveredId !== null && hoveredId !== lbl.id;
                 return (
-                  <text
+                  <g
                     key={`end-${lbl.id}`}
-                    x={width - padR + 5}
-                    y={lbl.y + 3}
-                    textAnchor="start"
-                    fill={lbl.color}
-                    fontSize="8.8"
-                    fontFamily="var(--font-mono)"
-                    fontWeight={hoveredId === lbl.id ? "700" : "600"}
-                    opacity={dimmed ? 0.25 : lbl.isStale ? 0.62 : 0.95}
+                    opacity={dimmed ? 0.25 : lbl.isStale ? 0.7 : 1}
                     className="bench-end-lbl"
                     onMouseEnter={() => setHoveredId(lbl.id)}
                     onMouseLeave={() => setHoveredId(null)}
                     onClick={() => onSoloSuite(lbl.id)}
                   >
-                    {lbl.label}
-                  </text>
+                    <circle cx={width - padR + 10} cy={lbl.y - 1} r="3" fill={lbl.color} />
+                    <text
+                      x={width - padR + 17}
+                      y={lbl.y + 3}
+                      textAnchor="start"
+                      className={`bench-end-text ${hoveredId === lbl.id ? "is-focused" : ""}`}
+                    >
+                      <tspan className="bench-end-value">{lbl.value}</tspan>
+                      {namesFit && ` ${shortBenchmarkLabel(lbl.name, 20)}`}
+                      <title>{lbl.name}</title>
+                    </text>
+                  </g>
                 );
               })}
 
@@ -650,13 +702,13 @@ function MultiBenchmarkOverlayView({
                       ? padL + plotW / 2
                       : padL + (idx / (xLabels.length - 1)) * plotW;
                   const isEdge = idx === 0 || idx === lastIdx;
-                  const minGap = prevX === padL ? 94 : 76;
-                  if (!isEdge && (x - prevX < minGap || lastX - x < 94)) {
+                  const minGap = prevX === padL ? 118 : 96;
+                  if (!isEdge && (x - prevX < minGap || lastX - x < 118)) {
                     return null;
                   }
                   prevX = x;
                   const anchor = idx === 0 ? "start" : idx === lastIdx ? "end" : "middle";
-                  const shortLbl = lbl.length > 10 ? `${lbl.slice(0, 9)}…` : lbl;
+                  const shortLbl = lbl.length > 15 ? `${lbl.slice(0, 14)}…` : lbl;
                   return (
                     <text
                       key={`ox-${idx}`}
@@ -666,6 +718,7 @@ function MultiBenchmarkOverlayView({
                       className="progress-chart-axis"
                     >
                       {shortLbl}
+                      {shortLbl !== lbl && <title>{lbl}</title>}
                     </text>
                   );
                 });
@@ -678,7 +731,7 @@ function MultiBenchmarkOverlayView({
       <section className="progress-panel bench-side-panel" aria-label="Overlaid benchmarks">
         <div className="progress-panel-head">
           <h3 className="progress-panel-title">
-            Series ({activeSuites.length}/{openSuites.length})
+            Benchmarks shown ({activeSuites.length} of {openSuites.length})
           </h3>
           <div className="bench-side-links">
             <button type="button" className="bench-link-btn" onClick={onSelectAll}>
@@ -693,7 +746,7 @@ function MultiBenchmarkOverlayView({
         <div className="bench-series-list">
           {openSuites.map((s) => {
             const checked = checkedIds.has(s.id);
-            const color = colorById.get(s.id) ?? SERIES_COLORS[0];
+            const color = colorById.get(s.id) ?? seriesColor(0);
             const score = benchmarkLatestOurScore(s);
             const delta = benchmarkOurDelta(s);
             const standings = computeBenchmarkStandings(s, ourLabel);
@@ -708,9 +761,10 @@ function MultiBenchmarkOverlayView({
                 onMouseEnter={() => setHoveredId(s.id)}
                 onMouseLeave={() => setHoveredId(null)}
               >
-                <label className="bench-series-check" title="Toggle on overlay chart">
+                <label className="bench-series-check" title="Show on the chart">
                   <input
                     type="checkbox"
+                    aria-label={`Show ${s.name} on the chart`}
                     checked={checked}
                     onChange={() => onToggleChecked(s.id)}
                   />
@@ -722,12 +776,12 @@ function MultiBenchmarkOverlayView({
                 <button
                   type="button"
                   className="bench-series-name-btn"
-                  title={`${s.name} — click to solo vs rivals`}
+                  title="Compare with rivals"
                   onClick={() => onSoloSuite(s.id)}
                 >
-                  {shortBenchmarkLabel(s.name, 20)}
+                  {s.name}
                 </button>
-                <span className="bench-series-nums mono">
+                <span className="bench-series-nums">
                   <span className="bench-series-val">
                     {score !== null ? formatChartValue(score, s.unit) : "—"}
                   </span>
@@ -776,13 +830,11 @@ function SoloBenchmarkGraphView({
     [suite, ourLabel],
   );
 
-  const width = 540;
-  const height = 190;
-  const padL = 36;
-  const padR = 14;
-  const padT = 16;
-  const padB = 22;
-  const plotW = width - padL - padR;
+  const [chartRef, width] = useChartWidth();
+  const height = 236;
+  const padL = axisGutter(bounds.ticks, suite.unit);
+  const padT = 18;
+  const padB = 26;
   const plotH = height - padT - padB;
 
   const yFor = (val: number) =>
@@ -800,6 +852,19 @@ function SoloBenchmarkGraphView({
       ),
     [suite.competitors],
   );
+
+  // why: rivals with one fixed score are named beside the plot, where no line of ours can cross the words
+  const rivalValueChars = Math.max(
+    0,
+    ...fixedRivals.map((c) => formatChartValue(c.score!, suite.unit).length),
+  );
+  const rivalNameChars = Math.max(0, ...fixedRivals.map((c) => c.name.length));
+  const padR =
+    fixedRivals.length > 0
+      ? Math.min(Math.round(width * 0.38), Math.ceil((rivalValueChars + rivalNameChars + 1) * 6.7) + 20)
+      : 20;
+  const rivalNameRoom = Math.max(8, Math.floor((padR - 20) / 6.7) - rivalValueChars - 1);
+  const plotW = width - padL - padR;
 
   const xLabels = useMemo(() => {
     if (ourPoints.length > 0) {
@@ -846,21 +911,29 @@ function SoloBenchmarkGraphView({
       .map((c, idx) => ({
         comp: c,
         lineY: yFor(c.score!),
-        color: RIVAL_CURVE_COLORS[idx % RIVAL_CURVE_COLORS.length]!,
+        color: rivalColor(idx),
       }))
       .sort((a, b) => a.lineY - b.lineY);
     const placed: Array<(typeof raw)[number] & { readonly labelY: number }> = [];
     let lastLabelY = -999;
     for (const item of raw) {
-      let labelY = item.lineY - 3;
-      if (labelY - lastLabelY < 13.5) {
-        labelY = lastLabelY + 13.5;
+      let labelY = Math.max(padT + 4, item.lineY);
+      if (labelY - lastLabelY < 15) {
+        labelY = lastLabelY + 15;
       }
-      labelY = Math.max(padT + 9, Math.min(padT + plotH - 2, labelY));
+      labelY = Math.min(padT + plotH, labelY);
       placed.push({ ...item, labelY });
       lastLabelY = labelY;
     }
-    return placed;
+    let limit = padT + plotH;
+    return placed
+      .reverse()
+      .map((item) => {
+        const labelY = Math.min(item.labelY, limit);
+        limit = labelY - 15;
+        return { ...item, labelY };
+      })
+      .reverse();
   }, [fixedRivals, bounds, padT, plotH]);
 
   const lastActualPoint = lastActual ? ourPoints[lastActual.idx] : undefined;
@@ -876,20 +949,6 @@ function SoloBenchmarkGraphView({
         )} vs ${runnerUp.name}`
       : "";
 
-  if (suite.split === "sealed") {
-    return (
-      <div className="progress-panel bench-sealed-panel">
-        <div className="bench-sealed-title">
-          <LockIcon size={12} className="progress-lock-icon" />
-          <span>{suite.name} is sealed</span>
-        </div>
-        <p className="bench-sealed-copy">
-          {suite.subtitle || "Held out and hidden from workers until final single-shot evaluation."}
-        </p>
-      </div>
-    );
-  }
-
   return (
     <div className="bench-compact-grid">
       <section className="progress-panel bench-chart-panel" aria-label={suite.name}>
@@ -901,226 +960,235 @@ function SoloBenchmarkGraphView({
                 className="bench-back-pill"
                 onClick={onReturnToOverlay}
               >
-                ← Overlay
+                ← All in this group
               </button>
             )}
-            <h3 className="progress-panel-title" title={suite.subtitle ?? suite.name}>
+            <h3 className="progress-panel-title">
               {suite.name}
             </h3>
             <span className={`bench-split-tag ${splitToneClass(suite.split)}`}>
               {splitLabel(suite.split)}
             </span>
           </div>
-          {!canReturnToOverlay && siblingSuites.length > 1 && (
-            <div className="bench-submode-pills" role="tablist">
-              {siblingSuites.map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={s.id === suite.id}
-                  className={`bench-submode-pill ${s.id === suite.id ? "active" : ""}`}
-                  onClick={() => onSelectSibling(s.id)}
-                >
-                  {shortBenchmarkLabel(s.name, 16)}
-                </button>
-              ))}
-            </div>
-          )}
         </div>
 
-        <div className="progress-chart-wrap">
-          <svg
-            className="progress-chart-svg"
-            viewBox={`0 0 ${width} ${height}`}
-            role="img"
-            aria-label={suite.name}
-          >
-            <defs>
-              <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.18" />
-                <stop offset="100%" stopColor="var(--accent)" stopOpacity="0" />
-              </linearGradient>
-            </defs>
+        {suite.subtitle && <p className="bench-hud-readout">{suite.subtitle}</p>}
+        {!canReturnToOverlay && siblingSuites.length > 1 && (
+          <div className="bench-cat-pills" role="group" aria-label="Benchmarks in this group">
+            {siblingSuites.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                aria-pressed={s.id === suite.id}
+                className={`bench-cat-pill ${s.id === suite.id ? "active" : ""}`}
+                onClick={() => onSelectSibling(s.id)}
+              >
+                {shortBenchmarkLabel(s.name)}
+              </button>
+            ))}
+          </div>
+        )}
 
-            {bounds.ticks.map((t, idx) => {
-              const y = yFor(t);
-              return (
-                <g key={idx}>
+        {!benchmarkHasResults(suite) ? (
+          <div className="bench-empty-box">
+            This benchmark has not been run yet. Its scores will be drawn here once it has.
+          </div>
+        ) : (
+          <div className="progress-chart-wrap" ref={chartRef}>
+            <svg
+              className="progress-chart-svg"
+              viewBox={`0 0 ${width} ${height}`}
+              role="img"
+              aria-label={suite.name}
+            >
+              <defs>
+                <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.18" />
+                  <stop offset="100%" stopColor="var(--accent)" stopOpacity="0" />
+                </linearGradient>
+              </defs>
+
+              {bounds.ticks.map((t, idx) => {
+                const y = yFor(t);
+                return (
+                  <g key={idx}>
+                    <line
+                      x1={padL}
+                      y1={y}
+                      x2={width - padR}
+                      y2={y}
+                      className="progress-chart-grid"
+                    />
+                    <text
+                      x={padL - 8}
+                      y={y + 4}
+                      textAnchor="end"
+                      className="progress-chart-axis"
+                    >
+                      {formatChartValue(t, suite.unit)}
+                    </text>
+                  </g>
+                );
+              })}
+
+              {baselineLines.map((b) => (
+                <g key={b.comp.id}>
                   <line
                     x1={padL}
-                    y1={y}
+                    y1={b.lineY}
                     x2={width - padR}
-                    y2={y}
-                    className="progress-chart-grid"
+                    y2={b.lineY}
+                    stroke={b.color}
+                    strokeWidth="1.1"
+                    strokeDasharray="3 3"
+                    opacity="0.75"
                   />
+                  <circle cx={width - padR + 9} cy={b.labelY - 1} r="3" fill={b.color} />
                   <text
-                    x={padL - 5}
-                    y={y + 3}
-                    textAnchor="end"
-                    className="progress-chart-axis"
+                    x={width - padR + 16}
+                    y={b.labelY + 3}
+                    textAnchor="start"
+                    className="bench-end-text"
                   >
-                    {formatChartValue(t, suite.unit)}
+                    <tspan className="bench-end-value">
+                      {formatChartValue(b.comp.score!, suite.unit)}
+                    </tspan>{" "}
+                    {shortBenchmarkLabel(b.comp.name, rivalNameRoom)}
+                    <title>{b.comp.name}</title>
                   </text>
                 </g>
-              );
-            })}
+              ))}
 
-            {baselineLines.map((b) => (
-              <g key={b.comp.id}>
-                <line
-                  x1={padL}
-                  y1={b.lineY}
-                  x2={width - padR}
-                  y2={b.lineY}
-                  stroke={b.color}
-                  strokeWidth="1.1"
-                  strokeDasharray="3 3"
-                  opacity="0.6"
-                />
-                <text
-                  x={width - padR}
-                  y={b.labelY}
-                  textAnchor="end"
-                  fill={b.color}
-                  fontSize="9"
-                  opacity="0.92"
-                  className="bench-svg-halo"
-                >
-                  {b.comp.name} · {formatChartValue(b.comp.score!, suite.unit)}
-                </text>
-              </g>
-            ))}
-
-            {multiPointRivals.map((rival, rIdx) => {
-              const pts = rival.points ?? [];
-              const color = RIVAL_CURVE_COLORS[rIdx % RIVAL_CURVE_COLORS.length]!;
-              const path = pts
-                .map(
-                  (pt, i) =>
-                    `${i === 0 ? "M" : "L"}${xForLabel(pt.label, i, pts.length).toFixed(1)},${yFor(pt.value).toFixed(1)}`,
-                )
-                .join(" ");
-              return (
-                <g key={rival.id}>
-                  <path
-                    d={path}
-                    fill="none"
-                    stroke={color}
-                    strokeWidth="1.5"
-                    strokeDasharray={rIdx % 2 === 1 ? "4 3" : undefined}
-                    opacity="0.82"
-                  />
-                  {pts.map((pt, i) => (
-                    <circle
-                      key={`${rival.id}-${i}`}
-                      cx={xForLabel(pt.label, i, pts.length)}
-                      cy={yFor(pt.value)}
-                      r="2.2"
-                      fill={color}
-                    >
-                      <title>
-                        {rival.name} @ {pt.label}: {formatChartValue(pt.value, suite.unit)}
-                      </title>
-                    </circle>
-                  ))}
-                </g>
-              );
-            })}
-
-            {areaPath && <path d={areaPath} fill={`url(#${gradId})`} />}
-            {actualPath && <path d={actualPath} className="progress-chart-line" />}
-            {projectedSegment && (
-              <path d={projectedSegment} className="progress-chart-projected" />
-            )}
-
-            {actualCoords.map((c, idx) => {
-              const isLatest = idx === actualCoords.length - 1;
-              const pt = ourPoints[c.idx]!;
-              return (
-                <circle
-                  key={`a-${c.idx}`}
-                  cx={c.x}
-                  cy={c.y}
-                  r={isLatest ? 3.8 : 2.6}
-                  className={isLatest ? "progress-chart-point-latest" : "progress-chart-point"}
-                >
-                  <title>
-                    {ourLabel} @ {pt.label}: {formatChartValue(pt.value, suite.unit)}
-                    {pt.note ? ` (${pt.note})` : ""}
-                  </title>
-                </circle>
-              );
-            })}
-
-            {projectedCoords.map((c) => {
-              const pt = ourPoints[c.idx]!;
-              return (
-                <circle
-                  key={`p-${c.idx}`}
-                  cx={c.x}
-                  cy={c.y}
-                  r="3.1"
-                  className="progress-chart-point-projected"
-                >
-                  <title>
-                    {pt.label}: {formatChartValue(pt.value, suite.unit)}
-                  </title>
-                </circle>
-              );
-            })}
-
-            {lastActual && lastActualPoint && (
-              <text
-                x={Math.min(lastActual.x, width - padR - 2)}
-                y={Math.max(12, lastActual.y - 8)}
-                textAnchor={lastActual.x > width - 80 ? "end" : "middle"}
-                className="progress-chart-callout bench-svg-halo"
-              >
-                {formatChartValue(lastActualPoint.value, suite.unit)}
-              </text>
-            )}
-
-            {lastProjected && lastProjectedPoint && (
-              <text
-                x={Math.min(lastProjected.x, width - padR - 2)}
-                y={Math.max(12, lastProjected.y - 8)}
-                textAnchor="end"
-                className="progress-chart-callout-projected bench-svg-halo"
-              >
-                {formatChartValue(lastProjectedPoint.value, suite.unit)} ↑
-              </text>
-            )}
-
-            {(() => {
-              const lastIdx = xLabels.length - 1;
-              const lastX = xForIdx(lastIdx, xLabels.length);
-              let prevX = -999;
-              return xLabels.map((lbl, idx) => {
-                const x = xForIdx(idx, xLabels.length);
-                const isEdge = idx === 0 || idx === lastIdx;
-                const minGap = prevX === padL ? 96 : 78;
-                if (!isEdge && (x - prevX < minGap || lastX - x < 96)) {
-                  return null;
-                }
-                prevX = x;
-                const anchor = idx === 0 ? "start" : idx === lastIdx ? "end" : "middle";
-                const shortLbl = lbl.length > 10 ? `${lbl.slice(0, 9)}…` : lbl;
+              {multiPointRivals.map((rival, rIdx) => {
+                const pts = rival.points ?? [];
+                const color = rivalColor(rIdx);
+                const path = pts
+                  .map(
+                    (pt, i) =>
+                      `${i === 0 ? "M" : "L"}${xForLabel(pt.label, i, pts.length).toFixed(1)},${yFor(pt.value).toFixed(1)}`,
+                  )
+                  .join(" ");
                 return (
-                  <text
-                    key={`x-${idx}`}
-                    x={x}
-                    y={height - 5}
-                    textAnchor={anchor}
-                    className="progress-chart-axis"
-                  >
-                    {shortLbl}
-                  </text>
+                  <g key={rival.id}>
+                    <path
+                      d={path}
+                      fill="none"
+                      stroke={color}
+                      strokeWidth="2"
+                      strokeDasharray={rIdx % 2 === 1 ? "5 4" : undefined}
+                    />
+                    {pts.map((pt, i) => (
+                      <circle
+                        key={`${rival.id}-${i}`}
+                        cx={xForLabel(pt.label, i, pts.length)}
+                        cy={yFor(pt.value)}
+                        r="3"
+                        fill={color}
+                      >
+                        <title>
+                          {rival.name} @ {pt.label}: {formatChartValue(pt.value, suite.unit)}
+                        </title>
+                      </circle>
+                    ))}
+                  </g>
                 );
-              });
-            })()}
-          </svg>
-        </div>
+              })}
+
+              {areaPath && <path d={areaPath} fill={`url(#${gradId})`} />}
+              {actualPath && <path d={actualPath} className="progress-chart-line" />}
+              {projectedSegment && (
+                <path d={projectedSegment} className="progress-chart-projected" />
+              )}
+
+              {actualCoords.map((c, idx) => {
+                const isLatest = idx === actualCoords.length - 1;
+                const pt = ourPoints[c.idx]!;
+                return (
+                  <circle
+                    key={`a-${c.idx}`}
+                    cx={c.x}
+                    cy={c.y}
+                    r={isLatest ? 4.5 : 3}
+                    className={isLatest ? "progress-chart-point-latest" : "progress-chart-point"}
+                  >
+                    <title>
+                      {ourLabel} @ {pt.label}: {formatChartValue(pt.value, suite.unit)}
+                      {pt.note ? ` (${pt.note})` : ""}
+                    </title>
+                  </circle>
+                );
+              })}
+
+              {projectedCoords.map((c) => {
+                const pt = ourPoints[c.idx]!;
+                return (
+                  <circle
+                    key={`p-${c.idx}`}
+                    cx={c.x}
+                    cy={c.y}
+                    r="3.1"
+                    className="progress-chart-point-projected"
+                  >
+                    <title>
+                      {pt.label}: {formatChartValue(pt.value, suite.unit)}
+                    </title>
+                  </circle>
+                );
+              })}
+
+              {lastActual && lastActualPoint && (
+                <text
+                  x={Math.min(lastActual.x, width - padR - 2)}
+                  y={Math.max(12, lastActual.y - 8)}
+                  textAnchor={lastActual.x > width - 80 ? "end" : "middle"}
+                  className="progress-chart-callout bench-svg-halo"
+                >
+                  {formatChartValue(lastActualPoint.value, suite.unit)}
+                </text>
+              )}
+
+              {lastProjected && lastProjectedPoint && (
+                <text
+                  x={Math.min(lastProjected.x, width - padR - 2)}
+                  y={Math.max(12, lastProjected.y - 8)}
+                  textAnchor="end"
+                  className="progress-chart-callout-projected bench-svg-halo"
+                >
+                  {formatChartValue(lastProjectedPoint.value, suite.unit)} ↑
+                </text>
+              )}
+
+              {(() => {
+                const lastIdx = xLabels.length - 1;
+                const lastX = xForIdx(lastIdx, xLabels.length);
+                let prevX = -999;
+                return xLabels.map((lbl, idx) => {
+                  const x = xForIdx(idx, xLabels.length);
+                  const isEdge = idx === 0 || idx === lastIdx;
+                  const minGap = prevX === padL ? 118 : 96;
+                  if (!isEdge && (x - prevX < minGap || lastX - x < 118)) {
+                    return null;
+                  }
+                  prevX = x;
+                  const anchor = idx === 0 ? "start" : idx === lastIdx ? "end" : "middle";
+                  const shortLbl = lbl.length > 15 ? `${lbl.slice(0, 14)}…` : lbl;
+                  return (
+                    <text
+                      key={`x-${idx}`}
+                      x={x}
+                      y={height - 5}
+                      textAnchor={anchor}
+                      className="progress-chart-axis"
+                    >
+                      {shortLbl}
+                      {shortLbl !== lbl && <title>{lbl}</title>}
+                    </text>
+                  );
+                });
+              })()}
+            </svg>
+          </div>
+        )}
 
         {multiPointRivals.length > 0 && (
           <div className="bench-curve-legend">
@@ -1132,7 +1200,7 @@ function SoloBenchmarkGraphView({
               <span className="bench-legend-item" key={r.id}>
                 <span
                   className="bench-legend-swatch"
-                  style={{ background: RIVAL_CURVE_COLORS[i % RIVAL_CURVE_COLORS.length] }}
+                  style={{ background: rivalColor(i) }}
                 />
                 <span>{r.name}</span>
               </span>
@@ -1144,10 +1212,10 @@ function SoloBenchmarkGraphView({
       <section className="progress-panel bench-side-panel" aria-label="Standings">
         <div className="progress-panel-head">
           <h3 className="progress-panel-title">Standings</h3>
-          {leadLabel && <span className="progress-panel-sub mono">{leadLabel}</span>}
+          {leadLabel && <span className="progress-panel-sub">{leadLabel}</span>}
         </div>
         {standings.length === 0 ? (
-          <p className="bench-empty-copy">No scored systems recorded yet.</p>
+          <p className="bench-empty-copy">No scores recorded yet.</p>
         ) : (
           <div className="bench-standings-list">
             {standings.map((row) => (
@@ -1157,10 +1225,10 @@ function SoloBenchmarkGraphView({
                 title={row.note || undefined}
               >
                 <span className="bench-stand-left">
-                  <span className="bench-stand-rank mono">#{row.rank}</span>
+                  <span className="bench-stand-rank">#{row.rank}</span>
                   <span className="bench-stand-name">{row.name}</span>
                 </span>
-                <span className="bench-stand-right mono">
+                <span className="bench-stand-right">
                   <span className={`bench-stand-score ${row.isOurs ? "is-ours" : ""}`}>
                     {formatChartValue(row.score, suite.unit)}
                   </span>
@@ -1177,11 +1245,11 @@ function SoloBenchmarkGraphView({
                           : "tone-danger"
                       }`}
                     >
-                      {formatDeltaPoints(row.deltaVsStart, suite.unit)}
+                      {formatDeltaPoints(row.deltaVsStart, suite.unit)} since start
                     </span>
                   ) : !row.isOurs && Math.abs(row.gapToBest) > 0.01 ? (
                     <span className="bench-stand-gap">
-                      {formatDeltaPoints(row.gapToBest, suite.unit)}
+                      {formatDeltaPoints(row.gapToBest, suite.unit)} vs best
                     </span>
                   ) : null}
                 </span>
@@ -1192,6 +1260,13 @@ function SoloBenchmarkGraphView({
       </section>
     </div>
   );
+}
+
+/** Brings the row a link from another tab points at into view. */
+function scrollRowIntoView(root: HTMLElement | null, key: string, id: string): void {
+  Array.from(root?.querySelectorAll<HTMLElement>("tr") ?? [])
+    .find((row) => row.dataset[key] === id)
+    ?.scrollIntoView({ block: "center" });
 }
 
 /** Popup modal that opens a single benchmark's timeline vs rivals from Table [Graph] button. */
@@ -1238,10 +1313,10 @@ function BenchmarkGraphModal({
               {benchmarkOriginLabel(origin)}
             </span>
             {suite.provenance?.sample_size && (
-              <span className="bench-prov-chip mono">{suite.provenance.sample_size}</span>
+              <span className="bench-prov-chip">{suite.provenance.sample_size}</span>
             )}
             {lastTested != null && (
-              <span className="progress-panel-sub mono">
+              <span className="progress-panel-sub">
                 Tested {formatRelativeAge(lastTested)}
               </span>
             )}
@@ -1280,6 +1355,7 @@ function BenchmarkGraphModal({
 /** High-density grouped comparison table with Skill/Origin grouping, expandable provenance & [Graph] popup. */
 function BenchmarkTableView({
   groups,
+  skillGroups,
   groupBy,
   ourLabel,
   crew,
@@ -1293,6 +1369,7 @@ function BenchmarkTableView({
   onJumpToIdea,
 }: {
   readonly groups: readonly ResolvedBenchmarkGroup[];
+  readonly skillGroups: readonly ResolvedBenchmarkGroup[];
   readonly groupBy: "skill" | "origin";
   readonly ourLabel: string;
   readonly crew: readonly ProgressCrewRef[];
@@ -1328,7 +1405,7 @@ function BenchmarkTableView({
             {groups.length === 1 ? "" : "s"}
           </h3>
           <span className="progress-panel-sub">
-            Click a row for provenance (how/who/when) · Graph button opens timeline popup
+            Select a row to see how it was made, who ran it and when.
           </span>
         </div>
         {hasMoreRivals && (
@@ -1337,7 +1414,7 @@ function BenchmarkTableView({
             className="bench-rivals-toggle"
             onClick={() => setShowAllRivals((v) => !v)}
           >
-            {showAllRivals ? "Top 2 rivals ◂" : `All ${allRivals.length} rivals ▸`}
+            {showAllRivals ? "Show the top 2 rivals" : `Show all ${allRivals.length} rivals`}
           </button>
         )}
       </div>
@@ -1353,10 +1430,14 @@ function BenchmarkTableView({
                 Since start
               </th>
               <th className="num" title="Margin against the strongest rival on this benchmark">
-                vs Best
+                vs best
               </th>
               {visibleRivals.map((r) => (
-                <th className="num" key={r.id}>
+                <th
+                  className="num"
+                  key={r.id}
+                  style={{ minWidth: `${Math.min(14, Math.ceil(r.name.length / 2) + 3)}ch` }}
+                >
                   {r.name}
                 </th>
               ))}
@@ -1370,6 +1451,7 @@ function BenchmarkTableView({
               <GroupTableSection
                 key={grp.id}
                 group={grp}
+                skillGroups={skillGroups}
                 groupBy={groupBy}
                 ourLabel={ourLabel}
                 visibleRivals={visibleRivals}
@@ -1395,6 +1477,7 @@ function BenchmarkTableView({
 
 function GroupTableSection({
   group,
+  skillGroups,
   groupBy,
   ourLabel,
   visibleRivals,
@@ -1411,6 +1494,7 @@ function GroupTableSection({
   onJumpToIdea,
 }: {
   readonly group: ResolvedBenchmarkGroup;
+  readonly skillGroups: readonly ResolvedBenchmarkGroup[];
   readonly groupBy: "skill" | "origin";
   readonly ourLabel: string;
   readonly visibleRivals: readonly { readonly id: string; readonly name: string }[];
@@ -1432,7 +1516,7 @@ function GroupTableSection({
         <tr className="bench-group-divider-row">
           <td colSpan={colSpan}>
             <span className="bench-group-divider-name">{group.name}</span>
-            <span className="bench-group-divider-count mono">{group.suites.length}</span>
+            <span className="bench-group-divider-count">{group.suites.length}</span>
             {group.metricNote && (
               <span className="bench-group-divider-note">{group.metricNote}</span>
             )}
@@ -1474,7 +1558,6 @@ function GroupTableSection({
             <tr
               className={`${isSealed ? "bench-row-sealed" : "bench-row-clickable"} ${expanded ? "is-expanded" : ""}`}
               data-bench-row={suite.id}
-              title={suite.subtitle ?? suite.name}
               onClick={() => onToggleExpandSuite(suite.id)}
             >
               <td className="bench-sticky-col">
@@ -1482,20 +1565,34 @@ function GroupTableSection({
                   <span className="bench-expand-caret" aria-hidden="true">
                     {expanded ? "▾" : "▸"}
                   </span>
-                  {isSealed && <LockIcon size={10} className="progress-lock-icon" />}
-                  <span className="bench-cell-name-text">{suite.name}</span>
+                  {isSealed && <LockIcon size={12} className="progress-lock-icon" />}
+                  <button
+                    type="button"
+                    className="bench-cell-name-text"
+                    aria-expanded={expanded}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleExpandSuite(suite.id);
+                    }}
+                  >
+                    {suite.name}
+                  </button>
+                </div>
+                <div className="bench-cell-tags">
                   {groupBy === "skill" && origin !== "unknown" && (
                     <span className={`bench-origin-tag origin-${origin}`}>
                       {benchmarkOriginShortLabel(origin)}
                     </span>
                   )}
                   {groupBy === "origin" && suite.category && (
-                    <span className="bench-cell-metric mono">{suite.category}</span>
+                    <span className="bench-cell-metric">
+                      {findBenchmarkGroup(skillGroups, suite.category)?.name ?? suite.category}
+                    </span>
                   )}
                   {unaudited && (
                     <span
                       className="bench-unaudited-pill"
-                      title="Self-authored benchmark not yet reviewed by an independent auditor"
+                      title="The crew wrote this benchmark, and nobody independent has checked it yet"
                     >
                       Unaudited
                     </span>
@@ -1598,21 +1695,21 @@ function GroupTableSection({
                           {benchmarkOriginLabel(origin)}
                         </span>
                         {suite.metric && (
-                          <span className="bench-prov-chip mono">
+                          <span className="bench-prov-chip">
                             {suite.metric} ({higher ? "higher ↑" : "lower ↓"})
                           </span>
                         )}
                         {prov?.sample_size && (
-                          <span className="bench-prov-chip mono">{prov.sample_size}</span>
+                          <span className="bench-prov-chip">{prov.sample_size}</span>
                         )}
                         {prov?.looks_budget != null && (
-                          <span className="bench-prov-chip mono">
-                            Looks: {prov.looks_used ?? 0}/{prov.looks_budget}
+                          <span className="bench-prov-chip">
+                            {prov.looks_used ?? 0} of {prov.looks_budget} looks used
                           </span>
                         )}
                         {unaudited && (
                           <span className="bench-unaudited-banner">
-                            Not independently audited — self-authored benchmark
+                            Not independently audited: the crew wrote this benchmark itself
                           </span>
                         )}
                       </div>
@@ -1622,7 +1719,7 @@ function GroupTableSection({
                           className="bench-graph-btn"
                           onClick={() => onOpenGraphPopup(suite.id)}
                         >
-                          Open timeline graph ↗
+                          Open the graph
                         </button>
                       )}
                     </div>
@@ -1634,13 +1731,13 @@ function GroupTableSection({
                           {prov?.how_made ||
                             suite.subtitle ||
                             (isSealed
-                              ? "Sealed holdout — methodology hidden until final single-shot run."
+                              ? "Sealed. How it was made stays hidden until the single final run."
                               : "No methodology note recorded yet.")}
                         </span>
                       </div>
 
                       <div className="bench-prov-item">
-                        <span className="bench-prov-lbl">Who &amp; Source</span>
+                        <span className="bench-prov-lbl">Who and source</span>
                         <span className="bench-prov-val">
                           {prov?.source_name &&
                             (prov.source_url ? (
@@ -1686,7 +1783,7 @@ function GroupTableSection({
 
                       <div className="bench-prov-item">
                         <span className="bench-prov-lbl">When tested</span>
-                        <span className="bench-prov-val mono">
+                        <span className="bench-prov-val">
                           {lastTestedTs != null
                             ? `Last run ${formatRelativeAge(lastTestedTs)} (${formatShortDate(lastTestedTs)})`
                             : lastPt
@@ -1698,20 +1795,20 @@ function GroupTableSection({
                       </div>
 
                       <div className="bench-prov-item">
-                        <span className="bench-prov-lbl">Trust &amp; Links</span>
+                        <span className="bench-prov-lbl">Trust and links</span>
                         <span className="bench-prov-val bench-prov-links-row">
                           <span className={`bench-split-tag ${splitToneClass(suite.split)}`}>
                             {splitLabel(suite.split)}
                           </span>
                           {prov?.checksum && (
-                            <span className="bench-prov-chip mono" title={prov.checksum}>
+                            <span className="bench-prov-chip" title={prov.checksum}>
                               sha {prov.checksum.slice(0, 10)}
                             </span>
                           )}
                           {prov?.file_path && onOpenWorkspaceFile && (
                             <button
                               type="button"
-                              className="bench-prov-link-btn mono"
+                              className="bench-prov-link-btn"
                               onClick={() => onOpenWorkspaceFile(prov.file_path!)}
                             >
                               {prov.file_path}
@@ -1746,7 +1843,52 @@ function GroupTableSection({
   );
 }
 
-function BenchmarksTabContent({
+/** Benchmarks that are kept away from the crew: what is known about each, instead of an empty chart. */
+function SealedBenchmarks({ suites }: { readonly suites: readonly BenchmarkSuite[] }) {
+  return (
+    <section
+      className="progress-panel bench-sealed-panel"
+      aria-label="Sealed benchmarks"
+      data-bench-sealed-group
+    >
+      <h3 className="progress-panel-title bench-sealed-title">
+        <LockIcon size={14} className="progress-lock-icon" />
+        {suites.length === 1 ? "Sealed" : `All ${suites.length} are sealed`} until the final evaluation
+      </h3>
+      <p className="bench-sealed-copy">
+        Nobody in the crew can see {suites.length === 1 ? "this benchmark" : "these benchmarks"} or
+        tune for {suites.length === 1 ? "it" : "them"}. {suites.length === 1 ? "It is" : "They are"}{" "}
+        run once, at the end, so the score shows whether the gains are real.
+      </p>
+      <ul className="bench-sealed-list">
+        {suites.map((s) => {
+          const about = s.subtitle || s.provenance?.how_made;
+          return (
+            <li key={s.id} className="bench-sealed-card">
+              <span className="bench-sealed-name">{s.name}</span>
+              {about && <span className="bench-sealed-copy">{about}</span>}
+              <span className="bench-sealed-facts">
+                {[
+                  s.metric && `Measures ${s.metric}`,
+                  s.provenance?.sample_size,
+                  s.provenance?.audited_by && `Audited by ${s.provenance.audited_by}`,
+                  "Not run yet",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+const NO_BENCHMARKS_TEXT =
+  "No benchmark data reported yet. Once this Captain runs evaluations and publishes results, charts and comparisons will appear here.";
+
+export function BenchmarksTabContent({
   progress,
   suites,
   ourLabel,
@@ -1782,19 +1924,31 @@ function BenchmarksTabContent({
   const originGroups = useMemo(() => resolveOriginGroups(suites), [suites]);
 
   const defaultGraphGroup = useMemo(() => {
-    const firstOverlay = skillGroups.find((g) => g.overlayDefault);
-    return firstOverlay?.name ?? skillGroups[0]?.name ?? "__all__";
+    const first =
+      skillGroups.find((g) => g.overlayDefault && !isSealedOnly(g.suites)) ??
+      skillGroups.find((g) => !isSealedOnly(g.suites)) ??
+      skillGroups[0];
+    return first?.name ?? "__all__";
   }, [skillGroups]);
 
   const [tableGroupBy, setTableGroupBy] = useState<"skill" | "origin">("skill");
-  const [selectedGroup, setSelectedGroup] = useState<string>(() =>
+  const [chosenGroup, setSelectedGroup] = useState<string>(() =>
     mode === "table" ? "__all__" : defaultGraphGroup,
   );
+  // why: a Captain can rename or drop a group while it is being looked at
+  const selectedGroup =
+    chosenGroup === "__all__" || findBenchmarkGroup(skillGroups, chosenGroup)
+      ? chosenGroup
+      : mode === "table"
+        ? "__all__"
+        : defaultGraphGroup;
   const [selectedOrigin, setSelectedOrigin] = useState<string>("__all__");
   const [searchQuery, setSearchQuery] = useState("");
   const [soloSuiteId, setSoloSuiteId] = useState<string | null>(null);
   const [expandedSuiteId, setExpandedSuiteId] = useState<string | null>(null);
   const [graphPopupSuiteId, setGraphPopupSuiteId] = useState<string | null>(null);
+  const [scrollToSuiteId, setScrollToSuiteId] = useState<string | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const [checkedByGroup, setCheckedByGroup] = useState<Readonly<Record<string, readonly string[]>>>(
     {},
   );
@@ -1818,8 +1972,16 @@ function BenchmarksTabContent({
     setSelectedOrigin("__all__");
     setSearchQuery("");
     setExpandedSuiteId(focusedSuiteId);
+    setScrollToSuiteId(focusedSuiteId);
     onClearFocusedSuite();
   }, [focusedSuiteId, onClearFocusedSuite]);
+
+  useEffect(() => {
+    if (scrollToSuiteId) {
+      scrollRowIntoView(rootRef.current, "benchRow", scrollToSuiteId);
+      setScrollToSuiteId(null);
+    }
+  }, [scrollToSuiteId]);
 
   const prevModeRef = useState(() => ({ mode }))[0];
   useEffect(() => {
@@ -1835,13 +1997,13 @@ function BenchmarksTabContent({
 
   const filteredSuites = useMemo(() => {
     return mode === "table" && tableGroupBy === "origin"
-      ? filterBenchmarks(suites, "__all__", searchQuery).filter(
+      ? filterBenchmarks(suites, "__all__", searchQuery, skillGroups).filter(
           (s) =>
             selectedOrigin === "__all__" ||
             benchmarkOriginLabel(benchmarkOrigin(s)) === selectedOrigin,
         )
-      : filterBenchmarks(suites, selectedGroup, searchQuery);
-  }, [suites, mode, tableGroupBy, selectedGroup, selectedOrigin, searchQuery]);
+      : filterBenchmarks(suites, selectedGroup, searchQuery, skillGroups);
+  }, [suites, mode, tableGroupBy, selectedGroup, selectedOrigin, searchQuery, skillGroups]);
 
   const filteredGroups = useMemo(() => {
     const allowed = new Set(filteredSuites.map((s) => s.id));
@@ -1855,12 +2017,17 @@ function BenchmarksTabContent({
   }, [mode, tableGroupBy, originGroups, skillGroups, filteredSuites]);
 
   const activeGroupObj = useMemo(
-    () => skillGroups.find((g) => g.name.toLowerCase() === selectedGroup.toLowerCase()) ?? null,
+    () => findBenchmarkGroup(skillGroups, selectedGroup),
     [skillGroups, selectedGroup],
   );
   const openFiltered = useMemo(
     () => filteredSuites.filter((s) => s.split !== "sealed"),
     [filteredSuites],
+  );
+  /** The ones with a run of ours, which is what the overlay draws. */
+  const measured = useMemo(
+    () => openFiltered.filter((s) => (s.our_points?.length ?? 0) > 0),
+    [openFiltered],
   );
 
   const groupKey = selectedGroup || "__all__";
@@ -1869,22 +2036,34 @@ function BenchmarksTabContent({
     if (saved) {
       return new Set(saved);
     }
-    const cap = selectedGroup === "__all__" ? 6 : 10;
-    return new Set(openFiltered.slice(0, cap).map((s) => s.id));
-  }, [checkedByGroup, groupKey, openFiltered, selectedGroup]);
+    const unit = commonBenchmarkUnit(measured);
+    const cap = selectedGroup === "__all__" ? 6 : SERIES_COLOR_COUNT;
+    return new Set(
+      measured
+        .filter((s) => (s.unit ?? "") === unit)
+        .slice(0, cap)
+        .map((s) => s.id),
+    );
+  }, [checkedByGroup, groupKey, measured, selectedGroup]);
 
+  const unitById = useMemo(() => new Map(measured.map((s) => [s.id, s.unit ?? ""])), [measured]);
   const toggleChecked = (id: string) => {
     setCheckedByGroup((prev) => {
-      const next = new Set(checkedSet);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return { ...prev, [groupKey]: Array.from(next) };
+      if (checkedSet.has(id)) {
+        return { ...prev, [groupKey]: [...checkedSet].filter((c) => c !== id) };
+      }
+      // why: one chart has one scale, so a benchmark in another unit replaces the lines it cannot be compared with
+      const unit = unitById.get(id) ?? "";
+      const kept = [...checkedSet].filter((c) => (unitById.get(c) ?? "") === unit);
+      return { ...prev, [groupKey]: [...kept, id] };
     });
   };
   const selectAllChecked = () => {
+    const shown = measured.find((s) => checkedSet.has(s.id));
+    const unit = shown ? (shown.unit ?? "") : commonBenchmarkUnit(measured);
     setCheckedByGroup((prev) => ({
       ...prev,
-      [groupKey]: openFiltered.map((s) => s.id),
+      [groupKey]: measured.filter((s) => (s.unit ?? "") === unit).map((s) => s.id),
     }));
   };
   const clearAllChecked = () => {
@@ -1892,27 +2071,44 @@ function BenchmarksTabContent({
   };
 
   const supportsOverlay =
-    openFiltered.length >= 2 &&
+    measured.length >= 2 &&
     (selectedGroup === "__all__" || (activeGroupObj?.overlayDefault ?? true));
   const soloSuite = useMemo(() => {
     if (soloSuiteId) {
       return (
         filteredSuites.find((s) => s.id === soloSuiteId) ??
+        measured[0] ??
         openFiltered[0] ??
-        filteredSuites[0] ??
         null
       );
     }
     if (!supportsOverlay) {
-      return openFiltered[0] ?? filteredSuites[0] ?? null;
+      return measured[0] ?? openFiltered[0] ?? null;
     }
     return null;
-  }, [soloSuiteId, filteredSuites, openFiltered, supportsOverlay]);
+  }, [soloSuiteId, filteredSuites, measured, openFiltered, supportsOverlay]);
 
   const popupSuite = useMemo(
     () => (graphPopupSuiteId ? suites.find((s) => s.id === graphPopupSuiteId) ?? null : null),
     [graphPopupSuiteId, suites],
   );
+
+  const query = searchQuery.trim();
+  const sealedOnly = isSealedOnly(filteredSuites);
+  const sealedBeside = filteredSuites.length - openFiltered.length;
+  // why: what was typed may match in another group than the one on screen
+  const matchesElsewhere =
+    query && filteredSuites.length === 0
+      ? filterBenchmarks(suites, "__all__", query, skillGroups).length
+      : 0;
+
+  if (suites.length === 0) {
+    return (
+      <div className="progress-panel bench-empty-state" data-bench-empty="no-data">
+        <p>{NO_BENCHMARKS_TEXT}</p>
+      </div>
+    );
+  }
 
   const activePillList =
     mode === "table" && tableGroupBy === "origin" ? originGroups : skillGroups;
@@ -1920,7 +2116,7 @@ function BenchmarksTabContent({
     mode === "table" && tableGroupBy === "origin" ? selectedOrigin : selectedGroup;
 
   return (
-    <div className="bench-tab-stack">
+    <div className="bench-tab-stack" ref={rootRef}>
       <div className="bench-toolbar-row">
         <div
           className="bench-cat-pills"
@@ -1936,6 +2132,8 @@ function BenchmarksTabContent({
               key={grp.id}
               type="button"
               className={`bench-cat-pill ${activePillSelection.toLowerCase() === grp.name.toLowerCase() ? "active" : ""}`}
+              aria-pressed={activePillSelection.toLowerCase() === grp.name.toLowerCase()}
+              data-bench-group={grp.id}
               title={grp.metricNote ?? grp.name}
               onClick={() => {
                 if (mode === "table" && tableGroupBy === "origin") {
@@ -1946,13 +2144,15 @@ function BenchmarksTabContent({
                 }
               }}
             >
-              {grp.name} <span className="bench-cat-cnt mono">{grp.suites.length}</span>
+              {grp.name} <span className="bench-cat-cnt">{grp.suites.length}</span>
             </button>
           ))}
           {activePillList.length > 1 && (
             <button
               type="button"
               className={`bench-cat-pill ${activePillSelection === "__all__" ? "active" : ""}`}
+              aria-pressed={activePillSelection === "__all__"}
+              data-bench-group="__all__"
               onClick={() => {
                 if (mode === "table" && tableGroupBy === "origin") {
                   setSelectedOrigin("__all__");
@@ -1962,7 +2162,7 @@ function BenchmarksTabContent({
                 }
               }}
             >
-              All <span className="bench-cat-cnt mono">{suites.length}</span>
+              All <span className="bench-cat-cnt">{suites.length}</span>
             </button>
           )}
         </div>
@@ -2001,7 +2201,7 @@ function BenchmarksTabContent({
               className="bench-search-input"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter…"
+              placeholder="Find a benchmark or rival"
               aria-label="Filter benchmarks or competitors"
             />
           )}
@@ -2009,12 +2209,47 @@ function BenchmarksTabContent({
       </div>
 
       {filteredSuites.length === 0 ? (
-        <div className="progress-panel">
-          <p className="bench-empty-copy">No benchmarks match &ldquo;{searchQuery}&rdquo;.</p>
+        <div className="progress-panel bench-empty-state" data-bench-empty="no-match">
+          {query ? (
+            <>
+              <p>
+                No benchmarks match &ldquo;{query}&rdquo;
+                {matchesElsewhere > 0 && ` in this group. ${matchesElsewhere} in other groups do`}.
+              </p>
+              <div className="bench-empty-actions">
+                {matchesElsewhere > 0 && (
+                  <button
+                    type="button"
+                    className="bench-graph-btn"
+                    data-action="search-all-benchmarks"
+                    onClick={() => {
+                      setSelectedGroup("__all__");
+                      setSelectedOrigin("__all__");
+                    }}
+                  >
+                    Search all groups
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="bench-graph-btn"
+                  data-action="clear-bench-filter"
+                  onClick={() => setSearchQuery("")}
+                >
+                  Clear filter
+                </button>
+              </div>
+            </>
+          ) : (
+            <p>There are no benchmarks in this group right now.</p>
+          )}
         </div>
+      ) : sealedOnly && mode === "graph" ? (
+        <SealedBenchmarks suites={filteredSuites} />
       ) : mode === "table" ? (
         <BenchmarkTableView
           groups={filteredGroups}
+          skillGroups={skillGroups}
           groupBy={tableGroupBy}
           ourLabel={ourLabel}
           crew={crew}
@@ -2041,8 +2276,8 @@ function BenchmarksTabContent({
       ) : (
         <MultiBenchmarkOverlayView
           groupName={activeGroupObj?.name ?? "All Benchmarks"}
-          groupNote={activeGroupObj?.metricNote ?? "Overlay any benchmarks to compare trajectories"}
-          candidateSuites={filteredSuites}
+          groupNote={activeGroupObj?.metricNote ?? null}
+          candidateSuites={measured}
           checkedIds={checkedSet}
           onToggleChecked={toggleChecked}
           onSelectAll={selectAllChecked}
@@ -2050,6 +2285,20 @@ function BenchmarksTabContent({
           onSoloSuite={(id) => setSoloSuiteId(id)}
           ourLabel={ourLabel}
         />
+      )}
+
+      {filteredSuites.length > 0 && !sealedOnly && mode === "graph" && sealedBeside > 0 && (
+        <p className="bench-sealed-beside">
+          <LockIcon size={12} className="progress-lock-icon" />
+          {sealedBeside === 1 ? "1 more benchmark is" : `${sealedBeside} more benchmarks are`} sealed
+          until the final evaluation.
+        </p>
+      )}
+      {sealedOnly && mode === "table" && (
+        <p className="bench-sealed-beside" data-bench-sealed-note>
+          <LockIcon size={12} className="progress-lock-icon" />
+          Sealed until the final evaluation, so there are no scores to show yet.
+        </p>
       )}
 
       {popupSuite && (
@@ -2090,12 +2339,17 @@ function CompactConvergenceStrip({
     ];
   }, [nodes]);
 
+  const [stripRef, stripWidth] = useChartWidth();
+  const labelW =
+    6.6 * Math.max(...effectiveNodes.map((n) => Math.max(n.label.length, n.score_label?.length ?? 0)));
+  const padX = Math.max(44, Math.ceil(labelW / 2) + 6);
+  // why: the steps share the width there is, and only a build with many of them scrolls sideways
   const stepW = Math.max(
-    185,
-    Math.min(235, Math.floor(690 / Math.max(2, effectiveNodes.length - 1))),
+    118,
+    Math.ceil(labelW) + 18,
+    Math.min(235, Math.floor((stripWidth - padX * 2) / Math.max(1, effectiveNodes.length - 1))),
   );
-  const padX = 76;
-  const svgW = Math.max(820, padX * 2 + (effectiveNodes.length - 1) * stepW);
+  const svgW = Math.max(stripWidth, padX * 2 + (effectiveNodes.length - 1) * stepW);
 
   const nodeX = new Map<string, number>();
   effectiveNodes.forEach((n, idx) => nodeX.set(n.id, padX + idx * stepW));
@@ -2109,8 +2363,9 @@ function CompactConvergenceStrip({
   const finalEndX = padX + (effectiveNodes.length - 1) * stepW;
 
   const { branches, spineY, svgH, hiddenRetiredCount } = useMemo(() => {
-    const upperSlots = new Map<string, number>();
-    const lowerSlots = new Map<string, number>();
+    /** The x each lane is taken up to, above and below the line. */
+    const upperLanes: number[] = [];
+    const lowerLanes: number[] = [];
     const nonQueued = ideas.filter((idea) => normalizeIdeaStage(idea) !== "queued").slice(0, 14);
     const lowerCandidates = nonQueued.filter((i) => {
       const st = normalizeIdeaStage(i);
@@ -2161,20 +2416,15 @@ function CompactConvergenceStrip({
               : null;
       const targetX = targetId ? nodeX.get(targetId) ?? null : null;
 
-      const slotMap = isLower ? lowerSlots : upperSlots;
-      const laneIdx = slotMap.get(fromId) ?? 0;
-      slotMap.set(fromId, laneIdx + 1);
-
       const endX =
         targetX != null && targetX > fromX + 30
           ? targetX
-          : Math.min(svgW - 50, fromX + 158 + laneIdx * 14);
+          : Math.min(svgW - 14, fromX + Math.max(labelW / 2 + 78, stepW - 10));
 
       return {
         idea,
         stage,
         isLower,
-        laneIdx,
         fromX,
         endX,
         mergesBack:
@@ -2183,25 +2433,37 @@ function CompactConvergenceStrip({
       };
     });
 
-    const maxUpper = Math.max(1, ...Array.from(upperSlots.values()));
-    const maxLower = Math.max(1, ...Array.from(lowerSlots.values()));
-    const laneStep = 20;
-    const computedSpineY = 22 + maxUpper * laneStep + 6;
-    const lowerStartOffset = 40;
-    const computedSvgH = computedSpineY + lowerStartOffset + (maxLower - 1) * laneStep + 22;
+    // why: a branch takes the first lane that is free where it starts, so no two titles are drawn over each other
+    const placed = raw
+      .slice()
+      .sort((a, b) => a.fromX - b.fromX)
+      .map((item) => {
+        const lanes = item.isLower ? lowerLanes : upperLanes;
+        const free = lanes.findIndex((takenTo) => takenTo <= item.fromX + 1);
+        const laneIdx = free >= 0 ? free : lanes.length;
+        lanes[laneIdx] = item.endX;
+        return { ...item, laneIdx };
+      });
+    const laneStep = 60;
+    const computedSpineY = 73 + Math.max(0, upperLanes.length - 1) * laneStep;
+    const lowerStartOffset = 58;
+    const computedSvgH =
+      lowerLanes.length > 0
+        ? computedSpineY + lowerStartOffset + (lowerLanes.length - 1) * laneStep + 52
+        : computedSpineY + 42;
 
     return {
-      branches: raw.map((item) => ({
+      branches: placed.map((item) => ({
         ...item,
         branchY: item.isLower
           ? computedSpineY + lowerStartOffset + item.laneIdx * laneStep
-          : computedSpineY - 22 - item.laneIdx * laneStep,
+          : computedSpineY - 24 - item.laneIdx * laneStep,
       })),
       spineY: computedSpineY,
       svgH: computedSvgH,
       hiddenRetiredCount: hiddenRetired,
     };
-  }, [ideas, effectiveNodes, lastSolidIdx, nodeX, padX, svgW, showAllRetired]);
+  }, [ideas, effectiveNodes, lastSolidIdx, nodeX, padX, svgW, stepW, labelW, showAllRetired]);
 
   const stageColor = (stage: IdeaStage): string => {
     switch (stage) {
@@ -2219,7 +2481,7 @@ function CompactConvergenceStrip({
 
   return (
     <div className="lineage-svg-wrap">
-      <div className="lineage-svg-scroll">
+      <div className="lineage-svg-scroll" ref={stripRef}>
         <svg
           className="lineage-svg"
           width={svgW}
@@ -2252,15 +2514,22 @@ function CompactConvergenceStrip({
           {branches.map((b) => {
             const color = stageColor(b.stage);
             const selected = selectedIdeaId === b.idea.id;
-            const startX = b.isLower ? b.fromX + 16 : b.fromX + 9;
+            // why: a branch below leaves beside its step's name, not through it
+            const startX = b.isLower ? b.fromX + labelW / 2 : b.fromX + 9;
             const bend1X = startX + 18;
             const bend2X = b.endX - 18;
             const pathD = b.mergesBack
               ? `M ${startX} ${spineY} C ${bend1X} ${spineY}, ${bend1X} ${b.branchY}, ${bend1X + 14} ${b.branchY} L ${Math.max(bend1X + 14, bend2X)} ${b.branchY} C ${b.endX - 6} ${b.branchY}, ${b.endX - 6} ${spineY}, ${b.endX} ${spineY}`
               : `M ${startX} ${spineY} C ${bend1X} ${spineY}, ${bend1X} ${b.branchY}, ${bend1X + 14} ${b.branchY} L ${b.endX} ${b.branchY}`;
             const nodeCx = b.mergesBack ? b.midX : b.endX;
-            const shortTitle =
-              b.idea.title.length > 26 ? `${b.idea.title.slice(0, 25)}…` : b.idea.title;
+            const titleX = b.isLower ? (startX + 30 + b.endX) / 2 : b.midX;
+            const titleLines = wrapTitle(
+              b.idea.title,
+              Math.max(14, Math.floor((b.endX - b.fromX - 6) / 6.1)),
+            );
+            const titleY = b.isLower
+              ? b.branchY + 16
+              : b.branchY - 8 - (titleLines.length - 1) * 14;
             return (
               <g
                 key={b.idea.id}
@@ -2288,7 +2557,7 @@ function CompactConvergenceStrip({
                     x={nodeCx + 4}
                     y={b.branchY + 3.5}
                     fill={color}
-                    fontSize="11"
+                    fontSize="12"
                     fontWeight="700"
                   >
                     ×
@@ -2304,13 +2573,15 @@ function CompactConvergenceStrip({
                   />
                 )}
                 <text
-                  x={b.midX}
-                  y={b.isLower ? b.branchY + 12 : b.branchY - 6}
                   textAnchor="middle"
-                  className="lineage-branch-title bench-svg-halo"
-                  fill={selected ? color : "var(--ink-secondary)"}
+                  className={`lineage-branch-title bench-svg-halo ${selected ? "is-selected" : ""}`}
                 >
-                  {shortTitle}
+                  <title>{b.idea.title}</title>
+                  {titleLines.map((line, i) => (
+                    <tspan key={i} x={titleX} y={titleY + i * 14}>
+                      {line}
+                    </tspan>
+                  ))}
                 </text>
               </g>
             );
@@ -2330,16 +2601,17 @@ function CompactConvergenceStrip({
                   strokeWidth="1.8"
                 />
                 <text
-                  x={cx}
-                  y={spineY + 15}
                   textAnchor="middle"
-                  className={`lineage-node-label ${isCurrent ? "is-current" : ""}`}
-                  fill={
-                    n.projected ? "var(--ok)" : isCurrent ? "var(--ink)" : "var(--ink-secondary)"
-                  }
+                  className={`lineage-node-label ${isCurrent ? "is-current" : ""} ${n.projected ? "is-projected" : ""}`}
                 >
-                  {n.label}
-                  {n.score_label ? ` ${n.score_label}` : ""}
+                  <tspan x={cx} y={spineY + 19}>
+                    {n.label}
+                  </tspan>
+                  {n.score_label && (
+                    <tspan x={cx} y={spineY + 34} className="lineage-node-score">
+                      {n.score_label}
+                    </tspan>
+                  )}
                 </text>
               </g>
             );
@@ -2350,12 +2622,12 @@ function CompactConvergenceStrip({
         <div className="lineage-collapse-bar">
           <button
             type="button"
-            className="bench-link-btn mono"
+            className="bench-link-btn"
             onClick={() => setShowAllRetired((v) => !v)}
           >
             {showAllRetired
-              ? "Collapse extra lanes ▴"
-              : `+${hiddenRetiredCount} more retired/review branch${hiddenRetiredCount === 1 ? "" : "es"} ▾`}
+              ? "Show fewer ▴"
+              : `Show ${hiddenRetiredCount} more in review or retired ▾`}
           </button>
         </div>
       )}
@@ -2378,12 +2650,14 @@ function IdeasTabContent({
   crew,
   focusedIdeaId,
   onClearFocusedIdea,
+  writing,
   onSelectWorker,
   onJumpToBenchmark,
 }: {
   readonly progress: MissionProgress;
   readonly suites: readonly BenchmarkSuite[];
   readonly crew: readonly ProgressCrewRef[];
+  readonly writing: WritingContext;
   readonly focusedIdeaId: string | null;
   readonly onClearFocusedIdea: () => void;
   readonly onSelectWorker?: ((workerId: string) => void) | undefined;
@@ -2397,14 +2671,24 @@ function IdeasTabContent({
   const [graphVisible, setGraphVisible] = useState(lineage.length > 0);
   const [gapsOpen, setGapsOpen] = useState(true);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [scrollToIdeaId, setScrollToIdeaId] = useState<string | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!focusedIdeaId) return;
     setFilter("all");
     setQuery("");
     setExpandedId(focusedIdeaId);
+    setScrollToIdeaId(focusedIdeaId);
     onClearFocusedIdea();
   }, [focusedIdeaId, onClearFocusedIdea]);
+
+  useEffect(() => {
+    if (scrollToIdeaId) {
+      scrollRowIntoView(rootRef.current, "ideaRow", scrollToIdeaId);
+      setScrollToIdeaId(null);
+    }
+  }, [scrollToIdeaId]);
 
   const suiteById = useMemo(() => {
     const m = new Map<string, BenchmarkSuite>();
@@ -2519,25 +2803,30 @@ function IdeasTabContent({
   ];
 
   return (
-    <div className="lineage-stack">
+    <div className="lineage-stack" ref={rootRef}>
       {lineage.length > 0 && (
         <section className="progress-panel lineage-strip-panel" aria-label="Build lineage">
           <div className="progress-panel-head">
             <div className="bench-head-inline bench-head-grow">
               <h3 className="progress-panel-title">Lineage</h3>
-              <span className="progress-panel-sub mono">
-                {lineage
-                  .map((n) => `${n.label}${n.score_label ? ` (${n.score_label})` : ""}`)
-                  .join(" → ")}
-              </span>
+              {!graphVisible && (
+                <span className="progress-panel-sub">
+                  {lineage
+                    .map((n) => `${n.label}${n.score_label ? ` (${n.score_label})` : ""}`)
+                    .join(" → ")}
+                </span>
+              )}
             </div>
             <div className="bench-head-inline bench-head-fixed">
               <div className="lineage-legend">
                 <span className="lineage-leg-item">
-                  <span className="progress-tone-dot tone-ok" /> Adopted/Ready
+                  <span className="progress-tone-dot tone-ok" /> Adopted or ready
                 </span>
                 <span className="lineage-leg-item">
-                  <span className="progress-tone-dot tone-warn" /> Review/Test
+                  <span className="progress-tone-dot tone-accent" /> Testing
+                </span>
+                <span className="lineage-leg-item">
+                  <span className="progress-tone-dot tone-warn" /> In review
                 </span>
                 <span className="lineage-leg-item">
                   <span className="progress-tone-dot tone-danger" /> Retired
@@ -2572,7 +2861,7 @@ function IdeasTabContent({
             <div className="bench-head-inline">
               <h3 className="progress-panel-title">Open gaps ({gapOwnership.length})</h3>
               {unownedGapCount > 0 && (
-                <span className="gap-unowned-badge mono">{unownedGapCount} with no owner</span>
+                <span className="gap-unowned-badge">{unownedGapCount} with no owner</span>
               )}
             </div>
             <button
@@ -2602,7 +2891,7 @@ function IdeasTabContent({
                           className="bench-prov-xref"
                           onClick={() => onJumpToBenchmark?.(bid)}
                         >
-                          {suite ? shortBenchmarkLabel(suite.name, 18) : bid}
+                          {suite?.name ?? bid}
                         </button>
                       );
                     })}
@@ -2645,7 +2934,7 @@ function IdeasTabContent({
               className={`bench-cat-pill ${filter === chip.key ? "active" : ""} ${chip.warn && filter !== chip.key ? "pill-unclaimed-hint" : ""}`}
               onClick={() => setFilter(chip.key)}
             >
-              {chip.label} <span className="bench-cat-cnt mono">{chip.count}</span>
+              {chip.label} <span className="bench-cat-cnt">{chip.count}</span>
             </button>
           ))}
         </div>
@@ -2654,7 +2943,7 @@ function IdeasTabContent({
           className="bench-search-input"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="Filter ideas or agents…"
+          placeholder="Find an idea or agent"
           aria-label="Filter ideas or assigned agents"
         />
       </div>
@@ -2665,7 +2954,7 @@ function IdeasTabContent({
             <thead>
               <tr>
                 <th className="col-stage">Stage</th>
-                <th className="col-idea">Idea &amp; Plan</th>
+                <th className="col-idea">Idea and plan</th>
                 <th className="col-owner">Assigned</th>
                 <th className="num col-result">Result</th>
               </tr>
@@ -2674,7 +2963,9 @@ function IdeasTabContent({
               {filteredIdeas.length === 0 ? (
                 <tr>
                   <td colSpan={4} className="ideas-empty-cell">
-                    No ideas match this filter.
+                    {query.trim()
+                      ? `No ideas match “${query.trim()}”.`
+                      : "No ideas here right now."}
                   </td>
                 </tr>
               ) : (
@@ -2703,6 +2994,7 @@ function IdeasTabContent({
                       clickableAgent={clickableAgent}
                       suiteById={suiteById}
                       gapById={gapById}
+                      writing={writing}
                       onToggleExpand={() =>
                         setExpandedId((prev) => (prev === idea.id ? null : idea.id))
                       }
@@ -2734,6 +3026,7 @@ function IdeaTableRow({
   clickableAgent,
   suiteById,
   gapById,
+  writing,
   onToggleExpand,
   onOpenWorker,
   onJumpToBenchmark,
@@ -2747,6 +3040,7 @@ function IdeaTableRow({
   readonly clickableAgent: boolean;
   readonly suiteById: ReadonlyMap<string, BenchmarkSuite>;
   readonly gapById: ReadonlyMap<string, ProgressGap>;
+  readonly writing: WritingContext;
   readonly onToggleExpand: () => void;
   readonly onOpenWorker?: (() => void) | undefined;
   readonly onJumpToBenchmark?: ((suiteId: string) => void) | undefined;
@@ -2755,6 +3049,7 @@ function IdeaTableRow({
     <>
       <tr
         className={`idea-op-row ${expanded ? "is-expanded" : ""}`}
+        data-idea-row={idea.id}
         onClick={onToggleExpand}
       >
         <td className="col-stage">
@@ -2764,8 +3059,18 @@ function IdeaTableRow({
         </td>
         <td className="col-idea">
           <div className="idea-cell-line">
-            <span className="idea-cell-title">{idea.title}</span>
-            <span className="idea-cell-sub">{idea.plan || idea.summary}</span>
+            <button
+              type="button"
+              className="idea-cell-title"
+              aria-expanded={expanded}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleExpand();
+              }}
+            >
+              {idea.title}
+            </button>
+            {!expanded && <span className="idea-cell-sub">{idea.plan || idea.summary}</span>}
           </div>
         </td>
         <td className="col-owner" onClick={(e) => e.stopPropagation()}>
@@ -2791,13 +3096,12 @@ function IdeaTableRow({
             </div>
           ) : (
             <span className="idea-unclaimed-pill" title="No agent has claimed this idea yet">
-              ○ Unclaimed
+              Unclaimed
             </span>
           )}
         </td>
         <td
-          className={`num col-result mono idea-res-${stage}`}
-          title={idea.result_label ?? undefined}
+          className={`num col-result idea-res-${stage}`}
         >
           {idea.result_label || "—"}
         </td>
@@ -2807,21 +3111,7 @@ function IdeaTableRow({
           <td colSpan={4}>
             <div className="idea-detail-box">
               <div className="idea-detail-copy">
-                {idea.plan && (
-                  <p>
-                    <strong>Plan:</strong> {idea.plan}
-                  </p>
-                )}
-                {idea.summary && (
-                  <p>
-                    <strong>Notes:</strong> {idea.summary}
-                  </p>
-                )}
-                {idea.kill_bar && (
-                  <p className="idea-kill-bar">
-                    <strong>Pre-registered kill bar:</strong> {idea.kill_bar}
-                  </p>
-                )}
+                <IdeaWriting idea={idea} writing={writing} />
                 {((idea.target_benchmark_ids?.length ?? 0) > 0 ||
                   (idea.gap_ids?.length ?? 0) > 0) && (
                   <div className="idea-xref-row">
@@ -2834,7 +3124,7 @@ function IdeaTableRow({
                           className="bench-prov-xref"
                           onClick={() => onJumpToBenchmark?.(bid)}
                         >
-                          Benchmark: {suite ? shortBenchmarkLabel(suite.name, 22) : bid}
+                          Benchmark: {suite?.name ?? bid}
                         </button>
                       );
                     })}
@@ -2849,317 +3139,11 @@ function IdeaTableRow({
                   </div>
                 )}
               </div>
-              {idea.trail && idea.trail.length > 0 && (
-                <div className="idea-detail-trail" aria-label="Role handoff trail">
-                  <span className="idea-trail-lbl">Handoff:</span>
-                  {idea.trail.map((r, i) => (
-                    <span className="idea-trail-step" key={`${r}-${i}`}>
-                      {i > 0 && <span className="lineage-trail-arrow">→</span>}
-                      <RoleChip role={r} />
-                    </span>
-                  ))}
-                </div>
-              )}
             </div>
           </td>
         </tr>
       )}
     </>
-  );
-}
-
-/* -------------------------------------------------------------------------
- * Brief Tab — Current Implementation + Unified Learnings (AHAs, Myths & Findings)
- * ------------------------------------------------------------------------- */
-
-type UnifiedLearningKind = "aha" | "myth" | "testing" | "finding";
-
-interface UnifiedLearningEntry {
-  readonly id: string;
-  readonly kind: UnifiedLearningKind;
-  readonly badgeLabel: string;
-  readonly title: string;
-  readonly rightTag: string;
-  readonly body: string | null;
-  readonly foundBy: string | null;
-  readonly foundByRole: WorkerRole | null;
-  readonly filePath: string | null;
-  readonly url: string | null;
-  readonly ideaId: string | null;
-}
-
-function BriefTabContent({
-  brief,
-  learnings,
-  research,
-  ideas,
-  onOpenWorkspaceFile,
-  onJumpToIdea,
-}: {
-  readonly brief: ProgressBrief | null | undefined;
-  readonly learnings: readonly ProgressLearning[];
-  readonly research: ProgressResearch | null | undefined;
-  readonly ideas: readonly ProgressIdea[];
-  readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
-  readonly onJumpToIdea?: ((ideaId: string) => void) | undefined;
-}) {
-  const [filter, setFilter] = useState<"all" | "aha" | "myth" | "finding">("all");
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-
-  const ideaById = useMemo(() => {
-    const m = new Map<string, ProgressIdea>();
-    for (const i of ideas) m.set(i.id, i);
-    return m;
-  }, [ideas]);
-
-  const unifiedEntries = useMemo<readonly UnifiedLearningEntry[]>(() => {
-    const out: UnifiedLearningEntry[] = [];
-    for (const item of learnings) {
-      const kind: UnifiedLearningKind =
-        item.verdict === "proven"
-          ? "aha"
-          : item.verdict === "testing"
-            ? "testing"
-            : "myth";
-      out.push({
-        id: `learn-${item.id}`,
-        kind,
-        badgeLabel: kind === "aha" ? "AHA" : kind === "testing" ? "Test" : "Myth",
-        title: item.title,
-        rightTag: item.impact_label,
-        body: item.details ?? null,
-        foundBy: null,
-        foundByRole: null,
-        filePath: null,
-        url: null,
-        ideaId: item.idea_id ?? null,
-      });
-    }
-    for (const f of research?.findings ?? []) {
-      out.push({
-        id: `find-${f.id}`,
-        kind: "finding",
-        badgeLabel: f.source_kind,
-        title: f.title,
-        rightTag: f.source_origin || "Research",
-        body: f.takeaway,
-        foundBy: f.found_by ?? null,
-        foundByRole: f.found_by_role ?? null,
-        filePath: f.file_path ?? null,
-        url: f.url ?? null,
-        ideaId: null,
-      });
-    }
-    return out;
-  }, [learnings, research]);
-
-  const ahaCount = unifiedEntries.filter((e) => e.kind === "aha").length;
-  const mythCount = unifiedEntries.filter((e) => e.kind === "myth").length;
-  const findingCount = unifiedEntries.filter((e) => e.kind === "finding").length;
-
-  const visibleEntries = useMemo(() => {
-    if (filter === "all") return unifiedEntries;
-    return unifiedEntries.filter((e) => e.kind === filter);
-  }, [unifiedEntries, filter]);
-
-  const coverageSummary = useMemo(() => {
-    const parts: string[] = [];
-    for (const st of (research?.stats ?? []).slice(0, 4)) {
-      parts.push(`${st.value} ${st.label.toLowerCase()}`);
-    }
-    if (parts.length === 0 && research?.sources && research.sources.length > 0) {
-      for (const s of research.sources.slice(0, 4)) {
-        parts.push(`${s.count} ${s.kind.toLowerCase()}`);
-      }
-    }
-    return parts.join(" · ");
-  }, [research]);
-
-  const twoCol = Boolean(brief && unifiedEntries.length > 0);
-
-  return (
-    <div className={twoCol ? "brief-grid" : "brief-grid-single"}>
-      {brief && (
-        <section className="progress-panel brief-impl-panel" aria-label="Current implementation">
-          <div className="progress-panel-head">
-            <h3 className="progress-panel-title">Current Implementation</h3>
-            <span className="brief-version-pill mono">{brief.version}</span>
-          </div>
-          <p className="brief-summary-text">{brief.summary}</p>
-
-          {brief.specs && brief.specs.length > 0 && (
-            <div className="brief-spec-grid">
-              {brief.specs.map((spec, idx) => (
-                <div className="brief-spec-tile" key={`${spec.label}-${idx}`}>
-                  <span className="brief-spec-lbl">{spec.label}</span>
-                  <span className={`brief-spec-val mono tone-${toneClassSuffix(spec.tone)}`}>
-                    {spec.value}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {brief.components && brief.components.length > 0 && (
-            <div className="brief-section">
-              <div className="brief-subhead">Active building blocks</div>
-              <div className="brief-comp-list">
-                {brief.components.map((comp, idx) => (
-                  <div className="brief-comp-row" key={`${comp.name}-${idx}`}>
-                    <span className="brief-comp-name">{comp.name}</span>
-                    <span className="brief-comp-detail">{comp.detail}</span>
-                    {comp.status && (
-                      <span className={`brief-comp-stat mono tone-${toneClassSuffix(comp.tone)}`}>
-                        {comp.status}
-                      </span>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </section>
-      )}
-
-      {unifiedEntries.length > 0 && (
-        <section className="progress-panel brief-aha-panel" aria-label="Learnings and findings">
-          <div className="progress-panel-head">
-            <h3 className="progress-panel-title">Learnings</h3>
-            <div className="bench-submode-pills" role="group" aria-label="Filter learnings">
-              <button
-                type="button"
-                className={`bench-submode-pill ${filter === "all" ? "active" : ""}`}
-                onClick={() => setFilter("all")}
-              >
-                All {unifiedEntries.length}
-              </button>
-              {ahaCount > 0 && (
-                <button
-                  type="button"
-                  className={`bench-submode-pill ${filter === "aha" ? "active" : ""}`}
-                  onClick={() => setFilter("aha")}
-                >
-                  AHAs {ahaCount}
-                </button>
-              )}
-              {mythCount > 0 && (
-                <button
-                  type="button"
-                  className={`bench-submode-pill ${filter === "myth" ? "active" : ""}`}
-                  onClick={() => setFilter("myth")}
-                >
-                  Myths {mythCount}
-                </button>
-              )}
-              {findingCount > 0 && (
-                <button
-                  type="button"
-                  className={`bench-submode-pill ${filter === "finding" ? "active" : ""}`}
-                  onClick={() => setFilter("finding")}
-                >
-                  Findings {findingCount}
-                </button>
-              )}
-            </div>
-          </div>
-          {coverageSummary && (
-            <div className="learnings-coverage-sub mono">{coverageSummary}</div>
-          )}
-
-          <div className="aha-list">
-            {visibleEntries.map((item) => {
-              const isExpanded = expandedId === item.id;
-              const toneClass =
-                item.kind === "aha"
-                  ? "verdict-proven"
-                  : item.kind === "myth"
-                    ? "verdict-disproven"
-                    : item.kind === "testing"
-                      ? "verdict-testing"
-                      : "verdict-finding";
-              const linkedIdea = item.ideaId ? ideaById.get(item.ideaId) : undefined;
-
-              return (
-                <div
-                  key={item.id}
-                  className={`aha-row ${toneClass} ${item.body ? "is-clickable" : ""}`}
-                  onClick={() => {
-                    if (item.body) {
-                      setExpandedId((prev) => (prev === item.id ? null : item.id));
-                    }
-                  }}
-                >
-                  <div className="aha-row-top">
-                    <span className={`aha-verdict-tag ${toneClass}`}>{item.badgeLabel}</span>
-                    {item.filePath && onOpenWorkspaceFile ? (
-                      <button
-                        type="button"
-                        className="aha-title-link"
-                        title={`Open ${item.filePath}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenWorkspaceFile(item.filePath!);
-                        }}
-                      >
-                        {item.title}
-                      </button>
-                    ) : item.url ? (
-                      <a
-                        className="aha-title-link"
-                        href={item.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {item.title} ↗
-                      </a>
-                    ) : (
-                      <span className="aha-title">{item.title}</span>
-                    )}
-                    <span className={`aha-impact mono ${toneClass}`}>{item.rightTag}</span>
-                  </div>
-                  {item.body && (
-                    <p className={`aha-details ${isExpanded ? "" : "aha-details-clamp"}`}>
-                      {item.body}
-                    </p>
-                  )}
-                  {(item.foundBy || linkedIdea || item.filePath) && (
-                    <div className="aha-meta-row" onClick={(e) => e.stopPropagation()}>
-                      {item.foundBy && (
-                        <span className="rf-by-wrap">
-                          <span className="rf-by-name">{item.foundBy}</span>
-                          {item.foundByRole && item.foundByRole !== "general" && (
-                            <RoleChip role={item.foundByRole} />
-                          )}
-                        </span>
-                      )}
-                      {linkedIdea && onJumpToIdea && (
-                        <button
-                          type="button"
-                          className="bench-prov-xref is-idea"
-                          onClick={() => onJumpToIdea(linkedIdea.id)}
-                        >
-                          Idea: {linkedIdea.title}
-                        </button>
-                      )}
-                      {item.filePath && onOpenWorkspaceFile && (
-                        <button
-                          type="button"
-                          className="bench-prov-link-btn mono"
-                          onClick={() => onOpenWorkspaceFile(item.filePath!)}
-                        >
-                          {item.filePath}
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      )}
-    </div>
   );
 }
 
@@ -3176,11 +3160,11 @@ function SealedVaultInlineDrawer({
     <div className="vault-inline-drawer" role="region" aria-label="Sealed holdout vaults">
       {splits.map((s) => (
         <div key={s.id} className="vault-inline-item">
-          <LockIcon size={10} className="progress-lock-icon" />
+          <LockIcon size={12} className="progress-lock-icon" />
           <span className="vault-inline-name">{s.title}</span>
-          {s.vault_path && <span className="vault-inline-path mono">{s.vault_path}</span>}
+          {s.vault_path && <span className="vault-inline-path">{s.vault_path}</span>}
           <span className="vault-inline-sub">{s.subtitle}</span>
-          <span className="vault-inline-status mono">{s.status_label}</span>
+          <span className="vault-inline-status">{s.status_label}</span>
         </div>
       ))}
     </div>
@@ -3197,6 +3181,9 @@ export const MissionProgressSheet = memo(function MissionProgressSheet({
   onClose,
   crew = [],
   roleRouting,
+  roleRoutingSource,
+  sharedDir,
+  resolveWorkspaceRawUrl,
   onSelectWorker,
   onOpenWorkspaceFile,
   onOpenRoleRouting,
@@ -3222,10 +3209,12 @@ export const MissionProgressSheet = memo(function MissionProgressSheet({
   const [vaultsExpanded, setVaultsExpanded] = useState(false);
   const [focusedSuiteId, setFocusedSuiteId] = useState<string | null>(null);
   const [focusedIdeaId, setFocusedIdeaId] = useState<string | null>(null);
+  const [openLearningId, setOpenLearningId] = useState<string | null>(null);
   const [graphModalOpen, setGraphModalOpen] = useState(false);
 
   useEffect(() => {
     setVaultsExpanded(false);
+    setOpenLearningId(null);
     setActiveTab("benchmarks");
     setFocusedSuiteId(null);
     setFocusedIdeaId(null);
@@ -3237,23 +3226,43 @@ export const MissionProgressSheet = memo(function MissionProgressSheet({
     }
   }, [tabs, activeTab]);
 
+  const effectiveTab = tabs.some((t) => t.id === activeTab)
+    ? activeTab
+    : (tabs[0]?.id ?? "benchmarks");
+  const readingLearning = effectiveTab === "brief" && openLearningId !== null;
   useEffect(() => {
     if (!open) return;
     function onKey(e: KeyboardEvent) {
-      if (e.defaultPrevented || graphModalOpen) return;
-      if (e.key === "Escape") onClose();
+      if (e.defaultPrevented || graphModalOpen || e.key !== "Escape") return;
+      // why: Escape steps back from a learning to the Brief before it closes the sheet
+      if (readingLearning) setOpenLearningId(null);
+      else onClose();
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose, graphModalOpen]);
+  }, [open, onClose, graphModalOpen, readingLearning]);
 
-  if (!open || !progress || tabs.length === 0) {
+  const missionId = progress?.mission_id;
+  const writing = useMemo<WritingContext>(
+    () => ({
+      missionId,
+      sharedDir,
+      resolveWorkspaceRawUrl,
+      onOpenWorkspaceFile: onOpenWorkspaceFile
+        ? (relPath) => {
+            onOpenWorkspaceFile(relPath);
+            onClose();
+          }
+        : undefined,
+    }),
+    [missionId, sharedDir, resolveWorkspaceRawUrl, onOpenWorkspaceFile, onClose],
+  );
+
+  if (!open || !progress) {
     return null;
   }
 
-  const effectiveTab = tabs.some((t) => t.id === activeTab) ? activeTab : tabs[0]!.id;
   const ourLabel = progress.our_label?.trim() || "Ours";
-  const configuredRoleCount = countCustomRoles(roleRouting);
 
   const handleJumpToBenchmark = (suiteId: string) => {
     setActiveTab("benchmarks");
@@ -3292,11 +3301,17 @@ export const MissionProgressSheet = memo(function MissionProgressSheet({
                   className={`progress-sheet-tab ${
                     selected ? "progress-sheet-tab-active" : ""
                   }`}
-                  onClick={() => setActiveTab(tab.id)}
+                  onClick={() => {
+                    setActiveTab(tab.id);
+                    // why: a click on the tab one is reading in leads back to its list
+                    if (selected) {
+                      setOpenLearningId(null);
+                    }
+                  }}
                 >
                   <span>{tab.label}</span>
                   {tab.count != null && (
-                    <span className="progress-sheet-tab-count mono">{tab.count}</span>
+                    <span className="progress-sheet-tab-count">{tab.count}</span>
                   )}
                 </button>
               );
@@ -3304,7 +3319,7 @@ export const MissionProgressSheet = memo(function MissionProgressSheet({
           </div>
 
           <div className="progress-sheet-actions">
-            {effectiveTab === "benchmarks" && (
+            {effectiveTab === "benchmarks" && suites.length > 0 && (
               <div className="bench-mode-seg" role="group" aria-label="Benchmark view mode">
                 <button
                   type="button"
@@ -3329,15 +3344,13 @@ export const MissionProgressSheet = memo(function MissionProgressSheet({
                 type="button"
                 className="sheet-routing-link"
                 data-action="open-role-routing-from-sheet"
-                title="Edit specialist model pools, councils & wildcards in the Crew header popover"
+                title="Choose which models agents may start for each role"
                 onClick={() => {
                   onClose();
                   onOpenRoleRouting();
                 }}
               >
-                <span>
-                  Roles{configuredRoleCount > 0 ? `: ${configuredRoleCount} custom` : ""}
-                </span>
+                <span>{rolesButtonLabel(roleRouting, roleRoutingSource)}</span>
                 <span aria-hidden="true">↗</span>
               </button>
             )}
@@ -3348,7 +3361,7 @@ export const MissionProgressSheet = memo(function MissionProgressSheet({
                 title="Sealed holdout vaults are hidden from crewmates until final evaluation"
                 onClick={() => setVaultsExpanded((v) => !v)}
               >
-                <LockIcon size={10} className="progress-lock-icon" />
+                <LockIcon size={12} className="progress-lock-icon" />
                 <span>{sealedSplits[0]?.status_label || `${sealedSplits.length} sealed`}</span>
               </button>
             )}
@@ -3359,7 +3372,8 @@ export const MissionProgressSheet = memo(function MissionProgressSheet({
           <SealedVaultInlineDrawer splits={sealedSplits} />
         )}
 
-        <div className="progress-sheet-body">
+        {/* why: a new body for each tab, so one tab never opens at the place another was scrolled to */}
+        <div className="progress-sheet-body" key={effectiveTab}>
           {effectiveTab === "benchmarks" && (
             <BenchmarksTabContent
               progress={progress}
@@ -3380,14 +3394,7 @@ export const MissionProgressSheet = memo(function MissionProgressSheet({
                     }
                   : undefined
               }
-              onOpenWorkspaceFile={
-                onOpenWorkspaceFile
-                  ? (relPath) => {
-                      onOpenWorkspaceFile(relPath);
-                      onClose();
-                    }
-                  : undefined
-              }
+              onOpenWorkspaceFile={writing.onOpenWorkspaceFile}
               onJumpToIdea={handleJumpToIdea}
             />
           )}
@@ -3396,6 +3403,7 @@ export const MissionProgressSheet = memo(function MissionProgressSheet({
               progress={progress}
               suites={suites}
               crew={crew}
+              writing={writing}
               focusedIdeaId={focusedIdeaId}
               onClearFocusedIdea={() => setFocusedIdeaId(null)}
               onSelectWorker={
@@ -3415,15 +3423,13 @@ export const MissionProgressSheet = memo(function MissionProgressSheet({
               learnings={progress.learnings ?? []}
               research={progress.research}
               ideas={progress.ideas ?? []}
-              onOpenWorkspaceFile={
-                onOpenWorkspaceFile
-                  ? (relPath) => {
-                      onOpenWorkspaceFile(relPath);
-                      onClose();
-                    }
-                  : undefined
-              }
+              suites={suites}
+              gaps={openGaps}
+              openEntryId={openLearningId}
+              onOpenEntry={setOpenLearningId}
+              writing={writing}
               onJumpToIdea={handleJumpToIdea}
+              onJumpToBenchmark={handleJumpToBenchmark}
             />
           )}
         </div>

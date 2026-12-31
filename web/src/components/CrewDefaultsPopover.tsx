@@ -2,33 +2,26 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   PROVIDER_PLANS,
   REASONING_LABELS,
-  SPECIALIST_ROLES,
-  WORKER_ROLE_LABELS,
   defaultModelSpec,
   findModelSpec,
   modelsForProvider,
   providerLabel,
-  type CostTier,
   type LiveModelInfo,
   type PlanUsageSummary,
   type Project,
   type ProviderPlan,
   type ReasoningEffort,
-  type RoleEntry,
-  type RoleRouting,
   type RoleRoutingConfig,
-  type RoleStrategy,
+  type RoleRoutingSource,
   type WorkerDefaults,
-  type WorkerRole,
 } from "../api/types";
 import {
-  countCustomRoles,
-  countOffProfileCrew,
-  draftOverSavedRoles,
-  formatRoleEntryChip,
-  previewNextRoleModel,
+  EMPTY_ROLE_ROUTING,
+  countConfiguredRoles,
+  sameRoleRouting,
   type LiveCrewRoutingRef,
 } from "../lib/progress";
+import { RoleRoutingEditor } from "./RoleRoutingEditor";
 
 interface SavePayload {
   readonly default_provider: ProviderPlan;
@@ -47,31 +40,22 @@ interface Props {
   readonly onSaveDefaults: (payload: SavePayload) => Promise<void>;
   readonly onResetProjectDefaults?: (() => Promise<void>) | undefined;
   readonly missionId?: string | null | undefined;
+  readonly captainName?: string | undefined;
   readonly hillclimbEnabled?: boolean | undefined;
   readonly captainProvider?: ProviderPlan | undefined;
   readonly crew?: readonly LiveCrewRoutingRef[];
+  /** The roles this Captain works with, its own or the global ones; null while they have not been read. */
   readonly roleRouting?: RoleRoutingConfig | null | undefined;
+  readonly roleRoutingSource?: RoleRoutingSource | null | undefined;
+  /** The global default roles; null while they have not been read, or when the daemon knows none. */
+  readonly defaultRoleRouting?: RoleRoutingConfig | null | undefined;
   readonly onSaveRoleRouting?:
     | ((config: RoleRoutingConfig, missionId: string) => Promise<void>)
     | undefined;
+  readonly onSaveDefaultRoleRouting?: ((config: RoleRoutingConfig) => Promise<void>) | undefined;
+  readonly onResetRoleRouting?: ((missionId: string) => Promise<void>) | undefined;
   readonly openSignal?: number | undefined;
 }
-
-type SpecialistRole = Exclude<WorkerRole, "general">;
-
-const EMPTY_ROUTING: RoleRoutingConfig = {
-  roles: [],
-  allow_any_free_models: false,
-  approved_free_models: [],
-};
-
-const DEFAULT_STRATEGY_FOR_ROLE: Record<SpecialistRole, RoleStrategy> = {
-  scout: "cheapest",
-  researcher: "council",
-  implementer: "council",
-  reviewer: "council",
-  evaluator: "pool",
-};
 
 export function CrewDefaultsPopover({
   project,
@@ -82,11 +66,16 @@ export function CrewDefaultsPopover({
   onSaveDefaults,
   onResetProjectDefaults,
   missionId,
+  captainName,
   hillclimbEnabled = false,
   captainProvider,
   crew = [],
   roleRouting,
+  roleRoutingSource,
+  defaultRoleRouting,
   onSaveRoleRouting,
+  onSaveDefaultRoleRouting,
+  onResetRoleRouting,
   openSignal,
 }: Props) {
   const [open, setOpen] = useState(false);
@@ -105,20 +94,11 @@ export function CrewDefaultsPopover({
       : 8,
   );
   const [draftRouting, setDraftRouting] = useState<RoleRoutingConfig>(
-    roleRouting ?? EMPTY_ROUTING,
+    roleRouting ?? EMPTY_ROLE_ROUTING,
   );
   const [routingDirty, setRoutingDirty] = useState(false);
-  /** The saved roles the draft was made from; null while they had not been read. */
-  const draftBaseRef = useRef<RoleRoutingConfig | null>(roleRouting ?? null);
-  const [addingRole, setAddingRole] = useState<SpecialistRole | null>(null);
-  const [addMode, setAddMode] = useState<"exact" | "wildcard">("exact");
-  const [addProvider, setAddProvider] = useState<ProviderPlan>(effectiveDefaults.default_provider);
-  const [addModel, setAddModel] = useState<string>(effectiveDefaults.default_model);
-  const [addTier, setAddTier] = useState<CostTier | "any">("cheap");
-  const [addWildcardProv, setAddWildcardProv] = useState<ProviderPlan | "any">("any");
-  const [addEffort, setAddEffort] = useState<ReasoningEffort>("medium");
-  const [freeExpanded, setFreeExpanded] = useState(false);
-  const [customFreeInput, setCustomFreeInput] = useState("");
+  const [routingBusy, setRoutingBusy] = useState<"global" | "reset" | null>(null);
+  const [routingNote, setRoutingNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -129,7 +109,12 @@ export function CrewDefaultsPopover({
 
   const hasProjectOverride = Boolean(project?.worker_defaults);
   const canEditRoleRouting = Boolean(hillclimbEnabled && missionId && onSaveRoleRouting);
-  const activeRoleRuleCount = hillclimbEnabled ? countCustomRoles(roleRouting) : 0;
+  const activeRoleRuleCount = hillclimbEnabled ? countConfiguredRoles(roleRouting) : 0;
+  const captain = captainName?.trim() || "this Captain";
+  const hasRoleOverride = roleRoutingSource !== "global";
+  const routingLoading = roleRouting === null;
+  // why: a room with roles of its own is marked in the header; one that follows the global roles is not special
+  const customised = hasProjectOverride || (activeRoleRuleCount > 0 && hasRoleOverride);
 
   const connectedPlans = useMemo(
     () => planUsage.filter((p) => p.account_count > 0),
@@ -169,10 +154,8 @@ export function CrewDefaultsPopover({
     if (nextMax > 0) {
       setLastFiniteConcurrent(nextMax);
     }
-    draftBaseRef.current = roleRouting ?? null;
-    setDraftRouting(roleRouting ?? EMPTY_ROUTING);
     setRoutingDirty(false);
-    setAddingRole(null);
+    setRoutingNote(null);
     setErr(null);
   }, [
     open,
@@ -182,30 +165,32 @@ export function CrewDefaultsPopover({
     effectiveDefaults.default_reasoning,
     effectiveDefaults.allow_agent_override,
     effectiveDefaults.max_concurrent_workers,
-    roleRouting,
   ]);
 
-  // why: right after a room opens its roles may still be on their way, and somewhere else they may be changed while this is open
+  // why: the roles can arrive, or change elsewhere, while the popover is open. An edit under way is kept.
   useEffect(() => {
-    const base = draftBaseRef.current;
-    if (!open || !roleRouting || roleRouting === base) {
-      return;
-    }
     if (!routingDirty) {
-      draftBaseRef.current = roleRouting;
-      setDraftRouting(roleRouting);
-    } else if (base === null) {
-      draftBaseRef.current = roleRouting;
-      setDraftRouting((draft) => draftOverSavedRoles(draft, roleRouting));
+      setDraftRouting(roleRouting ?? EMPTY_ROLE_ROUTING);
     }
   }, [open, routingDirty, roleRouting]);
+
+  // why: a draft made for one Captain must never be saved to the next one shown in this header
+  const draftMissionRef = useRef(missionId);
+  useEffect(() => {
+    if (draftMissionRef.current !== missionId) {
+      draftMissionRef.current = missionId;
+      setOpen(false);
+      setRoutingDirty(false);
+    }
+  }, [missionId]);
 
   useEffect(() => {
     if (!open) {
       return;
     }
     function onDocClick(e: MouseEvent) {
-      if (anchorRef.current && !anchorRef.current.contains(e.target as Node)) {
+      // why: a stray click beside the popover would throw away roles that took a while to set
+      if (!routingDirty && anchorRef.current && !anchorRef.current.contains(e.target as Node)) {
         setOpen(false);
       }
     }
@@ -220,7 +205,7 @@ export function CrewDefaultsPopover({
       document.removeEventListener("mousedown", onDocClick);
       window.removeEventListener("keydown", onKey);
     };
-  }, [open]);
+  }, [open, routingDirty]);
 
   const isProviderConnected = connectedPlans.some((cp) => cp.plan === provider);
   const providerModels = useMemo(
@@ -246,158 +231,20 @@ export function CrewDefaultsPopover({
     [globalDefaults.default_provider, globalDefaults.default_model, liveModels],
   );
 
-  const addProvModels = useMemo(
-    () =>
-      modelsForProvider(
-        addProvider,
-        liveModels,
-        connectedPlans.some((cp) => cp.plan === addProvider),
-      ),
-    [addProvider, liveModels, connectedPlans],
-  );
-  const addModelSpec = useMemo(
-    () => findModelSpec(addProvider, addModel, liveModels),
-    [addProvider, addModel, liveModels],
-  );
-
-  const authorProviderForReviewer = useMemo<ProviderPlan | null>(() => {
-    const impl = crew.find(
-      (w) =>
-        w.role === "implementer" &&
-        w.state !== "merged" &&
-        w.state !== "aborted" &&
-        w.state !== "failed" &&
-        w.provider,
-    );
-    return impl?.provider ?? captainProvider ?? null;
-  }, [crew, captainProvider]);
-
-  const suggestedFreeModels = useMemo(() => {
-    const out: string[] = [];
-    const seen = new Set<string>();
-    for (const m of liveModels) {
-      const low = m.id.toLowerCase();
-      if (
-        (low.includes(":free") || low.includes("flash") || low.includes("hydrogen")) &&
-        !seen.has(low)
-      ) {
-        seen.add(low);
-        out.push(m.id);
-      }
-    }
-    for (const fallback of ["gemini-4-hydrogen", "gemini-helium"]) {
-      if (!seen.has(fallback)) {
-        seen.add(fallback);
-        out.push(fallback);
-      }
-    }
-    return out.slice(0, 8);
-  }, [liveModels]);
-
-  function getRoleRule(role: SpecialistRole): RoleRouting {
-    const existing = draftRouting.roles.find((r) => r.role === role);
-    if (existing) return existing;
-    return {
-      role,
-      strategy: DEFAULT_STRATEGY_FOR_ROLE[role],
-      entries: [],
-      avoid_author_provider: role === "reviewer",
-    };
-  }
-
-  function patchRoleRule(role: SpecialistRole, updater: (prev: RoleRouting) => RoleRouting) {
-    setDraftRouting((prev) => {
-      const current =
-        prev.roles.find((r) => r.role === role) ?? {
-          role,
-          strategy: DEFAULT_STRATEGY_FOR_ROLE[role],
-          entries: [],
-          avoid_author_provider: role === "reviewer",
-        };
-      const updated = updater(current);
-      const others = prev.roles.filter((r) => r.role !== role);
-      const nextRoles = updated.entries.length > 0 ? [...others, updated] : others;
-      return { ...prev, roles: nextRoles };
-    });
-    setRoutingDirty(true);
-  }
-
-  function openAdderForRole(role: SpecialistRole) {
-    if (addingRole === role) {
-      setAddingRole(null);
-      return;
-    }
-    setAddingRole(role);
-    if (role === "scout") {
-      setAddMode("wildcard");
-      setAddTier("cheap");
-      setAddWildcardProv("any");
-      setAddEffort("low");
-    } else {
-      const defProv = selectablePlans[0]?.id ?? effectiveDefaults.default_provider;
-      const defSpec = defaultModelSpec(defProv, liveModels);
-      setAddMode("exact");
-      setAddProvider(defProv);
-      setAddModel(defSpec.id);
-      setAddEffort(role === "reviewer" ? "high" : defSpec.defaultEffort);
-    }
-  }
-
-  function commitAddEntry(role: SpecialistRole) {
-    const id = `${role}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
-    const entry: RoleEntry =
-      addMode === "exact"
-        ? {
-            id,
-            selector: {
-              kind: "exact",
-              provider: addProvider,
-              model: addProvModels.length > 0 ? addModelSpec.id : addModel,
-            },
-            effort: addModelSpec.supportedEfforts.includes(addEffort)
-              ? addEffort
-              : addModelSpec.defaultEffort,
-          }
-        : {
-            id,
-            selector: {
-              kind: "match",
-              providers: addWildcardProv === "any" ? [] : [addWildcardProv],
-              max_cost: addTier === "any" ? null : addTier,
-            },
-            effort: addEffort,
-          };
-
-    patchRoleRule(role, (prev) => ({
-      ...prev,
-      entries: [...prev.entries, entry],
-    }));
-    // If user picked "Any free" and hasn't restricted to specific approved IDs, enable "Any free" automatically.
-    if (
-      addMode === "wildcard" &&
-      addTier === "free" &&
-      !draftRouting.allow_any_free_models &&
-      draftRouting.approved_free_models.length === 0
-    ) {
-      setDraftRouting((prev) => ({ ...prev, allow_any_free_models: true }));
-    }
-    setAddingRole(null);
-  }
-
-  function toggleApprovedFree(modelId: string) {
-    const clean = modelId.trim();
-    if (!clean) return;
-    setDraftRouting((prev) => {
-      const exists = prev.approved_free_models.some(
-        (m) => m.toLowerCase() === clean.toLowerCase(),
-      );
-      const next = exists
-        ? prev.approved_free_models.filter((m) => m.toLowerCase() !== clean.toLowerCase())
-        : [...prev.approved_free_models, clean];
-      return { ...prev, approved_free_models: next };
-    });
-    setRoutingDirty(true);
-  }
+  const resolvedReasoning = activeSpec.supportedEfforts.includes(reasoning)
+    ? reasoning
+    : activeSpec.defaultEffort;
+  const defaultsDirty =
+    provider !== effectiveDefaults.default_provider ||
+    model !== effectiveDefaults.default_model ||
+    reasoning !== effectiveDefaults.default_reasoning ||
+    allowOverride !== effectiveDefaults.allow_agent_override ||
+    maxConcurrent !== (effectiveDefaults.max_concurrent_workers ?? 0);
+  const matchesGlobalRoles =
+    !routingLoading &&
+    (defaultRoleRouting
+      ? sameRoleRouting(draftRouting, defaultRoleRouting)
+      : !hasRoleOverride && !routingDirty);
 
   async function handleSave(e: FormEvent) {
     e.preventDefault();
@@ -407,18 +254,20 @@ export function CrewDefaultsPopover({
     setErr(null);
     setBusy(true);
     try {
-      const resolvedReasoning = activeSpec.supportedEfforts.includes(reasoning)
-        ? reasoning
-        : activeSpec.defaultEffort;
-      await onSaveDefaults({
-        default_provider: provider,
-        default_model: providerModels.length > 0 ? activeSpec.id : model,
-        default_reasoning: resolvedReasoning,
-        allow_agent_override: allowOverride,
-        max_concurrent_workers: maxConcurrent,
-      });
-      if (canEditRoleRouting && routingDirty && onSaveRoleRouting && missionId) {
+      const savesRoles = canEditRoleRouting && routingDirty;
+      // why: saving roles alone must not pin this project to today's crew defaults
+      if (defaultsDirty || !savesRoles) {
+        await onSaveDefaults({
+          default_provider: provider,
+          default_model: providerModels.length > 0 ? activeSpec.id : model,
+          default_reasoning: resolvedReasoning,
+          allow_agent_override: allowOverride,
+          max_concurrent_workers: maxConcurrent,
+        });
+      }
+      if (savesRoles && onSaveRoleRouting && missionId) {
         await onSaveRoleRouting(draftRouting, missionId);
+        setRoutingDirty(false);
       }
       setOpen(false);
     } catch (eObj) {
@@ -444,11 +293,53 @@ export function CrewDefaultsPopover({
     }
   }
 
+  async function handleSaveGlobalRoles() {
+    if (!onSaveDefaultRoleRouting || routingBusy) {
+      return;
+    }
+    setErr(null);
+    setRoutingNote(null);
+    setRoutingBusy("global");
+    try {
+      await onSaveDefaultRoleRouting(draftRouting);
+      if (!hasRoleOverride) {
+        setRoutingDirty(false);
+      }
+      setRoutingNote(
+        hasRoleOverride
+          ? `Saved as the global default. ${captain} keeps its own copy until you reset it to global.`
+          : "Saved as the global default for every Hillclimb Captain without its own roles.",
+      );
+    } catch (eObj) {
+      setErr(eObj instanceof Error ? eObj.message : "Failed saving the global default roles.");
+    } finally {
+      setRoutingBusy(null);
+    }
+  }
+
+  async function handleResetRoles() {
+    if (!onResetRoleRouting || !missionId || routingBusy) {
+      return;
+    }
+    setErr(null);
+    setRoutingNote(null);
+    setRoutingBusy("reset");
+    try {
+      await onResetRoleRouting(missionId);
+      setRoutingDirty(false);
+      setRoutingNote(`${captain} now follows your global Hillclimb roles.`);
+    } catch (eObj) {
+      setErr(eObj instanceof Error ? eObj.message : "Failed resetting the roles to global.");
+    } finally {
+      setRoutingBusy(null);
+    }
+  }
+
   return (
     <div className="crew-def-anchor" ref={anchorRef}>
       <button
         type="button"
-        className={`crew-def-trigger ${open ? "crew-def-trigger-open" : ""} ${hasProjectOverride || activeRoleRuleCount > 0 ? "crew-def-trigger-custom" : ""}`}
+        className={`crew-def-trigger ${open ? "crew-def-trigger-open" : ""} ${customised ? "crew-def-trigger-custom" : ""}`}
         data-action="open-crew-defaults"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
@@ -461,7 +352,7 @@ export function CrewDefaultsPopover({
         }
       >
         <span
-          className={`crew-def-dot ${hasProjectOverride || activeRoleRuleCount > 0 ? "crew-def-dot-custom" : ""}`}
+          className={`crew-def-dot ${customised ? "crew-def-dot-custom" : ""}`}
           aria-hidden="true"
         />
         <span className="crew-def-trigger-label">Crew:</span>
@@ -470,7 +361,9 @@ export function CrewDefaultsPopover({
           {REASONING_LABELS[effectiveDefaults.default_reasoning]}
         </span>
         {activeRoleRuleCount > 0 && (
-          <span className="crew-def-trigger-roles mono">· {activeRoleRuleCount}r</span>
+          <span className="crew-def-trigger-roles">
+            · {activeRoleRuleCount} role{activeRoleRuleCount === 1 ? "" : "s"}
+          </span>
         )}
       </button>
 
@@ -480,600 +373,278 @@ export function CrewDefaultsPopover({
           data-crew-defaults-popover
           onSubmit={(e) => void handleSave(e)}
         >
-          <div className="crew-def-head">
-            <div className="crew-def-head-copy">
-              <div className="crew-def-title-row">
-                <span className="crew-def-title">Crewmate defaults</span>
-                <span
-                  className={`crew-def-scope ${hasProjectOverride ? "crew-def-scope-custom" : ""}`}
-                >
-                  {project ? project.name : "Global"}
-                </span>
+          <div className="crew-def-scroll">
+            <div className="crew-def-head">
+              <div className="crew-def-head-copy">
+                <div className="crew-def-title-row">
+                  <span className="crew-def-title">Crewmate defaults</span>
+                  <span
+                    className={`crew-def-scope ${hasProjectOverride ? "crew-def-scope-custom" : ""}`}
+                  >
+                    {project ? project.name : "Global"}
+                  </span>
+                </div>
+                <p className="crew-def-sub">
+                  {project
+                    ? hasProjectOverride
+                      ? `Custom profile for ${project.name}. Global default: ${providerLabel(globalDefaults.default_provider)} · ${globalSpec.label}.`
+                      : `Inheriting global default. Saving applies only to ${project.name}.`
+                    : "Global default profile used by every project without a custom override."}
+                </p>
               </div>
-              <p className="crew-def-sub">
-                {project
-                  ? hasProjectOverride
-                    ? `Custom profile for ${project.name}. Global default: ${providerLabel(globalDefaults.default_provider)} · ${globalSpec.label}.`
-                    : `Inheriting global default. Saving applies only to ${project.name}.`
-                  : "Global default profile used by every project without a custom override."}
-              </p>
+              {project && hasProjectOverride && onResetProjectDefaults && (
+                <button
+                  type="button"
+                  className="btn-pill btn-pill-subtle"
+                  data-action="reset-project-crew-defaults"
+                  disabled={resetting || busy}
+                  onClick={() => void handleReset()}
+                >
+                  {resetting ? "Resetting..." : "Use global"}
+                </button>
+              )}
             </div>
-            {project && hasProjectOverride && onResetProjectDefaults && (
-              <button
-                type="button"
-                className="btn-pill btn-pill-subtle"
-                data-action="reset-project-crew-defaults"
-                disabled={resetting || busy}
-                onClick={() => void handleReset()}
-              >
-                {resetting ? "Resetting..." : "Use global"}
-              </button>
+
+            <div className="crew-def-fields">
+              <div className="crew-def-row-2">
+                <label className="crew-def-field">
+                  <span className="crew-def-label">Provider</span>
+                  <select
+                    className="m-select crew-def-select"
+                    data-crew-def-provider
+                    value={provider}
+                    onChange={(e) => {
+                      const next = e.target.value as ProviderPlan;
+                      const def = defaultModelSpec(next, liveModels);
+                      setProvider(next);
+                      setModel(def.id);
+                      setReasoning(def.defaultEffort);
+                    }}
+                  >
+                    {selectablePlans.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="crew-def-field">
+                  <span className="crew-def-label">Model</span>
+                  <select
+                    className="m-select crew-def-select"
+                    data-crew-def-model
+                    value={providerModels.length > 0 ? activeSpec.id : ""}
+                    disabled={providerModels.length === 0}
+                    onChange={(e) => {
+                      const spec = findModelSpec(provider, e.target.value, liveModels);
+                      setModel(spec.id);
+                      if (!spec.supportedEfforts.includes(reasoning)) {
+                        setReasoning(spec.defaultEffort);
+                      }
+                    }}
+                  >
+                    {providerModels.length === 0 ? (
+                      <option value="">Connect a plan first</option>
+                    ) : (
+                      providerModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </label>
+              </div>
+
+              <div className="crew-def-field">
+                <span className="crew-def-label">Reasoning effort</span>
+                <div
+                  className="crew-def-effort-pills"
+                  role="radiogroup"
+                  aria-label="Default reasoning effort"
+                >
+                  {activeSpec.supportedEfforts.map((eff) => {
+                    const selected =
+                      (activeSpec.supportedEfforts.includes(reasoning)
+                        ? reasoning
+                        : activeSpec.defaultEffort) === eff;
+                    return (
+                      <button
+                        key={eff}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        data-crew-def-effort={eff}
+                        className={`crew-def-eff-pill ${selected ? "crew-def-eff-pill-active" : ""}`}
+                        onClick={() => setReasoning(eff)}
+                      >
+                        {REASONING_LABELS[eff]}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="crew-def-field">
+                <div className="crew-def-slider-top">
+                  <span className="crew-def-label">Max concurrent crewmates</span>
+                  <span className="mono crew-def-slider-val">
+                    {maxConcurrent === 0 ? "∞ Unlimited" : maxConcurrent}
+                  </span>
+                </div>
+                <div className="concurrency-controls">
+                  <input
+                    type="range"
+                    min={1}
+                    max={32}
+                    step={1}
+                    value={maxConcurrent === 0 ? 32 : Math.min(32, Math.max(1, maxConcurrent))}
+                    onChange={(e) => {
+                      const n = Number(e.target.value);
+                      setMaxConcurrent(n);
+                      setLastFiniteConcurrent(n);
+                    }}
+                    className="sp-concurrency-slider"
+                    aria-label="Max concurrent crewmates slider"
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={256}
+                    step={1}
+                    data-crew-def-concurrent-input
+                    className="concurrency-num-input mono"
+                    value={maxConcurrent === 0 ? "" : String(maxConcurrent)}
+                    placeholder="∞"
+                    aria-label="Max concurrent crewmates number"
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      if (raw === "") {
+                        setMaxConcurrent(0);
+                        return;
+                      }
+                      const parsed = Number.parseInt(raw, 10);
+                      if (Number.isFinite(parsed) && parsed >= 1) {
+                        const clamped = Math.min(256, parsed);
+                        setMaxConcurrent(clamped);
+                        setLastFiniteConcurrent(clamped);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    data-action="toggle-unlimited-crew"
+                    aria-pressed={maxConcurrent === 0}
+                    className={`concurrency-inf-btn ${maxConcurrent === 0 ? "concurrency-inf-btn-active" : ""}`}
+                    onClick={() => {
+                      if (maxConcurrent === 0) {
+                        setMaxConcurrent(Math.max(1, lastFiniteConcurrent));
+                      } else {
+                        setLastFiniteConcurrent(maxConcurrent);
+                        setMaxConcurrent(0);
+                      }
+                    }}
+                    title="Run all crewmates concurrently with no queue cap"
+                  >
+                    ∞ Unlimited
+                  </button>
+                </div>
+              </div>
+
+              <label className="crew-def-toggle">
+                <span>Allow Captain &amp; crewmates to override per spawn</span>
+                <input
+                  type="checkbox"
+                  checked={allowOverride}
+                  onChange={(e) => setAllowOverride(e.target.checked)}
+                />
+              </label>
+            </div>
+
+            {canEditRoleRouting && (
+              <div className="role-routing-section" ref={routingSectionRef}>
+                <div className="role-routing-head">
+                  <div>
+                    <div className="crew-def-title-row">
+                      <span className="crew-def-title">Specialist role routing</span>
+                      {!routingLoading && (
+                        <span
+                          className={`crew-def-scope ${hasRoleOverride ? "crew-def-scope-custom" : ""}`}
+                          data-role-routing-scope={hasRoleOverride ? "captain" : "global"}
+                        >
+                          {hasRoleOverride ? `Custom for ${captain}` : "Inheriting global"}
+                        </span>
+                      )}
+                    </div>
+                    <p className="crew-def-sub">
+                      {hasRoleOverride
+                        ? `${captain} uses its own roles. Changes to the global Hillclimb defaults do not reach it.`
+                        : "Inheriting your global Hillclimb defaults. Edit any role to customize just this Captain, or update global defaults in Settings."}
+                    </p>
+                  </div>
+                  {hasRoleOverride && !routingLoading && onResetRoleRouting && (
+                    <button
+                      type="button"
+                      className="btn-pill btn-pill-subtle"
+                      data-action="reset-role-routing"
+                      disabled={routingBusy !== null || busy}
+                      onClick={() => void handleResetRoles()}
+                    >
+                      {routingBusy === "reset" ? "Resetting..." : "Reset to global"}
+                    </button>
+                  )}
+                </div>
+                {routingLoading ? (
+                  <p className="rr-hint" role="status" data-role-routing-loading>
+                    Loading the roles {captain} uses…
+                  </p>
+                ) : (
+                  <RoleRoutingEditor
+                    value={draftRouting}
+                    onChange={(next) => {
+                      setDraftRouting(next);
+                      setRoutingDirty(true);
+                      setRoutingNote(null);
+                    }}
+                    crewDefaults={effectiveDefaults}
+                    liveModels={liveModels}
+                    planUsage={planUsage}
+                    crew={crew}
+                    captainProvider={captainProvider}
+                  />
+                )}
+              </div>
             )}
           </div>
 
-          <div className="crew-def-fields">
-            <div className="crew-def-row-2">
-              <label className="crew-def-field">
-                <span className="crew-def-label">Provider</span>
-                <select
-                  className="m-select crew-def-select"
-                  data-crew-def-provider
-                  value={provider}
-                  onChange={(e) => {
-                    const next = e.target.value as ProviderPlan;
-                    const def = defaultModelSpec(next, liveModels);
-                    setProvider(next);
-                    setModel(def.id);
-                    setReasoning(def.defaultEffort);
-                  }}
-                >
-                  {selectablePlans.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="crew-def-field">
-                <span className="crew-def-label">Model</span>
-                <select
-                  className="m-select crew-def-select"
-                  data-crew-def-model
-                  value={providerModels.length > 0 ? activeSpec.id : ""}
-                  disabled={providerModels.length === 0}
-                  onChange={(e) => {
-                    const spec = findModelSpec(provider, e.target.value, liveModels);
-                    setModel(spec.id);
-                    if (!spec.supportedEfforts.includes(reasoning)) {
-                      setReasoning(spec.defaultEffort);
-                    }
-                  }}
-                >
-                  {providerModels.length === 0 ? (
-                    <option value="">Connect a plan first</option>
-                  ) : (
-                    providerModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </label>
-            </div>
-
-            <div className="crew-def-field">
-              <span className="crew-def-label">Reasoning effort</span>
-              <div
-                className="crew-def-effort-pills"
-                role="radiogroup"
-                aria-label="Default reasoning effort"
-              >
-                {activeSpec.supportedEfforts.map((eff) => {
-                  const selected =
-                    (activeSpec.supportedEfforts.includes(reasoning)
-                      ? reasoning
-                      : activeSpec.defaultEffort) === eff;
-                  return (
-                    <button
-                      key={eff}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      data-crew-def-effort={eff}
-                      className={`crew-def-eff-pill ${selected ? "crew-def-eff-pill-active" : ""}`}
-                      onClick={() => setReasoning(eff)}
-                    >
-                      {REASONING_LABELS[eff]}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="crew-def-field">
-              <div className="crew-def-slider-top">
-                <span className="crew-def-label">Max concurrent crewmates</span>
-                <span className="mono crew-def-slider-val">
-                  {maxConcurrent === 0 ? "∞ Unlimited" : maxConcurrent}
-                </span>
-              </div>
-              <div className="concurrency-controls">
-                <input
-                  type="range"
-                  min={1}
-                  max={32}
-                  step={1}
-                  value={maxConcurrent === 0 ? 32 : Math.min(32, Math.max(1, maxConcurrent))}
-                  onChange={(e) => {
-                    const n = Number(e.target.value);
-                    setMaxConcurrent(n);
-                    setLastFiniteConcurrent(n);
-                  }}
-                  className="sp-concurrency-slider"
-                  aria-label="Max concurrent crewmates slider"
-                />
-                <input
-                  type="number"
-                  min={1}
-                  max={256}
-                  step={1}
-                  data-crew-def-concurrent-input
-                  className="concurrency-num-input mono"
-                  value={maxConcurrent === 0 ? "" : String(maxConcurrent)}
-                  placeholder="∞"
-                  aria-label="Max concurrent crewmates number"
-                  onChange={(e) => {
-                    const raw = e.target.value.trim();
-                    if (raw === "") {
-                      setMaxConcurrent(0);
-                      return;
-                    }
-                    const parsed = Number.parseInt(raw, 10);
-                    if (Number.isFinite(parsed) && parsed >= 1) {
-                      const clamped = Math.min(256, parsed);
-                      setMaxConcurrent(clamped);
-                      setLastFiniteConcurrent(clamped);
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  data-action="toggle-unlimited-crew"
-                  aria-pressed={maxConcurrent === 0}
-                  className={`concurrency-inf-btn ${maxConcurrent === 0 ? "concurrency-inf-btn-active" : ""}`}
-                  onClick={() => {
-                    if (maxConcurrent === 0) {
-                      setMaxConcurrent(Math.max(1, lastFiniteConcurrent));
-                    } else {
-                      setLastFiniteConcurrent(maxConcurrent);
-                      setMaxConcurrent(0);
-                    }
-                  }}
-                  title="Run all crewmates concurrently with no queue cap"
-                >
-                  ∞ Unlimited
-                </button>
-              </div>
-            </div>
-
-            <label className="crew-def-toggle">
-              <span>Allow Captain &amp; crewmates to override per spawn</span>
-              <input
-                type="checkbox"
-                checked={allowOverride}
-                onChange={(e) => setAllowOverride(e.target.checked)}
-              />
-            </label>
-          </div>
-
-          {canEditRoleRouting && (
-            <div
-              className="role-routing-section"
-              ref={routingSectionRef}
-              data-role-routing-editor
-            >
-              <div className="role-routing-head">
-                <div>
-                  <div className="crew-def-title-row">
-                    <span className="crew-def-title">Specialist role routing</span>
-                    <span className="crew-def-scope">This room</span>
-                  </div>
-                  <p className="crew-def-sub">
-                    Choose which models or wildcards agents may spin up per role. Researchers and
-                    Implementers diversify across providers.
-                  </p>
-                </div>
-                {draftRouting.roles.length > 0 && (
-                  <button
-                    type="button"
-                    className="bench-link-btn"
-                    onClick={() => {
-                      setDraftRouting((prev) => ({ ...prev, roles: [] }));
-                      setRoutingDirty(true);
-                    }}
-                  >
-                    Clear all
-                  </button>
-                )}
-              </div>
-
-              <div className="role-routing-list">
-                {SPECIALIST_ROLES.map((role) => {
-                  const rule = getRoleRule(role);
-                  const liveCount = crew.filter(
-                    (w) =>
-                      w.role === role &&
-                      w.state !== "merged" &&
-                      w.state !== "aborted" &&
-                      w.state !== "failed",
-                  ).length;
-                  const offProfile = countOffProfileCrew(
-                    rule,
-                    draftRouting.approved_free_models,
-                    crew,
-                    Boolean(draftRouting.allow_any_free_models),
-                  );
-                  const preview = previewNextRoleModel(
-                    rule,
-                    draftRouting.approved_free_models,
-                    liveModels,
-                    planUsage,
-                    crew,
-                    role === "reviewer" ? authorProviderForReviewer : null,
-                    Boolean(draftRouting.allow_any_free_models),
-                  );
-                  const isAdding = addingRole === role;
-
-                  return (
-                    <div
-                      key={role}
-                      className={`rr-card ${rule.entries.length > 0 ? "rr-card-active" : ""}`}
-                      data-role-card={role}
-                    >
-                      <div className="rr-card-top">
-                        <div className="rr-role-left">
-                          <span className={`role-tag role-${role}`}>
-                            {WORKER_ROLE_LABELS[role]}
-                          </span>
-                          {liveCount > 0 && (
-                            <span className="rr-live-badge mono">{liveCount} live</span>
-                          )}
-                          {offProfile > 0 && (
-                            <span
-                              className="rr-off-profile mono"
-                              title="Existing live crewmates were spawned under an older model rule"
-                            >
-                              {offProfile} off-profile
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="rr-role-controls">
-                          <button
-                            type="button"
-                            className="rr-add-btn"
-                            data-action={`add-role-entry-${role}`}
-                            onClick={() => openAdderForRole(role)}
-                          >
-                            {isAdding ? "Done" : "+ Add"}
-                          </button>
-                        </div>
-                      </div>
-
-                      {rule.entries.length === 0 ? (
-                        <div className="rr-inherit-line">
-                          Uses Crew default ({effSpec.label} ·{" "}
-                          {REASONING_LABELS[effectiveDefaults.default_reasoning]})
-                        </div>
-                      ) : (
-                        <>
-                          <div className="rr-chips-row">
-                            {rule.entries.map((entry) => {
-                              const isWildcard = entry.selector.kind === "match";
-                              return (
-                                <span
-                                  key={entry.id}
-                                  className={`rr-chip ${isWildcard ? "rr-chip-wildcard" : ""}`}
-                                >
-                                  <span>{formatRoleEntryChip(entry, liveModels)}</span>
-                                  <button
-                                    type="button"
-                                    className="rr-chip-rm"
-                                    aria-label={`Remove ${formatRoleEntryChip(entry, liveModels)}`}
-                                    onClick={() =>
-                                      patchRoleRule(role, (prev) => ({
-                                        ...prev,
-                                        entries: prev.entries.filter((e) => e.id !== entry.id),
-                                      }))
-                                    }
-                                  >
-                                    ×
-                                  </button>
-                                </span>
-                              );
-                            })}
-                          </div>
-
-                          {(role === "researcher" || role === "implementer") &&
-                            rule.entries.length >= 2 && (
-                              <div className="rr-strategy-caption">
-                                Agents diversify spawns across these providers &amp; models
-                              </div>
-                            )}
-
-                          {preview && !preview.ok && (
-                            <div
-                              className="rr-next-line mono is-warn"
-                              data-role-next={role}
-                            >
-                              ⚠ {preview.reason}
-                            </div>
-                          )}
-
-                          {role === "reviewer" && (
-                            <label className="rr-cross-prov">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(rule.avoid_author_provider)}
-                                onChange={(e) =>
-                                  patchRoleRule(role, (prev) => ({
-                                    ...prev,
-                                    avoid_author_provider: e.target.checked,
-                                  }))
-                                }
-                              />
-                              <span>Prefer a different provider than the author</span>
-                            </label>
-                          )}
-                        </>
-                      )}
-
-                      {isAdding && (
-                        <div className="rr-adder" data-role-adder={role}>
-                          <div className="rr-adder-mode">
-                            <button
-                              type="button"
-                              className={`bench-mode-btn ${addMode === "exact" ? "active" : ""}`}
-                              onClick={() => setAddMode("exact")}
-                            >
-                              Exact model
-                            </button>
-                            <button
-                              type="button"
-                              className={`bench-mode-btn ${addMode === "wildcard" ? "active" : ""}`}
-                              onClick={() => setAddMode("wildcard")}
-                            >
-                              Wildcard
-                            </button>
-                          </div>
-
-                          {addMode === "exact" ? (
-                            <div className="rr-adder-row">
-                              <select
-                                className="rt-select"
-                                aria-label="Entry provider"
-                                value={addProvider}
-                                onChange={(e) => {
-                                  const nextP = e.target.value as ProviderPlan;
-                                  const defS = defaultModelSpec(nextP, liveModels);
-                                  setAddProvider(nextP);
-                                  setAddModel(defS.id);
-                                  setAddEffort(defS.defaultEffort);
-                                }}
-                              >
-                                {selectablePlans.map((p) => (
-                                  <option key={p.id} value={p.id}>
-                                    {p.label}
-                                  </option>
-                                ))}
-                              </select>
-                              <select
-                                className="rt-select"
-                                aria-label="Entry model"
-                                value={addProvModels.length > 0 ? addModelSpec.id : ""}
-                                onChange={(e) => {
-                                  const sp = findModelSpec(addProvider, e.target.value, liveModels);
-                                  setAddModel(sp.id);
-                                  if (!sp.supportedEfforts.includes(addEffort)) {
-                                    setAddEffort(sp.defaultEffort);
-                                  }
-                                }}
-                              >
-                                {addProvModels.map((m) => (
-                                  <option key={m.id} value={m.id}>
-                                    {m.label}
-                                  </option>
-                                ))}
-                              </select>
-                              <select
-                                className="rt-select rr-eff-sel"
-                                aria-label="Entry effort"
-                                value={
-                                  addModelSpec.supportedEfforts.includes(addEffort)
-                                    ? addEffort
-                                    : addModelSpec.defaultEffort
-                                }
-                                onChange={(e) =>
-                                  setAddEffort(e.target.value as ReasoningEffort)
-                                }
-                              >
-                                {addModelSpec.supportedEfforts.map((eff) => (
-                                  <option key={eff} value={eff}>
-                                    {REASONING_LABELS[eff]}
-                                  </option>
-                                ))}
-                              </select>
-                              <button
-                                type="button"
-                                className="rr-commit-btn"
-                                data-action="commit-role-entry"
-                                onClick={() => commitAddEntry(role)}
-                              >
-                                Add
-                              </button>
-                            </div>
-                          ) : (
-                            <div className="rr-adder-row">
-                              <select
-                                className="rt-select"
-                                aria-label="Wildcard cost tier"
-                                value={addTier}
-                                onChange={(e) => setAddTier(e.target.value as CostTier | "any")}
-                              >
-                                <option value="free">Any free</option>
-                                <option value="cheap">Any cheap</option>
-                                <option value="standard">Any standard</option>
-                                <option value="any">Any connected</option>
-                              </select>
-                              <select
-                                className="rt-select"
-                                aria-label="Wildcard provider scope"
-                                value={addWildcardProv}
-                                onChange={(e) =>
-                                  setAddWildcardProv(e.target.value as ProviderPlan | "any")
-                                }
-                              >
-                                <option value="any">Any plan</option>
-                                {selectablePlans.map((p) => (
-                                  <option key={p.id} value={p.id}>
-                                    {p.label} only
-                                  </option>
-                                ))}
-                              </select>
-                              <select
-                                className="rt-select rr-eff-sel"
-                                aria-label="Wildcard effort"
-                                value={addEffort}
-                                onChange={(e) =>
-                                  setAddEffort(e.target.value as ReasoningEffort)
-                                }
-                              >
-                                {(["low", "medium", "high", "xhigh", "max"] as const).map(
-                                  (eff) => (
-                                    <option key={eff} value={eff}>
-                                      {REASONING_LABELS[eff]}
-                                    </option>
-                                  ),
-                                )}
-                              </select>
-                              <button
-                                type="button"
-                                className="rr-commit-btn"
-                                data-action="commit-role-entry"
-                                onClick={() => commitAddEntry(role)}
-                              >
-                                Add
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="rr-free-box" data-free-models-policy>
-                <div className="rr-free-head">
-                  <span className="rr-free-label">Free models</span>
-                  <div className="bench-mode-seg" role="group" aria-label="Free model policy">
-                    <button
-                      type="button"
-                      data-action="free-policy-any"
-                      className={`bench-mode-btn ${draftRouting.allow_any_free_models ? "active" : ""}`}
-                      onClick={() => {
-                        setDraftRouting((prev) => ({ ...prev, allow_any_free_models: true }));
-                        setRoutingDirty(true);
-                      }}
-                    >
-                      Any free
-                    </button>
-                    <button
-                      type="button"
-                      data-action="free-policy-approved"
-                      className={`bench-mode-btn ${!draftRouting.allow_any_free_models ? "active" : ""}`}
-                      onClick={() => {
-                        setDraftRouting((prev) => ({ ...prev, allow_any_free_models: false }));
-                        setFreeExpanded(true);
-                        setRoutingDirty(true);
-                      }}
-                    >
-                      Only approved ({draftRouting.approved_free_models.length})
-                    </button>
-                  </div>
-                </div>
-                {draftRouting.allow_any_free_models ? (
-                  <div className="rr-free-any-row">
-                    <p className="rr-free-hint">
-                      Any connected free (<code>:free</code> / zero-cost) model matches
-                      &ldquo;Any free&rdquo; automatically.
-                    </p>
-                    <button
-                      type="button"
-                      className="bench-link-btn"
-                      onClick={() => setFreeExpanded((v) => !v)}
-                    >
-                      {freeExpanded ? "Hide extras" : "Pin extra IDs"}
-                    </button>
-                  </div>
-                ) : null}
-                {(freeExpanded || !draftRouting.allow_any_free_models) && (
-                  <div className="rr-free-body">
-                    {!draftRouting.allow_any_free_models && (
-                      <p className="rr-free-hint">
-                        Only the models checked below can match &ldquo;Any free&rdquo;. Switch to
-                        <strong> Any free</strong> above to match any free endpoint automatically.
-                      </p>
-                    )}
-                    <div className="rr-free-pills">
-                      {suggestedFreeModels.map((mid) => {
-                        const on = draftRouting.approved_free_models.some(
-                          (m) => m.toLowerCase() === mid.toLowerCase(),
-                        );
-                        return (
-                          <button
-                            key={mid}
-                            type="button"
-                            className={`rr-free-pill mono ${on ? "active" : ""}`}
-                            onClick={() => toggleApprovedFree(mid)}
-                          >
-                            {on ? "✓ " : "+ "}
-                            {mid}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <div className="rr-free-custom">
-                      <input
-                        type="text"
-                        className="bench-search-input rr-free-input"
-                        value={customFreeInput}
-                        onChange={(e) => setCustomFreeInput(e.target.value)}
-                        placeholder="Add model ID (e.g. openrouter/...:free)"
-                      />
-                      <button
-                        type="button"
-                        className="rr-commit-btn"
-                        onClick={() => {
-                          if (customFreeInput.trim()) {
-                            toggleApprovedFree(customFreeInput.trim());
-                            setCustomFreeInput("");
-                          }
-                        }}
-                      >
-                        Approve
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          <div className="crew-def-foot">
+          <div className="crew-def-foot" data-crew-def-foot>
             {err && <div className="m-banner m-banner-err">{err}</div>}
+            {routingNote && !err && (
+              <div className="m-banner m-banner-ok" role="status">
+                {routingNote}
+              </div>
+            )}
+            {canEditRoleRouting && onSaveDefaultRoleRouting && (
+              <button
+                type="button"
+                className="btn-pill btn-pill-subtle crew-def-foot-global"
+                data-action="save-roles-as-global"
+                disabled={routingBusy !== null || busy || routingLoading || matchesGlobalRoles}
+                title={
+                  matchesGlobalRoles
+                    ? "These roles are already the global default"
+                    : "Every Hillclimb Captain without its own roles will use these"
+                }
+                onClick={() => void handleSaveGlobalRoles()}
+              >
+                {routingBusy === "global"
+                  ? "Saving..."
+                  : matchesGlobalRoles
+                    ? "Roles match global default"
+                    : "Save roles as global default"}
+              </button>
+            )}
             <button
               type="button"
               className="btn-pill btn-pill-subtle"
@@ -1085,15 +656,19 @@ export function CrewDefaultsPopover({
               type="submit"
               className="btn-pill btn-pill-accent"
               data-action="save-crew-defaults"
-              disabled={busy}
+              disabled={busy || routingBusy !== null}
             >
               {busy
                 ? "Saving..."
                 : routingDirty
-                  ? "Save defaults & routing"
+                  ? defaultsDirty
+                    ? "Save all changes"
+                    : `Save roles for ${captain}`
                   : project
                     ? `Save for ${project.name}`
-                    : "Save global default"}
+                    : canEditRoleRouting
+                      ? "Save crewmate defaults"
+                      : "Save global default"}
             </button>
           </div>
         </form>

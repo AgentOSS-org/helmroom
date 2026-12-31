@@ -7,11 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### New
+- **Read what a hillclimb is learning.** The Brief now shows every insight, disproven myth and piece of research with its full title. Click one to read the whole write-up, the idea it came from, the research behind it and the benchmarks that measured it.
+- **One set of Hillclimb roles for all your Captains.** Settings has a new card for the models each specialist role may use. Every Hillclimb Captain follows it until you change the roles in that Captain's Crew menu, and **Reset to global** there undoes the change.
+
 ### Changed
 - Switching Captains loads less data and opens large workspaces one folder at a time. When you return to a busy room, the Captain and crew show what they’re doing right away.
 - Going back to a Captain or crewmate shows the room from what Helmroom already has, instead of loading it again. More rooms stay ready, and pointing at a Captain gets its room ready before you click.
+- Text in the Hillclimb sheet is one comfortable size, and long names wrap instead of being cut off. Charts have round numbers on their axis and never mix two units.
 
 ### Fixed
+- Benchmark groups in the Hillclimb sheet no longer come up empty with "No benchmarks match". A group with no results yet, or one that stays sealed until the final test, now says so.
 - In a Hillclimb room, the bar at the top now says how many crew roles you have set, instead of always asking you to configure them. Role settings that arrive late show up in the open Crew menu without replacing your edits, and its Save button stays in view.
 
 ## [1.4.0] - 2026-12-31

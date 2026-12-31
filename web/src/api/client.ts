@@ -19,6 +19,7 @@ import type {
   CreateSandboxProfileRequest,
   CreateSkillProposalPayload,
   DaemonConnectionConfig,
+  DefaultRoleRoutingResponse,
   DeletePinResponse,
   DeleteSandboxProfileResponse,
   DeleteSkillFileResponse,
@@ -1735,6 +1736,22 @@ export class CaptainClient {
       `/v1/missions/${encodeURIComponent(missionId)}/role-routing`,
       config,
     );
+  }
+
+  /** Drops a Captain's own roles, and answers the global ones it follows from then on. */
+  deleteMissionRoleRouting(missionId: string): Promise<MissionRoleRoutingResponse> {
+    return this.request(
+      "DELETE",
+      `/v1/missions/${encodeURIComponent(missionId)}/role-routing`,
+    );
+  }
+
+  getDefaultRoleRouting(): Promise<DefaultRoleRoutingResponse> {
+    return this.request("GET", "/v1/settings/role-routing");
+  }
+
+  putDefaultRoleRouting(config: RoleRoutingConfig): Promise<DefaultRoleRoutingResponse> {
+    return this.request("PUT", "/v1/settings/role-routing", config);
   }
 
   enableMissionHillclimb(missionId: string): Promise<Mission> {

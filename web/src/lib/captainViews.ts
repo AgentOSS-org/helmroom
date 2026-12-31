@@ -1,5 +1,10 @@
 import { useCallback, useSyncExternalStore } from "react";
-import type { MissionProgress, RoleRoutingConfig, SharedFileMeta } from "../api/types";
+import type {
+  MissionProgress,
+  RoleRoutingConfig,
+  RoleRoutingSource,
+  SharedFileMeta,
+} from "../api/types";
 import { keepIfSameJson } from "./fleetSync";
 
 /** What the console shows about one Captain besides the room itself. */
@@ -11,6 +16,7 @@ export interface CaptainView {
   readonly lazy: boolean;
   readonly progress: MissionProgress | null;
   readonly roleRouting: RoleRoutingConfig | null;
+  readonly roleRoutingSource: RoleRoutingSource | null;
 }
 
 export const EMPTY_CAPTAIN_VIEW: CaptainView = Object.freeze({
@@ -21,6 +27,7 @@ export const EMPTY_CAPTAIN_VIEW: CaptainView = Object.freeze({
   lazy: false,
   progress: null,
   roleRouting: null,
+  roleRoutingSource: null,
 });
 
 /** The reads that fill a Captain's room besides its messages. */

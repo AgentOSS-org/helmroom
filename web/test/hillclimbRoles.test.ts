@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import type { ComponentProps } from "react";
 import type { RoleRouting, RoleRoutingConfig, WorkerDefaults } from "../src/api/types";
-import { countCustomRoles, draftOverSavedRoles } from "../src/lib/progress";
+import { countConfiguredRoles } from "../src/lib/progress";
 import { FakeEvent, installFakeDom } from "./helpers/fakeDom";
 
 // why: a Captain whose roles were set up long ago was told "Configure roles", because the banner never got to see
@@ -47,25 +47,8 @@ const NONE: RoleRoutingConfig = { roles: [], approved_free_models: [] };
 
 describe("roles with models of their own", () => {
   it("are those that name at least one model", () => {
-    assert.equal(countCustomRoles(SAVED), 2);
-    assert.deepEqual([NONE, null, undefined].map(countCustomRoles), [0, 0, 0]);
-  });
-
-  it("are kept when a draft begun before they were known is saved, except those the draft changed", () => {
-    const draft: RoleRoutingConfig = {
-      roles: [role("scout", "claude-other")],
-      approved_free_models: ["free-a", "free-b"],
-      allow_any_free_models: false,
-    };
-    const merged = draftOverSavedRoles(draft, { ...SAVED, allow_any_free_models: true });
-    const modelOf = (name: string) => {
-      const selector = merged.roles.find((r) => r.role === name)?.entries[0]?.selector;
-      return selector?.kind === "exact" ? selector.model : null;
-    };
-    assert.deepEqual([modelOf("scout"), modelOf("researcher")], ["claude-other", "claude-researcher"]);
-    assert.equal(merged.roles.filter((r) => r.role === "scout").length, 1);
-    assert.deepEqual(merged.approved_free_models, ["free-a", "free-b"], "the same model is listed once");
-    assert.equal(merged.allow_any_free_models, true);
+    assert.equal(countConfiguredRoles(SAVED), 2);
+    assert.deepEqual([NONE, null, undefined].map(countConfiguredRoles), [0, 0, 0]);
   });
 });
 
@@ -162,17 +145,21 @@ describe("the crew settings panel", () => {
     assert.ok(panel.card("scout").includes("claude-newer"), "changed somewhere else meanwhile");
   });
 
-  it("adds roles that arrive late to a draft already begun, so saving it loses none of them", async () => {
+  it("lets nobody edit roles that have not been read yet, so saving loses none of them", async () => {
     const panel = await openPanel(null);
-    await panel.press("free-policy-any");
+    assert.equal(panel.host.querySelector('[data-action="free-policy-any"]'), null);
+    await panel.save();
+    assert.equal(panel.saves.length, 0);
+
+    await panel.press("open-crew-defaults");
     await panel.show(SAVED);
-    assert.ok(panel.card("scout").includes("claude-scout"));
+    await panel.press("free-policy-any");
     await panel.save();
     assert.equal(panel.saves.length, 1);
     const { config, missionId } = panel.saves[0]!;
     assert.equal(missionId, "m-1");
     assert.equal(config.allow_any_free_models, true);
-    assert.equal(countCustomRoles(config), 2);
+    assert.equal(countConfiguredRoles(config), 2);
   });
 
   it("leaves a draft alone that was made from the saved roles, whatever arrives", async () => {
@@ -181,7 +168,7 @@ describe("the crew settings panel", () => {
     await panel.show({ ...SAVED, roles: [] });
     assert.ok(panel.card("scout").includes("claude-scout"));
     await panel.save();
-    assert.equal(countCustomRoles(panel.saves[0]!.config), 2);
+    assert.equal(countConfiguredRoles(panel.saves[0]!.config), 2);
   });
 
   it("says why saving failed next to the button that was pressed, which stays in view", async () => {
