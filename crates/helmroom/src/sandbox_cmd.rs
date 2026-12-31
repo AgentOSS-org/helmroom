@@ -4,6 +4,7 @@ use std::io::{self, BufRead, Write};
 
 use clap::{Args, Subcommand};
 use helmroom_core::clock::Timestamp;
+use helmroom_core::contract::MissionDetailResponse;
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::sandbox::{
     CreateSandboxProfileRequest, DeleteSandboxProfileResponse, DestroySandboxResponse,
@@ -15,6 +16,7 @@ use helmroom_core::sandbox::{
     UpdateWorkerSandboxRequest, validate_sandbox_extra_config,
 };
 use helmroom_core::types::{MissionId, Worker, WorkerId};
+use helmroom_core::{Mission, MissionSandboxPolicy, SandboxPoolRouting};
 use reqwest::Method;
 
 use crate::client::ApiClient;
@@ -24,6 +26,11 @@ const INSTANCES_PATH: &str = "/v1/sandboxes/instances";
 
 #[derive(Debug, Subcommand)]
 pub enum SandboxCmd {
+    /// Inspect or replace a Captain's sandbox policy.
+    Policy {
+        #[command(subcommand)]
+        action: SandboxPolicyCmd,
+    },
     #[command(
         visible_alias = "profiles",
         about = "Manage sandbox profiles: which provider starts agent VMs and how (human administrators only)"
@@ -126,6 +133,70 @@ pub enum SandboxCmd {
         )]
         clear: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SandboxPolicyCmd {
+    Show {
+        mission: String,
+    },
+    /// Replace the whole policy. Omit --max-parallel for no limit.
+    Set {
+        mission: String,
+        #[command(flatten)]
+        policy: PolicyArgs,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyArgs {
+    #[arg(long,value_parser=["off","inherit","on"])]
+    mode: String,
+    #[arg(long, value_delimiter = ',', value_name = "ID,ID")]
+    profiles: Vec<String>,
+    #[arg(long,default_value="failover",value_parser=["failover","balance"])]
+    routing: String,
+    #[arg(long,default_value="captain-and-crew",value_parser=["crew-only","captain-and-crew","captain-only"])]
+    scope: String,
+    #[arg(long,value_parser=clap::value_parser!(u32).range(1..))]
+    max_parallel: Option<u32>,
+    #[arg(long,default_value="fail-closed",value_parser=["fail-closed","queue","local"],help="local explicitly permits turns on this machine when the pool is unavailable")]
+    fallback: String,
+}
+
+impl PolicyArgs {
+    fn build(&self) -> Result<MissionSandboxPolicy, CaptainError> {
+        let policy = MissionSandboxPolicy {
+            mode: match self.mode.as_str() {
+                "on" => helmroom_core::SandboxPolicyMode::On,
+                "off" => helmroom_core::SandboxPolicyMode::Off,
+                _ => helmroom_core::SandboxPolicyMode::Inherit,
+            },
+            profile_ids: self
+                .profiles
+                .iter()
+                .map(|id| SandboxProfileId::parse(id))
+                .collect::<Result<_, _>>()?,
+            routing: if self.routing == "balance" {
+                SandboxPoolRouting::BalanceLoad
+            } else {
+                SandboxPoolRouting::FailoverOrder
+            },
+            scope: match self.scope.as_str() {
+                "crew-only" => helmroom_core::SandboxPolicyScope::CrewOnly,
+                "captain-only" => helmroom_core::SandboxPolicyScope::CaptainOnly,
+                _ => helmroom_core::SandboxPolicyScope::CaptainAndCrew,
+            },
+            max_parallel: self.max_parallel,
+            fallback: match self.fallback.as_str() {
+                "local" => helmroom_core::SandboxPolicyFallback::Local,
+                "queue" => helmroom_core::SandboxPolicyFallback::Queue,
+                _ => helmroom_core::SandboxPolicyFallback::FailClosed,
+            },
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1000,6 +1071,53 @@ pub async fn handle_sandbox_cmd(
     token_stdin: bool,
 ) -> Result<(), CaptainError> {
     match action {
+        SandboxCmd::Policy { action } => {
+            let mission: Mission = match action {
+                SandboxPolicyCmd::Show { mission } => {
+                    let mid = MissionId::parse(&mission)?;
+                    let detail: MissionDetailResponse = api
+                        .request_json::<(), _>(
+                            Method::GET,
+                            &format!("/v1/missions/{}", mid.as_str()),
+                            None,
+                        )
+                        .await?;
+                    detail.mission
+                }
+                SandboxPolicyCmd::Set { mission, policy } => {
+                    let mid = MissionId::parse(&mission)?;
+                    api.request_json(
+                        Method::PATCH,
+                        &format!("/v1/missions/{}/sandbox-policy", mid.as_str()),
+                        Some(&policy.build()?),
+                    )
+                    .await?
+                }
+            };
+            if json_mode {
+                emit_json(&mission.sandbox_policy)?;
+            } else {
+                let p = mission.sandbox_policy;
+                let profiles = p
+                    .profile_ids
+                    .iter()
+                    .map(SandboxProfileId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                print_line(&format!(
+                    "{} · {:?}  {}\n{:?} · {:?} · VM limit {} · {:?}",
+                    mission.captain_name,
+                    p.mode,
+                    profiles,
+                    p.scope,
+                    p.routing,
+                    p.max_parallel
+                        .map_or_else(|| "none".into(), |n| n.to_string()),
+                    p.fallback
+                ));
+            }
+            Ok(())
+        }
         SandboxCmd::Profile { action } => {
             handle_profile_cmd(api, action, json_mode, token_stdin).await
         }
@@ -1291,6 +1409,52 @@ mod tests {
 
     fn no_env(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn policy_flags_preserve_priority_and_validate_pools() -> Result<(), CaptainError> {
+        assert!(matches!(
+            parse(&["policy", "show", "m-a"]),
+            SandboxCmd::Policy {
+                action: SandboxPolicyCmd::Show { .. }
+            }
+        ));
+        let SandboxCmd::Policy {
+            action: SandboxPolicyCmd::Set { policy, .. },
+        } = parse(&[
+            "policy",
+            "set",
+            "m-a",
+            "--mode",
+            "on",
+            "--profiles",
+            "sbx-b,sbx-a",
+            "--routing",
+            "balance",
+            "--scope",
+            "crew-only",
+            "--max-parallel",
+            "4",
+            "--fallback",
+            "queue",
+        ])
+        else {
+            panic!("expected policy")
+        };
+        let value =
+            serde_json::to_value(policy.build()?).map_err(|e| invalid(e.to_string(), ""))?;
+        assert_eq!(
+            value,
+            serde_json::json!({"mode":"on","profile_ids":["sbx-b","sbx-a"],"routing":"balance_load","scope":"crew_only","max_parallel":4,"fallback":"queue"})
+        );
+        let SandboxCmd::Policy {
+            action: SandboxPolicyCmd::Set { policy, .. },
+        } = parse(&["policy", "set", "m-a", "--mode", "on"])
+        else {
+            panic!("expected policy")
+        };
+        assert!(policy.build().is_err());
+        Ok(())
     }
 
     #[test]

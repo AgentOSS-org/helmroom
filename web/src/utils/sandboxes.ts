@@ -1,6 +1,7 @@
 import type {
   CreateSandboxProfileRequest,
   Mission,
+  MissionSandboxPolicy,
   Project,
   SandboxCapabilities,
   SandboxDetectResponse,
@@ -427,10 +428,24 @@ function assignedProfileId(
  */
 export function resolveEffectiveSandboxProfile(
   worker: Pick<Worker, "sandbox_profile_id"> | null | undefined,
-  mission: Pick<Mission, "sandbox_profile_id"> | null | undefined,
+  mission: Pick<Mission, "sandbox_profile_id" | "sandbox_policy"> | null | undefined,
   project: Pick<Project, "sandbox_profile_id"> | null | undefined,
   profiles: readonly SandboxProfile[],
 ): EffectiveSandboxProfile {
+  const policy = mission?.sandbox_policy;
+  if (policy && !assignedProfileId(worker)) {
+    if (policy.mode === "off" || (policy.mode === "on" &&
+        (worker ? policy.scope === "captain_only" : policy.scope === "crew_only"))) {
+      return { profile: null, source: "host" };
+    }
+    if (policy.mode === "on") {
+      const id = policy.profile_ids.find((id) => profiles.some((p) => p.id === id && p.enabled)) ?? policy.profile_ids[0];
+      const profile = profiles.find((p) => p.id === id);
+      return profile
+        ? { profile, source: "mission" }
+        : { profile: null, source: "mission", missingProfileId: id ?? "unknown" };
+    }
+  }
   const levels: readonly (readonly [SandboxProfileSource, string | null])[] = [
     ["worker", assignedProfileId(worker)],
     ["mission", assignedProfileId(mission)],
@@ -765,7 +780,7 @@ export interface SandboxSettingsRequest {
 
 /** The one-line sandbox status of a Captain's or crewmate's room, before a live turn has its say. */
 export function describeRoomSandbox(args: {
-  readonly mission: Pick<Mission, "id" | "sandbox_profile_id"> | null;
+  readonly mission: Pick<Mission, "id" | "sandbox_profile_id" | "sandbox_policy"> | null;
   readonly worker: Pick<Worker, "id" | "sandbox_profile_id"> | null;
   readonly project: Pick<Project, "sandbox_profile_id"> | null;
   readonly profiles: readonly SandboxProfile[];
@@ -779,6 +794,26 @@ export function describeRoomSandbox(args: {
   }
   const effective = resolveEffectiveSandboxProfile(worker, mission, project, profiles);
   const info = describeSandboxPlacement(effective);
+  const policy = mission.sandbox_policy;
+  if (!worker && policy?.mode === "on" && (policy.scope !== "captain_and_crew" || policy.profile_ids.length > 1)) {
+    const labels = policy.profile_ids.map((id) => profiles.find((p) => p.id === id)?.name ?? id);
+    const prefix = policy.scope === "crew_only" ? "Crew: " : policy.scope === "captain_only" ? "Captain: " : "";
+    const usable = profiles.some((p) => policy.profile_ids.includes(p.id) && p.enabled);
+    return {
+      visible: true,
+      label: prefix + (labels.length > 2 ? `${labels[0]} +${labels.length - 1}` : labels.join(" + ")),
+      title: prefix + labels.join(", ") + (usable ? "" : " · No enabled profiles"),
+      tone: usable ? "muted" : "danger",
+      placement: info.placement,
+      ...(effective.profile
+        ? {
+            provider: sandboxProviderTitle(effective.profile.kind),
+            profileId: effective.profile.id,
+            solo: isSoloSandboxProfile(effective.profile),
+          }
+        : {}),
+    };
+  }
   const crewVms = liveSandboxInstances(instances, mission.id);
   const vmCount = `${crewVms.length} ${crewVms.length === 1 ? "VM" : "VMs"}`;
 
@@ -882,6 +917,7 @@ export function describeSandboxRun(
   }
   switch (note.stage) {
     case "starting_vm":
+      if (note.detail) return { label: "Waiting for a VM slot", tone: "busy", note: note.detail, failed: false };
       return {
         label: "Starting",
         tone: "busy",
@@ -934,11 +970,12 @@ export function applySandboxRunNote(
   if (status.placement !== "microvm" || !status.provider) {
     return status;
   }
-  const run = describeSandboxRun(note, status.provider);
+  const provider = note?.provider ? sandboxProviderTitle(note.provider) : status.provider;
+  const run = describeSandboxRun(note, provider);
   if (!run) {
     return status;
   }
-  const label = `${status.provider} · ${run.label}`;
+  const label = `${provider} · ${run.label}`;
   return label === status.label && !run.failed
     ? status
     : { ...status, label, tone: run.tone, title: run.note };
@@ -1066,11 +1103,11 @@ export function captainInheritLabel(
 
 /** What "no profile here" means for a crewmate, spelled out with what it then inherits. */
 export function crewmateInheritLabel(
-  mission: Pick<Mission, "sandbox_profile_id"> | null | undefined,
+  mission: Pick<Mission, "sandbox_profile_id" | "sandbox_policy"> | null | undefined,
   project: Pick<Project, "sandbox_profile_id"> | null | undefined,
   profiles: readonly SandboxProfile[],
 ): string {
-  const inherited = resolveEffectiveSandboxProfile(null, mission, project, profiles);
+  const inherited = resolveEffectiveSandboxProfile({}, mission, project, profiles);
   return `${effectiveSandboxSummary(inherited)} (from its Captain)`;
 }
 
@@ -1082,7 +1119,7 @@ export function crewmateInheritLabel(
  */
 export function spawnInheritLabel(
   parentWorker: Pick<Worker, "name" | "sandbox_profile_id"> | null | undefined,
-  mission: Pick<Mission, "sandbox_profile_id"> | null | undefined,
+  mission: Pick<Mission, "sandbox_profile_id" | "sandbox_policy"> | null | undefined,
   project: Pick<Project, "sandbox_profile_id"> | null | undefined,
   profiles: readonly SandboxProfile[],
 ): string {
@@ -2225,12 +2262,12 @@ export interface SandboxProfileUsage {
 export function countSandboxProfileUsage(
   profileId: string,
   projects: readonly Pick<Project, "sandbox_profile_id">[],
-  missions: readonly Pick<Mission, "sandbox_profile_id">[],
+  missions: readonly Pick<Mission, "sandbox_profile_id" | "sandbox_policy">[],
   workers: Iterable<Pick<Worker, "sandbox_profile_id">>,
   instances: readonly Pick<SandboxInstance, "profile_id" | "state">[],
 ): SandboxProfileUsage {
   const projectCount = projects.filter((p) => p.sandbox_profile_id === profileId).length;
-  const captainCount = missions.filter((m) => m.sandbox_profile_id === profileId).length;
+  const captainCount = missions.filter((m) => m.sandbox_profile_id === profileId || m.sandbox_policy?.profile_ids.includes(profileId)).length;
   let crewmateCount = 0;
   for (const w of workers) {
     if (w.sandbox_profile_id === profileId) {
@@ -2286,7 +2323,7 @@ export interface SandboxProfileUser {
 export function sandboxProfileUsers(
   profileId: string,
   projects: readonly Pick<Project, "id" | "name" | "sandbox_profile_id">[],
-  missions: readonly Pick<Mission, "id" | "captain_name" | "sandbox_profile_id">[],
+  missions: readonly Pick<Mission, "id" | "captain_name" | "sandbox_profile_id" | "sandbox_policy">[],
   workers: Iterable<Pick<Worker, "id" | "name" | "sandbox_profile_id">>,
   instances: readonly Pick<
     SandboxInstance,
@@ -2300,7 +2337,7 @@ export function sandboxProfileUsers(
     }
   }
   for (const m of missions) {
-    if (m.sandbox_profile_id === profileId) {
+    if (m.sandbox_profile_id === profileId || m.sandbox_policy?.profile_ids.includes(profileId)) {
       all.push({ type: "captain", id: m.id, label: `Captain ${m.captain_name}` });
     }
   }
@@ -2325,7 +2362,7 @@ export function sandboxProfileUsers(
 export function listSandboxProfileUsers(
   profileId: string,
   projects: readonly Pick<Project, "name" | "sandbox_profile_id">[],
-  missions: readonly Pick<Mission, "captain_name" | "sandbox_profile_id">[],
+  missions: readonly Pick<Mission, "captain_name" | "sandbox_profile_id" | "sandbox_policy">[],
   workers: Iterable<Pick<Worker, "name" | "sandbox_profile_id">>,
   instances: readonly Pick<
     SandboxInstance,
@@ -2462,4 +2499,35 @@ export function formatSandboxDuration(secs: number | null | undefined): string {
     parts.push(`${rest} s`);
   }
   return parts.slice(0, 2).join(" ");
+}
+
+
+export function captainPolicy(
+  mission: Mission | null,
+  profiles: readonly SandboxProfile[],
+): MissionSandboxPolicy {
+  if (mission?.sandbox_policy) return mission.sandbox_policy;
+  const id = mission?.sandbox_profile_id;
+  const remote = id && !profiles.some((p) => p.id === id && p.kind === "local");
+  return {
+    mode: !id ? "inherit" : remote ? "on" : "off",
+    profile_ids: remote ? [id] : [],
+    scope: "captain_and_crew",
+    routing: "failover_order",
+    max_parallel: null,
+    fallback: "fail_closed",
+  };
+}
+
+export function movePoolProfile(
+  policy: MissionSandboxPolicy,
+  from: string,
+  to: SandboxProfile | null,
+): MissionSandboxPolicy {
+  const ids = new Set(
+    policy.profile_ids.flatMap((id) => (id !== from ? [id] : to && to.kind !== "local" ? [to.id] : [])),
+  );
+  return ids.size
+    ? { ...policy, profile_ids: [...ids] }
+    : { ...captainPolicy(null, []), mode: to ? "off" : "inherit" };
 }

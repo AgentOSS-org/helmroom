@@ -1005,7 +1005,17 @@ export interface PromptCacheTelemetry {
   readonly last_turn_input_tokens?: number;
 }
 
+export interface MissionSandboxPolicy {
+  readonly mode: "off" | "inherit" | "on";
+  readonly profile_ids: readonly string[];
+  readonly routing: "failover_order" | "balance_load";
+  readonly scope: "crew_only" | "captain_and_crew" | "captain_only";
+  readonly max_parallel: number | null;
+  readonly fallback: "fail_closed" | "queue" | "local";
+}
+
 export interface Mission extends PromptCacheTelemetry {
+  readonly sandbox_policy?: MissionSandboxPolicy | null;
   readonly id: string;
   readonly workspace_id: string;
   readonly project_id: string | null;

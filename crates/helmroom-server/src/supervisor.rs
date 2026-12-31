@@ -9504,8 +9504,8 @@ async fn tail_detached_harness(
     let owned_child = child.is_some();
     // why: a turn that runs in a sandbox VM has no process on this machine; its output reaches the same run files through a task this handle stops
     let remote = state_target.sup.sandbox_run(run_id);
-    let skills_dir = match remote.as_ref() {
-        Some(remote) => remote.guest_skills_dir.clone(),
+    let mut skills_dir = match remote.as_ref() {
+        Some(remote) => remote.guest_skills_dir.lock().clone(),
         None => state_target.sup.store.skills_dir().display().to_string(),
     };
     let (attached_skills, mut observed_paths) = off_the_async_path(|| {
@@ -9588,6 +9588,7 @@ async fn tail_detached_harness(
             let stage = remote.stage();
             if stage != sandbox_stage {
                 sandbox_stage = stage;
+                skills_dir = remote.guest_skills_dir.lock().clone();
                 sandbox_seam::report_stage(state_target, remote, stage);
             }
         }
@@ -9827,6 +9828,7 @@ async fn run_harness_once(
     if let Some((manager, profile)) = sandbox_seam::sandbox_profile_for(state_target)? {
         // why: the agent's session lives in its VM, so a one-off run for it has to happen there too
         return run_harness_once_in_sandbox(
+            resolved,
             manager,
             profile,
             args,
@@ -9931,6 +9933,7 @@ async fn run_harness_once(
 /// The one-off run of an agent that lives in a sandbox: same parsing, with the command running in the agent's VM.
 #[allow(clippy::too_many_arguments)]
 async fn run_harness_once_in_sandbox(
+    resolved: &Path,
     manager: Arc<SandboxManager>,
     profile: helmroom_core::sandbox::SandboxProfile,
     args: &[String],
@@ -9961,6 +9964,7 @@ async fn run_harness_once_in_sandbox(
         state_target,
         manager,
         profile,
+        resolved,
         run_files.path(),
         &run_id,
         0,
@@ -9992,7 +9996,7 @@ async fn run_harness_once_in_sandbox(
                 &mut pending,
                 provider,
                 None,
-                &remote.guest_skills_dir,
+                &remote.guest_skills_dir.lock(),
                 &attached_skills,
                 &mut observed_pulled_skills,
                 &mut observed_paths,

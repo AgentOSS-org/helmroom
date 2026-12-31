@@ -345,6 +345,8 @@ pub struct Mission {
     /// The sandbox this Captain and its crewmates run in; `None` inherits, and finally runs on the Helmroom host.
     #[serde(default)]
     pub sandbox_profile_id: Option<SandboxProfileId>,
+    #[serde(default)]
+    pub sandbox_policy: crate::sandbox::MissionSandboxPolicy,
     pub status: MissionStatus,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,

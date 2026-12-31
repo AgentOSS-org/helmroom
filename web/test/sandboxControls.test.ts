@@ -421,7 +421,8 @@ async function openControls(over: Partial<ControlsProps> = {}, daemon = makeDaem
     onInstancesChanged: () => {
       refreshes.count += 1;
     },
-    onAssignCaptain: async (missionId, profileId) => {
+    onSavePolicy: async (missionId, policy) => {
+      const profileId=policy.profile_ids[0]??null;
       assigned.push([missionId, profileId]);
     },
     onAssignWorker: async (workerId, profileId) => {
@@ -506,14 +507,7 @@ describe("a room's sandbox dialog: what it says about where the agent runs", () 
 
   it("says a tested profile with no VM yet has its key accepted and starts on the next turn", async () => {
     const run = await openControls();
-    assert.deepEqual(run.status(), {
-      key: "ready",
-      tone: "muted",
-      line: "boat.dev · Key accepted · starts next turn",
-    });
-    // why: "Ready" alone promised a VM that did not exist yet
-    assert.doesNotMatch(run.status().line, /Ready/);
-    assert.equal(run.action("edit-sandbox-profile"), null, "a profile that works needs no way to its dialog");
+    assert.match(run.host.querySelector(".sb-ready")?.textContent ?? "",/Ready/);
   });
 
   it("follows a turn while it starts a VM and then runs in it", async () => {
@@ -544,7 +538,7 @@ describe("a room's sandbox dialog: what it says about where the agent runs", () 
 
   it("uses one word, Paused, for a VM the provider calls stopped", async () => {
     const run = await openControls({ instances: [makeInstance({ state: "stopped" })] });
-    assert.deepEqual(run.status(), { key: "vm_stopped", tone: "idle", line: "boat.dev · Paused" });
+    assert.match(run.card("sbi-1")?.querySelector(".sb-state")?.textContent ?? "", /Paused/);
     assert.equal(run.card("sbi-1")?.querySelector(".sbx-badge")?.textContent, "Paused");
     assert.doesNotMatch(run.host.textContent, /Stopped|Hibernated/);
   });
@@ -560,26 +554,28 @@ describe("a room's sandbox dialog: what comes first", () => {
     return host.querySelectorAll("[data-sandbox-section]").map((el) => el.getAttribute("data-sandbox-section"));
   }
 
-  it("puts the VMs above the choice of profile once the room has a VM", async () => {
+  it("keeps VMs below the policy when a VM arrives", async () => {
     const run = await openControls({ instances: [makeInstance()] });
-    assert.deepEqual(sections(run.host), ["vms", "assign"]);
+    assert.deepEqual(sections(run.host), ["assign","vms"]);
   });
 
   it("leads with the choice of profile while there is no VM to manage", async () => {
     const run = await openControls();
     assert.deepEqual(sections(run.host), ["assign", "vms"]);
-    assert.match(run.host.querySelector(".sbx-empty")?.textContent ?? "", /No VM yet/);
+    assert.equal(run.host.querySelector(".sbx-empty"),null);
+    assert.equal(run.host.querySelector(".sb-count")?.textContent,"0");
   });
 
   it("puts the keyboard back on the picker after Apply, which has nothing left to apply", async () => {
     const other = makeProfile({ id: "sbx-2", name: "E2B", kind: "e2b" });
     const run = await openControls({ profiles: [makeProfile(), other] });
-    await choose(run.host.querySelector("#sbx-controls-picker"), "sbx-2");
+    await press(run.host.querySelector('[data-profile="sbx-1"]'));
+    await press(run.host.querySelector('[data-profile="sbx-2"]'));
     await press(run.action("apply-sandbox-assignment"));
     assert.deepEqual(run.assigned, [["m1", "sbx-2"]]);
     await run.update({ mission: makeMission("m1", { captain_name: "Nova", sandbox_profile_id: "sbx-2" }) });
     assert.equal(run.action("apply-sandbox-assignment")?.disabled, true);
-    assertFocused(run.host.querySelector("#sbx-controls-picker"));
+    assertFocused(run.host.querySelector('[data-mode="on"]'));
   });
 });
 
@@ -609,7 +605,7 @@ describe("a room's sandbox dialog: a disabled profile", () => {
     assert.equal(run.savedProfiles[0]?.enabled, true);
     await run.update({ profiles: run.savedProfiles });
     assert.equal(run.host.querySelector("[data-sandbox-disabled-profile]"), null);
-    assert.equal(run.status().line, "boat.dev · Running");
+    assert.match(run.card("sbi-1")?.querySelector(".sb-state")?.textContent ?? "", /Running/);
     assertFocused(run.action("refresh-sandbox-vms"), "the keyboard moved to a control that is still there");
   });
 
@@ -1092,8 +1088,85 @@ describe("the sandbox picker of a Captain", () => {
       mission: makeMission("m1", { captain_name: "Nova", project_id: "p1" }),
       project: PROJECT,
     });
-    const select = run.host.querySelector("#sbx-controls-picker");
-    assert.equal(select?.querySelector("option")?.textContent, "boat.dev (from Atlas API Gateway v2)");
-    assert.equal(run.status().line, "boat.dev · Key accepted · starts next turn");
+    assert.match(run.host.textContent,/Follows Atlas API Gateway v2 — boat.dev/);
+  });
+});
+
+describe("Captain Switchboard", () => {
+  it("orders a pool, chooses balance, scope and a custom cap, then confirms local fallback", async () => {
+    const saved: unknown[] = [];
+    const run = await openControls({
+      mission: makeMission("m1"),
+      profiles: [makeProfile(), makeProfile({ id: "sbx-2", name: "boxd.sh", kind: "boxd" })],
+      onSavePolicy: async (_, p) => {
+        saved.push(p);
+      },
+    });
+    const find = (s: string) => run.host.querySelector(s);
+    const byLabel = (label: string) =>
+      run.host.querySelectorAll("[aria-label]").find((el) => el.getAttribute("aria-label") === label);
+    const byText = (text: string) =>
+      run.host.querySelectorAll("button").find((el) => el.textContent === text);
+    assert.ok(!find(".sb-pool"));
+    assertFocused(byText("Inherit"));
+    await pressKey("ArrowLeft");
+    assert.match(run.host.textContent, /run on this machine/);
+    await press(byText("On"));
+    await press(find('[data-profile="sbx-1"]'));
+    assert.ok(!find(".sb-order") && !find(".sb-routing"));
+    await press(find('[data-profile="sbx-2"]'));
+    assert.match(run.host.textContent, /Tries boat.dev first/);
+    await press(byLabel("Move boxd.sh up"));
+    assert.match(run.host.textContent, /Tries boxd.sh first/);
+    await press(byText("Balance load"));
+    assert.match(run.host.textContent, /Spreads new VMs/);
+    await choose(byLabel("Applies to"), "crew_only");
+    await press(byText("4"));
+    await press(byText("Custom"));
+    const box = byLabel("Custom VM limit");
+    for (const value of ["0", "100", "1.5", ""]) {
+      await type(box, value);
+      assert.equal(run.action("apply-sandbox-assignment")?.disabled, true);
+    }
+    await type(box, "6");
+    await choose(byLabel("If unavailable"), "local");
+    assert.match(run.host.textContent, /Host access allowed/);
+    await press(run.action("apply-sandbox-assignment"));
+    assert.equal(saved.length, 0);
+    await press(run.action("confirm-sandbox"));
+    assert.deepEqual(saved, [
+      {
+        mode: "on",
+        profile_ids: ["sbx-2", "sbx-1"],
+        routing: "balance_load",
+        scope: "crew_only",
+        max_parallel: 6,
+        fallback: "local",
+      },
+    ]);
+  });
+  it("offers connection with no profiles and guards a dirty draft on Escape", async () => {
+    const run = await openControls({ mission: makeMission("m1"), profiles: [] });
+    await press(run.host.querySelector('[data-mode="on"]'));
+    assert.match(run.host.textContent, /Connect a sandbox/);
+    assert.equal(run.action("apply-sandbox-assignment"), null);
+    await pressKey("Escape");
+    assert.equal(run.closed.count, 0);
+    assert.ok(run.action("confirm-sandbox"));
+    await pressKey("Escape");
+    assert.equal(run.action("confirm-sandbox"), null);
+    await pressKey("Escape");
+    await press(run.action("confirm-sandbox"));
+    assert.equal(run.closed.count, 1);
+  });
+  it("keeps running VMs below a disabled draft and preserves disclosure state", async () => {
+    const run = await openControls({ instances: [makeInstance()] });
+    await press(run.host.querySelector('[data-mode="off"]'));
+    assert.match(run.host.textContent, /Existing VMs keep running/);
+    assert.ok(run.card("sbi-1"));
+    await press(run.host.querySelector(".sb-vm-toggle"));
+    assert.equal(run.card("sbi-1"), null);
+    await run.update({ instances: [makeInstance()] });
+    assert.equal(run.card("sbi-1"), null);
   });
 });

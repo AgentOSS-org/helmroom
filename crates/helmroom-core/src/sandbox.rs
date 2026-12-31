@@ -67,6 +67,92 @@ impl<'de> Deserialize<'de> for SandboxProfileId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxPolicyMode {
+    Off,
+    #[default]
+    Inherit,
+    On,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxPoolRouting {
+    #[default]
+    FailoverOrder,
+    BalanceLoad,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxPolicyScope {
+    #[default]
+    CaptainAndCrew,
+    CrewOnly,
+    CaptainOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxPolicyFallback {
+    #[default]
+    FailClosed,
+    Queue,
+    Local,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MissionSandboxPolicy {
+    pub mode: SandboxPolicyMode,
+    pub profile_ids: Vec<SandboxProfileId>,
+    pub routing: SandboxPoolRouting,
+    pub scope: SandboxPolicyScope,
+    pub max_parallel: Option<u32>,
+    pub fallback: SandboxPolicyFallback,
+}
+
+impl MissionSandboxPolicy {
+    #[must_use]
+    pub fn covers(&self, worker: bool) -> bool {
+        match self.scope {
+            SandboxPolicyScope::CaptainAndCrew => true,
+            SandboxPolicyScope::CrewOnly => worker,
+            SandboxPolicyScope::CaptainOnly => !worker,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CaptainError> {
+        if self.max_parallel == Some(0) {
+            return Err(invalid(
+                "Parallel VM limit must be positive.",
+                "Use null for no limit.",
+            ));
+        }
+        if (self.mode == SandboxPolicyMode::On) == self.profile_ids.is_empty() {
+            return Err(invalid(
+                "Choose one or more remote profiles only when sandboxes are on.",
+                "Check the mode and profile list.",
+            ));
+        }
+        if self.profile_ids.len() > MAX_SANDBOX_PROFILES_PER_WORKSPACE
+            || self
+                .profile_ids
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != self.profile_ids.len()
+        {
+            return Err(invalid(
+                "The sandbox pool has duplicate or too many profiles.",
+                "Select each profile only once.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct SandboxInstanceId(String);

@@ -124,11 +124,15 @@ const MIGRATIONS: &[(i64, &str)] = &[
         30,
         include_str!("../migrations/030_skill_proposal_base_revision.sql"),
     ),
+    (
+        31,
+        include_str!("../migrations/031_mission_sandbox_policy.sql"),
+    ),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
 
-const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id";
+pub(crate) const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, sandbox_policy_json, EXISTS (SELECT 1 FROM sandbox_profiles p WHERE p.id = missions.sandbox_profile_id AND p.kind = 'local')";
 
 const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id";
 
@@ -472,6 +476,7 @@ impl CaptainStore {
                     29 => table_has_column(&tx, "missions", "sandbox_profile_id")?,
                     // why: the rebuild copies only the pre-v30 columns, so running it twice would blank the recorded base revisions
                     30 => table_has_column(&tx, "skill_proposals", "base_fingerprint")?,
+                    31 => table_has_column(&tx, "missions", "sandbox_policy_json")?,
                     _ => false,
                 };
                 if !skip_sql {
@@ -1397,6 +1402,7 @@ impl CaptainStore {
             created_at: now,
             updated_at: now,
             sandbox_profile_id: None,
+            sandbox_policy: Default::default(),
         })
     }
 
@@ -9656,7 +9662,9 @@ fn read_cache_telemetry(
     })
 }
 
-fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, CaptainError>> {
+pub(crate) fn map_mission_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<Mission, CaptainError>> {
     let id_s: String = r.get(0)?;
     let ws_s: String = r.get(1)?;
     let proj_s: Option<String> = r.get(2)?;
@@ -9684,7 +9692,9 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
     let context_tokens: i64 = r.get(24).unwrap_or(0);
     let sort_order: i64 = r.get(25).unwrap_or(0);
     let cache = read_cache_telemetry(r, 26)?;
-    let sandbox_s: Option<String> = r.get(31).unwrap_or(None);
+    let sandbox_s: Option<String> = r.get(31)?;
+    let policy_json: String = r.get(32)?;
+    let is_local: bool = r.get(33)?;
     Ok((|| {
         let captain_provider = ProviderPlan::parse(&prov_s)?;
         let captain_model = if raw_model.trim().is_empty() {
@@ -9728,6 +9738,11 @@ fn map_mission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Mission, Ca
             last_turn_cache_write_tokens: cache.write_tokens,
             last_turn_input_tokens: cache.input_tokens,
             sandbox_profile_id: parse_stored_sandbox_profile_id(sandbox_s.as_deref()),
+            sandbox_policy: crate::sandbox::decode_policy(
+                &policy_json,
+                sandbox_s.as_deref(),
+                is_local,
+            )?,
             status: MissionStatus::parse(&status_s)?,
             created_at: Timestamp::from_unix_secs(created),
             updated_at: Timestamp::from_unix_secs(updated),

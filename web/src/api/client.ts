@@ -60,6 +60,7 @@ import type {
   SandboxProbePreviewResponse,
   SandboxProbeResponse,
   SandboxProfile,
+  MissionSandboxPolicy,
   SandboxSnapshotResponse,
   ScheduleKind,
   ScheduleRun,
@@ -1650,6 +1651,10 @@ export class CaptainClient {
       undefined,
       SANDBOX_ACTION_TIMEOUT_MS,
     );
+  }
+
+  updateSandboxPolicy(missionId: string, policy: MissionSandboxPolicy): Promise<Mission> {
+    return this.request("PATCH", `/v1/missions/${encodeURIComponent(missionId)}/sandbox-policy`, policy);
   }
 
   updateWorkerSandbox(workerId: string, sandboxProfileId: string | null): Promise<Worker> {

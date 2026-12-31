@@ -661,3 +661,15 @@ describe("Settings in a narrow window", () => {
     assert.ok(tall >= 44 && tall <= 52, `the row is ${tall.toFixed(1)}px tall`);
   });
 });
+
+describe("Switchboard text contrast", () => {
+  for (const [theme, tokens] of THEMES) {
+    it(`${theme} keeps provider states, selection and saved text legible`, () => {
+      for (const ink of ["--ink", "--ink-secondary", "--ok-text", "--warn-text", "--accent-text"]) {
+        assertReads(theme, tokens, `var(${ink})`, ["var(--surface)"], TEXT);
+      }
+      assertReads(theme, tokens, "var(--accent-text)", ["var(--accent-subtle)", "var(--surface)"], TEXT);
+      assertReads(theme, tokens, "var(--ink-secondary)", ["var(--surface-active)"], TEXT);
+    });
+  }
+});
