@@ -66,8 +66,45 @@ export interface ProgressCrewRef {
 
 interface BannerProps {
   readonly progress: MissionProgress | null;
+  readonly hillclimbEnabled?: boolean | undefined;
+  readonly captainName?: string | undefined;
   readonly sheetOpen: boolean;
   readonly onToggleSheet: () => void;
+  readonly onOpenRoleRouting?: (() => void) | undefined;
+}
+
+export function HillclimbIcon({
+  size = 12,
+  className = "",
+}: {
+  readonly size?: number;
+  readonly className?: string;
+}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      className={className}
+      aria-hidden="true"
+    >
+      <path
+        d="M2.2 12.2L6.2 8.2L9.1 10.6L13.8 4.6"
+        stroke="currentColor"
+        strokeWidth="1.65"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M10.4 4.6H13.8V8"
+        stroke="currentColor"
+        strokeWidth="1.65"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
 }
 
 interface SheetProps {
@@ -223,11 +260,47 @@ function BannerSparkline({ config }: { readonly config: SparklineConfig }) {
 
 export const MissionProgressBanner = memo(function MissionProgressBanner({
   progress,
+  hillclimbEnabled = false,
+  captainName,
   sheetOpen,
   onToggleSheet,
+  onOpenRoleRouting,
 }: BannerProps) {
   if (!progress || !progress.slots || progress.slots.length === 0) {
-    return null;
+    if (!hillclimbEnabled) {
+      return null;
+    }
+    return (
+      <div
+        className="progress-banner progress-banner-empty"
+        role="region"
+        aria-label="Hillclimb mode active"
+        data-hillclimb-empty-banner="1"
+      >
+        <div className="progress-banner-left">
+          <span className="hc-banner-pill">
+            <HillclimbIcon size={11} />
+            <span>Hillclimb active</span>
+          </span>
+          <span className="hc-banner-hint">
+            Ready for {captainName || "this Captain"} to report benchmarks, ideas &amp; brief.
+          </span>
+        </div>
+        <div className="progress-banner-right">
+          {onOpenRoleRouting && (
+            <button
+              type="button"
+              className="sheet-routing-link"
+              data-action="open-role-routing-from-empty-banner"
+              onClick={onOpenRoleRouting}
+            >
+              <span>Configure roles</span>
+              <span aria-hidden="true">↗</span>
+            </button>
+          )}
+        </div>
+      </div>
+    );
   }
 
   return (

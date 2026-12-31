@@ -347,6 +347,9 @@ pub struct Mission {
     pub sandbox_profile_id: Option<SandboxProfileId>,
     #[serde(default)]
     pub sandbox_policy: crate::sandbox::MissionSandboxPolicy,
+    /// One-way room opt-in for hillclimbing (progress sheet, benchmarks, lineage, specialist role routing).
+    #[serde(default)]
+    pub hillclimb_enabled: bool,
     pub status: MissionStatus,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,

@@ -134,11 +134,15 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (33, include_str!("../migrations/033_worker_roles.sql")),
     (34, include_str!("../migrations/034_role_routing.sql")),
+    (
+        35,
+        include_str!("../migrations/035_mission_hillclimb_mode.sql"),
+    ),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
 
-pub(crate) const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, sandbox_policy_json, EXISTS (SELECT 1 FROM sandbox_profiles p WHERE p.id = missions.sandbox_profile_id AND p.kind = 'local')";
+pub(crate) const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, sandbox_policy_json, EXISTS (SELECT 1 FROM sandbox_profiles p WHERE p.id = missions.sandbox_profile_id AND p.kind = 'local'), hillclimb_enabled";
 
 const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, role";
 
@@ -484,6 +488,7 @@ impl CaptainStore {
                     30 => table_has_column(&tx, "skill_proposals", "base_fingerprint")?,
                     31 => table_has_column(&tx, "missions", "sandbox_policy_json")?,
                     33 => table_has_column(&tx, "workers", "role")?,
+                    35 => table_has_column(&tx, "missions", "hillclimb_enabled")?,
                     _ => false,
                 };
                 if !skip_sql {
@@ -1410,6 +1415,7 @@ impl CaptainStore {
             updated_at: now,
             sandbox_profile_id: None,
             sandbox_policy: Default::default(),
+            hillclimb_enabled: false,
         })
     }
 
@@ -9884,6 +9890,7 @@ pub(crate) fn map_mission_row(
     let sandbox_s: Option<String> = r.get(31)?;
     let policy_json: String = r.get(32)?;
     let is_local: bool = r.get(33)?;
+    let hillclimb_i: i64 = r.get(34).unwrap_or(0);
     Ok((|| {
         let captain_provider = ProviderPlan::parse(&prov_s)?;
         let captain_model = if raw_model.trim().is_empty() {
@@ -9932,6 +9939,7 @@ pub(crate) fn map_mission_row(
                 sandbox_s.as_deref(),
                 is_local,
             )?,
+            hillclimb_enabled: hillclimb_i != 0,
             status: MissionStatus::parse(&status_s)?,
             created_at: Timestamp::from_unix_secs(created),
             updated_at: Timestamp::from_unix_secs(updated),

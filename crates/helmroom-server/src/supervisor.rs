@@ -8450,10 +8450,17 @@ fn build_captain_system_prompt(
             ).to_string(),
         );
     }
-    lines.push(
-        "- Progress banner, benchmarks, lineage & interactive chat cards (optional; use for hillclimbing, benchmarks, idea convergence, or A/B reviews): `helmroom progress show|set|clear --mission \"$HELMROOM_MISSION_ID\" ...` (supports `benchmarks` X×Y×Z matrices, `lineage` + idea lifecycle stages, and sealed holdout `vault_path` locks enforced against crewmates) and `helmroom card post|list|update --mission \"$HELMROOM_MISSION_ID\" ...` (`decision`, `notice`, `media_compare`, `ab_pick`). Specialist roles on `helmroom crewmate spawn`: `--role scout|researcher|implementer|reviewer|evaluator`."
-            .to_string(),
-    );
+    if mission.hillclimb_enabled {
+        lines.push(
+            "- Hillclimb mode is ENABLED for this room: publish benchmarks, lineage, ideas, gaps & brief via `helmroom progress show|set|clear --mission \"$HELMROOM_MISSION_ID\" ...` (with sealed holdout `vault_path` locks enforced against crewmates), post inline cards via `helmroom card post|list|update --mission \"$HELMROOM_MISSION_ID\" ...` (`decision`, `notice`, `media_compare`, `ab_pick`), and spawn specialists with `--role scout|researcher|implementer|reviewer|evaluator`."
+                .to_string(),
+        );
+    } else {
+        lines.push(
+            "- Interactive chat cards & optional progress: `helmroom card post|list|update --mission \"$HELMROOM_MISSION_ID\" ...` (`decision`, `notice`, `media_compare`, `ab_pick`). If the room runs benchmarks or hillclimbing, `helmroom progress show|set|clear --mission \"$HELMROOM_MISSION_ID\" ...` publishes the top progress bar (and enables Hillclimb mode)."
+                .to_string(),
+        );
+    }
     lines.push(
         "- Escalate a human decision: `helmroom inbox ask --mission \"$HELMROOM_MISSION_ID\" \"<question>\"`".to_string(),
     );

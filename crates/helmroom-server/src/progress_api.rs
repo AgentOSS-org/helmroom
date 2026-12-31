@@ -9,10 +9,10 @@ use axum::routing::{get, patch, post};
 use helmroom_core::auth::{ActorType, Principal};
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::progress::{
-    CardId, CardStatus, ChatCard, ListChatCardsResponse, MissionProgress, MissionProgressResponse,
-    ModelSelector, PauseMissionProgressRequest, PostChatCardRequest, RespondChatCardRequest,
-    RespondChatCardResponse, RoleCandidateModel, RoleRoutingConfig, UpdateChatCardRequest,
-    UpdateRoleProfilesRequest, UpsertMissionProgressRequest,
+    CardId, CardStatus, ChatCard, EnableHillclimbRequest, ListChatCardsResponse, MissionProgress,
+    MissionProgressResponse, ModelSelector, PauseMissionProgressRequest, PostChatCardRequest,
+    RespondChatCardRequest, RespondChatCardResponse, RoleCandidateModel, RoleRoutingConfig,
+    UpdateChatCardRequest, UpdateRoleProfilesRequest, UpsertMissionProgressRequest,
 };
 use helmroom_core::provider::{
     LiveModelInfo, ProviderPlan, ReasoningEffort, catalog_live_models, default_model_for,
@@ -54,6 +54,10 @@ pub fn progress_routes() -> Router<Arc<AppState>> {
             get(get_mission_role_routing).put(put_mission_role_routing),
         )
         .route(
+            "/v1/missions/{id}/hillclimb",
+            post(enable_mission_hillclimb),
+        )
+        .route(
             "/v1/missions/{id}/cards",
             get(list_chat_cards).post(post_chat_card),
         )
@@ -91,7 +95,13 @@ pub fn progress_openapi_entries() -> Vec<(&'static str, Value)> {
             "/v1/missions/{id}/role-routing",
             json!({
                 "get": { "summary": "Read operator-owned specialist role routing pools, councils, and wildcards" },
-                "put": { "summary": "Save operator-owned specialist role routing rules (Pool, Council, Cheapest, wildcards, approved free models)" }
+                "put": { "summary": "Save operator-owned specialist role routing rules (Pool, Council, Cheapest, wildcards, free models)" }
+            }),
+        ),
+        (
+            "/v1/missions/{id}/hillclimb",
+            json!({
+                "post": { "summary": "Permanently enable one-way Hillclimb mode for a mission (cannot be disabled once enabled)" }
             }),
         ),
         (
@@ -653,6 +663,66 @@ pub(crate) async fn resolve_spawn_profile(
         }
     });
     Ok((effective_provider, model, effort, false))
+}
+
+pub async fn enable_mission_hillclimb(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<EnableHillclimbRequest>>,
+) -> Response {
+    let _permit = match try_acquire_permit(&state) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(err) = check_proto(&headers) {
+        return err_response(err);
+    }
+    let principal = match resolve_request_principal(&state, &headers, true) {
+        Ok(p) => p,
+        Err(err) => return err_response(err),
+    };
+    let mission_id = match MissionId::parse(&id) {
+        Ok(m) => m,
+        Err(err) => return err_response(err),
+    };
+    if let Some(Json(req)) = body
+        && !req.enabled
+    {
+        return err_response(CaptainError::new(
+            ErrorCode::Conflict,
+            "Hillclimb mode is one-way and cannot be disabled once enabled.",
+            "Create a new Captain room if you want a standard non-Hillclimb room.",
+        ));
+    }
+    match state
+        .store
+        .enable_mission_hillclimb(&principal, &mission_id)
+    {
+        Ok(mission) => {
+            let summary = format!("Enabled Hillclimb mode for {}", mission.captain_name);
+            let _ = state.store.append_event(
+                &principal.workspace_id,
+                Some(&mission_id),
+                None,
+                principal.actor_type,
+                &principal.actor_id,
+                "mission.updated",
+                &summary,
+            );
+            let _ = state.store.record_audit(
+                &principal.workspace_id,
+                principal.actor_type,
+                &principal.actor_id,
+                "mission.hillclimb_enable",
+                mission_id.as_str(),
+                &summary,
+            );
+            state.supervisor.publish_latest_events(&principal, 0);
+            ok_json(mission)
+        }
+        Err(err) => err_response(err),
+    }
 }
 
 pub async fn get_mission_role_routing(

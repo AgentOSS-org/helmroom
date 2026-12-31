@@ -1715,6 +1715,14 @@ export class CaptainClient {
     );
   }
 
+  enableMissionHillclimb(missionId: string): Promise<Mission> {
+    return this.request(
+      "POST",
+      `/v1/missions/${encodeURIComponent(missionId)}/hillclimb`,
+      { enabled: true },
+    );
+  }
+
   clearMissionProgress(missionId: string): Promise<{ readonly cleared: boolean }> {
     return this.request(
       "DELETE",

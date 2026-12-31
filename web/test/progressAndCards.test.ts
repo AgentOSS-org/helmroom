@@ -660,7 +660,55 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
     assert.ok(container.textContent?.includes("Scout Trove Compendium"));
     assert.equal(container.querySelector(".aha-bar-track"), null, "Fake bar_pct progress bars removed");
 
-    // Verify CrewDefaultsPopover renders multi-model & wildcard Specialist Role Routing
+    // Verify CrewDefaultsPopover hides Specialist Role Routing on non-Hillclimb rooms
+    const basicPopContainer = await renderInto(
+      createElement(CrewDefaultsPopover, {
+        project: null,
+        globalDefaults: {
+          workspace_id: "ws-default",
+          default_provider: "claude",
+          default_model: "claude-opus-4-6",
+          default_reasoning: "high",
+          allow_agent_override: true,
+        },
+        effectiveDefaults: {
+          workspace_id: "ws-default",
+          default_provider: "claude",
+          default_model: "claude-opus-4-6",
+          default_reasoning: "high",
+          allow_agent_override: true,
+        },
+        liveModels: [],
+        planUsage: [],
+        onSaveDefaults: async () => {},
+        missionId: "m-ops",
+        hillclimbEnabled: false,
+        captainProvider: "claude",
+        crew: [],
+        roleRouting: sampleRouting,
+        onSaveRoleRouting: async () => {},
+      }),
+    );
+    const basicTrigger = basicPopContainer.querySelector(
+      'button[data-action="open-crew-defaults"]',
+    ) as unknown as HTMLButtonElement | null;
+    assert.ok(basicTrigger);
+    assert.equal(
+      basicTrigger.querySelector(".crew-def-trigger-roles"),
+      null,
+      "Basic room hides role count badge",
+    );
+    await act(async () => {
+      basicTrigger.click();
+    });
+    assert.equal(
+      basicPopContainer.querySelector("[data-role-routing-editor]"),
+      null,
+      "Specialist role routing must not appear when Hillclimb mode is off",
+    );
+
+    // Verify CrewDefaultsPopover renders Specialist Role Routing + strategy explanations + Any free toggle in Hillclimb mode
+    const savedConfigs: RoleRoutingConfig[] = [];
     const popContainer = await renderInto(
       createElement(CrewDefaultsPopover, {
         project: null,
@@ -682,10 +730,13 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
         planUsage: [],
         onSaveDefaults: async () => {},
         missionId: "m-remnant",
+        hillclimbEnabled: true,
         captainProvider: "claude",
         crew: [],
         roleRouting: sampleRouting,
-        onSaveRoleRouting: async () => {},
+        onSaveRoleRouting: async (cfg) => {
+          savedConfigs.push(cfg);
+        },
       }),
     );
     const trigger = popContainer.querySelector(
@@ -697,8 +748,107 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
     });
     assert.ok(popContainer.querySelector("[data-role-routing-editor]"));
     assert.ok(popContainer.textContent?.includes("Any cheap · Low"));
+    assert.ok(popContainer.textContent?.includes("Pool — balance load"));
+    assert.ok(popContainer.textContent?.includes("Council — spread providers"));
+    assert.ok(popContainer.textContent?.includes("Cheapest — lowest cost"));
     assert.ok(popContainer.textContent?.includes("Next spawn:"));
-    assert.ok(popContainer.textContent?.includes("Approved free models (0)"));
+    assert.ok(popContainer.textContent?.includes("Free models"));
+
+    // Toggle Free models policy to "Any free" and verify allow_any_free_models is saved
+    const anyFreeBtn = popContainer.querySelector(
+      'button[data-action="free-policy-any"]',
+    ) as unknown as HTMLButtonElement | null;
+    assert.ok(anyFreeBtn, "Any free policy button rendered");
+    await act(async () => {
+      anyFreeBtn.click();
+    });
+    const formEl = popContainer.querySelector("form[data-crew-defaults-popover]");
+    assert.ok(formEl);
+    await act(async () => {
+      formEl.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+    });
+    assert.equal(savedConfigs.length, 1);
+    assert.equal(savedConfigs[0]?.allow_any_free_models, true);
+
+    // Verify previewNextRoleModel supports allowAnyFreeModels without explicit allowlist
+    const freePreviewOff = previewNextRoleModel(
+      {
+        role: "scout",
+        strategy: "cheapest",
+        entries: [
+          {
+            id: "s-free",
+            selector: { kind: "match", providers: [], max_cost: "free" },
+            effort: "low",
+          },
+        ],
+      },
+      [],
+      [
+        {
+          id: "qwen/qwen3-coder:free",
+          display_name: "Qwen3 Coder (Free)",
+          provider: "openrouter",
+          context_window: 128_000,
+          default_effort: "low",
+          supported_efforts: ["low", "medium"],
+          source: "live",
+        },
+      ],
+      [],
+      [],
+      null,
+      false,
+    );
+    assert.equal(freePreviewOff?.ok, false);
+    const freePreviewOn = previewNextRoleModel(
+      {
+        role: "scout",
+        strategy: "cheapest",
+        entries: [
+          {
+            id: "s-free",
+            selector: { kind: "match", providers: [], max_cost: "free" },
+            effort: "low",
+          },
+        ],
+      },
+      [],
+      [
+        {
+          id: "qwen/qwen3-coder:free",
+          display_name: "Qwen3 Coder (Free)",
+          provider: "openrouter",
+          context_window: 128_000,
+          default_effort: "low",
+          supported_efforts: ["low", "medium"],
+          source: "live",
+        },
+      ],
+      [],
+      [],
+      null,
+      true,
+    );
+    assert.equal(freePreviewOn?.ok, true);
+    if (freePreviewOn?.ok) {
+      assert.equal(freePreviewOn.model, "qwen/qwen3-coder:free");
+    }
+
+    // Empty-state Hillclimb banner renders when Hillclimb mode is active without progress slots yet
+    const emptyHcBanner = await renderInto(
+      createElement(MissionProgressBanner, {
+        progress: null,
+        hillclimbEnabled: true,
+        captainName: "Release Ops",
+        sheetOpen: false,
+        onToggleSheet: () => {},
+        onOpenRoleRouting: () => {},
+      }),
+    );
+    assert.ok(emptyHcBanner.querySelector("[data-hillclimb-empty-banner]"));
+    assert.ok(emptyHcBanner.textContent?.includes("Hillclimb active"));
+    assert.ok(emptyHcBanner.textContent?.includes("Configure roles"));
   });
 
   it("renders interactive decision and ab_pick cards and dispatches click responses", async () => {

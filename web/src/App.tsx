@@ -3444,6 +3444,16 @@ export function App() {
     [client],
   );
 
+  const handleEnableHillclimb = useCallback(async () => {
+    const mid = desiredMissionIdRef.current;
+    if (!mid) {
+      return;
+    }
+    const updated = await client.enableMissionHillclimb(mid);
+    setMissions((prev) => replaceMission(prev, updated));
+    void refreshMissionRoleRouting(mid);
+  }, [client, refreshMissionRoleRouting]);
+
   const handleRespondCard = useCallback(
     async (card: ChatCard, payload: RespondChatCardRequest) => {
       const res = await client.respondChatCard(card.mission_id, card.id, payload);
@@ -4245,6 +4255,7 @@ export function App() {
                     routingCrew={missionWorkers}
                     onRespondCard={handleRespondCard}
                     onSaveRoleRouting={handleSaveRoleRouting}
+                    onEnableHillclimb={handleEnableHillclimb}
                   />
                 )}
                 </RoomStage>
@@ -4572,6 +4583,7 @@ export function App() {
               : selectedMission?.captain_name ?? "Captain"
           }
           depth={spawnParentWorker ? spawnParentWorker.depth + 1 : 1}
+          hillclimbEnabled={Boolean(selectedMission?.hillclimb_enabled)}
           workerDefaults={selectedProject?.worker_defaults ?? workerDefaults}
           liveModels={liveModels}
           planUsage={planUsage}

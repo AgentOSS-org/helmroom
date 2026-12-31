@@ -1326,6 +1326,8 @@ pub struct RoleRoutingConfig {
     #[serde(default)]
     pub roles: Vec<RoleRouting>,
     #[serde(default)]
+    pub allow_any_free_models: bool,
+    #[serde(default)]
     pub approved_free_models: Vec<String>,
 }
 
@@ -1356,6 +1358,7 @@ impl RoleRoutingConfig {
         }
         Ok(Self {
             roles: clean_roles,
+            allow_any_free_models: self.allow_any_free_models,
             approved_free_models: clean_free,
         })
     }
@@ -1380,9 +1383,16 @@ impl RoleRoutingConfig {
                     avoid_author_provider: false,
                 })
                 .collect(),
+            allow_any_free_models: false,
             approved_free_models: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnableHillclimbRequest {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1415,6 +1425,7 @@ pub struct RoleRoutingDecision {
 pub fn resolve_role_routing(
     routing: &RoleRouting,
     approved_free_models: &[String],
+    allow_any_free_models: bool,
     available_models: &[RoleCandidateModel],
     live_role_workers: &[(ProviderPlan, String)],
     author_provider: Option<ProviderPlan>,
@@ -1454,8 +1465,13 @@ pub fn resolve_role_routing(
                     |c| c.supported_efforts.clone(),
                 );
                 let eff = nearest_supported_effort(entry.effort, &supported);
-                let cost_rank = model_cost_tier(*provider, model, approved_free_models)
-                    .map_or(2, CostTier::rank);
+                let cost_rank = model_cost_tier(
+                    *provider,
+                    model,
+                    approved_free_models,
+                    allow_any_free_models,
+                )
+                .map_or(2, CostTier::rank);
                 options.push(ConcreteOption {
                     entry_id: entry.id.clone(),
                     entry_idx,
@@ -1481,7 +1497,12 @@ pub fn resolve_role_routing(
                             return false;
                         }
                         if let Some(cap) = max_cost {
-                            match model_cost_tier(c.provider, &c.model, approved_free_models) {
+                            match model_cost_tier(
+                                c.provider,
+                                &c.model,
+                                approved_free_models,
+                                allow_any_free_models,
+                            ) {
                                 Some(tier) => tier.rank() <= cap.rank(),
                                 None => false,
                             }
@@ -1496,8 +1517,13 @@ pub fn resolve_role_routing(
                         .iter()
                         .filter(|(p, m)| *p == c.provider && m.eq_ignore_ascii_case(&c.model))
                         .count();
-                    let cost_rank = model_cost_tier(c.provider, &c.model, approved_free_models)
-                        .map_or(2, CostTier::rank);
+                    let cost_rank = model_cost_tier(
+                        c.provider,
+                        &c.model,
+                        approved_free_models,
+                        allow_any_free_models,
+                    )
+                    .map_or(2, CostTier::rank);
                     let eff = nearest_supported_effort(entry.effort, &c.supported_efforts);
                     let label = match max_cost {
                         Some(cap) => format!("any {} → {}", cap.label(), c.model),
@@ -1528,7 +1554,7 @@ pub fn resolve_role_routing(
                 "No connected or approved model matched the '{}' role routing rule.",
                 routing.role.display_label()
             ),
-            "Connect a matching plan, approve free models in Crew role routing, or add a fallback model entry.",
+            "Connect a matching plan, allow free models in Crew role routing, or add a fallback model entry.",
         ));
     }
 
@@ -2390,5 +2416,47 @@ mod tests {
             payload.validate(CardKind::AbPick).unwrap_err().code,
             ErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn allow_any_free_models_matches_free_endpoints_without_explicit_allowlist() {
+        let routing = RoleRouting {
+            role: WorkerRole::Scout,
+            strategy: RoleStrategy::Cheapest,
+            entries: vec![RoleEntry {
+                id: "s-free".into(),
+                selector: ModelSelector::Match {
+                    providers: Vec::new(),
+                    max_cost: Some(CostTier::Free),
+                },
+                effort: ReasoningEffort::Low,
+            }],
+            avoid_author_provider: false,
+        };
+        let available = vec![
+            RoleCandidateModel {
+                provider: ProviderPlan::Claude,
+                model: "claude-opus-4-6".into(),
+                headroom_pct: 90,
+                supported_efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
+            },
+            RoleCandidateModel {
+                provider: ProviderPlan::OpenRouter,
+                model: "qwen/qwen3-coder:free".into(),
+                headroom_pct: 95,
+                supported_efforts: vec![ReasoningEffort::Low, ReasoningEffort::Medium],
+            },
+        ];
+
+        // With allow_any_free_models=false and empty allowlist, fails closed
+        assert!(resolve_role_routing(&routing, &[], false, &available, &[], None).is_err());
+
+        // With allow_any_free_models=true, automatically picks the :free endpoint
+        let picked = resolve_role_routing(&routing, &[], true, &available, &[], None)
+            .expect("resolve with allow_any_free_models")
+            .expect("decision");
+        assert_eq!(picked.provider, ProviderPlan::OpenRouter);
+        assert_eq!(picked.model, "qwen/qwen3-coder:free");
+        assert_eq!(picked.reasoning_effort, ReasoningEffort::Low);
     }
 }

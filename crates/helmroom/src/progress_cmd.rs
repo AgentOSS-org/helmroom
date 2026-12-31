@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use clap::Subcommand;
 use helmroom_core::error::{CaptainError, ErrorCode};
 use helmroom_core::progress::{
-    CardId, CardStatus, ChatCard, ListChatCardsResponse, MAX_PROGRESS_JSON_BYTES, MissionProgress,
-    MissionProgressResponse, PauseMissionProgressRequest, PostChatCardRequest,
-    RespondChatCardRequest, RespondChatCardResponse, UpdateChatCardRequest,
+    CardId, CardStatus, ChatCard, EnableHillclimbRequest, ListChatCardsResponse,
+    MAX_PROGRESS_JSON_BYTES, MissionProgress, MissionProgressResponse, PauseMissionProgressRequest,
+    PostChatCardRequest, RespondChatCardRequest, RespondChatCardResponse, UpdateChatCardRequest,
     UpsertMissionProgressRequest,
 };
-use helmroom_core::types::{MissionId, WorkerId};
+use helmroom_core::types::{Mission, MissionId, WorkerId};
 use reqwest::Method;
 use serde_json::Value;
 use url::form_urlencoded;
@@ -54,6 +54,13 @@ pub enum ProgressCmd {
     },
     #[command(about = "Resume agent fleet spawning for this mission (human operator only)")]
     Resume {
+        #[arg(long, help = "Mission ID (defaults to $HELMROOM_MISSION_ID)")]
+        mission: Option<String>,
+    },
+    #[command(
+        about = "Permanently enable one-way Hillclimb mode for this mission (human operator only)"
+    )]
+    EnableHillclimb {
         #[arg(long, help = "Mission ID (defaults to $HELMROOM_MISSION_ID)")]
         mission: Option<String>,
     },
@@ -354,6 +361,27 @@ pub async fn handle_progress_cmd(
                 emit_json(&prog)?;
             } else {
                 print_line(&format!("Resumed fleet dispatch for {}.", mid.as_str()));
+            }
+            Ok(())
+        }
+        ProgressCmd::EnableHillclimb { mission } => {
+            let mid = resolve_mission_id(mission)?;
+            let body = EnableHillclimbRequest { enabled: true };
+            let updated: Mission = api
+                .request_json(
+                    Method::POST,
+                    &format!("/v1/missions/{}/hillclimb", mid.as_str()),
+                    Some(&body),
+                )
+                .await?;
+            if json {
+                emit_json(&updated)?;
+            } else {
+                print_line(&format!(
+                    "Enabled Hillclimb mode (permanent) for {} ({}).",
+                    updated.captain_name,
+                    updated.id.as_str()
+                ));
             }
             Ok(())
         }

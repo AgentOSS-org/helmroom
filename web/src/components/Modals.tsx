@@ -870,6 +870,7 @@ export function NewWorkerModal({
   open,
   parentLabel,
   depth,
+  hillclimbEnabled = false,
   workerDefaults,
   liveModels,
   planUsage,
@@ -882,6 +883,7 @@ export function NewWorkerModal({
   readonly open: boolean;
   readonly parentLabel: string;
   readonly depth: number;
+  readonly hillclimbEnabled?: boolean | undefined;
   readonly workerDefaults: WorkerDefaults;
   readonly liveModels: readonly LiveModelInfo[];
   readonly planUsage: readonly PlanUsageSummary[];
@@ -1044,24 +1046,26 @@ export function NewWorkerModal({
           </div>
         </div>
 
-        <div className="m-field">
-          <label htmlFor="wrk-role" className="m-label">
-            Specialist role
-          </label>
-          <select
-            id="wrk-role"
-            className="m-select"
-            value={role}
-            onChange={(e) => setRole(e.target.value as WorkerRole)}
-          >
-            <option value="general">General (default)</option>
-            {SPECIALIST_ROLES.map((r) => (
-              <option key={r} value={r}>
-                {WORKER_ROLE_LABELS[r]}
-              </option>
-            ))}
-          </select>
-        </div>
+        {hillclimbEnabled && (
+          <div className="m-field">
+            <label htmlFor="wrk-role" className="m-label">
+              Specialist role
+            </label>
+            <select
+              id="wrk-role"
+              className="m-select"
+              value={role}
+              onChange={(e) => setRole(e.target.value as WorkerRole)}
+            >
+              <option value="general">General (default)</option>
+              {SPECIALIST_ROLES.map((r) => (
+                <option key={r} value={r}>
+                  {WORKER_ROLE_LABELS[r]}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         <label className="toggle-card">
           <div className="toggle-copy">

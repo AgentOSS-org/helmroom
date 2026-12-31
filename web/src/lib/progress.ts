@@ -944,11 +944,11 @@ export function roleStrategyLabel(strategy: RoleStrategy): string {
 export function roleStrategyHint(strategy: RoleStrategy): string {
   switch (strategy) {
     case "council":
-      return "Next spawn fills the next empty seat for provider diversity";
+      return "Fills each unused model slot first so spawns span different providers";
     case "cheapest":
-      return "Picks lowest cost tier with headroom";
+      return "Always picks the lowest-cost matching model with headroom";
     default:
-      return "Balances spawns across entries by least busy, then headroom";
+      return "Spreads spawns across your entries (least busy, then most headroom)";
   }
 }
 
@@ -956,6 +956,7 @@ export function modelCostTier(
   provider: ProviderPlan,
   modelId: string,
   approvedFreeModels: readonly string[],
+  allowAnyFreeModels = false,
 ): CostTier | null {
   const low = modelId.trim().toLowerCase();
   if (!low) return null;
@@ -963,7 +964,7 @@ export function modelCostTier(
     return "free";
   }
   if (low.endsWith(":free") || low.endsWith("-free") || low.includes("free")) {
-    return null;
+    return allowAnyFreeModels ? "free" : null;
   }
   if (
     low.includes("haiku") ||
@@ -1064,6 +1065,7 @@ export function previewNextRoleModel(
   planUsage: readonly PlanUsageSummary[],
   crew: readonly LiveCrewRoutingRef[],
   authorProvider?: ProviderPlan | null,
+  allowAnyFreeModels = false,
 ): NextRolePreview | null {
   if (!routing || routing.entries.length === 0) {
     return null;
@@ -1125,7 +1127,7 @@ export function previewNextRoleModel(
       const { provider, model } = entry.selector;
       const spec = findModelSpec(provider, model, liveModels);
       const eff = nearestSupportedEffort(entry.effort, spec.supportedEfforts);
-      const tier = modelCostTier(provider, model, approvedFreeModels);
+      const tier = modelCostTier(provider, model, approvedFreeModels, allowAnyFreeModels);
       const liveCount = liveOfRole.filter(
         (w) => w.provider === provider && (w.model ?? "").toLowerCase() === model.toLowerCase(),
       ).length;
@@ -1144,7 +1146,7 @@ export function previewNextRoleModel(
       const { providers = [], max_cost = null } = entry.selector;
       for (const c of available) {
         if (providers.length > 0 && !providers.includes(c.provider)) continue;
-        const tier = modelCostTier(c.provider, c.model, approvedFreeModels);
+        const tier = modelCostTier(c.provider, c.model, approvedFreeModels, allowAnyFreeModels);
         if (max_cost) {
           if (!tier || COST_RANK[tier] > COST_RANK[max_cost]) continue;
         }
@@ -1174,7 +1176,9 @@ export function previewNextRoleModel(
     return {
       ok: false,
       reason: needsFree
-        ? "No approved free models yet (approve below or add a fallback)"
+        ? allowAnyFreeModels
+          ? "No connected :free model detected yet (add a fallback or approve a model below)"
+          : "Switch Free models to \"Any free\" or approve a model below"
         : "No connected model matches this rule",
     };
   }
@@ -1217,6 +1221,7 @@ export function countOffProfileCrew(
   routing: RoleRouting | null | undefined,
   approvedFreeModels: readonly string[],
   crew: readonly LiveCrewRoutingRef[],
+  allowAnyFreeModels = false,
 ): number {
   if (!routing || routing.entries.length === 0) return 0;
   const liveOfRole = crew.filter(
@@ -1239,7 +1244,12 @@ export function countOffProfileCrew(
       const provs = e.selector.providers ?? [];
       if (provs.length > 0 && !provs.includes(w.provider!)) return false;
       if (e.selector.max_cost) {
-        const tier = modelCostTier(w.provider!, w.model!, approvedFreeModels);
+        const tier = modelCostTier(
+          w.provider!,
+          w.model!,
+          approvedFreeModels,
+          allowAnyFreeModels,
+        );
         return tier !== null && COST_RANK[tier] <= COST_RANK[e.selector.max_cost];
       }
       return true;

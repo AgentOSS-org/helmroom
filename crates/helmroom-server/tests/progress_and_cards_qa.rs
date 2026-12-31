@@ -97,9 +97,13 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
         .expect("create mission");
     assert_eq!(create_resp.status(), 200);
     let mission: Mission = create_resp.json().await.expect("mission json");
+    assert!(
+        !mission.hillclimb_enabled,
+        "new rooms start outside Hillclimb mode"
+    );
     let mid = mission.id.as_str().to_string();
 
-    // 1. Zero-tax default: new mission has progress: null
+    // 1. Zero-tax default: new mission has progress: null and rejects role-routing until Hillclimb mode is enabled
     let empty_prog: Value = client
         .get(format!("{url}/v1/missions/{mid}/progress"))
         .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
@@ -110,6 +114,19 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
         .await
         .expect("empty progress json");
     assert!(empty_prog["progress"].is_null());
+
+    let rr_before_hc = client
+        .put(format!("{url}/v1/missions/{mid}/role-routing"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "roles": [], "allow_any_free_models": false, "approved_free_models": [] }))
+        .send()
+        .await
+        .expect("role routing gated on hillclimb");
+    assert_eq!(
+        rr_before_hc.status(),
+        409,
+        "role routing must require Hillclimb mode"
+    );
 
     // Mint Captain and Worker tokens to test real authority boundaries
     let op = Principal::operator(WorkspaceId::default_workspace(), "operator:test");
@@ -126,6 +143,47 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
             Some(3600),
         )
         .expect("mint captain token");
+
+    // Captain cannot toggle Hillclimb mode via operator endpoint; disabling is always rejected (409)
+    let cap_hc = client
+        .post(format!("{url}/v1/missions/{mid}/hillclimb"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&captain_tok)
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .expect("captain hillclimb forbidden");
+    assert_eq!(cap_hc.status(), 403);
+
+    let hc_disable_before = client
+        .post(format!("{url}/v1/missions/{mid}/hillclimb"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .expect("disable rejected");
+    assert_eq!(hc_disable_before.status(), 409);
+
+    let hc_enable = client
+        .post(format!("{url}/v1/missions/{mid}/hillclimb"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .expect("enable hillclimb");
+    assert_eq!(hc_enable.status(), 200);
+    let enabled_mission: Mission = hc_enable.json().await.expect("enabled mission");
+    assert!(enabled_mission.hillclimb_enabled);
+
+    // One-way: attempting to disable after enabling must fail with 409 Conflict
+    let hc_disable_after = client
+        .post(format!("{url}/v1/missions/{mid}/hillclimb"))
+        .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .expect("disable rejected after enable");
+    assert_eq!(hc_disable_after.status(), 409);
 
     // Spawn an initial worker while fleet is NOT paused
     let worker_resp = client
@@ -608,7 +666,7 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
         "any free without approved_free_models must fail closed"
     );
 
-    // Once operator explicitly approves a free model, Scout succeeds using that model
+    // Once operator approves a free model (or enables allow_any_free_models), Scout succeeds
     let rr_approve_free = client
         .put(format!("{url}/v1/missions/{mid}/role-routing"))
         .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
@@ -622,12 +680,15 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
                     ]
                 }
             ],
+            "allow_any_free_models": true,
             "approved_free_models": ["gemini-4-hydrogen"]
         }))
         .send()
         .await
         .expect("approve free model");
     assert_eq!(rr_approve_free.status(), 200);
+    let saved_rr: Value = rr_approve_free.json().await.expect("saved rr json");
+    assert_eq!(saved_rr["config"]["allow_any_free_models"], json!(true));
     let scout_ok = client
         .post(format!("{url}/v1/workers"))
         .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())

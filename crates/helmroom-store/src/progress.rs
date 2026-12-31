@@ -14,7 +14,7 @@ use helmroom_core::progress::{
 use helmroom_core::provider::ProviderPlan;
 use helmroom_core::security::sanitize_user_text;
 use helmroom_core::types::{
-    ChatMessage, ChatRelation, MissionId, WorkerId, WorkerRole, WorkspaceId,
+    ChatMessage, ChatRelation, Mission, MissionId, WorkerId, WorkerRole, WorkspaceId,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
@@ -352,6 +352,18 @@ pub(crate) fn resolve_role_routing_on_conn(
     if role == WorkerRole::General {
         return Ok(None);
     }
+    let hillclimb_enabled: i64 = conn
+        .query_row(
+            "SELECT hillclimb_enabled FROM missions WHERE workspace_id = ?1 AND id = ?2",
+            params![workspace_id.as_str(), mission_id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?
+        .unwrap_or(0);
+    if hillclimb_enabled == 0 {
+        return Ok(None);
+    }
     let (cfg, _, _) = load_role_routing_config_on_conn(conn, workspace_id, mission_id)?;
     let Some(rule) = cfg.roles.iter().find(|r| r.role == role) else {
         return Ok(None);
@@ -430,6 +442,7 @@ pub(crate) fn resolve_role_routing_on_conn(
     resolve_role_routing(
         rule,
         &cfg.approved_free_models,
+        cfg.allow_any_free_models,
         available_models,
         &live_role_workers,
         author_provider,
@@ -490,6 +503,34 @@ impl CaptainStore {
         })
     }
 
+    pub fn enable_mission_hillclimb(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+    ) -> Result<Mission, CaptainError> {
+        require_role_routing_write(principal, mission_id)?;
+        let now = self.clock.now();
+        {
+            let mut conn = self.conn.lock();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+            ensure_mission_exists_tx(&tx, &principal.workspace_id, mission_id)?;
+            tx.execute(
+                "UPDATE missions SET hillclimb_enabled = 1, updated_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+                params![
+                    now.unix_secs(),
+                    principal.workspace_id.as_str(),
+                    mission_id.as_str(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+        }
+        self.get_mission(principal, mission_id)
+    }
+
     pub fn put_mission_role_routing(
         &self,
         principal: &Principal,
@@ -505,6 +546,20 @@ impl CaptainStore {
             .map_err(map_sql_err)?;
         verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
         ensure_mission_exists_tx(&tx, &principal.workspace_id, mission_id)?;
+        let hillclimb_i: i64 = tx
+            .query_row(
+                "SELECT hillclimb_enabled FROM missions WHERE workspace_id = ?1 AND id = ?2",
+                params![principal.workspace_id.as_str(), mission_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        if hillclimb_i == 0 {
+            return Err(CaptainError::new(
+                ErrorCode::Conflict,
+                "Specialist role routing is only available when Hillclimb mode is enabled for this room.",
+                "Enable Hillclimb mode at the top of the room first.",
+            ));
+        }
         let config_json = serde_json::to_string(&clean).map_err(|err| {
             CaptainError::new(
                 ErrorCode::Internal,
@@ -692,6 +747,11 @@ impl CaptainStore {
                 actor_name,
                 now.unix_secs(),
             ],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "UPDATE missions SET hillclimb_enabled = 1 WHERE workspace_id = ?1 AND id = ?2 AND hillclimb_enabled = 0",
+            params![principal.workspace_id.as_str(), mission_id.as_str()],
         )
         .map_err(map_sql_err)?;
         tx.commit().map_err(map_sql_err)?;

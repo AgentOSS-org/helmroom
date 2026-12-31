@@ -1034,6 +1034,8 @@ export interface Mission extends PromptCacheTelemetry {
   readonly sort_order?: number;
   /** The Captain's own sandbox profile; null or absent inherits the project default. */
   readonly sandbox_profile_id?: string | null;
+  /** One-way opt-in enabling Hillclimb progress tracker and specialist role routing. */
+  readonly hillclimb_enabled?: boolean;
   readonly status: "active" | "completed" | "archived";
   readonly created_at: number;
   readonly updated_at: number;
@@ -1444,6 +1446,7 @@ export interface RoleRouting {
 
 export interface RoleRoutingConfig {
   readonly roles: readonly RoleRouting[];
+  readonly allow_any_free_models?: boolean;
   readonly approved_free_models: readonly string[];
 }
 

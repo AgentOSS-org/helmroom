@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Hillclimb Mode, 3-Tab Progress Sheet & Interactive Chat Cards:** Added an opt-in, one-way **Hillclimb** room mode for benchmark-driven and iterative experimentation missions, with zero overhead on standard rooms:
+  - **One-way opt-in & visual indicators:** Toggle **Hillclimb** from any Captain header (with confirmation; permanent once enabled via `POST /v1/missions/{id}/hillclimb` and `helmroom progress enable-hillclimb`, or automatically enabled when progress is published). Active Hillclimb rooms carry a locked header indicator, a left-sidebar badge on the Captain row, and a composer-bar badge with a subtle frame accent.
+  - **3-tab pop-down evidence sheet (`Benchmarks`, `Ideas`, `Brief`):** Compact progress banner (`helmroom progress show|set|clear`) expanding into **Benchmarks** (overlay curves + table with `Group by: Skill | Origin`, inline provenance for how/who/when/trust, and a solo `[Graph]` popup modal), **Ideas** (1:1 lineage graph, Open Gaps strip, `Regressed` filter, kill bars, and claimed crewmate links), and **Brief** (current implementation + unified Learnings across AHAs, myths, and research findings).
+  - **Specialist roles & multi-model routing in `Crew:` popover:** Available only in Hillclimb rooms, operators configure per-role (`scout`, `researcher`, `implementer`, `reviewer`, `evaluator`) exact models or wildcards (`Any free`, `Any cheap`, `Any standard`, `Any connected`) with **Pool** (balance load), **Council** (spread providers), or **Cheapest** (lowest cost first) strategies, a **Free models** policy toggle (**Any free** vs **Only approved**), live `Next spawn:` previews, and cross-provider reviewer preference (stored operator-only in `mission_role_routing`, migrations `032`–`035`).
+  - **Interactive inline chat cards & sealed holdout vaults:** Captains and crewmates can publish inline `decision`, `notice`, `media_compare`, and `ab_pick` cards (`helmroom card post|list|update`) that record human clicks and wake the room, while sealed holdout `vault_path` splits are enforced server-side and redacted from worker reads.
+
 ## [1.3.0] - 2026-12-30
 
 ### Added

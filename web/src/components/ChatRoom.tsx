@@ -58,7 +58,11 @@ import { formatClockTime, formatFullDateTime } from "../lib/timeFormat";
 import { CrewDefaultsPopover } from "./CrewDefaultsPopover";
 import { ChatCardBlock } from "./ChatCardBlock";
 import { MarkdownBody } from "./MarkdownBody";
-import { MissionProgressBanner, MissionProgressSheet } from "./MissionProgressBanner";
+import {
+  HillclimbIcon,
+  MissionProgressBanner,
+  MissionProgressSheet,
+} from "./MissionProgressBanner";
 import { Modal } from "./Modal";
 import { PinIcon } from "./PinsPanel";
 import { isTerminalKeyTarget } from "../terminal/terminalShortcut";
@@ -200,6 +204,7 @@ interface Props {
   readonly missionRoleRouting?: RoleRoutingConfig | null | undefined;
   readonly routingCrew?: readonly Worker[] | undefined;
   readonly onSaveRoleRouting?: ((config: RoleRoutingConfig) => Promise<void>) | undefined;
+  readonly onEnableHillclimb?: (() => Promise<void>) | undefined;
 }
 
 const NO_SANDBOX_NOTES: readonly SandboxRoomNote[] = [];
@@ -1872,9 +1877,39 @@ export const ChatRoom = memo(function ChatRoom({
   routingCrew,
   onRespondCard,
   onSaveRoleRouting,
+  onEnableHillclimb,
 }: Props) {
   const [progressSheetOpen, setProgressSheetOpen] = useState(false);
   const [roleRoutingOpenSignal, setRoleRoutingOpenSignal] = useState(0);
+  const [hillclimbConfirmOpen, setHillclimbConfirmOpen] = useState(false);
+  const [enablingHillclimb, setEnablingHillclimb] = useState(false);
+  const [hillclimbErr, setHillclimbErr] = useState<string | null>(null);
+  const hillclimbAnchorRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    setHillclimbConfirmOpen(false);
+    setHillclimbErr(null);
+  }, [mission?.id, activeWorker?.id]);
+  useEffect(() => {
+    if (!hillclimbConfirmOpen) {
+      return;
+    }
+    function onDocClick(e: MouseEvent) {
+      if (hillclimbAnchorRef.current && !hillclimbAnchorRef.current.contains(e.target as Node)) {
+        setHillclimbConfirmOpen(false);
+      }
+    }
+    function onKey(e: globalThis.KeyboardEvent) {
+      if (e.key === "Escape") {
+        setHillclimbConfirmOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [hillclimbConfirmOpen]);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const dragDepthRef = useRef(0);
   const attachSeqRef = useRef(0);
@@ -3020,15 +3055,35 @@ export const ChatRoom = memo(function ChatRoom({
   }
 
   const activeMissionProgress = !activeWorker ? (missionProgress ?? null) : null;
+  const isHillclimbRoom = Boolean(activeMission.hillclimb_enabled || activeMissionProgress);
 
   const showSandboxPill = Boolean(onOpenSandboxControls) && sandboxPillLabel.length > 0;
   const hasRoomMetaStrip = Boolean(
     onOpenRoomPins || onOpenRoomTimers || onOpenRoomSkills || showSandboxPill,
   );
 
+  async function handleConfirmEnableHillclimb() {
+    if (!onEnableHillclimb || enablingHillclimb) {
+      return;
+    }
+    setHillclimbErr(null);
+    setEnablingHillclimb(true);
+    try {
+      await onEnableHillclimb();
+      setHillclimbConfirmOpen(false);
+    } catch (eObj) {
+      setHillclimbErr(
+        eObj instanceof Error ? eObj.message : "Failed enabling Hillclimb mode.",
+      );
+    } finally {
+      setEnablingHillclimb(false);
+    }
+  }
+
   return (
     <main
-      className="chat-pane chat-pane-drop-host"
+      className={`chat-pane chat-pane-drop-host ${isHillclimbRoom ? "chat-pane-hillclimb" : ""}`}
+      data-hillclimb-room={isHillclimbRoom ? "1" : "0"}
       aria-label="Chatroom"
       onDragEnter={handlePaneDragEnter}
       onDragOver={handlePaneDragOver}
@@ -3254,6 +3309,78 @@ export const ChatRoom = memo(function ChatRoom({
         </div>
 
         <div className="chat-header-right">
+          {!activeWorker && (isHillclimbRoom || onEnableHillclimb) && (
+            <div className="hc-confirm-anchor" ref={hillclimbAnchorRef}>
+              {isHillclimbRoom ? (
+                <span
+                  className="hc-active-pill"
+                  data-hillclimb-active="1"
+                  title="Hillclimb mode is permanently enabled for this room (one-way)"
+                >
+                  <HillclimbIcon size={12} />
+                  <span>Hillclimb</span>
+                </span>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className={`hc-toggle-btn ${hillclimbConfirmOpen ? "hc-toggle-btn-open" : ""}`}
+                    data-action="open-hillclimb-toggle"
+                    aria-expanded={hillclimbConfirmOpen}
+                    onClick={() => {
+                      setHillclimbErr(null);
+                      setHillclimbConfirmOpen((v) => !v);
+                    }}
+                    title="Enable Hillclimb mode for this room (one-way — cannot be disabled)"
+                  >
+                    <HillclimbIcon size={12} />
+                    <span>Hillclimb</span>
+                  </button>
+                  {hillclimbConfirmOpen && (
+                    <div
+                      className="hc-confirm-popover"
+                      role="dialog"
+                      aria-label="Enable Hillclimb mode"
+                      data-hillclimb-confirm-popover
+                    >
+                      <div className="hc-confirm-title">
+                        <HillclimbIcon size={13} />
+                        <span>Enable Hillclimb mode?</span>
+                      </div>
+                      <p className="hc-confirm-copy">
+                        Turns on the progress bar, benchmark &amp; idea sheets, and per-role
+                        specialist model routing for <strong>{activeMission.captain_name}</strong>.
+                      </p>
+                      <p className="hc-confirm-warn">
+                        One-way toggle: once enabled, this room stays in Hillclimb mode and
+                        cannot be switched back.
+                      </p>
+                      {hillclimbErr && <div className="m-banner m-banner-err">{hillclimbErr}</div>}
+                      <div className="hc-confirm-actions">
+                        <button
+                          type="button"
+                          className="btn-pill btn-pill-subtle"
+                          disabled={enablingHillclimb}
+                          onClick={() => setHillclimbConfirmOpen(false)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-pill btn-pill-accent"
+                          data-action="confirm-enable-hillclimb"
+                          disabled={enablingHillclimb}
+                          onClick={() => void handleConfirmEnableHillclimb()}
+                        >
+                          {enablingHillclimb ? "Enabling..." : "Enable Hillclimb"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
           {!activeWorker &&
             globalWorkerDefaults &&
             effectiveWorkerDefaults &&
@@ -3267,6 +3394,7 @@ export const ChatRoom = memo(function ChatRoom({
                 onSaveDefaults={onSaveCrewDefaults}
                 onResetProjectDefaults={onResetProjectCrewDefaults}
                 missionId={activeMission.id}
+                hillclimbEnabled={isHillclimbRoom}
                 captainProvider={activeMission.captain_provider}
                 crew={routingCrew ?? missionCrew}
                 roleRouting={missionRoleRouting}
@@ -3400,8 +3528,15 @@ export const ChatRoom = memo(function ChatRoom({
 
       <MissionProgressBanner
         progress={activeMissionProgress}
+        hillclimbEnabled={!activeWorker && isHillclimbRoom}
+        captainName={activeMission.captain_name}
         sheetOpen={progressSheetOpen}
         onToggleSheet={() => setProgressSheetOpen((v) => !v)}
+        onOpenRoleRouting={
+          isHillclimbRoom && onSaveRoleRouting
+            ? () => setRoleRoutingOpenSignal((n) => n + 1)
+            : undefined
+        }
       />
 
       <div className="chat-body-stage" ref={chatStageRef}>
@@ -3784,6 +3919,16 @@ export const ChatRoom = memo(function ChatRoom({
 
           <div className="composer-bar">
             <div className="composer-bar-left">
+              {isHillclimbRoom && !activeWorker && (
+                <span
+                  className="composer-hc-badge"
+                  data-hillclimb-composer-badge="1"
+                  title="Hillclimb mode active — permanent for this room"
+                >
+                  <HillclimbIcon size={11} />
+                  <span>Hillclimb</span>
+                </span>
+              )}
               <div className="popover-anchor" ref={modelAnchorRef}>
                 <button
                   type="button"

@@ -46,6 +46,7 @@ interface Props {
   readonly onSaveDefaults: (payload: SavePayload) => Promise<void>;
   readonly onResetProjectDefaults?: (() => Promise<void>) | undefined;
   readonly missionId?: string | null | undefined;
+  readonly hillclimbEnabled?: boolean | undefined;
   readonly captainProvider?: ProviderPlan | undefined;
   readonly crew?: readonly LiveCrewRoutingRef[];
   readonly roleRouting?: RoleRoutingConfig | null | undefined;
@@ -57,6 +58,7 @@ type SpecialistRole = Exclude<WorkerRole, "general">;
 
 const EMPTY_ROUTING: RoleRoutingConfig = {
   roles: [],
+  allow_any_free_models: false,
   approved_free_models: [],
 };
 
@@ -77,6 +79,7 @@ export function CrewDefaultsPopover({
   onSaveDefaults,
   onResetProjectDefaults,
   missionId,
+  hillclimbEnabled = false,
   captainProvider,
   crew = [],
   roleRouting,
@@ -120,8 +123,10 @@ export function CrewDefaultsPopover({
   const lastOpenSignalRef = useRef(openSignal ?? 0);
 
   const hasProjectOverride = Boolean(project?.worker_defaults);
-  const canEditRoleRouting = Boolean(missionId && onSaveRoleRouting);
-  const activeRoleRuleCount = (roleRouting?.roles ?? []).filter((r) => r.entries.length > 0).length;
+  const canEditRoleRouting = Boolean(hillclimbEnabled && missionId && onSaveRoleRouting);
+  const activeRoleRuleCount = hillclimbEnabled
+    ? (roleRouting?.roles ?? []).filter((r) => r.entries.length > 0).length
+    : 0;
 
   const connectedPlans = useMemo(
     () => planUsage.filter((p) => p.account_count > 0),
@@ -348,6 +353,15 @@ export function CrewDefaultsPopover({
       ...prev,
       entries: [...prev.entries, entry],
     }));
+    // If user picked "Any free" and hasn't restricted to specific approved IDs, enable "Any free" automatically.
+    if (
+      addMode === "wildcard" &&
+      addTier === "free" &&
+      !draftRouting.allow_any_free_models &&
+      draftRouting.approved_free_models.length === 0
+    ) {
+      setDraftRouting((prev) => ({ ...prev, allow_any_free_models: true }));
+    }
     setAddingRole(null);
   }
 
@@ -679,6 +693,7 @@ export function CrewDefaultsPopover({
                     rule,
                     draftRouting.approved_free_models,
                     crew,
+                    Boolean(draftRouting.allow_any_free_models),
                   );
                   const preview = previewNextRoleModel(
                     rule,
@@ -687,6 +702,7 @@ export function CrewDefaultsPopover({
                     planUsage,
                     crew,
                     role === "reviewer" ? authorProviderForReviewer : null,
+                    Boolean(draftRouting.allow_any_free_models),
                   );
                   const isAdding = addingRole === role;
 
@@ -728,9 +744,9 @@ export function CrewDefaultsPopover({
                                 }))
                               }
                             >
-                              <option value="pool">Pool</option>
-                              <option value="council">Council</option>
-                              <option value="cheapest">Cheapest</option>
+                              <option value="pool">Pool — balance load</option>
+                              <option value="council">Council — spread providers</option>
+                              <option value="cheapest">Cheapest — lowest cost</option>
                             </select>
                           )}
                           <button
@@ -776,6 +792,10 @@ export function CrewDefaultsPopover({
                                 </span>
                               );
                             })}
+                          </div>
+
+                          <div className="rr-strategy-caption">
+                            {roleStrategyHint(rule.strategy)}
                           </div>
 
                           {preview && (
@@ -899,7 +919,7 @@ export function CrewDefaultsPopover({
                                 value={addTier}
                                 onChange={(e) => setAddTier(e.target.value as CostTier | "any")}
                               >
-                                <option value="free">Any free (allowlisted)</option>
+                                <option value="free">Any free</option>
                                 <option value="cheap">Any cheap</option>
                                 <option value="standard">Any standard</option>
                                 <option value="any">Any connected</option>
@@ -952,23 +972,58 @@ export function CrewDefaultsPopover({
                 })}
               </div>
 
-              <div className="rr-free-box">
-                <button
-                  type="button"
-                  className="rr-free-toggle"
-                  onClick={() => setFreeExpanded((v) => !v)}
-                >
-                  <span>
-                    Approved free models ({draftRouting.approved_free_models.length})
-                  </span>
-                  <span aria-hidden="true">{freeExpanded ? "▴" : "▾"}</span>
-                </button>
-                {freeExpanded && (
-                  <div className="rr-free-body">
+              <div className="rr-free-box" data-free-models-policy>
+                <div className="rr-free-head">
+                  <span className="rr-free-label">Free models</span>
+                  <div className="bench-mode-seg" role="group" aria-label="Free model policy">
+                    <button
+                      type="button"
+                      data-action="free-policy-any"
+                      className={`bench-mode-btn ${draftRouting.allow_any_free_models ? "active" : ""}`}
+                      onClick={() => {
+                        setDraftRouting((prev) => ({ ...prev, allow_any_free_models: true }));
+                        setRoutingDirty(true);
+                      }}
+                    >
+                      Any free
+                    </button>
+                    <button
+                      type="button"
+                      data-action="free-policy-approved"
+                      className={`bench-mode-btn ${!draftRouting.allow_any_free_models ? "active" : ""}`}
+                      onClick={() => {
+                        setDraftRouting((prev) => ({ ...prev, allow_any_free_models: false }));
+                        setFreeExpanded(true);
+                        setRoutingDirty(true);
+                      }}
+                    >
+                      Only approved ({draftRouting.approved_free_models.length})
+                    </button>
+                  </div>
+                </div>
+                {draftRouting.allow_any_free_models ? (
+                  <div className="rr-free-any-row">
                     <p className="rr-free-hint">
-                      &ldquo;Any free&rdquo; matches only models you explicitly approve here so
-                      private repos never leak to unvetted endpoints.
+                      Any connected free (<code>:free</code> / zero-cost) model matches
+                      &ldquo;Any free&rdquo; automatically.
                     </p>
+                    <button
+                      type="button"
+                      className="bench-link-btn"
+                      onClick={() => setFreeExpanded((v) => !v)}
+                    >
+                      {freeExpanded ? "Hide extras" : "Pin extra IDs"}
+                    </button>
+                  </div>
+                ) : null}
+                {(freeExpanded || !draftRouting.allow_any_free_models) && (
+                  <div className="rr-free-body">
+                    {!draftRouting.allow_any_free_models && (
+                      <p className="rr-free-hint">
+                        Only the models checked below can match &ldquo;Any free&rdquo;. Switch to
+                        <strong> Any free</strong> above to match any free endpoint automatically.
+                      </p>
+                    )}
                     <div className="rr-free-pills">
                       {suggestedFreeModels.map((mid) => {
                         const on = draftRouting.approved_free_models.some(

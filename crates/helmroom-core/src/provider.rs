@@ -262,13 +262,14 @@ impl CostTier {
 }
 
 /// Classifies a model into a maintained cost tier. Untagged / unknown models return `None` so they
-/// never accidentally match a `max_cost` wildcard. `Free` models only match when explicitly listed
-/// in `approved_free_models` so private workspaces never leak to unapproved free endpoints.
+/// never accidentally match a `max_cost` wildcard. `Free` models match when explicitly listed in
+/// `approved_free_models`, or when `allow_any_free_models` is enabled for `:free` / zero-cost models.
 #[must_use]
 pub fn model_cost_tier(
     provider: ProviderPlan,
     model_id: &str,
     approved_free_models: &[String],
+    allow_any_free_models: bool,
 ) -> Option<CostTier> {
     let low = model_id.trim().to_ascii_lowercase();
     if low.is_empty() {
@@ -281,15 +282,22 @@ pub fn model_cost_tier(
         return Some(CostTier::Free);
     }
     if low.ends_with(":free") || low.ends_with("-free") || low.contains("free") {
-        // Unapproved free endpoints never match automatically.
-        return None;
+        return if allow_any_free_models {
+            Some(CostTier::Free)
+        } else {
+            None
+        };
     }
     if let Some(spec) = catalog_models(provider)
         .iter()
         .find(|m| m.id.eq_ignore_ascii_case(model_id))
     {
         if spec.input_micros_per_k == 0 && spec.output_micros_per_k == 0 {
-            return None;
+            return if allow_any_free_models {
+                Some(CostTier::Free)
+            } else {
+                None
+            };
         }
         if spec.input_micros_per_k <= 1_500 {
             return Some(CostTier::Cheap);
