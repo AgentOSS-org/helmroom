@@ -10590,6 +10590,119 @@ summary:focus-visible {
   }
 }
 
+/* Terminal drawer: the center column's stage and the button that shows the drawer.
+   why: only the grid that makes room for the drawer lives here. Everything the drawer itself draws is in
+   terminal/terminal.css, which is fetched with the drawer the first time it is shown. */
+.room-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* why: the drawer's row is a plain length, never sized by its content, so no amount of shell output can move the room above it.
+   The drawer sets --terminal-h once it has measured the column. Until its code has arrived, the first time it is shown,
+   the row takes two fifths of the column or the height last dragged to, within the same limits. */
+.room-stage[data-terminal] {
+  grid-template-rows:
+    minmax(0, 1fr)
+    var(--terminal-h, clamp(180px, var(--terminal-want, 40%), min(520px, 72%, 100% - 272px)));
+}
+
+.room-stage > * {
+  grid-area: 1 / 1 / 2 / 2;
+}
+
+.room-stage > .terminal-region {
+  grid-area: 2 / 1 / 3 / 2;
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  border-top: 1px solid var(--line-strong);
+  background: var(--bg);
+  container: terminal-region / inline-size;
+}
+
+/* why: a maximized drawer lies over the room, which keeps its size underneath, so restoring it moves nothing */
+.room-stage[data-terminal="max"] > .terminal-region {
+  grid-row: 1 / 3;
+  border-top: none;
+  z-index: 1;
+}
+
+.room-stage[data-terminal="max"] > .chat-pane {
+  visibility: hidden;
+}
+
+.terminal-placeholder {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+}
+
+.terminal-trigger {
+  flex: none;
+  border-radius: 8px;
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.terminal-trigger svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.terminal-trigger-count,
+.terminal-trigger kbd {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.terminal-trigger-count::before,
+.terminal-trigger kbd::before {
+  content: "·";
+  color: var(--ink-muted);
+}
+
+/* why: the dot says shells were running when the drawer was last shown; it holds still because nothing is being measured */
+.terminal-trigger i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+}
+
+.terminal-trigger kbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-muted);
+}
+
+@container chat-pane (max-width: 660px) {
+  .terminal-trigger kbd {
+    display: none;
+  }
+}
+
+@container chat-pane (max-width: 540px) {
+  .terminal-trigger-label,
+  .terminal-trigger-count::before {
+    display: none;
+  }
+}
+
 /* Live beat.
    why: the desktop app's WebKitGTK view paints every animation frame on the main thread, the one that also handles
    input, and repaints everything that lies between two indicators that move in the same frame. Dozens of busy
