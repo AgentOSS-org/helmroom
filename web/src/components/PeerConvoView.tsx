@@ -13,8 +13,11 @@ import { AvatarPortrait, PanelLeftIcon, PanelRightIcon } from "./Avatars";
 import { MessageAttachmentGrid } from "./ChatAttachments";
 import { MarkdownBody } from "./MarkdownBody";
 import { draftAfterSend, isImeComposing, messageTooLargeError } from "../lib/composerSend";
+import { useViewportResizeAnchor } from "../lib/scrollAnchor";
 import { formatClockTime } from "../lib/timeFormat";
 import { isSilentReplyBody, SILENT_RECEIPT_SHORT_LABEL } from "../lib/silentReply";
+import { isTerminalKeyTarget } from "../terminal/terminalShortcut";
+import { TerminalTrigger } from "../terminal/TerminalTrigger";
 
 const PEER_WINDOW_STEP = 25;
 
@@ -165,8 +168,22 @@ export const PeerConvoView = memo(function PeerConvoView({
     target.receiver.workerId,
   ]);
 
+  // why: the terminal drawer changes how tall the list is without changing what is in it, and the reader must stay where they were
+  useViewportResizeAnchor(
+    scrollRef,
+    `${target.sender.missionId}:${target.sender.workerId}:${target.receiver.missionId}:${target.receiver.workerId}`,
+    {
+      pinned: () => isAtBottomRef.current,
+      held: () => pendingAnchorRef.current !== null,
+      guard: programmaticScrollRef,
+    },
+  );
+
   useEffect(() => {
     function onKey(e: globalThis.KeyboardEvent) {
+      if (isTerminalKeyTarget(e.target)) {
+        return;
+      }
       if (e.key === "Escape" || (e.altKey && e.key === "ArrowLeft")) {
         e.preventDefault();
         onBack();
@@ -282,6 +299,7 @@ export const PeerConvoView = memo(function PeerConvoView({
             Messages here go to both <strong>{sender.name}</strong> &amp;{" "}
             <strong>{receiver.name}</strong>
           </span>
+          <TerminalTrigger />
           {rightRailCollapsed && onExpandRightRail && (
             <button
               type="button"

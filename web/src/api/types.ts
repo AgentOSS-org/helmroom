@@ -1451,6 +1451,8 @@ export interface AuthStatus {
   readonly actor_id: string | null;
   readonly mode: string;
   readonly listen: string;
+  /** True when the daemon offers the signed-in person a terminal. Absent on a daemon that has none. */
+  readonly terminal_enabled?: boolean;
 }
 
 export interface DoctorReport {

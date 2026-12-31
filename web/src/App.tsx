@@ -158,6 +158,8 @@ import { SettingsPage, type SettingsSection } from "./components/SettingsPage";
 import { SchedulesPanel } from "./components/SchedulesPanel";
 import { SkillsPanel } from "./components/SkillsPanel";
 import { WorkspaceFilePane } from "./components/WorkspaceFilePane";
+import { RoomStage } from "./terminal/RoomStage";
+import { isTerminalKeyTarget } from "./terminal/terminalShortcut";
 
 const INITIAL_WORKER_DEFAULTS: WorkerDefaults = {
   workspace_id: "default",
@@ -694,6 +696,9 @@ export function App() {
 
   useEffect(() => {
     function onKey(e: globalThis.KeyboardEvent) {
+      if (isTerminalKeyTarget(e.target)) {
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
         e.preventDefault();
         if (e.shiftKey) {
@@ -812,6 +817,14 @@ export function App() {
     typeof window !== "undefined" &&
     daemonConfig.kind === "local" &&
     isTauriEmbeddedLocation(window.location);
+
+  // why: a terminal is for the person signed in on this computer, so it is offered only on a page the local daemon itself served, and never to a connection that carries a token
+  const terminalAvailable =
+    auth?.terminal_enabled === true &&
+    daemonConfig.kind === "local" &&
+    daemonConfig.url.trim() === "" &&
+    daemonConfig.bearerToken.trim() === "" &&
+    !isEmbeddedTauriLocal;
 
   const liveLocalConsoleUrl =
     typeof window !== "undefined"
@@ -1673,6 +1686,9 @@ export function App() {
 
   useEffect(() => {
     function onViewShortcut(e: globalThis.KeyboardEvent) {
+      if (isTerminalKeyTarget(e.target)) {
+        return;
+      }
       if (isAltShortcut(e, "m")) {
         e.preventDefault();
         setSettingsOpen(false);
@@ -2658,6 +2674,9 @@ export function App() {
 
   useEffect(() => {
     function onPinsShortcut(e: globalThis.KeyboardEvent) {
+      if (isTerminalKeyTarget(e.target)) {
+        return;
+      }
       if (!isAltShortcut(e, "p")) {
         return;
       }
@@ -3989,6 +4008,13 @@ export function App() {
               />
             ) : (
               <>
+                <RoomStage
+                  missionId={selectedMissionId}
+                  captainName={selectedMission?.captain_name ?? "Captain"}
+                  showCaptain={activePeerConvo !== null}
+                  enabled={terminalAvailable}
+                  theme={theme}
+                >
                 {activePeerConvo ? (
                   <PeerConvoView
                     target={activePeerConvo}
@@ -4066,6 +4092,7 @@ export function App() {
                     onSendChat={handleSendChat}
                   />
                 )}
+                </RoomStage>
 
                 {!rightRailCollapsed && (
                   <CrewRail

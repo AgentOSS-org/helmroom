@@ -52,12 +52,15 @@ import {
   SILENT_RECEIPT_LABEL,
   SILENT_RECEIPT_SHORT_LABEL,
 } from "../lib/silentReply";
+import { useViewportResizeAnchor } from "../lib/scrollAnchor";
 import { useStableCallback } from "../lib/stableCallback";
 import { formatClockTime, formatFullDateTime } from "../lib/timeFormat";
 import { CrewDefaultsPopover } from "./CrewDefaultsPopover";
 import { MarkdownBody } from "./MarkdownBody";
 import { Modal } from "./Modal";
 import { PinIcon } from "./PinsPanel";
+import { isTerminalKeyTarget } from "../terminal/terminalShortcut";
+import { TerminalTrigger } from "../terminal/TerminalTrigger";
 import { SandboxIcon, SandboxStateDot } from "./SandboxPicker";
 import { SandboxInlineText } from "./SandboxProviderIcons";
 import type { SandboxRoomNote, SandboxTone } from "../utils/sandboxes";
@@ -2338,6 +2341,13 @@ export const ChatRoom = memo(function ChatRoom({
     return () => observer.disconnect();
   }, [currentRoomKey]);
 
+  // why: the terminal drawer changes how tall the list is without changing what is in it, and the reader must stay where they were
+  useViewportResizeAnchor(scrollContainerRef, currentRoomKey, {
+    pinned: () => isAtBottomRef.current,
+    held: () => pendingScrollAnchorRef.current !== null || draggingSelectRef.current,
+    guard: programmaticScrollRef,
+  });
+
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) {
@@ -2430,6 +2440,9 @@ export const ChatRoom = memo(function ChatRoom({
 
   useEffect(() => {
     function onGlobalKey(e: globalThis.KeyboardEvent) {
+      if (isTerminalKeyTarget(e.target)) {
+        return;
+      }
       if (e.key === "Escape") {
         setModelPopoverOpen(false);
         setTelemetryOpen(false);
@@ -4112,6 +4125,7 @@ export const ChatRoom = memo(function ChatRoom({
                 </div>
               </div>
             )}
+            <TerminalTrigger />
           </div>
         </div>
       </div>
