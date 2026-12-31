@@ -12,6 +12,7 @@ pub const MAX_SPARKLINE_POINTS: usize = 32;
 pub const MAX_CHART_POINTS: usize = 48;
 pub const MAX_CHART_BASELINES: usize = 6;
 pub const MAX_BENCHMARKS: usize = 64;
+pub const MAX_BENCHMARK_GROUPS: usize = 24;
 pub const MAX_BENCHMARK_POINTS: usize = 48;
 pub const MAX_BENCHMARK_COMPETITORS: usize = 20;
 pub const MAX_LINEAGE_NODES: usize = 32;
@@ -338,6 +339,31 @@ impl ProgressChart {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchmarkGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_default: Option<bool>,
+}
+
+impl BenchmarkGroup {
+    pub fn validate(&self) -> Result<Self, CaptainError> {
+        Ok(Self {
+            id: validate_slug_id("benchmark_group.id", &self.id, 64)?,
+            name: sanitize_user_text("benchmark_group.name", &self.name, 64)?,
+            metric_note: opt_text(
+                "benchmark_group.metric_note",
+                self.metric_note.as_deref(),
+                120,
+            )?,
+            overlay_default: self.overlay_default,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BenchmarkSplit {
@@ -591,6 +617,10 @@ pub struct ProgressIdea {
     pub owner_role: Option<WorkerRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_worker_id: Option<WorkerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trail: Vec<WorkerRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -613,6 +643,11 @@ impl ProgressIdea {
             .filter(|s| !s.is_empty())
             .map(|s| validate_slug_id("idea.merged_into_node_id", s, 64))
             .transpose()?;
+        let owner_worker_id = self
+            .owner_worker_id
+            .as_ref()
+            .map(|id| WorkerId::parse(id.as_str()))
+            .transpose()?;
         Ok(Self {
             id: validate_slug_id("idea.id", &self.id, 64)?,
             title: sanitize_user_text("idea.title", &self.title, 120)?,
@@ -626,6 +661,8 @@ impl ProgressIdea {
             merged_into_node_id,
             owner_role: self.owner_role,
             owner_name: opt_text("idea.owner_name", self.owner_name.as_deref(), 64)?,
+            owner_worker_id,
+            claimed: self.claimed,
             trail: self.trail.iter().copied().take(8).collect(),
             details: opt_text("idea.details", self.details.as_deref(), 4096)?,
         })
@@ -722,6 +759,8 @@ pub struct MissionProgressPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chart: Option<ProgressChart>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub benchmark_groups: Vec<BenchmarkGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub benchmarks: Vec<BenchmarkSuite>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lineage: Vec<LineageNode>,
@@ -743,6 +782,13 @@ impl MissionProgressPayload {
                     self.slots.len()
                 ),
                 "Provide 1 to 4 concise banner slots (3 is recommended).",
+            ));
+        }
+        if self.benchmark_groups.len() > MAX_BENCHMARK_GROUPS {
+            return Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("At most {MAX_BENCHMARK_GROUPS} benchmark groups are allowed."),
+                "Keep benchmark groups to 24 or fewer.",
             ));
         }
         if self.benchmarks.len() > MAX_BENCHMARKS {
@@ -798,6 +844,11 @@ impl MissionProgressPayload {
                 .as_ref()
                 .map(ProgressChart::validate)
                 .transpose()?,
+            benchmark_groups: self
+                .benchmark_groups
+                .iter()
+                .map(BenchmarkGroup::validate)
+                .collect::<Result<Vec<_>, _>>()?,
             benchmarks: self
                 .benchmarks
                 .iter()
@@ -1343,6 +1394,7 @@ mod tests {
                 locked: false,
             }],
             chart: None,
+            benchmark_groups: Vec::new(),
             benchmarks: Vec::new(),
             lineage: Vec::new(),
             ideas: Vec::new(),

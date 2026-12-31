@@ -176,6 +176,14 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
             { "label": "Active experiments", "value": "1 ready · 3 testing", "tone": "accent" },
             { "label": "Final exams", "value": "5 of 5 sealed", "tone": "warn", "locked": true }
         ],
+        "benchmark_groups": [
+            {
+                "id": "scale",
+                "name": "Scale (10K->100K)",
+                "metric_note": "Right value first at 10K-100K turns",
+                "overlay_default": false
+            }
+        ],
         "benchmarks": [
             {
                 "id": "drift-100k",
@@ -230,6 +238,8 @@ async fn progress_sealed_vaults_fleet_pause_and_interactive_cards_end_to_end() {
                 "merged_into_node_id": "next",
                 "owner_role": "implementer",
                 "owner_name": "Multi-Hop Engine",
+                "owner_worker_id": worker.id.as_str(),
+                "claimed": true,
                 "trail": ["researcher", "implementer", "reviewer", "evaluator"]
             }
         ],

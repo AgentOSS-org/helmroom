@@ -789,6 +789,7 @@ pub fn progress_mcp_tool_schemas() -> Vec<Value> {
                     "sparkline": { "type": "object" },
                     "slots": { "type": "array", "items": { "type": "object" } },
                     "chart": { "type": "object" },
+                    "benchmark_groups": { "type": "array", "items": { "type": "object" } },
                     "benchmarks": { "type": "array", "items": { "type": "object" } },
                     "lineage": { "type": "array", "items": { "type": "object" } },
                     "ideas": { "type": "array", "items": { "type": "object" } },

@@ -6,10 +6,11 @@ import type {
   MissionProgress,
   ProgressChart,
   ProgressIdea,
+  ProgressSplit,
   ProgressTone,
 } from "../api/types";
 
-export type ProgressTabId = "benchmarks" | "lineage" | "learnings" | "splits";
+export type ProgressTabId = "benchmarks" | "lineage";
 
 export interface ProgressSheetTab {
   readonly id: ProgressTabId;
@@ -44,6 +45,14 @@ export interface CompetitorColumn {
   readonly id: string;
   readonly name: string;
   readonly count: number;
+}
+
+export interface ResolvedBenchmarkGroup {
+  readonly id: string;
+  readonly name: string;
+  readonly metricNote: string | null;
+  readonly overlayDefault: boolean;
+  readonly suites: readonly BenchmarkSuite[];
 }
 
 export function sameChatCard(
@@ -118,6 +127,94 @@ export function resolveBenchmarkSuites(progress: MissionProgress): readonly Benc
   ];
 }
 
+/**
+ * Resolves agent-defined benchmark groups (preserving declared order & notes) and appends any
+ * remaining categories discovered on `suites`.
+ */
+export function resolveBenchmarkGroups(
+  progress: MissionProgress,
+  suites: readonly BenchmarkSuite[],
+): readonly ResolvedBenchmarkGroup[] {
+  const declared = progress.benchmark_groups ?? [];
+  const buckets = new Map<string, BenchmarkSuite[]>();
+  const keyToDisplayName = new Map<string, string>();
+  const declaredMeta = new Map<
+    string,
+    { readonly id: string; readonly name: string; readonly metricNote: string | null; readonly overlayDefault: boolean | null }
+  >();
+
+  for (const g of declared) {
+    const key = g.name.trim().toLowerCase();
+    const idKey = g.id.trim().toLowerCase();
+    const meta = {
+      id: g.id,
+      name: g.name.trim(),
+      metricNote: g.metric_note?.trim() || null,
+      overlayDefault: g.overlay_default ?? null,
+    };
+    declaredMeta.set(key, meta);
+    declaredMeta.set(idKey, meta);
+    keyToDisplayName.set(meta.name.toLowerCase(), meta.name);
+    buckets.set(meta.name.toLowerCase(), []);
+  }
+
+  for (const s of suites) {
+    const rawCat = (s.category ?? "").trim() || "General";
+    const low = rawCat.toLowerCase();
+    const matched = declaredMeta.get(low);
+    const bucketKey = matched ? matched.name.toLowerCase() : low;
+    if (!buckets.has(bucketKey)) {
+      buckets.set(bucketKey, []);
+      keyToDisplayName.set(bucketKey, matched ? matched.name : rawCat);
+    }
+    buckets.get(bucketKey)!.push(s);
+  }
+
+  const groups: ResolvedBenchmarkGroup[] = [];
+  for (const [bucketKey, list] of buckets.entries()) {
+    if (list.length === 0) {
+      continue;
+    }
+    const meta = declaredMeta.get(bucketKey);
+    const name = meta?.name ?? keyToDisplayName.get(bucketKey) ?? "General";
+    const openSuites = list.filter((s) => s.split !== "sealed");
+    const hasMultiCompetitorCurves = openSuites.some((s) =>
+      (s.competitors ?? []).some((c) => (c.points?.length ?? 0) >= 2),
+    );
+    const allSameDirection =
+      openSuites.length > 0 &&
+      openSuites.every(
+        (s) => (s.higher_is_better !== false) === (openSuites[0]!.higher_is_better !== false),
+      );
+    const inferredOverlay =
+      openSuites.length >= 2 &&
+      !hasMultiCompetitorCurves &&
+      allSameDirection &&
+      openSuites.every((s) => s.x_axis_kind !== "scale");
+
+    const distinctMetrics = Array.from(
+      new Set(openSuites.map((s) => (s.metric ?? "").trim()).filter(Boolean)),
+    );
+    const metricNote =
+      meta?.metricNote ??
+      (distinctMetrics.length > 0 ? distinctMetrics.slice(0, 2).join(" · ") : null);
+
+    groups.push({
+      id: meta?.id ?? bucketKey.replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""),
+      name,
+      metricNote,
+      overlayDefault: meta?.overlayDefault ?? inferredOverlay,
+      suites: list,
+    });
+  }
+  return groups;
+}
+
+/**
+ * Only two high-value tabs: Benchmarks (grouped overlay + table) and Ideas (convergence +
+ * assignment table). Sealed split / vault status is surfaced compactly inline instead of wasting
+ * a dedicated tab.
+ */
 export function buildProgressSheetTabs(
   progress: MissionProgress,
 ): readonly ProgressSheetTab[] {
@@ -132,30 +229,19 @@ export function buildProgressSheetTabs(
   }
   const ideasCount = progress.ideas?.length ?? 0;
   const lineageCount = progress.lineage?.length ?? 0;
-  if (ideasCount > 0 || lineageCount > 0) {
+  const learningsCount = progress.learnings?.length ?? 0;
+  if (ideasCount > 0 || lineageCount > 0 || learningsCount > 0) {
     tabs.push({
       id: "lineage",
-      label: "Ideas & Lineage",
-      count: ideasCount > 0 ? ideasCount : lineageCount,
-    });
-  }
-  const learningsCount = progress.learnings?.length ?? 0;
-  if (learningsCount > 0) {
-    tabs.push({
-      id: "learnings",
-      label: "What we learned",
-      count: learningsCount,
-    });
-  }
-  const splitsCount = progress.splits?.length ?? 0;
-  if (splitsCount > 0) {
-    tabs.push({
-      id: "splits",
-      label: "Test integrity",
-      count: splitsCount,
+      label: "Ideas",
+      count: ideasCount > 0 ? ideasCount : learningsCount > 0 ? learningsCount : lineageCount,
     });
   }
   return tabs;
+}
+
+export function resolveSealedSplits(progress: MissionProgress): readonly ProgressSplit[] {
+  return (progress.splits ?? []).filter((s) => s.sealed);
 }
 
 export function benchmarkCategories(
@@ -177,7 +263,7 @@ export function filterBenchmarks(
   const q = query.trim().toLowerCase();
   return suites.filter((s) => {
     const cat = (s.category ?? "").trim() || "General";
-    if (category && category !== "__all__" && cat !== category) {
+    if (category && category !== "__all__" && cat.toLowerCase() !== category.toLowerCase()) {
       return false;
     }
     if (!q) {
@@ -314,6 +400,128 @@ export function collectCompetitorColumns(
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
 }
 
+/**
+ * Builds a unified ordered X-axis label list across multiple overlaid benchmarks via topological
+ * merge so intermediate timestamps (e.g. `Dec 28 PM` present in one benchmark between `Dec 28 AM`
+ * and `Dec 29 AM`) stay in exact chronological order instead of being appended at the end.
+ */
+export function buildUnifiedOverlayXAxis(suites: readonly BenchmarkSuite[]): readonly string[] {
+  const ordered = [...suites].sort(
+    (a, b) => (b.our_points?.length ?? 0) - (a.our_points?.length ?? 0),
+  );
+  const firstSeen = new Map<string, number>();
+  const edges = new Map<string, Set<string>>();
+  const inDegree = new Map<string, number>();
+  let orderCounter = 0;
+
+  const ensure = (lbl: string) => {
+    if (!firstSeen.has(lbl)) {
+      firstSeen.set(lbl, orderCounter++);
+      edges.set(lbl, new Set());
+      inDegree.set(lbl, 0);
+    }
+  };
+
+  for (const s of ordered) {
+    const pts = (s.our_points ?? []).filter((p) => !p.projected);
+    let prev: string | null = null;
+    for (const pt of pts) {
+      ensure(pt.label);
+      if (prev !== null && prev !== pt.label) {
+        const nextSet: Set<string> | undefined = edges.get(prev);
+        if (nextSet && !nextSet.has(pt.label)) {
+          nextSet.add(pt.label);
+          inDegree.set(pt.label, (inDegree.get(pt.label) ?? 0) + 1);
+        }
+      }
+      prev = pt.label;
+    }
+  }
+
+  const ready: string[] = [];
+  for (const [lbl, deg] of inDegree.entries()) {
+    if (deg === 0) ready.push(lbl);
+  }
+  ready.sort((a, b) => firstSeen.get(a)! - firstSeen.get(b)!);
+
+  const result: string[] = [];
+  const emitted = new Set<string>();
+  while (ready.length > 0) {
+    const cur = ready.shift()!;
+    if (emitted.has(cur)) continue;
+    emitted.add(cur);
+    result.push(cur);
+    for (const nxt of edges.get(cur) ?? []) {
+      const nextDeg = (inDegree.get(nxt) ?? 1) - 1;
+      inDegree.set(nxt, nextDeg);
+      if (nextDeg === 0) {
+        ready.push(nxt);
+        ready.sort((a, b) => firstSeen.get(a)! - firstSeen.get(b)!);
+      }
+    }
+  }
+
+  // Fallback for any cycle in malformed labels: emit remaining in first-seen order
+  if (result.length < firstSeen.size) {
+    const rest = Array.from(firstSeen.keys())
+      .filter((k) => !emitted.has(k))
+      .sort((a, b) => firstSeen.get(a)! - firstSeen.get(b)!);
+    result.push(...rest);
+  }
+  return result;
+}
+
+export function computeMultiBenchmarkBounds(
+  suites: readonly BenchmarkSuite[],
+  includeRivals = false,
+): ChartBounds {
+  const values: number[] = [];
+  let allPercent = suites.length > 0;
+  for (const suite of suites) {
+    if (suite.unit !== "%") {
+      allPercent = false;
+    }
+    for (const p of suite.our_points ?? []) {
+      if (Number.isFinite(p.value)) {
+        values.push(p.value);
+      }
+    }
+    if (includeRivals) {
+      for (const c of suite.competitors ?? []) {
+        if (c.score != null && Number.isFinite(c.score)) {
+          values.push(c.score);
+        }
+        for (const pt of c.points ?? []) {
+          if (Number.isFinite(pt.value)) {
+            values.push(pt.value);
+          }
+        }
+      }
+    }
+  }
+  let rawMin = values.length > 0 ? Math.min(...values) : 0;
+  let rawMax = values.length > 0 ? Math.max(...values) : 100;
+  if (rawMax <= rawMin) {
+    rawMin -= 5;
+    rawMax += 5;
+  }
+  const span = rawMax - rawMin;
+  const pad = Math.max(span * 0.12, 2);
+  let min = Math.max(0, Math.floor((rawMin - pad) / 5) * 5);
+  let max = Math.ceil((rawMax + pad) / 5) * 5;
+  if (allPercent && max > 100 && rawMax <= 100) {
+    max = 100;
+  }
+  if (max <= min) {
+    max = min + 10;
+  }
+  const step = (max - min) / 3;
+  const ticks = [min, min + step, min + step * 2, max].map((v) =>
+    Math.abs(v - Math.round(v)) < 0.05 ? Math.round(v) : Number(v.toFixed(1)),
+  );
+  return { min, max, ticks };
+}
+
 export function computeBenchmarkBounds(suite: BenchmarkSuite): ChartBounds {
   const values: number[] = [];
   for (const p of suite.our_points ?? []) {
@@ -418,17 +626,17 @@ export function formatSignedDelta(delta: number, unit?: string | null): string {
   const sign = delta > 0 ? "+" : delta < 0 ? "−" : "";
   const abs = Math.abs(delta);
   const clean = Math.abs(abs - Math.round(abs)) < 0.05 ? String(Math.round(abs)) : abs.toFixed(1);
-  return unit ? `${sign}${clean}${unit}` : `${sign}${clean}`;
+  return `${sign}${clean}${unit ?? ""}`;
 }
 
 export function ideaStageLabel(stage: IdeaStage | undefined): string {
   switch (stage) {
     case "queued":
-      return "To test";
+      return "Queued";
     case "testing":
       return "Testing";
     case "reviewing":
-      return "Reviewing";
+      return "Review";
     case "ready":
       return "Ready";
     case "adopted":
@@ -441,5 +649,54 @@ export function ideaStageLabel(stage: IdeaStage | undefined): string {
 }
 
 export function normalizeIdeaStage(idea: ProgressIdea): IdeaStage {
-  return idea.stage ?? "testing";
+  if (idea.stage) {
+    return idea.stage;
+  }
+  const s = idea.status_label.toLowerCase();
+  if (s.includes("adopt") || s.includes("shipped") || s.includes("merged")) {
+    return "adopted";
+  }
+  if (s.includes("ready")) {
+    return "ready";
+  }
+  if (s.includes("retir") || s.includes("disprov") || s.includes("reject") || s.includes("drop")) {
+    return "retired";
+  }
+  if (s.includes("review") || s.includes("fix") || s.includes("audit") || s.includes("hold")) {
+    return "reviewing";
+  }
+  if (s.includes("queue") || s.includes("to test") || s.includes("planned")) {
+    return "queued";
+  }
+  return "testing";
+}
+
+export function isIdeaClaimed(idea: ProgressIdea): boolean {
+  if (idea.claimed === true) {
+    return true;
+  }
+  if (idea.claimed === false) {
+    return false;
+  }
+  return Boolean(
+    (idea.owner_worker_id && idea.owner_worker_id.trim().length > 0) ||
+      (idea.owner_name && idea.owner_name.trim().length > 0),
+  );
+}
+
+/** Short human-readable label for a benchmark inside tight overlay charts & mini-tables. */
+export function shortBenchmarkLabel(name: string, maxLen = 20): string {
+  const cleaned = name
+    .replace(/\s*—\s*Top-2 Retrieval\s*/i, " ")
+    .replace(/\s*—\s*1,536t Retrieval Cover\s*/i, " ")
+    .replace(/\s*—\s*400t Retrieval kNN\s*/i, " ")
+    .replace(/\s*DriftBench Scale\s*·\s*/i, "Drift ")
+    .replace(/\s*E2E Answer\s*/i, " E2E ")
+    .replace(/\s*\(n=\d+[^)]*\)/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= maxLen) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, maxLen - 1)}…`;
 }

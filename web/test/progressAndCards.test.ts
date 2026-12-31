@@ -10,11 +10,14 @@ import { installFakeDom } from "./helpers/fakeDom";
 import {
   benchmarkCategories,
   buildProgressSheetTabs,
+  buildUnifiedOverlayXAxis,
   collectCompetitorColumns,
   computeBenchmarkStandings,
   computeChartBounds,
   computeSparklinePoints,
   filterBenchmarks,
+  isIdeaClaimed,
+  resolveBenchmarkGroups,
   sameChatCard,
 } from "../src/lib/progress";
 
@@ -138,7 +141,19 @@ const REMNANT_PROGRESS: MissionProgress = {
       from_node_id: "current",
       merged_into_node_id: "next",
       owner_role: "implementer",
+      owner_name: "Multi-Hop Memory",
+      owner_worker_id: "w-multihop",
+      claimed: true,
       trail: ["researcher", "implementer", "reviewer", "evaluator"],
+    },
+    {
+      id: "unclaimed-idea",
+      title: "Cross-session alias bridge",
+      summary: "Untested alias linker for 3-hop misses.",
+      status_label: "Queued",
+      stage: "queued",
+      tone: "neutral",
+      claimed: false,
     },
     {
       id: "two-for-one",
@@ -150,6 +165,7 @@ const REMNANT_PROGRESS: MissionProgress = {
       result_label: "-5 fresh",
       from_node_id: "base",
       owner_role: "evaluator",
+      owner_name: "Scale Evaluator",
     },
   ],
   learnings: [],
@@ -207,18 +223,52 @@ const LAUNCH_PROGRESS: MissionProgress = {
 };
 
 describe("progress benchmarks, lineage, and chat card helpers", () => {
-  it("builds clean tabs for benchmarks, lineage, learnings, and splits", () => {
+  it("builds only the two high-value tabs (Benchmarks and Ideas) and never a Test integrity tab", () => {
     const remnantTabs = buildProgressSheetTabs(REMNANT_PROGRESS);
     assert.deepEqual(
       remnantTabs.map((t) => t.id),
-      ["benchmarks", "lineage", "splits"],
+      ["benchmarks", "lineage"],
     );
+    assert.equal(remnantTabs.some((t) => t.label.includes("integrity")), false);
 
     const launchTabs = buildProgressSheetTabs(LAUNCH_PROGRESS);
     assert.deepEqual(
       launchTabs.map((t) => t.id),
-      ["learnings", "splits"],
+      ["lineage"],
     );
+  });
+
+  it("resolves agent-defined benchmark groups, overlay X-axis, and idea claim status", () => {
+    const groups = resolveBenchmarkGroups(REMNANT_PROGRESS, SAMPLE_BENCHMARKS);
+    assert.equal(groups.length, 3);
+    assert.equal(groups[0]!.name, "Scale (10K→100K)");
+    assert.equal(groups[0]!.overlayDefault, false);
+
+    const axis = buildUnifiedOverlayXAxis([
+      {
+        id: "s1",
+        name: "Series 1",
+        our_points: [
+          { label: "Dec 23 AM", value: 40 },
+          { label: "Dec 28 AM", value: 55 },
+          { label: "Dec 29 AM", value: 70 },
+          { label: "Dec 30 AM", value: 78 },
+        ],
+      },
+      {
+        id: "s2",
+        name: "Series 2",
+        our_points: [
+          { label: "Dec 28 AM", value: 30 },
+          { label: "Dec 28 PM", value: 36 },
+          { label: "Dec 29 AM", value: 44 },
+        ],
+      },
+    ]);
+    assert.deepEqual(axis, ["Dec 23 AM", "Dec 28 AM", "Dec 28 PM", "Dec 29 AM", "Dec 30 AM"]);
+
+    assert.equal(isIdeaClaimed(REMNANT_PROGRESS.ideas![0]!), true);
+    assert.equal(isIdeaClaimed(REMNANT_PROGRESS.ideas![1]!), false);
   });
 
   it("ranks standings with ties and filters benchmarks by category and search query", () => {
@@ -295,7 +345,8 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
     assert.equal(container.childNodes.length, 0);
   });
 
-  it("renders Benchmarks Graph/Table and Ideas & Lineage without Pause fleet or Pop out", async () => {
+  it("renders Benchmarks Graph/Table and Ideas with claimed/unclaimed status and clickable crewmate", async () => {
+    const navigated: string[] = [];
     const container = await renderInto(
       createElement(
         "div",
@@ -309,11 +360,14 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
           progress: REMNANT_PROGRESS,
           open: true,
           onClose: () => {},
+          crew: [{ id: "w-multihop", name: "Multi-Hop Memory", role: "implementer" }],
+          onSelectWorker: (wid: string) => navigated.push(wid),
         }),
       ),
     );
     assert.ok(container.textContent?.includes("Leaderboard"));
     assert.ok(container.textContent?.includes("DriftBench-100K"));
+    assert.equal(container.textContent?.includes("Test integrity"), false);
     assert.equal(
       container.querySelector('button[data-action="toggle-pause-fleet"]'),
       null,
@@ -325,7 +379,7 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
       "Pop out must not appear in the top dropdown",
     );
 
-    // Switch to Table view
+    // Switch to Table view (grouped by agent categories)
     const tableBtn = container.querySelector(
       'button[data-action="bench-view-table"]',
     ) as unknown as HTMLButtonElement | null;
@@ -334,18 +388,30 @@ describe("MissionProgressBanner, Sheet (Benchmarks + Lineage), and ChatCardBlock
       tableBtn.click();
     });
     assert.ok(container.textContent?.includes("QMSum Retrieval"));
-    assert.ok(container.textContent?.includes("#1 tied"));
+    assert.ok(container.textContent?.includes("#1t"));
 
-    // Switch to Ideas & Lineage tab
-    const tabs = Array.from(container.querySelectorAll('button[role="tab"]')) as unknown as HTMLButtonElement[];
-    const lineageTab = tabs.find((b) => b.textContent?.includes("Ideas & Lineage"));
-    assert.ok(lineageTab, "Ideas & Lineage tab rendered");
+    // Switch to Ideas tab
+    const tabs = Array.from(
+      container.querySelectorAll('button[role="tab"]'),
+    ) as unknown as HTMLButtonElement[];
+    const ideasTab = tabs.find((b) => b.textContent?.includes("Ideas"));
+    assert.ok(ideasTab, "Ideas tab rendered");
     await act(async () => {
-      lineageTab.click();
+      ideasTab.click();
     });
-    assert.ok(container.textContent?.includes("Convergence graph"));
     assert.ok(container.textContent?.includes("Multi-hop memory"));
-    assert.ok(container.textContent?.includes("Implementer"));
+    assert.ok(container.textContent?.includes("Unclaimed"));
+    assert.ok(container.textContent?.includes("Multi-Hop Memory"));
+
+    // Click assigned crewmate link navigates to that worker room
+    const agentBtn = container.querySelector(
+      "button.idea-agent-link",
+    ) as unknown as HTMLButtonElement | null;
+    assert.ok(agentBtn, "Clickable agent link rendered for live crewmate");
+    await act(async () => {
+      agentBtn.click();
+    });
+    assert.deepEqual(navigated, ["w-multihop"]);
   });
 
   it("renders interactive decision and ab_pick cards and dispatches click responses", async () => {

@@ -3362,6 +3362,8 @@ export const ChatRoom = memo(function ChatRoom({
           progress={activeMissionProgress}
           open={progressSheetOpen}
           onClose={() => setProgressSheetOpen(false)}
+          crew={missionCrew}
+          onSelectWorker={onNavigateWorker}
         />
         <div className="chat-scroll-pane">
           <div

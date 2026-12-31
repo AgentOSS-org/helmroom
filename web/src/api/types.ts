@@ -1239,6 +1239,13 @@ export interface BenchmarkCompetitor {
   readonly note?: string | null;
 }
 
+export interface BenchmarkGroup {
+  readonly id: string;
+  readonly name: string;
+  readonly metric_note?: string | null;
+  readonly overlay_default?: boolean | null;
+}
+
 export interface BenchmarkSuite {
   readonly id: string;
   readonly name: string;
@@ -1277,6 +1284,8 @@ export interface ProgressIdea {
   readonly merged_into_node_id?: string | null;
   readonly owner_role?: WorkerRole | null;
   readonly owner_name?: string | null;
+  readonly owner_worker_id?: string | null;
+  readonly claimed?: boolean | null;
   readonly trail?: readonly WorkerRole[];
   readonly details?: string | null;
 }
@@ -1310,6 +1319,7 @@ export interface MissionProgress {
   readonly sparkline?: SparklineConfig | null;
   readonly slots: readonly BannerSlot[];
   readonly chart?: ProgressChart | null;
+  readonly benchmark_groups?: readonly BenchmarkGroup[];
   readonly benchmarks?: readonly BenchmarkSuite[];
   readonly lineage?: readonly LineageNode[];
   readonly ideas?: readonly ProgressIdea[];

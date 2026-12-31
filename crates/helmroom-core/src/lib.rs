@@ -33,15 +33,15 @@ pub use pins::{
     validate_source_message_id,
 };
 pub use progress::{
-    AbOption, BannerSlot, BenchmarkCompetitor, BenchmarkObservation, BenchmarkSplit,
-    BenchmarkSuite, CardAction, CardActionStyle, CardBarItem, CardComparison, CardId, CardKind,
-    CardResponseRecord, CardStatus, ChartBaseline, ChartPoint, ChatCard, ChatCardPayload,
-    IdeaStage, LearningVerdict, LineageNode, ListChatCardsResponse, MediaFrameSet, MediaFrameSide,
-    MissionProgress, MissionProgressPayload, MissionProgressResponse, PauseMissionProgressRequest,
-    PostChatCardRequest, ProgressChart, ProgressIdea, ProgressLearning, ProgressSplit,
-    ProgressTone, RespondChatCardRequest, RespondChatCardResponse, SparklineConfig, SparklineKind,
-    UpdateChatCardRequest, UpsertMissionProgressRequest, is_path_inside_vault,
-    normalize_vault_path,
+    AbOption, BannerSlot, BenchmarkCompetitor, BenchmarkGroup, BenchmarkObservation,
+    BenchmarkSplit, BenchmarkSuite, CardAction, CardActionStyle, CardBarItem, CardComparison,
+    CardId, CardKind, CardResponseRecord, CardStatus, ChartBaseline, ChartPoint, ChatCard,
+    ChatCardPayload, IdeaStage, LearningVerdict, LineageNode, ListChatCardsResponse, MediaFrameSet,
+    MediaFrameSide, MissionProgress, MissionProgressPayload, MissionProgressResponse,
+    PauseMissionProgressRequest, PostChatCardRequest, ProgressChart, ProgressIdea,
+    ProgressLearning, ProgressSplit, ProgressTone, RespondChatCardRequest, RespondChatCardResponse,
+    SparklineConfig, SparklineKind, UpdateChatCardRequest, UpsertMissionProgressRequest,
+    is_path_inside_vault, normalize_vault_path,
 };
 pub use provider::{
     HarnessCommand, LiveModelInfo, ModelSpec, ProviderPlan, ProviderStatus, ReasoningEffort,

@@ -2364,6 +2364,7 @@ fn migration_031_progress_and_cards_upgrades_cleanly_and_cascades_on_mission_del
                     locked: false,
                 }],
                 chart: None,
+                benchmark_groups: Vec::new(),
                 benchmarks: Vec::new(),
                 lineage: Vec::new(),
                 ideas: Vec::new(),
