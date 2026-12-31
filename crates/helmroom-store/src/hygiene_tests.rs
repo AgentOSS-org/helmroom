@@ -636,6 +636,7 @@ fn run_the_hot_reads(store: &CaptainStore, crews: &[(Mission, Vec<Worker>)]) -> 
         let (page, _) = store.list_chat_messages_page(&op, &mission.id, room, Some(20), None)?;
         let oldest = page.first().ok_or("a seeded chat page")?;
         store.list_chat_messages_page(&op, &mission.id, room, Some(20), Some(&oldest.id))?;
+        store.list_chat_messages_after(&op, &mission.id, room, Some(5), &oldest.id)?;
     }
     store.list_mission_messages(&op, &mission.id)?;
     store.list_pins(&op, &PinFilter::default())?;
@@ -753,24 +754,40 @@ fn hot_reads_use_an_index_and_never_sort_a_feed() -> TestResult {
         assert!(problems.is_empty(), "{}", problems.join("\n\n"));
 
         // why: with statistics the planner could prefer the workspace-wide index for one room and read every message
-        let room_pages: Vec<&String> = statements
-            .iter()
-            .filter(|sql| {
-                sql.contains("mission_id = ?2 AND room_worker_id")
-                    && sql.contains("ORDER BY created_at DESC")
-            })
-            .collect();
-        assert!(
-            room_pages.len() >= 4,
-            "the room pages were traced: {}",
-            room_pages.len()
-        );
-        for sql in room_pages {
-            let plan = query_plan(&conn, sql)?;
+        // Captain and worker rooms now share the same nullable parameter.
+        // Check both directions, including their body-free lookahead probes.
+        for (comparison, order) in [("<", "DESC"), (">", "ASC")] {
+            let range = format!("(created_at,rowid) {comparison} ");
+            let pages: Vec<_> = statements
+                .iter()
+                .filter(|sql| {
+                    sql.contains("FROM chat_messages ")
+                        && sql.contains("room_worker_id IS ?3")
+                        && sql.contains(&range)
+                })
+                .collect();
             assert!(
-                plan.iter().any(|step| step.contains("idx_chat_room")),
-                "statistics: {with_statistics}\n  {sql}\n  {plan:?}"
+                pages
+                    .iter()
+                    .any(|sql| sql.contains(&format!("ORDER BY created_at {order}"))),
+                "missing {order} room page"
             );
+            assert!(
+                pages.iter().any(|sql| sql.starts_with("SELECT EXISTS(")),
+                "missing {order} lookahead"
+            );
+            for sql in pages {
+                let plan = query_plan(&conn, sql)?;
+                let index = if sql.starts_with("SELECT EXISTS(") {
+                    "COVERING INDEX idx_chat_room"
+                } else {
+                    "idx_chat_room"
+                };
+                assert!(
+                    plan.iter().any(|step| step.contains(index)),
+                    "statistics: {with_statistics}\n  {sql}\n  {plan:?}"
+                );
+            }
         }
 
         let signals = statements

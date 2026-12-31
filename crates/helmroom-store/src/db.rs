@@ -353,6 +353,19 @@ impl CaptainStore {
             .collect()
     }
 
+    // A read-only connection loads planner statistics once. Its data_version
+    // counter also starts over on reopen, so discard the paired snapshot
+    // while holding the reader lock in the same order as list_missions.
+    pub(crate) fn reopen_readers(&self) -> Result<(), CaptainError> {
+        for (index, reader) in self.read_pool.iter().enumerate() {
+            let fresh = self.open_reader()?;
+            let mut conn = reader.lock();
+            *self.mission_snapshots[index].lock() = None;
+            *conn = fresh;
+        }
+        Ok(())
+    }
+
     pub(crate) fn open_reader(&self) -> Result<Connection, CaptainError> {
         let conn = Connection::open_with_flags(
             &self.db_path,
@@ -11933,6 +11946,17 @@ mod read_path_tests {
         writer.execute("UPDATE missions SET title='New title'", [])?;
         for _ in 0..2 * READ_POOL_SIZE {
             assert_eq!(store.list_missions(&op)?[0].title, "New title");
+        }
+        writer.execute("UPDATE missions SET title='After refresh'", [])?;
+        store.refresh_planner_statistics()?;
+        assert!(
+            store
+                .mission_snapshots
+                .iter()
+                .all(|slot| slot.lock().is_none())
+        );
+        for _ in 0..2 * READ_POOL_SIZE {
+            assert_eq!(store.list_missions(&op)?[0].title, "After refresh");
         }
         let other = Principal::operator(WorkspaceId::parse("ws-other")?, "other");
         assert!(store.list_missions(&other)?.is_empty());
