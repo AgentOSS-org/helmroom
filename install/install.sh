@@ -16,15 +16,6 @@ BIN_DIR="${HOME}/.local/bin"
 UNINSTALL=0
 PURGE_DATA=0
 RUN_DEMO=1
-# why: macOS has no parts of a second in `date`, so there a started second counts in full
-now_ms() {
-  now="$(date +%s%N 2>/dev/null)" || now=""
-  case "$now" in
-    '' | *[!0-9]*) printf '%s000' "$(date +%s 2>/dev/null || echo 0)" ;;
-    *) printf '%s' "$((now / 1000000))" ;;
-  esac
-}
-STARTED="$(now_ms)"
 UNIX_BINS="helmroom helmroomd"
 
 usage() {
@@ -36,7 +27,7 @@ Install ${SLUG} from https://get.${DOMAIN} with offline OpenSSH signature and SH
 Options:
   --version <vX.Y.Z>  Install a specific release tag (default: latest via signed releases.json)
   --bin-dir <dir>     Installation directory (default: \$HOME/.local/bin)
-  --no-run-demo       Plain text only: no card, no guided setup, and no quickstart output
+  --no-run-demo       Plain text only: do not start the guided setup
   --uninstall         Remove installed binaries and shell completions
   --purge-data        With --uninstall, also remove local config, state, and data dirs
   -h, --help          Show this help message
@@ -159,8 +150,10 @@ stop_counter() {
   COUNTER=""
   printf '\r\033[K'
 }
+READY=""
 cleanup() {
   stop_counter
+  for bin in $READY; do rm -f "${BIN_DIR}/${bin}.new"; done
   if [ "$LOOK" -eq 1 ]; then printf '\033[?25h'; fi
   [ -z "$TTY_STATE" ] || stty "$TTY_STATE" </dev/tty
   rm -rf "$WORK_DIR"
@@ -171,7 +164,7 @@ trap 'exit 143' TERM
 if [ "$LOOK" -eq 1 ]; then
   TTY_STATE="$(stty -g </dev/tty 2>/dev/null)" || TTY_STATE=""
   [ -z "$TTY_STATE" ] || stty -echo </dev/tty
-  printf '\033[?25l\n  \033[1;38;5;202m☸ %s\033[0m  \033[2ma signed download from get.%s\033[0m\n\n' "$SLUG" "$DOMAIN"
+  printf '\033[?25l\n  \033[1;38;5;202m☸ %s\033[0m  \033[2m· signed install from get.%s\033[0m\n\n' "$SLUG" "$DOMAIN"
 fi
 
 # why: every file of one call shares one connection, which saves a slow link several trips
@@ -182,10 +175,12 @@ ticked() {
   printf '\r\033[K  \033[32m✓\033[0m %-11s \033[2m%s\033[0m\n' "$1" "$2"
 }
 
+megabytes() { printf '%d.%d MB' "$(($1 / 1000000))" "$(($1 / 100000 % 10))"; }
+
 count_megabytes() {
   while [ -e "${WORK_DIR}/busy" ]; do
     got="$(wc -c 2>/dev/null < "${WORK_DIR}/${ARCHIVE}" || echo 0)"
-    printf '\r\033[K  \033[38;5;202m☸\033[0m downloading %d.%d MB' "$((got / 1000000))" "$((got / 100000 % 10))"
+    printf '\r\033[K  \033[38;5;202m☸\033[0m downloading %s' "$(megabytes "$got")"
     sleep 0.1 2>/dev/null || sleep 1
   done
 }
@@ -234,7 +229,7 @@ fetch "${REL_URL}/SHA256SUMS" -o "${WORK_DIR}/SHA256SUMS" \
   "${REL_URL}/${ARCHIVE}" -o "${WORK_DIR}/${ARCHIVE}"
 stop_counter
 archive_bytes="$(wc -c < "${WORK_DIR}/${ARCHIVE}")"
-ticked "downloaded" "$((archive_bytes / 1000000)) MB, ${SLUG} ${VERSION#v}"
+ticked "downloaded" "$(megabytes "$archive_bytes"), ${SLUG} ${VERSION#v}"
 
 ssh-keygen -Y verify \
   -f "${WORK_DIR}/allowed_signers" \
@@ -272,18 +267,25 @@ case "$ARCHIVE" in
   *) tar -xzf "${WORK_DIR}/${ARCHIVE}" -C "${WORK_DIR}/unpack" ;;
 esac
 
-INSTALLED=0
-for bin in $UNIX_BINS; do
-  if [ -f "${WORK_DIR}/unpack/${bin}" ]; then
-    install -m 0755 "${WORK_DIR}/unpack/${bin}" "${BIN_DIR}/${bin}.new"
-    mv -f "${BIN_DIR}/${bin}.new" "${BIN_DIR}/${bin}"
-    INSTALLED=$((INSTALLED + 1))
-  fi
-done
-if [ "$INSTALLED" -eq 0 ] || [ ! -x "${BIN_DIR}/${SLUG}" ]; then
+if [ ! -f "${WORK_DIR}/unpack/${SLUG}" ]; then
   printf 'error: primary binary %s missing from %s\n' "$SLUG" "$ARCHIVE" >&2
   exit 1
 fi
+READY=""
+for bin in $UNIX_BINS; do
+  [ -f "${WORK_DIR}/unpack/${bin}" ] || continue
+  install -m 0755 "${WORK_DIR}/unpack/${bin}" "${BIN_DIR}/${bin}.new"
+  READY="${READY} ${bin}"
+  # why: programs that cannot run on this computer must not replace ones that do
+  if ! "${BIN_DIR}/${bin}.new" --version </dev/null >/dev/null; then
+    printf 'error: %s %s does not run on this computer, so nothing was installed\n' "$bin" "$VERSION" >&2
+    exit 1
+  fi
+done
+for bin in $READY; do
+  mv -f "${BIN_DIR}/${bin}.new" "${BIN_DIR}/${bin}"
+done
+READY=""
 
 if [ -f "${WORK_DIR}/unpack/helmroom-desktop" ]; then
   install -m 0755 "${WORK_DIR}/unpack/helmroom-desktop" "${BIN_DIR}/helmroom-desktop.new"
@@ -321,45 +323,49 @@ case ":${PATH}:" in
     ;;
 esac
 
-# why: --version can install a release from before the card, which has no `hello` and no `setup` to offer
-HAS_CARD=0
-if [ "$RUN_DEMO" -eq 1 ] && "${BIN_DIR}/${SLUG}" hello --help </dev/null >/dev/null 2>&1; then HAS_CARD=1; fi
+# why: --version can install a release from before the guided setup, which has none to offer
+HAS_SETUP=0
+if "${BIN_DIR}/${SLUG}" setup --installed-version "${VERSION#v}" --help </dev/null >/dev/null 2>&1; then HAS_SETUP=1; fi
 
-if [ "$LOOK" -eq 1 ] && [ "$HAD_ONE" -eq 1 ]; then
-  ticked "updated" "to ${VERSION#v} in ${SHOWN_DIR}"
-  printf '\n  Restart Helmroom to use it:\n    %s restart\n' "$RUN"
-  [ -z "$PATH_HELP" ] || printf '\n%s\n' "$PATH_HELP"
-  exit 0
-fi
-
-if [ "$LOOK" -eq 1 ] && [ "$HAS_CARD" -eq 1 ]; then
-  ticked "installed" "helmroom and helmroomd in ${SHOWN_DIR}"
-  cleanup
-  trap - EXIT INT TERM
-  choice=0
-  "${BIN_DIR}/${SLUG}" hello --installed-at "$STARTED" </dev/tty || choice=$?
-  # why: a card that was killed could not give the terminal back, so the installer does it again
-  [ -z "$TTY_STATE" ] || stty "$TTY_STATE" </dev/tty
-  [ -z "$PATH_HELP" ] || printf '%s\n\n' "$PATH_HELP"
-  # why: Enter on the card asks for the guided setup, and every other way off the card ends here with the next steps
-  if [ "$choice" -eq 10 ]; then
-    exec "${BIN_DIR}/${SLUG}" setup --from-install </dev/tty
-  fi
-  printf 'Guided setup:\n  %s setup\n\nOpen Helmroom:\n  %s open\n\nSee your crew again:\n  %s hello\n' "$RUN" "$RUN" "$RUN"
-  exit 0
-fi
+# why: an update replaces the files, but a Helmroom that runs on this computer stays the old version until it restarts
+say_restart() {
+  is_running=0
+  state="$("${BIN_DIR}/${SLUG}" status --json </dev/null 2>/dev/null)" || is_running=$?
+  state="$(printf '%s' "$state" | tr -d ' \n')"
+  case "${is_running}:${state}" in
+    0:*"\"daemon_version\":\"${VERSION#v}\""*) printf 'Open Helmroom:\n  %s open\n' "$RUN" ;;
+    0:*'//127.0.0.1'* | 0:*'//localhost'* | 0:*'//[::1]'*)
+      printf 'Helmroom still runs the old version. Restart it with:\n  %s restart\n' "$RUN" ;;
+    [01]:*) printf 'Open Helmroom:\n  %s open\n' "$RUN" ;;
+    *) printf 'If Helmroom is running, restart it with:\n  %s restart\n' "$RUN" ;;
+  esac
+}
 
 if [ "$LOOK" -eq 1 ]; then
-  ticked "installed" "helmroom and helmroomd in ${SHOWN_DIR}"
+  if [ "$HAD_ONE" -eq 1 ]; then
+    ticked "updated" "to ${VERSION#v} in ${SHOWN_DIR}"
+  else
+    ticked "installed" "helmroom and helmroomd in ${SHOWN_DIR}"
+  fi
+  # why: exec leaves no shell behind that could clean up, so the terminal is given back and the download removed before it
+  cleanup
+  trap - EXIT INT TERM
+  LOOK=0
+  if [ "$HAD_ONE" -eq 0 ] && [ "$HAS_SETUP" -eq 1 ]; then
+    set -- setup --installed-version "${VERSION#v}"
+    [ -z "$PATH_HELP" ] || set -- "$@" --path-hint "$BIN_DIR"
+    exec "${BIN_DIR}/${SLUG}" "$@" </dev/tty
+  fi
   printf '\n'
 else
   printf 'Verified OpenSSH signature + SHA-256 and installed %s %s into %s\n' "$SLUG" "$VERSION" "$BIN_DIR"
 fi
+
 [ -z "$PATH_HELP" ] || printf '%s\n' "$PATH_HELP"
-if [ "$RUN_DEMO" -eq 1 ]; then
-  "${BIN_DIR}/${SLUG}" --version </dev/null
-  if [ "$HAS_CARD" -eq 1 ]; then
-    printf '\nGuided setup:\n  %s setup\n' "$RUN"
-  fi
-  printf '\nOpen Helmroom:\n  %s open\n\nOr try a 5-second demo:\n  %s demo --once\n' "$RUN" "$RUN"
+if [ "$HAD_ONE" -eq 1 ]; then
+  say_restart
+elif [ "$HAS_SETUP" -eq 1 ]; then
+  printf 'Set up Helmroom:\n  %s setup\nThen open it:\n  %s open\n' "$RUN" "$RUN"
+else
+  printf 'Open Helmroom:\n  %s open\nOr try a 5-second demo:\n  %s demo --once\n' "$RUN" "$RUN"
 fi

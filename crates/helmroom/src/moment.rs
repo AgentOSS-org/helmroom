@@ -388,7 +388,7 @@ pub(crate) enum Key {
 
 pub(crate) enum Next {
     Stay,
-    // why: the installer reads this number to know whether to start the product
+    // why: a card can end in more ways than well or not, and the number says which
     Leave(u8),
 }
 
@@ -555,24 +555,6 @@ pub(crate) fn in_home(path: &Path) -> String {
     {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
-    }
-}
-
-// why: a started tenth counts, so the card never claims to be faster than it was
-fn tenths_since(start: u64) -> Option<u64> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    let took = now.as_millis().checked_sub(u128::from(start))?;
-    u64::try_from(took.div_ceil(100))
-        .ok()
-        .filter(|tenths| *tenths < 36_000)
-}
-
-pub(crate) fn installed_in(start: Option<u64>) -> String {
-    match start.and_then(tenths_since) {
-        Some(tenths) => format!("installed in {}.{} seconds", tenths / 10, tenths % 10),
-        None => String::new(),
     }
 }
 

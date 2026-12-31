@@ -1,12 +1,12 @@
-//! The first-install card: the AI coding tools found on this computer as a crew around Helmroom's wheel, under a Captain the person names.
+//! The crew card of `helmroom hello`: the AI coding tools found on this computer as a crew around Helmroom's wheel, under a Captain the person names.
 
 use helmroom_core::provider::ProviderPlan;
 
-use crate::moment::{Key, Kit, Next, Rgb, Scene, Sheet, ease, installed_in, mix, whole};
+use crate::moment::{Key, Kit, Next, Rgb, Scene, Sheet, ease, mix, whole};
 use crate::scan;
 
 /// What the card leaves with when the person presses Enter on it: go on to the guided setup.
-// why: the installer reads this number, and 10 is the one every AgentOSS installer knows as "start the product"
+// why: a card can end in more ways than well or not, and this number says that the person asked for the setup
 pub(crate) const SETUP: u8 = 10;
 pub(crate) const KIT: Kit = Kit {
     product: "helmroom",
@@ -80,7 +80,6 @@ pub(crate) struct Hello {
     is_named: bool,
     crew: Vec<Mate>,
     is_example: bool,
-    installed: String,
     now: f32,
     typed_at: f32,
     joined_at: f32,
@@ -91,15 +90,12 @@ pub(crate) struct Hello {
 }
 
 impl Hello {
-    pub fn new(installed_at: Option<u64>) -> Self {
+    pub fn new() -> Self {
         let crew = scan::installed(&scan::search_folders());
-        Self::with(
-            crew.into_iter().map(mate).collect(),
-            installed_in(installed_at),
-        )
+        Self::with(crew.into_iter().map(mate).collect())
     }
 
-    fn with(mut crew: Vec<Mate>, installed: String) -> Self {
+    fn with(mut crew: Vec<Mate>) -> Self {
         let is_example = crew.is_empty();
         if is_example {
             crew = [
@@ -115,7 +111,6 @@ impl Hello {
             is_named: false,
             crew,
             is_example,
-            installed,
             now: 0.0,
             typed_at: 0.0,
             joined_at: 0.0,
@@ -242,7 +237,6 @@ impl Scene for Hello {
         }
         sheet.bold(2, 1, "helmroom", ORANGE);
         sheet.text(11, 1, env!("CARGO_PKG_VERSION"), QUIET);
-        sheet.right(74, 1, &self.installed, QUIET);
         sheet.agentoss(INK, QUIET, PAPER);
         if !self.is_named {
             sheet.bold(2, 16, "Name your Captain", INK);
@@ -353,10 +347,6 @@ impl Scene for Hello {
     }
 
     fn words(&self) -> String {
-        let took = match self.installed.as_str() {
-            "" => String::new(),
-            took => format!(" {}{}.", took[..1].to_uppercase(), &took[1..]),
-        };
         let crew: Vec<_> = self
             .crew
             .iter()
@@ -368,7 +358,7 @@ impl Scene for Hello {
             crew.join("  ")
         };
         format!(
-            "☸ {}\n{crew}\nAll in one chat with Helmroom.{took}\nhelmroom.dev · Powered by AgentOSS",
+            "☸ {}\n{crew}\nAll in one chat with Helmroom.\nhelmroom.dev · Powered by AgentOSS",
             self.headline()
         )
     }
@@ -379,7 +369,7 @@ mod tests {
     use super::*;
 
     fn sailing(crew: Vec<Mate>) -> Hello {
-        let mut hello = Hello::with(crew, "installed in 2 seconds".into());
+        let mut hello = Hello::with(crew);
         for ch in "Ada".chars() {
             hello.press(Key::Char(ch));
         }
@@ -396,7 +386,6 @@ mod tests {
         let words = hello.words();
         assert!(words.contains("Captain Ada has a crew of 2."), "{words}");
         assert!(words.contains("Claude  🟩 Codex"), "{words}");
-        assert!(words.contains("Installed in 2 seconds."), "{words}");
         assert!(words.ends_with("Powered by AgentOSS"), "{words}");
     }
 
@@ -438,7 +427,7 @@ mod tests {
 
     #[test]
     fn a_captain_nobody_names_is_nova() {
-        let mut hello = Hello::with(Vec::new(), String::new());
+        let mut hello = Hello::with(Vec::new());
         hello.draw(NAMES_ITSELF_AFTER + 0.1);
         assert!(hello.is_named);
         assert_eq!(hello.captain(), "Nova");

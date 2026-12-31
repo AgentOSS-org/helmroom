@@ -103,6 +103,64 @@ pub fn resolve_install_dir(cfg: &UpdaterConfig) -> Result<PathBuf, CaptainError>
     })
 }
 
+/// Who else keeps the Helmroom at `exe` up to date, and the command that does it there.
+// why: a swap under a package manager is undone by its next upgrade, or leaves it with a file it does not know
+fn package_manager(exe: &Path) -> Option<(&'static str, String)> {
+    let real = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    let folders: Vec<String> = real
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if folders.iter().any(|name| name == "Cellar") {
+        return Some(("Homebrew", "brew upgrade helmroom".to_string()));
+    }
+    if let Some(at) = folders.iter().position(|name| name == "node_modules") {
+        let package = match folders.get(at + 1..) {
+            Some([scope, name, ..]) if scope.starts_with('@') => format!("{scope}/{name}"),
+            Some([name, ..]) => name.clone(),
+            _ => "helmroom".to_string(),
+        };
+        return Some(("npm", format!("npm install -g {package}@latest")));
+    }
+    if real.starts_with("/nix/store") {
+        return Some(("Nix", "nix profile upgrade helmroom".to_string()));
+    }
+    // why: `cargo install` keeps this list beside its `bin` folder, and only a program it put there is in it
+    let list = real.parent()?.with_file_name(".crates.toml");
+    if fs::read_to_string(list).is_ok_and(|list| list.contains("\"helmroom")) {
+        let from = "https://github.com/AgentOSS-org/helmroom";
+        let command = format!("cargo install --locked --git {from} helmroom helmroom-server");
+        return Some(("Cargo", command));
+    }
+    [
+        "/usr/bin",
+        "/usr/sbin",
+        "/bin",
+        "/sbin",
+        "/usr/lib",
+        "/snap",
+    ]
+    .iter()
+    .any(|folder| real.starts_with(folder))
+    .then(|| {
+        let command = "upgrade the package helmroom with apt, dnf, pacman or what you use";
+        ("your system's package manager", command.to_string())
+    })
+}
+
+/// Why the program in `install_dir` cannot update itself there.
+fn self_update_problem(install_dir: &Path) -> Option<String> {
+    let name = if cfg!(windows) {
+        "helmroomd.exe"
+    } else {
+        "helmroomd"
+    };
+    match package_manager(&install_dir.join(name)) {
+        Some((name, command)) => Some(format!("Installed with {name}. To update it: {command}")),
+        None => check_dir_writable(install_dir).err(),
+    }
+}
+
 pub fn check_dir_writable(dir: &Path) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!(
@@ -410,10 +468,8 @@ pub async fn check_for_update(
     let allowed_signers = resolve_allowed_signers(cfg)?;
     let target_triple = resolve_target_triple(cfg)?;
     let install_dir = resolve_install_dir(cfg)?;
-    let (can_self_update, cannot_self_update_reason) = match check_dir_writable(&install_dir) {
-        Ok(()) => (true, None),
-        Err(reason) => (false, Some(reason)),
-    };
+    let cannot_self_update_reason = self_update_problem(&install_dir);
+    let can_self_update = cannot_self_update_reason.is_none();
 
     let client = build_http_client(&base_url, Duration::from_secs(METADATA_TIMEOUT_SECS))?;
     let manifest = fetch_verified_manifest(&client, &base_str, &allowed_signers).await?;
@@ -494,7 +550,7 @@ pub async fn apply_update(
         ));
     }
 
-    if let Err(reason) = check_dir_writable(&install_dir) {
+    if let Some(reason) = self_update_problem(&install_dir) {
         return Err(CaptainError::new(
             ErrorCode::Forbidden,
             reason,
@@ -1281,5 +1337,21 @@ fn atomic_swap_binaries(
                 "The previous version was restored. Close any program using these files and retry.",
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_daemon_from_a_package_manager_does_not_replace_itself() {
+        let problem = |dir: &str| self_update_problem(Path::new(dir)).unwrap_or_default();
+        assert_eq!(
+            problem("/opt/homebrew/Cellar/helmroom/1.4.0/bin"),
+            "Installed with Homebrew. To update it: brew upgrade helmroom"
+        );
+        let writable = std::env::temp_dir();
+        assert_eq!(self_update_problem(&writable), None);
     }
 }

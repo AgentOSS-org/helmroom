@@ -8,8 +8,6 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-# why: the card says how long the install took, so the clock starts before anything else does
-$Started = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 
 $Slug = "helmroom"
 $BaseUrl = "https://get.helmroom.dev"
@@ -67,18 +65,41 @@ function Test-PersonIsHere {
   }
 }
 
-# why: -Version can install a release from before the card, which has no hello and no setup to offer
-function Test-HasCard([string]$Cli) {
+# why: -Version can install a release from before the guided setup, which has none to offer
+function Test-HasSetup([string]$Cli, [string]$Tag) {
   $before = $ErrorActionPreference
   try {
     # why: with "Stop", Windows PowerShell turns a line on stderr of a redirected program into an error of its own
     $ErrorActionPreference = "Continue"
-    & $Cli hello --help 2>&1 | Out-Null
+    & $Cli setup --installed-version $Tag --help 2>&1 | Out-Null
     return ($LASTEXITCODE -eq 0)
   } catch {
     return $false
   } finally {
     $ErrorActionPreference = $before
+  }
+}
+
+# why: an update replaces the files, but a Helmroom that runs on this computer stays the old version until it restarts
+function Write-Restart([string]$Cli, [string]$Tag) {
+  $before = $ErrorActionPreference
+  $said = $null
+  $code = -1
+  try {
+    $ErrorActionPreference = "Continue"
+    $said = (& $Cli status --json 2>$null | Out-String) | ConvertFrom-Json
+    $code = $LASTEXITCODE
+  } catch {
+    $said = $null
+  } finally {
+    $ErrorActionPreference = $before
+  }
+  if (-not $said) {
+    Write-Host "`nIf Helmroom is running, restart it with:`n  $Slug restart"
+  } elseif ($code -eq 0 -and $said.daemon_version -ne $Tag -and $said.url -match "//(127\.0\.0\.1|localhost|\[::1\])") {
+    Write-Host "`nHelmroom still runs the old version. Restart it with:`n  $Slug restart"
+  } else {
+    Write-Host "`nOpen Helmroom:`n  $Slug open"
   }
 }
 
@@ -184,24 +205,17 @@ try {
   }
 
   Write-Host "Verified OpenSSH signature + SHA-256 and installed $Slug $Version into $BinDir"
-  if (-not $NoRunDemo) {
-    $Cli = Join-Path $BinDir "$Slug.exe"
-    $HasCard = Test-HasCard $Cli
-    $choice = 0
-    if ($HasCard -and -not $HadOne -and (Test-PersonIsHere)) {
-      & $Cli hello --installed-at $Started
-      $choice = $LASTEXITCODE
-    } else {
-      & $Cli --version
-    }
-    if ($choice -eq 10) {
-      # why: Enter on the card asks for the guided setup
-      & $Cli setup --from-install
-    } elseif ($HasCard) {
-      Write-Host "`nGuided setup:`n  $Slug setup`n`nOpen Helmroom:`n  $Slug open`n`nSee your crew again:`n  $Slug hello"
-    } else {
-      Write-Host "`nOpen Helmroom:`n  $Slug open`n`nOr try a 5-second demo:`n  $Slug demo --once"
-    }
+  $Cli = Join-Path $BinDir "$Slug.exe"
+  $Tag = $Version.TrimStart("v")
+  if ($HadOne) {
+    Write-Restart $Cli $Tag
+  } elseif (-not (Test-HasSetup $Cli $Tag)) {
+    Write-Host "`nOpen Helmroom:`n  $Slug open`nOr try a 5-second demo:`n  $Slug demo --once"
+  } elseif (Test-PersonIsHere) {
+    Write-Host ""
+    & $Cli setup --installed-version $Tag
+  } else {
+    Write-Host "`nSet up Helmroom:`n  $Slug setup`nThen open it:`n  $Slug open"
   }
 } finally {
   $ProgressPreference = $ProgressBefore

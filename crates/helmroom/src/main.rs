@@ -2,6 +2,7 @@
 
 mod client;
 mod config;
+mod connect;
 mod hello;
 mod help;
 mod mcp_bridge;
@@ -9,13 +10,15 @@ mod moment;
 mod open_cmd;
 mod pins_cmd;
 mod progress_cmd;
+mod room;
 mod sandbox_cmd;
 mod scan;
 mod schedules_cmd;
 mod setup_cmd;
-#[cfg(unix)]
 mod setup_tui;
 mod skills_cmd;
+mod status_cmd;
+mod tui;
 mod uninstall_cmd;
 mod update_cmd;
 
@@ -53,18 +56,22 @@ use reqwest::Method;
 use serde_json::json;
 
 use crate::client::ApiClient;
-use crate::config::{ClientConfig, config_path, load_config, save_config};
+use crate::config::{
+    ClientConfig, OpenWith, config_path, is_same_url, load_config, load_saved_config, save_config,
+    saved_config_path, saved_token,
+};
 use crate::mcp_bridge::{
     build_redacted_feedback, render_mcp_client_config, run_mcp_stdio_bridge, submit_feedback,
 };
 use crate::open_cmd::{
-    OpenOptions, default_open_listen, handle_open_cmd, resolve_helmroomd_binary,
+    OpenOptions, default_daemon_data_dir, default_open_listen, handle_open_cmd,
+    resolve_helmroomd_binary,
 };
 use crate::pins_cmd::{PinCmd, handle_pin_cmd};
 use crate::progress_cmd::{CardCmd, ProgressCmd, handle_card_cmd, handle_progress_cmd};
 use crate::sandbox_cmd::{SandboxCmd, handle_sandbox_cmd, resolve_sandbox_flag};
 use crate::schedules_cmd::{ScheduleCmd, handle_schedule};
-use crate::setup_cmd::{SetupOptions, handle_setup};
+use crate::setup_cmd::{SetupOptions, Token, handle_setup, is_person_here};
 use crate::skills_cmd::{SkillCmd, handle_skill_cmd};
 use crate::uninstall_cmd::handle_uninstall;
 use crate::update_cmd::{TempUpdateDir, handle_restart_cmd, handle_update_cmd};
@@ -83,7 +90,7 @@ enum ColorMode {
     name = "helmroom",
     version,
     about = "Coordinate Captains and arbitrarily nested crewmates with scoped chatrooms and a shared workspace",
-    after_help = "Examples:\n  helmroom open\n  helmroom setup\n  helmroom demo\n  helmroom providers --json\n  helmroom captain create --name Nova --title \"Launch Crew\" --goal \"Coordinate API and docs\" --provider claude\n  helmroom crewmate spawn --mission m-1 --name Scout --title \"API research\" --prompt \"Draft spec\" --provider codex\n  helmroom chat send --mission m-1 \"Let's start with the API contract\"\n  helmroom workspace write --mission m-1 brief.md \"# Launch Brief\"\n  helmroom sandbox list --mission m-1"
+    after_help = "Examples:\n  helmroom setup\n  helmroom open\n  helmroom demo\n  helmroom providers --json\n  helmroom captain create --name Nova --title \"Launch Crew\" --goal \"Coordinate API and docs\" --provider claude\n  helmroom crewmate spawn --mission m-1 --name Scout --title \"API research\" --prompt \"Draft spec\" --provider codex\n  helmroom chat send --mission m-1 \"Let's start with the API contract\"\n  helmroom workspace write --mission m-1 brief.md \"# Launch Brief\"\n  helmroom sandbox list --mission m-1"
 )]
 struct Cli {
     #[arg(
@@ -122,7 +129,7 @@ struct Cli {
 enum Commands {
     #[command(
         visible_alias = "up",
-        about = "Start helmroomd and open the Helmroom desktop app or console"
+        about = "Start Helmroom and open it in its app or your browser"
     )]
     Open {
         #[arg(
@@ -141,10 +148,9 @@ enum Commands {
         no_browser: bool,
         #[arg(
             long,
-            default_value_t = default_open_listen(),
-            help = "Daemon address to check or bind (default 127.0.0.1:7710)"
+            help = "Address on this computer to open or start Helmroom at (default: the one you set up)"
         )]
-        listen: SocketAddr,
+        listen: Option<SocketAddr>,
         #[arg(
             long,
             help = "Optional data directory override forwarded to `helmroomd serve`"
@@ -152,28 +158,50 @@ enum Commands {
         data_dir: Option<PathBuf>,
     },
     #[command(
-        about = "Interactive guided setup, provider check, and quickstart TUI",
-        after_help = "In a terminal: Enter takes the first choice, Esc goes back, q leaves.\nElsewhere it prints what it found and starts nothing unless --run says what."
+        about = "Choose your settings and start Helmroom",
+        after_help = "In a terminal it shows everything on one screen, and Enter accepts it.\nIn a script, or with any of these options, it asks nothing: it saves the settings,\nstarts Helmroom and prints where it is. It ends with 1 and names the option if one is missing.\n\nExamples:\n  helmroom setup\n  helmroom setup --non-interactive --json\n  helmroom setup --url 7800 --open-with browser --connect claude-code,codex"
     )]
     Setup {
-        // why: the installer starts the setup right after the card, and the first view then says that the install worked
-        #[arg(long, default_value_t = false, hide = true)]
-        from_install: bool,
-        // why: a script or an agent has no terminal to press keys in, so the one answer the setup asks for can be given here. The values stand in the name, because clap's own list of them after the help text makes the line 122 columns wide
         #[arg(
             long,
-            value_enum,
-            value_name = "open|demo|doctor",
-            hide_possible_values = true,
-            help = "Ask nothing and start this (for scripts and agents)"
+            default_value_t = false,
+            help = "Ask nothing, and use what is found and the options given here"
         )]
-        run: Option<setup_cmd::Action>,
+        non_interactive: bool,
+        #[arg(
+            long,
+            value_name = "FOLDER",
+            help = "Project folder of the Captains that `helmroom captain create` makes"
+        )]
+        project_dir: Option<String>,
+        #[arg(
+            long,
+            value_name = "desktop|browser|terminal",
+            hide_possible_values = true,
+            help = "What `helmroom open` shows Helmroom in"
+        )]
+        open_with: Option<OpenWith>,
+        #[arg(
+            long,
+            value_name = "CLIENTS",
+            value_delimiter = ',',
+            hide_possible_values = true,
+            help = "Add Helmroom to these AI clients: claude-code, codex, cursor"
+        )]
+        connect: Vec<connect::Client>,
+        // why: the installer starts the setup as its last step, and says what it did
+        #[arg(long, value_name = "VERSION", hide = true)]
+        installed_version: Option<String>,
+        #[arg(long, value_name = "FOLDER", hide = true)]
+        path_hint: Option<String>,
     },
-    #[command(about = "Interactive first-install crew card (saveable PNG)")]
+    #[command(about = "See whether Helmroom runs, and which AI tools are ready")]
+    Status,
+    #[command(
+        hide = true,
+        about = "Show your AI tools as a crew card (saveable PNG)"
+    )]
     Hello {
-        // why: the installer passes when it began, so the card can say how long the install took
-        #[arg(long, value_name = "UNIX_MILLISECONDS", hide = true)]
-        installed_at: Option<u64>,
         #[arg(
             long,
             value_name = "FILE",
@@ -218,7 +246,7 @@ enum Commands {
     #[command(
         name = "captain",
         visible_alias = "mission",
-        about = "Create and manage Captains and Captain-to-Captain messaging"
+        about = "Create, list and message your Captains"
     )]
     Mission {
         #[command(subcommand)]
@@ -228,18 +256,18 @@ enum Commands {
         name = "crewmate",
         visible_alias = "crew",
         alias = "worker",
-        about = "Spawn, list, steer, or stop nested crewmates"
+        about = "Add, list, steer or stop the crewmates of a Captain"
     )]
     Worker {
         #[command(subcommand)]
         action: WorkerCmd,
     },
-    #[command(about = "Read and send Captain and crewmate chatroom messages")]
+    #[command(about = "Read and send messages in a chatroom")]
     Chat {
         #[command(subcommand)]
         action: ChatCmd,
     },
-    #[command(about = "Read and write files in a Captain's shared workspace")]
+    #[command(about = "Read and write the files a crew shares")]
     Workspace {
         #[command(subcommand)]
         action: WorkspaceCmd,
@@ -317,7 +345,7 @@ enum Commands {
         )]
         once: bool,
     },
-    #[command(about = "Check daemon health and AI provider readiness")]
+    #[command(about = "Find out what is wrong when something does not work")]
     Doctor {
         #[arg(
             long,
@@ -344,7 +372,7 @@ enum Commands {
         #[arg(value_enum, help = "Target shell")]
         shell: Shell,
     },
-    #[command(about = "Check for or install signed Helmroom releases")]
+    #[command(about = "Install the newest signed release")]
     Update {
         #[arg(
             long,
@@ -481,7 +509,11 @@ enum MissionCmd {
         title: String,
         #[arg(long, help = "Instructions or objective for the Captain")]
         goal: String,
-        #[arg(long, default_value = "", help = "Optional local folder path")]
+        #[arg(
+            long,
+            default_value = "",
+            help = "Project folder (default: the one saved by `helmroom setup`, if any)"
+        )]
         repo: String,
         #[arg(long, default_value = "", help = "Optional branch label")]
         branch: String,
@@ -917,7 +949,20 @@ enum FeedbackCmd {
     },
 }
 
-fn resolve_token(cli: &Cli) -> Result<Option<String>, CaptainError> {
+/// The token for `active_url`: the given one, or else the one that was saved for this very address.
+fn resolve_token(
+    cli: &Cli,
+    cfg: &ClientConfig,
+    active_url: &str,
+) -> Result<Option<String>, CaptainError> {
+    match given_token(cli)? {
+        Some(token) => Ok(Some(token)),
+        None => saved_token(cfg, active_url),
+    }
+}
+
+/// The token from the command line or the environment.
+fn given_token(cli: &Cli) -> Result<Option<String>, CaptainError> {
     if let Some(path) = &cli.token_file {
         let raw = std::fs::read_to_string(path).map_err(|err| {
             CaptainError::new(
@@ -1036,10 +1081,10 @@ fn command() -> clap::Command {
     help::short(Cli::command())
 }
 
-/// Shows the first-install card, or says as text what it would show. The number is what the program ends with: the installer reads it to know what the person asked for.
-fn greet(installed_at: Option<u64>, save: Option<&Path>, is_json: bool) -> io::Result<u8> {
+/// Shows the crew card, or says as text what it would show. The number is what the person asked for on it.
+fn greet(save: Option<&Path>, is_json: bool) -> io::Result<u8> {
     use moment::Scene as _;
-    let mut scene = hello::Hello::new(installed_at);
+    let mut scene = hello::Hello::new();
     if let Some(path) = save {
         hello::KIT.save_as(&mut scene, path)?;
     } else if is_json || !moment::can_play() {
@@ -1056,18 +1101,6 @@ fn greet(installed_at: Option<u64>, save: Option<&Path>, is_json: bool) -> io::R
     hello::KIT.play(&mut scene)
 }
 
-/// Whether the lines a bare `helmroom` prints may carry colour.
-fn is_welcome_colored(mode: ColorMode) -> bool {
-    let is_set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    match mode {
-        ColorMode::Always => true,
-        ColorMode::Never => false,
-        ColorMode::Auto => {
-            !is_set("NO_COLOR") && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
-        }
-    }
-}
-
 fn failed(err: &CaptainError, is_json: bool) -> ExitCode {
     let mut stderr = io::stderr().lock();
     if is_json {
@@ -1080,26 +1113,33 @@ fn failed(err: &CaptainError, is_json: bool) -> ExitCode {
     ExitCode::from(err.code.cli_exit_code())
 }
 
-/// `helmroom setup`, which looks at the daemon that `--url` or `HELMROOM_URL` names. Returns what the program ends with.
-// why: the saved config is left out, so the setup also opens while config.toml is broken
-async fn set_up(
-    cli: &Cli,
-    is_from_install: bool,
-    run: Option<setup_cmd::Action>,
-) -> Result<u8, CaptainError> {
-    let env_url = std::env::var("HELMROOM_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("CAPTAIN_URL").ok());
-    let url = resolve_active_url(cli.url.as_deref(), env_url.as_deref(), "");
-    handle_setup(&SetupOptions {
-        url: Some(url).filter(|url| !url.is_empty()),
-        token_file: cli.token_file.clone(),
-        is_from_install,
-        is_json: cli.json,
-        run,
-    })
-    .await
+/// The address in `HELMROOM_URL`, or in the name that variable had before.
+fn env_url() -> Option<String> {
+    ["HELMROOM_URL", "CAPTAIN_URL"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .map(|url| url.trim().to_string())
+        .find(|url| !url.is_empty())
+}
+
+/// Whether somebody set Helmroom up on this computer, or used it before there was a setup.
+fn is_set_up(cli: &Cli) -> bool {
+    cli.url.is_some()
+        || env_url().is_some()
+        || saved_config_path().is_some()
+        || default_daemon_data_dir().join("helmroom.db").is_file()
+}
+
+/// `helmroom setup`. Returns what the program ends with.
+async fn set_up(cli: &Cli, mut options: SetupOptions) -> Result<u8, CaptainError> {
+    options.url.clone_from(&cli.url);
+    options.is_json = cli.json;
+    options.token = given_token(cli)?.map(|token| match &cli.token_file {
+        Some(file) => Token::File(token, std::path::absolute(file).unwrap_or(file.clone())),
+        None if cli.token_stdin => Token::New(token),
+        None => Token::Env(token),
+    });
+    handle_setup(options, env_url()).await
 }
 
 async fn cli_main() -> ExitCode {
@@ -1116,15 +1156,13 @@ async fn cli_main() -> ExitCode {
         Err(err) => err.exit(),
     };
     let json_mode = cli.json;
-    // why: the card is the first thing a person sees after an install, so it shows before the program reads a config file or looks for a daemon
-    if let Some(Commands::Hello { installed_at, save }) = &cli.command {
-        match greet(*installed_at, save.as_deref(), json_mode) {
-            // why: Enter on the card asks for the setup. The installer has more to say first, so it gets the number and starts the setup itself; a card opened by hand goes straight on
-            Ok(hello::SETUP) if installed_at.is_none() => {
-                cli.command = Some(Commands::Setup {
-                    from_install: false,
-                    run: None,
-                });
+    if let Some(Commands::Hello { save }) = &cli.command {
+        match greet(save.as_deref(), json_mode) {
+            Ok(hello::SETUP) => {
+                return match set_up(&cli, SetupOptions::default()).await {
+                    Ok(code) => ExitCode::from(code),
+                    Err(err) => failed(&err, json_mode),
+                };
             }
             Ok(code) => return ExitCode::from(code),
             Err(err) => {
@@ -1146,15 +1184,23 @@ async fn cli_main() -> ExitCode {
     }
     if cli.command.is_none() {
         if io::stdin().is_terminal() && io::stdout().is_terminal() {
-            // why: a bare `helmroom` opens the command room, as it always has. The lines before it name the two other ways in, for somebody who expected a list of commands
-            if !json_mode {
-                print_out(&help::welcome(is_welcome_colored(cli.color)));
-            }
-            cli.command = Some(Commands::Open {
-                browser: false,
-                no_browser: false,
-                listen: default_open_listen(),
-                data_dir: None,
+            // why: a bare `helmroom` does the next useful thing: the setup on a computer that is not set up, and the command room on every other day
+            cli.command = Some(if is_set_up(&cli) || !is_person_here() {
+                Commands::Open {
+                    browser: false,
+                    no_browser: false,
+                    listen: None,
+                    data_dir: None,
+                }
+            } else {
+                Commands::Setup {
+                    non_interactive: false,
+                    project_dir: None,
+                    open_with: None,
+                    connect: Vec::new(),
+                    installed_version: None,
+                    path_hint: None,
+                }
             });
         } else {
             let mut cmd = help::named_as(command(), started.as_deref());
@@ -1163,9 +1209,31 @@ async fn cli_main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    if let Some(Commands::Setup { from_install, run }) = &cli.command {
-        // why: the setup ends with what the command named by `--run` ended with, which is a number and not always an error of its own
-        return match set_up(&cli, *from_install, *run).await {
+    if let Some(Commands::Setup {
+        non_interactive,
+        project_dir,
+        open_with,
+        connect,
+        installed_version,
+        path_hint,
+    }) = &cli.command
+    {
+        let options = SetupOptions {
+            project_dir: project_dir.clone(),
+            open_with: *open_with,
+            connect: connect.clone(),
+            is_non_interactive: *non_interactive,
+            installed_version: installed_version.clone(),
+            path_hint: path_hint.clone(),
+            ..SetupOptions::default()
+        };
+        return match Box::pin(set_up(&cli, options)).await {
+            Ok(code) => ExitCode::from(code),
+            Err(err) => failed(&err, json_mode),
+        };
+    }
+    if matches!(cli.command, Some(Commands::Status)) {
+        return match status(&cli).await {
             Ok(code) => ExitCode::from(code),
             Err(err) => failed(&err, json_mode),
         };
@@ -1200,6 +1268,52 @@ fn replace_broken_config(err: &CaptainError) -> Result<ClientConfig, CaptainErro
     Ok(ClientConfig::default())
 }
 
+/// `helmroom status`. Ends with 0 while Helmroom runs, and with 1 otherwise.
+async fn status(cli: &Cli) -> Result<u8, CaptainError> {
+    let cfg = load_config()?;
+    let url = resolve_active_url(cli.url.as_deref(), env_url().as_deref(), &cfg.url);
+    let token = resolve_token(cli, &cfg, &url)?;
+    let has_colour = matches!(cli.color, ColorMode::Always)
+        || (matches!(cli.color, ColorMode::Auto) && is_person_here());
+    status_cmd::handle_status(&status_cmd::Asked {
+        url: validate_cli_url(&url)?
+            .as_str()
+            .trim_end_matches('/')
+            .to_string(),
+        token,
+        is_set_up: is_set_up(cli),
+        is_json: cli.json,
+        has_colour,
+    })
+    .await
+}
+
+/// Where `helmroom open` goes: what the command line names, then `HELMROOM_URL`, then the saved address.
+fn open_options(
+    cli: &Cli,
+    listen: Option<SocketAddr>,
+    data_dir: Option<PathBuf>,
+    asked: Option<OpenWith>,
+) -> Result<OpenOptions, CaptainError> {
+    let named = cli.url.clone().filter(|url| !url.trim().is_empty());
+    let env = env_url().filter(|_| listen.is_none());
+    let saved = if named.is_some() || listen.is_some() || env.is_some() {
+        // why: the address is known already, so a broken config file is no reason to stop
+        load_saved_config().ok().flatten()
+    } else {
+        load_saved_config()?
+    };
+    let open_with = asked.or_else(|| saved.as_ref().and_then(|saved| saved.open_with));
+    let saved_url = saved.map(|saved| saved.url).filter(|_| listen.is_none());
+    Ok(OpenOptions {
+        url_override: named.or(env).or(saved_url),
+        listen: listen.unwrap_or_else(default_open_listen),
+        data_dir,
+        open_with,
+        json_mode: cli.json,
+    })
+}
+
 async fn run(mut cli: Cli) -> Result<(), CaptainError> {
     let Some(command) = cli.command.take() else {
         return Ok(());
@@ -1211,15 +1325,13 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
         data_dir,
     } = command
     {
-        return handle_open_cmd(OpenOptions {
-            url_override: cli.url,
-            listen,
-            data_dir,
-            browser,
-            no_browser,
-            json_mode: cli.json,
-        })
-        .await;
+        let asked = match (browser, no_browser) {
+            (true, _) => Some(OpenWith::Browser),
+            (_, true) => Some(OpenWith::Terminal),
+            _ => None,
+        };
+        let options = open_options(&cli, listen, data_dir, asked)?;
+        return handle_open_cmd(options).await;
     }
 
     // why: these must work while config.toml is broken, or a user could never repair or remove Helmroom
@@ -1248,11 +1360,7 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
         }
         other => other?,
     };
-    let env_url = std::env::var("HELMROOM_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("CAPTAIN_URL").ok());
-    let active_url = resolve_active_url(cli.url.as_deref(), env_url.as_deref(), &cfg.url);
+    let active_url = resolve_active_url(cli.url.as_deref(), env_url().as_deref(), &cfg.url);
     let colored = use_color(cli.color);
 
     match &command {
@@ -1261,6 +1369,9 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                 let effective = json!({
                     "config_path": config_path().display().to_string(),
                     "url": active_url,
+                    "project_dir": cfg.project_dir,
+                    "open_with": cfg.open_with,
+                    "token_file": cfg.token_file,
                     "protocol": PROTOCOL_VERSION,
                     "color": format!("{:?}", cli.color).to_ascii_lowercase(),
                     "tty": io::stdout().is_terminal(),
@@ -1273,6 +1384,16 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                 } else {
                     print_out(&format!("config_path      : {}", config_path().display()));
                     print_out(&format!("url              : {active_url}"));
+                    if let Some(folder) = &cfg.project_dir {
+                        print_out(&format!("project_dir      : {}", folder.display()));
+                    }
+                    if let Some(with) = cfg.open_with {
+                        let with = format!("{with:?}").to_ascii_lowercase();
+                        print_out(&format!("open_with        : {with}"));
+                    }
+                    if let Some(file) = &cfg.token_file {
+                        print_out(&format!("token_file       : {}", file.display()));
+                    }
                     print_out(&format!("protocol         : {PROTOCOL_VERSION}"));
                     print_out(&format!("feedback_enabled : {}", cfg.feedback.enabled));
                     print_out("telemetry        : off");
@@ -1282,7 +1403,12 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
             ConfigCmd::SetUrl { url } => {
                 let validated = validate_cli_url(url)?;
                 let mut next: ClientConfig = cfg;
-                next.url = validated.as_str().trim_end_matches('/').to_string();
+                let url = validated.as_str().trim_end_matches('/').to_string();
+                // why: the saved token and the project folder belong to the Helmroom at the old address
+                if !is_same_url(&next.url, &url) {
+                    (next.token_file, next.project_dir) = (None, None);
+                }
+                next.url = url;
                 let saved = save_config(&next)?;
                 if cli.json {
                     emit_json(&json!({ "url": next.url, "saved": saved.display().to_string() }))?;
@@ -1305,7 +1431,7 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
             no_restart,
             base_url,
         } => {
-            let token = resolve_token(&cli)?;
+            let token = resolve_token(&cli, &cfg, &active_url)?;
             return handle_update_cmd(
                 &active_url,
                 token,
@@ -1394,7 +1520,7 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
         _ => {}
     }
 
-    let token = resolve_token(&cli)?;
+    let token = resolve_token(&cli, &cfg, &active_url)?;
     let api = ApiClient::new(&active_url, token)?;
 
     match command {
@@ -1545,9 +1671,13 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
             Ok(())
         }
         Commands::Doctor { bundle } => {
-            let report: DoctorReport = api
-                .request_json::<(), _>(Method::GET, "/v1/doctor", None)
-                .await?;
+            let asked = api.request_json::<(), _>(Method::GET, "/v1/doctor", None);
+            let report: DoctorReport = match asked.await {
+                Ok(report) => report,
+                Err(err) => {
+                    return Err(status_cmd::why_no_doctor(is_set_up(&cli), &active_url, err).await);
+                }
+            };
             if bundle {
                 let raw = format!(
                     "helmroom_cli_version={}\nserver_version={}\nprotocol={}\nmode={}\nurl={}\ndb_integrity={}\nproviders_ready={}/{}\nfeedback_enabled={}\ntelemetry=off\n",
@@ -1779,8 +1909,14 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                     .map(ReasoningEffort::parse)
                     .transpose()?;
                 let account_id = account.as_deref().map(AccountId::parse).transpose()?;
+                // why: the saved folder is on the computer of the saved Helmroom, and another one may not have it
+                let usual_repo = cfg
+                    .project_dir
+                    .as_ref()
+                    .filter(|_| is_same_url(&cfg.url, &active_url))
+                    .map(|folder| folder.display().to_string());
                 let resolved_repo = if repo.trim().is_empty() {
-                    String::new()
+                    usual_repo.unwrap_or_default()
                 } else {
                     std::fs::canonicalize(&repo)
                         .map(|p| p.display().to_string())
@@ -2735,6 +2871,7 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
         }
         Commands::Restart => handle_restart_cmd(&api, cli.json).await,
         Commands::Open { .. }
+        | Commands::Status
         | Commands::Setup { .. }
         | Commands::Hello { .. }
         | Commands::Completions { .. }
@@ -3145,7 +3282,7 @@ mod tests {
             }) => {
                 assert!(!browser);
                 assert!(!no_browser);
-                assert_eq!(listen, "127.0.0.1:7710".parse()?);
+                assert_eq!(listen, None);
                 assert!(data_dir.is_none());
             }
             _ => return Err("expected open command".into()),
@@ -3171,7 +3308,7 @@ mod tests {
             }) => {
                 assert!(!browser);
                 assert!(no_browser);
-                assert_eq!(listen, "127.0.0.1:17710".parse()?);
+                assert_eq!(listen, Some("127.0.0.1:17710".parse()?));
                 assert_eq!(
                     data_dir.as_deref(),
                     Some(std::path::Path::new("/tmp/hr-data"))
