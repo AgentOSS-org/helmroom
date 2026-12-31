@@ -230,6 +230,138 @@ pub const fn harness_allowed_efforts(plan: ProviderPlan) -> &'static [ReasoningE
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostTier {
+    Free,
+    Cheap,
+    Standard,
+    Premium,
+}
+
+impl CostTier {
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Free => 0,
+            Self::Cheap => 1,
+            Self::Standard => 2,
+            Self::Premium => 3,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::Cheap => "cheap",
+            Self::Standard => "standard",
+            Self::Premium => "premium",
+        }
+    }
+}
+
+/// Classifies a model into a maintained cost tier. Untagged / unknown models return `None` so they
+/// never accidentally match a `max_cost` wildcard. `Free` models match when explicitly listed in
+/// `approved_free_models`, or when `allow_any_free_models` is enabled for `:free` / zero-cost models.
+#[must_use]
+pub fn model_cost_tier(
+    provider: ProviderPlan,
+    model_id: &str,
+    approved_free_models: &[String],
+    allow_any_free_models: bool,
+) -> Option<CostTier> {
+    let low = model_id.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    let is_approved_free = approved_free_models
+        .iter()
+        .any(|m| m.trim().eq_ignore_ascii_case(model_id.trim()));
+    if is_approved_free {
+        return Some(CostTier::Free);
+    }
+    if low.ends_with(":free") || low.ends_with("-free") || low.contains("free") {
+        return if allow_any_free_models {
+            Some(CostTier::Free)
+        } else {
+            None
+        };
+    }
+    if let Some(spec) = catalog_models(provider)
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(model_id))
+    {
+        if spec.input_micros_per_k == 0 && spec.output_micros_per_k == 0 {
+            return if allow_any_free_models {
+                Some(CostTier::Free)
+            } else {
+                None
+            };
+        }
+        if spec.input_micros_per_k <= 1_500 {
+            return Some(CostTier::Cheap);
+        }
+        if spec.input_micros_per_k <= 6_000 {
+            return Some(CostTier::Standard);
+        }
+        return Some(CostTier::Premium);
+    }
+    // Well-known low-cost families from live-probed catalogs (Haiku, Flash, Mini, Nano, Carbon, Hydrogen)
+    if low.contains("haiku")
+        || low.contains("flash")
+        || low.contains("mini")
+        || low.contains("nano")
+        || low.contains("carbon")
+        || low.contains("hydrogen")
+        || low.contains("luna")
+        || provider == ProviderPlan::OpenCodeGo
+    {
+        return Some(CostTier::Cheap);
+    }
+    if low.contains("opus") || low.contains("fable") {
+        return Some(CostTier::Premium);
+    }
+    if low.contains("sonnet")
+        || low.contains("astra")
+        || low.contains("neon")
+        || low.contains("pro")
+        || low.contains("gpt-5")
+        || low.contains("gpt-6")
+    {
+        return Some(CostTier::Standard);
+    }
+    None
+}
+
+/// Maps a requested reasoning effort to the nearest effort supported by a model.
+#[must_use]
+pub fn nearest_supported_effort(
+    requested: ReasoningEffort,
+    supported: &[ReasoningEffort],
+) -> ReasoningEffort {
+    if supported.is_empty() || supported.contains(&requested) {
+        return requested;
+    }
+    let rank = |e: ReasoningEffort| -> i32 {
+        match e {
+            ReasoningEffort::Off => 0,
+            ReasoningEffort::Minimal => 1,
+            ReasoningEffort::Low => 2,
+            ReasoningEffort::Medium => 3,
+            ReasoningEffort::High => 4,
+            ReasoningEffort::Xhigh => 5,
+            ReasoningEffort::Max => 6,
+        }
+    };
+    let target = rank(requested);
+    supported
+        .iter()
+        .copied()
+        .min_by_key(|&cand| ((rank(cand) - target).abs(), rank(cand)))
+        .unwrap_or(requested)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelSpec {
     pub id: &'static str,

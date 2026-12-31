@@ -4,6 +4,8 @@ import { Modal, useModalDialog } from "./Modal";
 import {
   PROVIDER_PLANS,
   REASONING_LABELS,
+  SPECIALIST_ROLES,
+  WORKER_ROLE_LABELS,
   buildProjectHierarchyOptions,
   defaultModelSpec,
   findModelSpec,
@@ -19,6 +21,7 @@ import {
   type SandboxProfile,
   type SharedFile,
   type WorkerDefaults,
+  type WorkerRole,
 } from "../api/types";
 import { captainInheritLabel } from "../utils/sandboxes";
 import { PROJECT_NO_SANDBOX_LABEL, SandboxPickerField } from "./SandboxPicker";
@@ -867,6 +870,7 @@ export function NewWorkerModal({
   open,
   parentLabel,
   depth,
+  hillclimbEnabled = false,
   workerDefaults,
   liveModels,
   planUsage,
@@ -879,6 +883,7 @@ export function NewWorkerModal({
   readonly open: boolean;
   readonly parentLabel: string;
   readonly depth: number;
+  readonly hillclimbEnabled?: boolean | undefined;
   readonly workerDefaults: WorkerDefaults;
   readonly liveModels: readonly LiveModelInfo[];
   readonly planUsage: readonly PlanUsageSummary[];
@@ -891,6 +896,7 @@ export function NewWorkerModal({
     readonly name: string;
     readonly avatar: string;
     readonly title: string;
+    readonly role?: WorkerRole;
     readonly prompt: string;
     readonly provider?: ProviderPlan;
     readonly model?: string;
@@ -905,6 +911,7 @@ export function NewWorkerModal({
   const [avatar, setAvatar] = useState("scout");
   const [iconsOpen, setIconsOpen] = useState(false);
   const [title, setTitle] = useState("");
+  const [role, setRole] = useState<WorkerRole>("general");
   const [prompt, setPrompt] = useState("");
   const [useDefault, setUseDefault] = useState(true);
   const [provider, setProvider] = useState<ProviderPlan>(firstConnectedProvider);
@@ -921,6 +928,7 @@ export function NewWorkerModal({
     if (justOpened) {
       setSandboxProfileId(null);
       setIconsOpen(false);
+      setRole("general");
       const targetProv = connectedPlans.some((p) => p.plan === workerDefaults.default_provider)
         ? workerDefaults.default_provider
         : firstConnectedProvider;
@@ -950,11 +958,13 @@ export function NewWorkerModal({
     setBusy(true);
     try {
       const sandbox = sandboxProfileId ? { sandbox_profile_id: sandboxProfileId } : {};
+      const roleField = role !== "general" ? { role } : {};
       const payload = useDefault
         ? {
             name: name.trim(),
             avatar,
             title: title.trim() || name.trim(),
+            ...roleField,
             prompt: prompt.trim(),
             ...sandbox,
           }
@@ -962,6 +972,7 @@ export function NewWorkerModal({
             name: name.trim(),
             avatar,
             title: title.trim() || name.trim(),
+            ...roleField,
             prompt: prompt.trim(),
             provider,
             model: activeSpec.id,
@@ -971,6 +982,7 @@ export function NewWorkerModal({
       await onSpawn(payload);
       setName("");
       setTitle("");
+      setRole("general");
       setPrompt("");
       onClose();
     } catch (eObj) {
@@ -1021,7 +1033,7 @@ export function NewWorkerModal({
           </div>
           <div className="m-field">
             <label htmlFor="wrk-title" className="m-label">
-              Role
+              Focus
             </label>
             <input
               id="wrk-title"
@@ -1033,6 +1045,27 @@ export function NewWorkerModal({
             />
           </div>
         </div>
+
+        {hillclimbEnabled && (
+          <div className="m-field">
+            <label htmlFor="wrk-role" className="m-label">
+              Specialist role
+            </label>
+            <select
+              id="wrk-role"
+              className="m-select"
+              value={role}
+              onChange={(e) => setRole(e.target.value as WorkerRole)}
+            >
+              <option value="general">General (default)</option>
+              {SPECIALIST_ROLES.map((r) => (
+                <option key={r} value={r}>
+                  {WORKER_ROLE_LABELS[r]}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         <label className="toggle-card">
           <div className="toggle-copy">

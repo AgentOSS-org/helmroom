@@ -8,6 +8,7 @@ import "./styles/skills.css";
 import "./styles/attachments.css";
 import "./styles/broadcast.css";
 import "./styles/sandboxes.css";
+import "./styles/progress.css";
 import "./styles/sandbox-connect.css";
 import "./styles/sandbox-controls.css";
 import "./styles/sandbox-settings.css";

@@ -11,6 +11,9 @@ import { AvatarPortrait, PanelRightIcon } from "./Avatars";
 import { fileExtTag } from "./WorkspaceFilePane";
 import "../styles/crew-tree.css";
 import {
+  SPECIALIST_ROLES,
+  WORKER_ROLE_LABELS,
+  WORKER_ROLE_SHORT_LABELS,
   findModelSpec,
   providerLabel,
   resolveRunHealth,
@@ -20,6 +23,7 @@ import {
   type PlanUsageSummary,
   type SharedFileMeta,
   type Worker,
+  type WorkerRole,
 } from "../api/types";
 import {
   classifyWorkerActivity,
@@ -643,6 +647,11 @@ export const CrewLiveRow = memo(function CrewLiveRow({
           <div className="crew-node-info">
             <div className="crew-node-top">
               <span className="crew-node-name">{w.name}</span>
+              {w.role && w.role !== "general" && (
+                <span className={`role-tag role-${w.role}`}>
+                  {WORKER_ROLE_LABELS[w.role]}
+                </span>
+              )}
               {w.depth >= 2 && (
                 <span
                   className="crew-depth-chip mono"
@@ -748,6 +757,7 @@ export const CrewRail = memo(function CrewRail({
   onResetRightRailWidth,
 }: Props) {
   const [tab, setTab] = useState<"workers" | "workspace">("workers");
+  const [roleFilter, setRoleFilter] = useState<"all" | Exclude<WorkerRole, "general">>("all");
   const [inactiveOpen, setInactiveOpen] = useState(false);
   const [pastOpen, setPastOpen] = useState(false);
   const inactiveThresholdMins = useInactiveThresholdMins();
@@ -789,6 +799,7 @@ export const CrewRail = memo(function CrewRail({
   missionIdRef.current = mission?.id;
 
   useEffect(() => {
+    setRoleFilter("all");
     setCollapsedCrewNodes({});
     setCollapsedFolders({});
     setFolderLimits({});
@@ -986,11 +997,23 @@ export const CrewRail = memo(function CrewRail({
     }
     return m;
   }, [allWorkers]);
+  const hasSpecialistRoles = useMemo(
+    () => allWorkers.some((w) => w.role && w.role !== "general"),
+    [allWorkers],
+  );
+  const effectiveRoleFilter = hasSpecialistRoles ? roleFilter : "all";
+  const visibleWorkers = useMemo(
+    () =>
+      effectiveRoleFilter === "all"
+        ? allWorkers
+        : allWorkers.filter((w) => w.role === effectiveRoleFilter),
+    [allWorkers, effectiveRoleFilter],
+  );
   const { liveWorkers, inactiveWorkers, pastWorkers } = useMemo(() => {
     const live: Worker[] = [];
     const inactive: Worker[] = [];
     const past: Worker[] = [];
-    for (const w of allWorkers) {
+    for (const w of visibleWorkers) {
       const activity = classifyWorkerActivity(
         w,
         busyCrewRunStates[w.id] ?? null,
@@ -1006,7 +1029,7 @@ export const CrewRail = memo(function CrewRail({
       }
     }
     return { liveWorkers: live, inactiveWorkers: inactive, pastWorkers: past };
-  }, [allWorkers, busyCrewRunStates, activityNowSecs, inactiveThresholdMins]);
+  }, [visibleWorkers, busyCrewRunStates, activityNowSecs, inactiveThresholdMins]);
   const captainLabel = mission?.captain_name ?? "Captain";
   const activeTreeEntries = useMemo(
     () => flattenWorkerTree(liveWorkers, collapsedCrewNodes, captainLabel, allWorkersById),
@@ -1176,6 +1199,28 @@ export const CrewRail = memo(function CrewRail({
             </button>
           </div>
 
+          {hasSpecialistRoles && (
+            <div className="crew-role-filter" role="group" aria-label="Filter crew by specialist role">
+              <button
+                type="button"
+                className={`crew-role-chip ${effectiveRoleFilter === "all" ? "active" : ""}`}
+                onClick={() => setRoleFilter("all")}
+              >
+                All
+              </button>
+              {SPECIALIST_ROLES.map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  className={`crew-role-chip ${effectiveRoleFilter === r ? "active" : ""}`}
+                  onClick={() => setRoleFilter(r)}
+                >
+                  {WORKER_ROLE_SHORT_LABELS[r]}
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="rail-scroll">
             <div className="crew-tree-list">
               <div className="crew-tree-row crew-tree-row-root">
@@ -1283,6 +1328,11 @@ export const CrewRail = memo(function CrewRail({
                               <div className="crew-node-info">
                                 <div className="crew-node-top">
                                   <span className="crew-node-name">{w.name}</span>
+                                  {w.role && w.role !== "general" && (
+                                    <span className={`role-tag role-${w.role}`}>
+                                      {WORKER_ROLE_LABELS[w.role]}
+                                    </span>
+                                  )}
                                   {w.depth >= 2 && (
                                     <span className="crew-depth-chip mono">L{w.depth}</span>
                                   )}
@@ -1355,6 +1405,11 @@ export const CrewRail = memo(function CrewRail({
                               <div className="crew-node-info">
                                 <div className="crew-node-top">
                                   <span className="crew-node-name">{w.name}</span>
+                                  {w.role && w.role !== "general" && (
+                                    <span className={`role-tag role-${w.role}`}>
+                                      {WORKER_ROLE_LABELS[w.role]}
+                                    </span>
+                                  )}
                                   {w.depth >= 2 && (
                                     <span className="crew-depth-chip mono">L{w.depth}</span>
                                   )}

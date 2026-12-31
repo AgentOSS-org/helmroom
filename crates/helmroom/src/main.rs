@@ -5,6 +5,7 @@ mod config;
 mod mcp_bridge;
 mod open_cmd;
 mod pins_cmd;
+mod progress_cmd;
 mod sandbox_cmd;
 mod schedules_cmd;
 mod skills_cmd;
@@ -39,7 +40,7 @@ use helmroom_core::security::{
 };
 use helmroom_core::types::{
     AccountId, ChatMessage, InboxItem, InboxKind, Mission, MissionId, MissionMessage, Project,
-    ProjectId, SharedFile, Worker, WorkerId,
+    ProjectId, SharedFile, Worker, WorkerId, WorkerRole,
 };
 use reqwest::Method;
 use serde_json::json;
@@ -53,6 +54,7 @@ use crate::open_cmd::{
     OpenOptions, default_open_listen, handle_open_cmd, resolve_helmroomd_binary,
 };
 use crate::pins_cmd::{PinCmd, handle_pin_cmd};
+use crate::progress_cmd::{CardCmd, ProgressCmd, handle_card_cmd, handle_progress_cmd};
 use crate::sandbox_cmd::{SandboxCmd, handle_sandbox_cmd, resolve_sandbox_flag};
 use crate::schedules_cmd::{ScheduleCmd, handle_schedule};
 use crate::skills_cmd::{SkillCmd, handle_skill_cmd};
@@ -223,6 +225,21 @@ enum Commands {
     Pin {
         #[command(subcommand)]
         action: PinCmd,
+    },
+    #[command(
+        about = "Publish, inspect, pause, or clear a mission's structured progress banner and sealed vaults"
+    )]
+    Progress {
+        #[command(subcommand)]
+        action: ProgressCmd,
+    },
+    #[command(
+        visible_alias = "cards",
+        about = "Publish, list, update, or respond to interactive chat cards"
+    )]
+    Card {
+        #[command(subcommand)]
+        action: CardCmd,
     },
     #[command(
         visible_alias = "schedules",
@@ -559,6 +576,11 @@ struct SpawnArgs {
     avatar: Option<String>,
     #[arg(long, help = "Short task title")]
     title: String,
+    #[arg(
+        long,
+        help = "Optional specialist role (general|scout|researcher|implementer|reviewer|evaluator)"
+    )]
+    role: Option<String>,
     #[arg(long, help = "Instructions for the crewmate")]
     prompt: String,
     #[arg(
@@ -1904,6 +1926,7 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                     name,
                     avatar,
                     title,
+                    role,
                     prompt,
                     provider,
                     model,
@@ -1913,6 +1936,7 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                 } = *args;
                 let mid = MissionId::parse(&mission)?;
                 let parent_wid = parent_worker.as_deref().map(WorkerId::parse).transpose()?;
+                let parsed_role = role.as_deref().map(WorkerRole::parse).transpose()?;
                 let prov = provider.as_deref().map(ProviderPlan::parse).transpose()?;
                 let eff_reasoning = reasoning
                     .as_deref()
@@ -1925,6 +1949,7 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                     name,
                     avatar,
                     title,
+                    role: parsed_role,
                     prompt,
                     provider: prov,
                     model,
@@ -1971,14 +1996,20 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
                         } else {
                             w.state.as_str().to_string()
                         };
+                        let role_tag = if w.role != WorkerRole::General {
+                            format!(" [{}]", w.role.as_str())
+                        } else {
+                            String::new()
+                        };
                         print_out(&format!(
-                            "{:<12} d{:<2} {:<10} {:<16} {:<11} {}",
+                            "{:<12} d{:<2} {:<10} {:<16} {:<11} {}{}",
                             w.id.as_str(),
                             w.depth,
                             w.name,
                             state_label,
                             w.provider.display_name(),
-                            w.title
+                            w.title,
+                            role_tag
                         ));
                     }
                 }
@@ -2545,6 +2576,8 @@ async fn run(mut cli: Cli) -> Result<(), CaptainError> {
             }
         },
         Commands::Pin { action } => handle_pin_cmd(&api, cli.json, action).await,
+        Commands::Progress { action } => handle_progress_cmd(&api, cli.json, action).await,
+        Commands::Card { action } => handle_card_cmd(&api, cli.json, action).await,
         Commands::Schedule { action } => handle_schedule(&api, action, cli.json).await,
         Commands::Sandbox { action } => {
             handle_sandbox_cmd(&api, action, cli.json, cli.token_stdin).await

@@ -1034,6 +1034,8 @@ export interface Mission extends PromptCacheTelemetry {
   readonly sort_order?: number;
   /** The Captain's own sandbox profile; null or absent inherits the project default. */
   readonly sandbox_profile_id?: string | null;
+  /** One-way opt-in enabling Hillclimb progress tracker and specialist role routing. */
+  readonly hillclimb_enabled?: boolean;
   readonly status: "active" | "completed" | "archived";
   readonly created_at: number;
   readonly updated_at: number;
@@ -1063,6 +1065,40 @@ export interface ReorderMissionsResponse {
   readonly missions: readonly Mission[];
 }
 
+export type WorkerRole =
+  | "general"
+  | "scout"
+  | "researcher"
+  | "implementer"
+  | "reviewer"
+  | "evaluator";
+
+export const SPECIALIST_ROLES: readonly Exclude<WorkerRole, "general">[] = [
+  "scout",
+  "researcher",
+  "implementer",
+  "reviewer",
+  "evaluator",
+];
+
+export const WORKER_ROLE_LABELS: Readonly<Record<WorkerRole, string>> = {
+  general: "General",
+  scout: "Scout",
+  researcher: "Researcher",
+  implementer: "Implementer",
+  reviewer: "Reviewer",
+  evaluator: "Evaluator",
+};
+
+export const WORKER_ROLE_SHORT_LABELS: Readonly<Record<WorkerRole, string>> = {
+  general: "General",
+  scout: "Scout",
+  researcher: "Res",
+  implementer: "Impl",
+  reviewer: "Rev",
+  evaluator: "Eval",
+};
+
 export interface Worker extends PromptCacheTelemetry {
   readonly id: string;
   readonly workspace_id: string;
@@ -1073,6 +1109,7 @@ export interface Worker extends PromptCacheTelemetry {
   readonly name: string;
   readonly avatar: string;
   readonly title: string;
+  readonly role?: WorkerRole;
   readonly prompt: string;
   readonly provider: ProviderPlan;
   readonly model: string;
@@ -1095,6 +1132,7 @@ export interface SpawnWorkerRequest {
   readonly name: string;
   readonly avatar: string;
   readonly title: string;
+  readonly role?: WorkerRole;
   readonly prompt: string;
   readonly provider?: ProviderPlan;
   readonly model?: string;
@@ -1145,7 +1183,398 @@ export interface ChatMessage {
   readonly relation: ChatRelation;
   readonly body: string;
   readonly attachments?: readonly ChatAttachment[];
+  readonly card?: ChatCard | null;
   readonly created_at: number;
+}
+
+export type ProgressTone = "neutral" | "ok" | "warn" | "danger" | "accent";
+export type SparklineKind = "line" | "pips";
+export type LearningVerdict = "proven" | "disproven" | "testing" | "retired";
+export type CardKind = "decision" | "notice" | "media_compare" | "ab_pick";
+export type CardStatus = "open" | "resolved" | "dismissed";
+export type CardActionStyle = "primary" | "subtle" | "ghost" | "danger";
+
+export interface SparklineConfig {
+  readonly kind: SparklineKind;
+  readonly values?: readonly number[];
+  readonly filled?: number;
+  readonly total?: number;
+}
+
+export interface BannerSlot {
+  readonly label: string;
+  readonly value: string;
+  readonly delta?: string | null;
+  readonly tone?: ProgressTone;
+  readonly locked?: boolean;
+}
+
+export interface ChartPoint {
+  readonly label: string;
+  readonly value: number;
+  readonly note?: string | null;
+  readonly projected?: boolean;
+}
+
+export interface ChartBaseline {
+  readonly label: string;
+  readonly value: number;
+  readonly tone?: ProgressTone;
+}
+
+export interface ProgressChart {
+  readonly title: string;
+  readonly subtitle?: string | null;
+  readonly unit?: string | null;
+  readonly y_min?: number | null;
+  readonly y_max?: number | null;
+  readonly points: readonly ChartPoint[];
+  readonly baselines?: readonly ChartBaseline[];
+}
+
+export type BenchmarkSplit = "open" | "blind" | "sealed";
+export type BenchmarkOrigin = "unknown" | "public" | "adapted" | "handcrafted";
+export type IdeaStage = "queued" | "testing" | "reviewing" | "ready" | "adopted" | "retired";
+export type CostTier = "free" | "cheap" | "standard" | "premium";
+export type RoleStrategy = "pool" | "council" | "cheapest";
+
+export interface BenchmarkObservation {
+  readonly label: string;
+  readonly value: number;
+  readonly projected?: boolean;
+  readonly note?: string | null;
+  readonly rev?: string | null;
+  readonly observed_at?: number | null;
+  readonly run_by?: string | null;
+}
+
+export interface BenchmarkProvenance {
+  readonly origin?: BenchmarkOrigin;
+  readonly how_made?: string | null;
+  readonly source_name?: string | null;
+  readonly source_url?: string | null;
+  readonly made_by?: string | null;
+  readonly made_by_worker_id?: string | null;
+  readonly created_at?: number | null;
+  readonly sample_size?: string | null;
+  readonly audited_by?: string | null;
+  readonly looks_used?: number | null;
+  readonly looks_budget?: number | null;
+  readonly file_path?: string | null;
+  readonly checksum?: string | null;
+}
+
+export interface BenchmarkCompetitor {
+  readonly id: string;
+  readonly name: string;
+  readonly score?: number | null;
+  readonly points?: readonly BenchmarkObservation[];
+  readonly note?: string | null;
+}
+
+export interface BenchmarkGroup {
+  readonly id: string;
+  readonly name: string;
+  readonly metric_note?: string | null;
+  readonly overlay_default?: boolean | null;
+}
+
+export interface BenchmarkSuite {
+  readonly id: string;
+  readonly name: string;
+  readonly category?: string;
+  readonly metric?: string;
+  readonly unit?: string;
+  readonly higher_is_better?: boolean;
+  readonly split?: BenchmarkSplit;
+  readonly x_axis_kind?: string;
+  readonly subtitle?: string | null;
+  readonly y_min?: number | null;
+  readonly y_max?: number | null;
+  readonly our_points?: readonly BenchmarkObservation[];
+  readonly competitors?: readonly BenchmarkCompetitor[];
+  readonly provenance?: BenchmarkProvenance | null;
+  readonly pinned?: boolean;
+}
+
+export interface LineageNode {
+  readonly id: string;
+  readonly label: string;
+  readonly score_label?: string | null;
+  readonly projected?: boolean;
+  readonly summary?: string | null;
+}
+
+export interface ProgressIdea {
+  readonly id: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly status_label: string;
+  readonly stage?: IdeaStage;
+  readonly tone?: ProgressTone;
+  readonly plan?: string | null;
+  readonly result_label?: string | null;
+  readonly from_node_id?: string | null;
+  readonly merged_into_node_id?: string | null;
+  readonly owner_role?: WorkerRole | null;
+  readonly owner_name?: string | null;
+  readonly owner_worker_id?: string | null;
+  readonly claimed?: boolean | null;
+  readonly trail?: readonly WorkerRole[];
+  readonly kill_bar?: string | null;
+  readonly gap_ids?: readonly string[];
+  readonly target_benchmark_ids?: readonly string[];
+  readonly details?: string | null;
+}
+
+export interface ProgressGap {
+  readonly id: string;
+  readonly title: string;
+  readonly detail?: string | null;
+  readonly target_benchmark_ids?: readonly string[];
+  readonly finding_ids?: readonly string[];
+  readonly idea_ids?: readonly string[];
+}
+
+export interface ProgressLearning {
+  readonly id: string;
+  readonly title: string;
+  readonly impact_label: string;
+  readonly bar_pct?: number;
+  readonly verdict: LearningVerdict;
+  readonly idea_id?: string | null;
+  readonly finding_ids?: readonly string[];
+  readonly details?: string | null;
+}
+
+export interface ProgressSplit {
+  readonly id: string;
+  readonly step: number;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly status_label: string;
+  readonly tone?: ProgressTone;
+  readonly sealed?: boolean;
+  readonly vault_path?: string | null;
+  readonly checksum?: string | null;
+}
+
+export interface BriefComponent {
+  readonly name: string;
+  readonly detail: string;
+  readonly status?: string | null;
+  readonly tone?: ProgressTone;
+}
+
+export interface BriefSpec {
+  readonly label: string;
+  readonly value: string;
+  readonly tone?: ProgressTone;
+}
+
+export interface ProgressBrief {
+  readonly version: string;
+  readonly summary: string;
+  readonly specs?: readonly BriefSpec[];
+  readonly components?: readonly BriefComponent[];
+  readonly gaps?: readonly string[];
+}
+
+export interface ResearchStat {
+  readonly label: string;
+  readonly value: string;
+  readonly note?: string | null;
+}
+
+export interface ResearchSourceGroup {
+  readonly kind: string;
+  readonly count: number;
+  readonly note?: string | null;
+}
+
+export interface ResearchFinding {
+  readonly id: string;
+  readonly title: string;
+  readonly source_kind: string;
+  readonly source_origin?: string | null;
+  readonly found_by?: string | null;
+  readonly found_by_role?: WorkerRole | null;
+  readonly takeaway: string;
+  readonly file_path?: string | null;
+  readonly url?: string | null;
+  readonly tone?: ProgressTone;
+}
+
+export interface ProgressResearch {
+  readonly summary?: string | null;
+  readonly stats?: readonly ResearchStat[];
+  readonly sources?: readonly ResearchSourceGroup[];
+  readonly findings?: readonly ResearchFinding[];
+}
+
+export interface RoleProfileOverride {
+  readonly role: Exclude<WorkerRole, "general">;
+  readonly provider: ProviderPlan;
+  readonly model: string;
+  readonly reasoning_effort: ReasoningEffort;
+}
+
+export type ModelSelector =
+  | {
+      readonly kind: "exact";
+      readonly provider: ProviderPlan;
+      readonly model: string;
+    }
+  | {
+      readonly kind: "match";
+      readonly providers?: readonly ProviderPlan[];
+      readonly max_cost?: CostTier | null;
+    };
+
+export interface RoleEntry {
+  readonly id: string;
+  readonly selector: ModelSelector;
+  readonly effort: ReasoningEffort;
+}
+
+export interface RoleRouting {
+  readonly role: Exclude<WorkerRole, "general">;
+  readonly strategy: RoleStrategy;
+  readonly entries: readonly RoleEntry[];
+  readonly avoid_author_provider?: boolean;
+}
+
+export interface RoleRoutingConfig {
+  readonly roles: readonly RoleRouting[];
+  readonly allow_any_free_models?: boolean;
+  readonly approved_free_models: readonly string[];
+}
+
+export interface MissionRoleRoutingResponse {
+  readonly mission_id: string;
+  readonly config: RoleRoutingConfig;
+  readonly updated_by: string | null;
+  readonly updated_at: number | null;
+}
+
+export interface MissionProgress {
+  readonly workspace_id: string;
+  readonly mission_id: string;
+  readonly title?: string | null;
+  readonly our_label?: string | null;
+  readonly sparkline?: SparklineConfig | null;
+  readonly slots: readonly BannerSlot[];
+  readonly chart?: ProgressChart | null;
+  readonly benchmark_groups?: readonly BenchmarkGroup[];
+  readonly benchmarks?: readonly BenchmarkSuite[];
+  readonly lineage?: readonly LineageNode[];
+  readonly ideas?: readonly ProgressIdea[];
+  readonly gaps?: readonly ProgressGap[];
+  readonly learnings?: readonly ProgressLearning[];
+  readonly brief?: ProgressBrief | null;
+  readonly research?: ProgressResearch | null;
+  readonly role_profiles?: readonly RoleProfileOverride[];
+  readonly splits?: readonly ProgressSplit[];
+  readonly paused: boolean;
+  readonly updated_by: string;
+  readonly updated_at: number;
+}
+
+export interface MissionProgressResponse {
+  readonly progress: MissionProgress | null;
+}
+
+export interface CardAction {
+  readonly id: string;
+  readonly label: string;
+  readonly style?: CardActionStyle;
+  readonly reply_text?: string | null;
+  readonly open_file_path?: string | null;
+  readonly dismiss?: boolean;
+}
+
+export interface CardBarItem {
+  readonly label: string;
+  readonly value_label: string;
+  readonly pct: number;
+  readonly tone?: ProgressTone;
+}
+
+export interface CardComparison {
+  readonly items: readonly CardBarItem[];
+  readonly highlight_value?: string | null;
+  readonly highlight_caption?: string | null;
+}
+
+export interface MediaFrameSide {
+  readonly path: string;
+  readonly title: string;
+  readonly subtitle?: string | null;
+  readonly stat?: string | null;
+  readonly stat_tone?: ProgressTone;
+  readonly badge?: string | null;
+}
+
+export interface MediaFrameSet {
+  readonly label: string;
+  readonly left: MediaFrameSide;
+  readonly right: MediaFrameSide;
+}
+
+export interface AbOption {
+  readonly id: string;
+  readonly label: string;
+  readonly meta?: string | null;
+  readonly body: string;
+  readonly pick_label?: string | null;
+  readonly flag_label?: string | null;
+  readonly flag_reply_text?: string | null;
+}
+
+export interface CardResponseRecord {
+  readonly action_id?: string | null;
+  readonly option_id?: string | null;
+  readonly label: string;
+  readonly note?: string | null;
+  readonly actor_id: string;
+  readonly responded_at: number;
+}
+
+export interface ChatCard {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly mission_id: string;
+  readonly room_worker_id?: string | null;
+  readonly message_id: string;
+  readonly kind: CardKind;
+  readonly status: CardStatus;
+  readonly tone?: ProgressTone;
+  readonly compact?: boolean;
+  readonly title: string;
+  readonly summary?: string | null;
+  readonly badge_label?: string | null;
+  readonly comparison?: CardComparison | null;
+  readonly frames?: readonly MediaFrameSet[];
+  readonly options?: readonly AbOption[];
+  readonly technical_details?: string | null;
+  readonly actions?: readonly CardAction[];
+  readonly response?: CardResponseRecord | null;
+  readonly created_by: string;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+export interface RespondChatCardRequest {
+  readonly action_id?: string | null;
+  readonly option_id?: string | null;
+  readonly flagged?: boolean;
+  readonly note?: string | null;
+  readonly silent?: boolean;
+}
+
+export interface RespondChatCardResponse {
+  readonly card: ChatCard;
+  readonly reply_message?: ChatMessage | null;
 }
 
 export interface TopologyMissionWorkspace {

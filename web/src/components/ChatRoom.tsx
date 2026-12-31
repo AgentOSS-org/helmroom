@@ -56,7 +56,13 @@ import { useViewportResizeAnchor } from "../lib/scrollAnchor";
 import { useStableCallback } from "../lib/stableCallback";
 import { formatClockTime, formatFullDateTime } from "../lib/timeFormat";
 import { CrewDefaultsPopover } from "./CrewDefaultsPopover";
+import { ChatCardBlock } from "./ChatCardBlock";
 import { MarkdownBody } from "./MarkdownBody";
+import {
+  HillclimbIcon,
+  MissionProgressBanner,
+  MissionProgressSheet,
+} from "./MissionProgressBanner";
 import { Modal } from "./Modal";
 import { PinIcon } from "./PinsPanel";
 import { isTerminalKeyTarget } from "../terminal/terminalShortcut";
@@ -87,10 +93,12 @@ import {
   type AgentRunStatus,
   type CancelTurnMode,
   type ChatAttachment,
+  type ChatCard,
   type ChatMessage,
   type ChatRelation,
   type LiveModelInfo,
   type Mission,
+  type MissionProgress,
   type ModelSpec,
   type PeerConvoTarget,
   type PeerParticipant,
@@ -98,6 +106,8 @@ import {
   type Project,
   type ProviderPlan,
   type ReasoningEffort,
+  type RespondChatCardRequest,
+  type RoleRoutingConfig,
   type Worker,
   type WorkerDefaults,
 } from "../api/types";
@@ -169,6 +179,9 @@ interface Props {
   readonly sharedDir?: string | undefined;
   readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
   readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
+  readonly onRespondCard?:
+    | ((card: ChatCard, payload: RespondChatCardRequest) => Promise<void>)
+    | undefined;
   readonly pinnedMessageIds?: ReadonlySet<string> | undefined;
   readonly onPinMessage?: ((msg: ChatMessage) => void) | undefined;
   readonly pinsOpen?: boolean | undefined;
@@ -187,6 +200,11 @@ interface Props {
   /** What to know about the room's sandbox before the first message: Solo mode, an account that cannot sign in inside the VM. */
   readonly sandboxNotes?: readonly SandboxRoomNote[] | undefined;
   readonly onOpenSandboxControls?: (() => void) | undefined;
+  readonly missionProgress?: MissionProgress | null | undefined;
+  readonly missionRoleRouting?: RoleRoutingConfig | null | undefined;
+  readonly routingCrew?: readonly Worker[] | undefined;
+  readonly onSaveRoleRouting?: ((config: RoleRoutingConfig) => Promise<void>) | undefined;
+  readonly onEnableHillclimb?: (() => Promise<void>) | undefined;
 }
 
 const NO_SANDBOX_NOTES: readonly SandboxRoomNote[] = [];
@@ -376,6 +394,9 @@ interface MessageBubbleRowProps {
   readonly sharedDir?: string | undefined;
   readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
   readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
+  readonly onRespondCard?:
+    | ((card: ChatCard, payload: RespondChatCardRequest) => Promise<void>)
+    | undefined;
   readonly captainAvatar: string;
   readonly activeWorkerName: string | null;
   readonly activeWorkerAvatar: string | null;
@@ -389,6 +410,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   sharedDir,
   resolveWorkspaceRawUrl,
   onOpenWorkspaceFile,
+  onRespondCard,
   captainAvatar,
   activeWorkerName,
   activeWorkerAvatar,
@@ -397,6 +419,49 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 }: MessageBubbleRowProps) {
   const isHuman = m.sender_role === "human";
   const timeLabel = formatClockTime(m.created_at);
+  if (m.card) {
+    const isCompactNotice = m.card.kind === "notice" && Boolean(m.card.compact);
+    return (
+      <div className="msg-row msg-row-agent msg-row-card">
+        {!isCompactNotice && (
+          <AvatarPortrait
+            avatarId={
+              m.sender_role === "captain"
+                ? captainAvatar
+                : activeWorkerName && m.sender_name === activeWorkerName && activeWorkerAvatar
+                  ? activeWorkerAvatar
+                  : m.sender_name.toLowerCase()
+            }
+            name={m.sender_name}
+            size={26}
+            isCaptain={m.sender_role === "captain"}
+          />
+        )}
+        <div className="msg-card-col">
+          {!isCompactNotice && (
+            <div className="msg-meta">
+              <span className="msg-sender">{m.sender_name}</span>
+              {timeLabel && (
+                <time
+                  className="msg-time"
+                  dateTime={new Date(m.created_at * 1000).toISOString()}
+                  title={formatFullDateTime(m.created_at)}
+                >
+                  {timeLabel}
+                </time>
+              )}
+            </div>
+          )}
+          <ChatCardBlock
+            card={m.card}
+            resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
+            onOpenWorkspaceFile={onOpenWorkspaceFile}
+            onRespondCard={onRespondCard}
+          />
+        </div>
+      </div>
+    );
+  }
   if (!isHuman && (!m.attachments || m.attachments.length === 0) && isSilentReplyBody(m.body)) {
     return (
       <div className="msg-row msg-row-silent" data-silent-receipt="true">
@@ -1348,6 +1413,9 @@ interface ChatMessageFeedProps {
   readonly sharedDir?: string | undefined;
   readonly resolveWorkspaceRawUrl?: ((relPath: string) => string) | undefined;
   readonly onOpenWorkspaceFile?: ((relPath: string) => void) | undefined;
+  readonly onRespondCard?:
+    | ((card: ChatCard, payload: RespondChatCardRequest) => Promise<void>)
+    | undefined;
   readonly pinnedMessageIds?: ReadonlySet<string> | undefined;
   readonly onPinMessage?: ((msg: ChatMessage) => void) | undefined;
   readonly onOpenPeerConvo: (target: PeerConvoTarget) => void;
@@ -1367,6 +1435,7 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
   sharedDir,
   resolveWorkspaceRawUrl,
   onOpenWorkspaceFile,
+  onRespondCard,
   pinnedMessageIds,
   onPinMessage,
   onOpenPeerConvo,
@@ -1506,6 +1575,7 @@ const ChatMessageFeed = memo(function ChatMessageFeed({
               sharedDir={sharedDir}
               resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
               onOpenWorkspaceFile={onOpenWorkspaceFile}
+              onRespondCard={onRespondCard}
               captainAvatar={captainAvatar}
               activeWorkerName={activeWorkerName}
               activeWorkerAvatar={activeWorkerAvatar}
@@ -1802,7 +1872,44 @@ export const ChatRoom = memo(function ChatRoom({
   sandboxPillTitle,
   sandboxNotes = NO_SANDBOX_NOTES,
   onOpenSandboxControls,
+  missionProgress = null,
+  missionRoleRouting = null,
+  routingCrew,
+  onRespondCard,
+  onSaveRoleRouting,
+  onEnableHillclimb,
 }: Props) {
+  const [progressSheetOpen, setProgressSheetOpen] = useState(false);
+  const [roleRoutingOpenSignal, setRoleRoutingOpenSignal] = useState(0);
+  const [hillclimbConfirmOpen, setHillclimbConfirmOpen] = useState(false);
+  const [enablingHillclimb, setEnablingHillclimb] = useState(false);
+  const [hillclimbErr, setHillclimbErr] = useState<string | null>(null);
+  const hillclimbAnchorRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    setHillclimbConfirmOpen(false);
+    setHillclimbErr(null);
+  }, [mission?.id, activeWorker?.id]);
+  useEffect(() => {
+    if (!hillclimbConfirmOpen) {
+      return;
+    }
+    function onDocClick(e: MouseEvent) {
+      if (hillclimbAnchorRef.current && !hillclimbAnchorRef.current.contains(e.target as Node)) {
+        setHillclimbConfirmOpen(false);
+      }
+    }
+    function onKey(e: globalThis.KeyboardEvent) {
+      if (e.key === "Escape") {
+        setHillclimbConfirmOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [hillclimbConfirmOpen]);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const dragDepthRef = useRef(0);
   const attachSeqRef = useRef(0);
@@ -1868,6 +1975,9 @@ export const ChatRoom = memo(function ChatRoom({
   const missionId = mission?.id ?? null;
   const activeWorkerId = activeWorker?.id ?? null;
   const currentRoomKey = `${missionId ?? ""}:${activeWorkerId ?? "captain"}`;
+  useEffect(() => {
+    setProgressSheetOpen(false);
+  }, [currentRoomKey]);
   // why: never render previous room messages while the newly selected room is loading
   const roomMessagesReady =
     messagesRoomKey === undefined || messagesRoomKey === currentRoomKey;
@@ -2944,14 +3054,36 @@ export const ChatRoom = memo(function ChatRoom({
     }
   }
 
+  const activeMissionProgress = !activeWorker ? (missionProgress ?? null) : null;
+  const isHillclimbRoom = Boolean(activeMission.hillclimb_enabled || activeMissionProgress);
+
   const showSandboxPill = Boolean(onOpenSandboxControls) && sandboxPillLabel.length > 0;
   const hasRoomMetaStrip = Boolean(
     onOpenRoomPins || onOpenRoomTimers || onOpenRoomSkills || showSandboxPill,
   );
 
+  async function handleConfirmEnableHillclimb() {
+    if (!onEnableHillclimb || enablingHillclimb) {
+      return;
+    }
+    setHillclimbErr(null);
+    setEnablingHillclimb(true);
+    try {
+      await onEnableHillclimb();
+      setHillclimbConfirmOpen(false);
+    } catch (eObj) {
+      setHillclimbErr(
+        eObj instanceof Error ? eObj.message : "Failed enabling Hillclimb mode.",
+      );
+    } finally {
+      setEnablingHillclimb(false);
+    }
+  }
+
   return (
     <main
-      className="chat-pane chat-pane-drop-host"
+      className={`chat-pane chat-pane-drop-host ${isHillclimbRoom ? "chat-pane-hillclimb" : ""}`}
+      data-hillclimb-room={isHillclimbRoom ? "1" : "0"}
       aria-label="Chatroom"
       onDragEnter={handlePaneDragEnter}
       onDragOver={handlePaneDragOver}
@@ -3177,6 +3309,78 @@ export const ChatRoom = memo(function ChatRoom({
         </div>
 
         <div className="chat-header-right">
+          {!activeWorker && (isHillclimbRoom || onEnableHillclimb) && (
+            <div className="hc-confirm-anchor" ref={hillclimbAnchorRef}>
+              {isHillclimbRoom ? (
+                <span
+                  className="hc-active-pill"
+                  data-hillclimb-active="1"
+                  title="Hillclimb mode is permanently enabled for this room (one-way)"
+                >
+                  <HillclimbIcon size={12} />
+                  <span>Hillclimb</span>
+                </span>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className={`hc-toggle-btn ${hillclimbConfirmOpen ? "hc-toggle-btn-open" : ""}`}
+                    data-action="open-hillclimb-toggle"
+                    aria-expanded={hillclimbConfirmOpen}
+                    onClick={() => {
+                      setHillclimbErr(null);
+                      setHillclimbConfirmOpen((v) => !v);
+                    }}
+                    title="Enable Hillclimb mode for this room (one-way — cannot be disabled)"
+                  >
+                    <HillclimbIcon size={12} />
+                    <span>Hillclimb</span>
+                  </button>
+                  {hillclimbConfirmOpen && (
+                    <div
+                      className="hc-confirm-popover"
+                      role="dialog"
+                      aria-label="Enable Hillclimb mode"
+                      data-hillclimb-confirm-popover
+                    >
+                      <div className="hc-confirm-title">
+                        <HillclimbIcon size={13} />
+                        <span>Enable Hillclimb mode?</span>
+                      </div>
+                      <p className="hc-confirm-copy">
+                        Turns on the progress bar, benchmark &amp; idea sheets, and per-role
+                        specialist model routing for <strong>{activeMission.captain_name}</strong>.
+                      </p>
+                      <p className="hc-confirm-warn">
+                        One-way toggle: once enabled, this room stays in Hillclimb mode and
+                        cannot be switched back.
+                      </p>
+                      {hillclimbErr && <div className="m-banner m-banner-err">{hillclimbErr}</div>}
+                      <div className="hc-confirm-actions">
+                        <button
+                          type="button"
+                          className="btn-pill btn-pill-subtle"
+                          disabled={enablingHillclimb}
+                          onClick={() => setHillclimbConfirmOpen(false)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-pill btn-pill-accent"
+                          data-action="confirm-enable-hillclimb"
+                          disabled={enablingHillclimb}
+                          onClick={() => void handleConfirmEnableHillclimb()}
+                        >
+                          {enablingHillclimb ? "Enabling..." : "Enable Hillclimb"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
           {!activeWorker &&
             globalWorkerDefaults &&
             effectiveWorkerDefaults &&
@@ -3189,6 +3393,13 @@ export const ChatRoom = memo(function ChatRoom({
                 planUsage={planUsage}
                 onSaveDefaults={onSaveCrewDefaults}
                 onResetProjectDefaults={onResetProjectCrewDefaults}
+                missionId={activeMission.id}
+                hillclimbEnabled={isHillclimbRoom}
+                captainProvider={activeMission.captain_provider}
+                crew={routingCrew ?? missionCrew}
+                roleRouting={missionRoleRouting}
+                onSaveRoleRouting={onSaveRoleRouting}
+                openSignal={roleRoutingOpenSignal}
               />
             )}
           {activeWorker && !isTerminalWorker && (
@@ -3315,7 +3526,34 @@ export const ChatRoom = memo(function ChatRoom({
         )}
       </header>
 
+      <MissionProgressBanner
+        progress={activeMissionProgress}
+        hillclimbEnabled={!activeWorker && isHillclimbRoom}
+        captainName={activeMission.captain_name}
+        sheetOpen={progressSheetOpen}
+        onToggleSheet={() => setProgressSheetOpen((v) => !v)}
+        onOpenRoleRouting={
+          isHillclimbRoom && onSaveRoleRouting
+            ? () => setRoleRoutingOpenSignal((n) => n + 1)
+            : undefined
+        }
+      />
+
       <div className="chat-body-stage" ref={chatStageRef}>
+        <MissionProgressSheet
+          progress={activeMissionProgress}
+          open={progressSheetOpen}
+          onClose={() => setProgressSheetOpen(false)}
+          crew={missionCrew}
+          roleRouting={missionRoleRouting}
+          onSelectWorker={onNavigateWorker}
+          onOpenWorkspaceFile={onOpenWorkspaceFile}
+          onOpenRoleRouting={
+            onSaveRoleRouting
+              ? () => setRoleRoutingOpenSignal((n) => n + 1)
+              : undefined
+          }
+        />
         <div className="chat-scroll-pane">
           <div
             className="chat-scroll"
@@ -3449,6 +3687,7 @@ export const ChatRoom = memo(function ChatRoom({
                 sharedDir={sharedDir}
                 resolveWorkspaceRawUrl={resolveWorkspaceRawUrl}
                 onOpenWorkspaceFile={onOpenWorkspaceFile}
+                onRespondCard={onRespondCard}
                 pinnedMessageIds={pinnedMessageIds}
                 onPinMessage={onPinMessage}
                 onOpenPeerConvo={onOpenPeerConvo}
@@ -3680,6 +3919,16 @@ export const ChatRoom = memo(function ChatRoom({
 
           <div className="composer-bar">
             <div className="composer-bar-left">
+              {isHillclimbRoom && !activeWorker && (
+                <span
+                  className="composer-hc-badge"
+                  data-hillclimb-composer-badge="1"
+                  title="Hillclimb mode active — permanent for this room"
+                >
+                  <HillclimbIcon size={11} />
+                  <span>Hillclimb</span>
+                </span>
+              )}
               <div className="popover-anchor" ref={modelAnchorRef}>
                 <button
                   type="button"

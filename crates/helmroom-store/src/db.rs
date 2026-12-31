@@ -31,7 +31,7 @@ use helmroom_core::types::{
     InboxKind, InboxStatus, MAX_PROJECT_NESTING_DEPTH, Mission, MissionId, MissionMessage,
     MissionStatus, PlanUsageSummary, Project, ProjectId, PromptCacheTelemetry, ProviderAccount,
     SharedFile, SharedFileMeta, TokenUsage, UsageBucket, Worker, WorkerDefaults, WorkerId,
-    WorkspaceId,
+    WorkerRole, WorkspaceId,
 };
 use parking_lot::Mutex;
 use rusqlite::{
@@ -128,16 +128,26 @@ const MIGRATIONS: &[(i64, &str)] = &[
         31,
         include_str!("../migrations/031_mission_sandbox_policy.sql"),
     ),
+    (
+        32,
+        include_str!("../migrations/032_mission_progress_and_cards.sql"),
+    ),
+    (33, include_str!("../migrations/033_worker_roles.sql")),
+    (34, include_str!("../migrations/034_role_routing.sql")),
+    (
+        35,
+        include_str!("../migrations/035_mission_hillclimb_mode.sql"),
+    ),
 ];
 
 pub(crate) const CHAT_SELECT_COLS: &str = "id, workspace_id, mission_id, room_worker_id, from_worker_id, from_mission_id, to_worker_id, to_mission_id, sender_name, sender_role, recipient_name, relation, body, created_at, attachments_json";
 
-pub(crate) const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, sandbox_policy_json, EXISTS (SELECT 1 FROM sandbox_profiles p WHERE p.id = missions.sandbox_profile_id AND p.kind = 'local')";
+pub(crate) const MISSION_SELECT_COLS: &str = "id, workspace_id, project_id, account_id, captain_name, captain_avatar, title, goal, repo_path, target_branch, captain_provider, captain_model, captain_reasoning, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, captain_session_id, status, created_at, updated_at, briefing_version, context_tokens, sort_order, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, sandbox_policy_json, EXISTS (SELECT 1 FROM sandbox_profiles p WHERE p.id = missions.sandbox_profile_id AND p.kind = 'local'), hillclimb_enabled";
 
-const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id";
+const WORKER_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, touched_files_json, overlap_with_json, last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, role";
 
 // why: list views never render full prompts, summaries, or touched files, which are nearly all of the bytes in a large fleet
-const WORKER_LITE_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, '' AS prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, '[]' AS touched_files_json, overlap_with_json, substr(last_summary, 1, 240) AS last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id";
+const WORKER_LITE_SELECT_COLS: &str = "id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, '' AS prompt, provider, model, reasoning_effort, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_micros, branch, worktree_path, session_id, state, files_changed, lines_added, lines_removed, '[]' AS touched_files_json, overlap_with_json, substr(last_summary, 1, 240) AS last_summary, created_at, updated_at, briefing_version, context_tokens, cache_ttl_secs, cache_touched_at, last_turn_cache_read_tokens, last_turn_cache_write_tokens, last_turn_input_tokens, sandbox_profile_id, role";
 
 const ACCOUNT_SELECT_COLS: &str = "id, workspace_id, provider, label, config_dir, env_var_name, secret_value, enabled, is_default, five_hour_left_pct, five_hour_resets_at, weekly_left_pct, weekly_resets_at, credit_balance_micros, local_tokens_5h, local_tokens_7d, cache_hit_pct, estimated_cost_micros, status_note, last_probed_at, created_at, updated_at, auth_method, workspace_ref, usage_buckets_json, cli_command";
 
@@ -477,6 +487,8 @@ impl CaptainStore {
                     // why: the rebuild copies only the pre-v30 columns, so running it twice would blank the recorded base revisions
                     30 => table_has_column(&tx, "skill_proposals", "base_fingerprint")?,
                     31 => table_has_column(&tx, "missions", "sandbox_policy_json")?,
+                    33 => table_has_column(&tx, "workers", "role")?,
+                    35 => table_has_column(&tx, "missions", "hillclimb_enabled")?,
                     _ => false,
                 };
                 if !skip_sql {
@@ -1403,6 +1415,7 @@ impl CaptainStore {
             updated_at: now,
             sandbox_profile_id: None,
             sandbox_policy: Default::default(),
+            hillclimb_enabled: false,
         })
     }
 
@@ -2381,6 +2394,108 @@ impl CaptainStore {
         reasoning_effort: Option<ReasoningEffort>,
         account_id: Option<&AccountId>,
     ) -> Result<Worker, CaptainError> {
+        self.spawn_worker_with_role(
+            principal,
+            mission_id,
+            parent_worker_id,
+            name,
+            avatar,
+            title,
+            WorkerRole::General,
+            prompt,
+            provider,
+            model,
+            reasoning_effort,
+            account_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_worker_with_role(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        parent_worker_id: Option<&WorkerId>,
+        name: Option<&str>,
+        avatar: Option<&str>,
+        title: &str,
+        role: WorkerRole,
+        prompt: &str,
+        provider: Option<ProviderPlan>,
+        model: Option<&str>,
+        reasoning_effort: Option<ReasoningEffort>,
+        account_id: Option<&AccountId>,
+    ) -> Result<Worker, CaptainError> {
+        self.spawn_worker_internal(
+            principal,
+            mission_id,
+            parent_worker_id,
+            name,
+            avatar,
+            title,
+            role,
+            prompt,
+            provider,
+            model,
+            reasoning_effort,
+            account_id,
+            false,
+        )
+    }
+
+    /// Spawn a worker using a profile already resolved once by the server's role-routing resolver.
+    /// Avoids double-resolution across HTTP/MCP and store layers while honoring operator-owned routing
+    /// even when `allow_agent_override` is false.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_worker_with_resolved_profile(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        parent_worker_id: Option<&WorkerId>,
+        name: Option<&str>,
+        avatar: Option<&str>,
+        title: &str,
+        role: WorkerRole,
+        prompt: &str,
+        provider: ProviderPlan,
+        model: &str,
+        reasoning_effort: ReasoningEffort,
+        account_id: Option<&AccountId>,
+    ) -> Result<Worker, CaptainError> {
+        self.spawn_worker_internal(
+            principal,
+            mission_id,
+            parent_worker_id,
+            name,
+            avatar,
+            title,
+            role,
+            prompt,
+            Some(provider),
+            Some(model),
+            Some(reasoning_effort),
+            account_id,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_worker_internal(
+        &self,
+        principal: &Principal,
+        mission_id: &MissionId,
+        parent_worker_id: Option<&WorkerId>,
+        name: Option<&str>,
+        avatar: Option<&str>,
+        title: &str,
+        role: WorkerRole,
+        prompt: &str,
+        provider: Option<ProviderPlan>,
+        model: Option<&str>,
+        reasoning_effort: Option<ReasoningEffort>,
+        account_id: Option<&AccountId>,
+        profile_pre_resolved: bool,
+    ) -> Result<Worker, CaptainError> {
         principal.require_scope(Scope::WorkerSpawn)?;
         principal.require_mission_access(mission_id)?;
         if parent_worker_id.is_none() {
@@ -2413,36 +2528,72 @@ impl CaptainStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
         verify_principal_alive_tx(&tx, principal, now.unix_secs())?;
+        crate::progress::check_mission_not_paused_tx(&tx, principal, mission_id)?;
 
-        let defaults = load_mission_worker_defaults_tx(&tx, &principal.workspace_id, mission_id)?;
-        let can_choose_profile = matches!(
-            principal.actor_type,
-            ActorType::Operator | ActorType::System
-        ) || defaults.allow_agent_override;
-        let (eff_provider, eff_model, eff_reasoning) = if can_choose_profile {
-            let p = provider.unwrap_or(defaults.default_provider);
-            let m = match requested_model {
-                Some(ref chosen) => chosen.clone(),
-                None if provider.is_none() || p == defaults.default_provider => {
-                    defaults.default_model.clone()
-                }
-                None => default_model_for(p).id.to_string(),
-            };
+        let (eff_provider, eff_model, eff_reasoning) = if profile_pre_resolved {
+            let p = provider.unwrap_or(ProviderPlan::Claude);
+            let m = requested_model.unwrap_or_else(|| default_model_for(p).id.to_string());
             let spec = lookup_model(p, &m);
-            let r = reasoning_effort.unwrap_or_else(|| {
-                if provider.is_none() && requested_model.is_none() {
-                    defaults.default_reasoning
-                } else {
-                    spec.default_effort
-                }
-            });
+            let r = reasoning_effort.unwrap_or(spec.default_effort);
             (p, m, r)
         } else {
-            (
-                defaults.default_provider,
-                defaults.default_model.clone(),
-                defaults.default_reasoning,
-            )
+            let defaults =
+                load_mission_worker_defaults_tx(&tx, &principal.workspace_id, mission_id)?;
+            let can_choose_profile = matches!(
+                principal.actor_type,
+                ActorType::Operator | ActorType::System
+            ) || defaults.allow_agent_override;
+            let catalog_candidates: Vec<helmroom_core::RoleCandidateModel> =
+                helmroom_core::provider::catalog_live_models()
+                    .into_iter()
+                    .map(|m| helmroom_core::RoleCandidateModel {
+                        provider: m.provider,
+                        model: m.id,
+                        headroom_pct: 80,
+                        supported_efforts: m.supported_efforts,
+                    })
+                    .collect();
+            let routed = if !can_choose_profile || (provider.is_none() && requested_model.is_none())
+            {
+                crate::progress::resolve_role_routing_on_conn(
+                    &tx,
+                    &principal.workspace_id,
+                    mission_id,
+                    role,
+                    parent_worker_id,
+                    &catalog_candidates,
+                )?
+            } else {
+                None
+            };
+            let base_provider = routed
+                .as_ref()
+                .map_or(defaults.default_provider, |d| d.provider);
+            let base_model = routed
+                .as_ref()
+                .map_or(defaults.default_model.as_str(), |d| d.model.as_str());
+            let base_reasoning = routed
+                .as_ref()
+                .map_or(defaults.default_reasoning, |d| d.reasoning_effort);
+            if can_choose_profile {
+                let p = provider.unwrap_or(base_provider);
+                let m = match requested_model {
+                    Some(ref chosen) => chosen.clone(),
+                    None if provider.is_none() || p == base_provider => base_model.to_string(),
+                    None => default_model_for(p).id.to_string(),
+                };
+                let spec = lookup_model(p, &m);
+                let r = reasoning_effort.unwrap_or_else(|| {
+                    if provider.is_none() && requested_model.is_none() {
+                        base_reasoning
+                    } else {
+                        spec.default_effort
+                    }
+                });
+                (p, m, r)
+            } else {
+                (base_provider, base_model.to_string(), base_reasoning)
+            }
         };
         let eff_spec = lookup_model(eff_provider, &eff_model);
 
@@ -2537,7 +2688,7 @@ impl CaptainStore {
 
         tx.execute(
             // why: a crewmate starts in the sandbox its parent crewmate was put into, so one that was moved into a VM cannot spawn its way back out
-            "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, prompt, provider, model, reasoning_effort, branch, worktree_path, state, last_summary, created_at, updated_at, sandbox_profile_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'queued', 'ready in chatroom', ?16, ?16, (SELECT sandbox_profile_id FROM workers WHERE workspace_id = ?2 AND id = ?4))",
+            "INSERT INTO workers (id, workspace_id, mission_id, parent_worker_id, account_id, depth, name, avatar, title, role, prompt, provider, model, reasoning_effort, branch, worktree_path, state, last_summary, created_at, updated_at, sandbox_profile_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'queued', 'ready in chatroom', ?17, ?17, (SELECT sandbox_profile_id FROM workers WHERE workspace_id = ?2 AND id = ?4))",
             params![
                 worker_id.as_str(),
                 principal.workspace_id.as_str(),
@@ -2548,6 +2699,7 @@ impl CaptainStore {
                 clean_name,
                 clean_avatar,
                 clean_title,
+                role.as_str(),
                 clean_prompt,
                 eff_provider.id(),
                 eff_model,
@@ -2621,6 +2773,7 @@ impl CaptainStore {
             name: clean_name,
             avatar: clean_avatar,
             title: clean_title,
+            role,
             prompt: clean_prompt,
             provider: eff_provider,
             model: eff_model,
@@ -3387,6 +3540,7 @@ impl CaptainStore {
             relation: ChatRelation::ContextCheckpoint,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         })
     }
@@ -6523,8 +6677,11 @@ impl CaptainStore {
         let validated_prefix = if clean_dir.is_empty() {
             String::new()
         } else {
-            validate_shared_rel_path(clean_dir)?
+            let p = validate_shared_rel_path(clean_dir)?;
+            self.enforce_sealed_vault_access(principal, mission_id, &p)?;
+            p
         };
+        let sealed_vaults = self.sealed_vault_paths_for_principal(principal, mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
         if validated_prefix.is_empty() && !disk_root.is_dir() {
             let files = self.list_recorded_shared_files(
@@ -6562,6 +6719,12 @@ impl CaptainStore {
             let Ok(clean_rel) = validate_shared_rel_path(&rel) else {
                 continue;
             };
+            if sealed_vaults
+                .iter()
+                .any(|v| helmroom_core::progress::is_path_inside_vault(&clean_rel, v))
+            {
+                continue;
+            }
             if entry.is_dir {
                 folders.insert(clean_rel);
             } else {
@@ -6637,6 +6800,7 @@ impl CaptainStore {
                 self.list_shared_workspace_adaptive(principal, mission_id, 600)?;
             return Ok((files, folders, lazy));
         }
+        let sealed_vaults = self.sealed_vault_paths_for_principal(principal, mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
         let mut files = BTreeMap::new();
         let mut folders = BTreeSet::new();
@@ -6682,6 +6846,12 @@ impl CaptainStore {
                     let Ok(clean_rel) = validate_shared_rel_path(&rel) else {
                         continue;
                     };
+                    if sealed_vaults
+                        .iter()
+                        .any(|v| helmroom_core::progress::is_path_inside_vault(&clean_rel, v))
+                    {
+                        continue;
+                    }
                     if meta.is_dir() {
                         if is_ignored_workspace_dir(name) {
                             continue;
@@ -6731,8 +6901,9 @@ impl CaptainStore {
     ) -> Result<(Vec<SharedFileMeta>, Vec<String>, usize, bool), CaptainError> {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
+        let sealed_vaults = self.sealed_vault_paths_for_principal(principal, mission_id)?;
         let disk_root = self.shared_workspace_dir(mission_id);
-        let (files, folders, truncated) = if disk_root.is_dir() {
+        let (mut files, mut folders, truncated) = if disk_root.is_dir() {
             // why: an agent's checkout can hold hundreds of thousands of files, and one listing of all of them took hundreds of megabytes that the process then kept
             let (disk_map, folders, truncated) =
                 scan_shared_workspace_disk_bounded(&disk_root, max_files, max_folders);
@@ -6742,6 +6913,18 @@ impl CaptainStore {
             let files = self.list_recorded_shared_files(principal, mission_id, None)?;
             (files, Vec::new(), false)
         };
+        if !sealed_vaults.is_empty() {
+            files.retain(|f| {
+                !sealed_vaults
+                    .iter()
+                    .any(|v| helmroom_core::progress::is_path_inside_vault(&f.path, v))
+            });
+            folders.retain(|d| {
+                !sealed_vaults
+                    .iter()
+                    .any(|v| helmroom_core::progress::is_path_inside_vault(d, v))
+            });
+        }
         let total_files = files.len();
         Ok((files, folders, total_files, truncated))
     }
@@ -6885,6 +7068,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let (db_row, mut read_by) = {
             let conn = self.conn.lock();
             if matches!(principal.actor_type, ActorType::Captain | ActorType::Worker) {
@@ -7055,6 +7239,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let mime_type = infer_shared_file_mime(&rel).to_string();
 
         let disk_root = self.shared_workspace_dir(mission_id);
@@ -7101,6 +7286,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let disk_root = self.shared_workspace_dir(mission_id);
         let not_found = |what: &str| {
             CaptainError::new(
@@ -7144,6 +7330,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let mime_type = infer_shared_file_mime(&rel).to_string();
 
         let disk_root = self.shared_workspace_dir(mission_id);
@@ -7172,6 +7359,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceRead)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         let mime_type = infer_shared_file_mime(&rel).to_string();
 
         let disk_root = self.shared_workspace_dir(mission_id);
@@ -7220,6 +7408,7 @@ impl CaptainStore {
         principal.require_scope(Scope::WorkspaceWrite)?;
         principal.require_mission_access(mission_id)?;
         let rel = validate_shared_rel_path(raw_path)?;
+        self.enforce_sealed_vault_access(principal, mission_id, &rel)?;
         if content.len() > 262_144 {
             return Err(CaptainError::new(
                 ErrorCode::InvalidInput,
@@ -7898,6 +8087,7 @@ impl CaptainStore {
             relation,
             body: clean_body,
             attachments,
+            card: None,
             created_at: now,
         })
     }
@@ -7965,6 +8155,7 @@ impl CaptainStore {
             relation: ChatRelation::AgentReply,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         })
     }
@@ -8058,6 +8249,7 @@ impl CaptainStore {
             relation,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         })
     }
@@ -8147,6 +8339,7 @@ impl CaptainStore {
             relation,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         })
     }
@@ -8353,6 +8546,7 @@ impl CaptainStore {
             relation: ChatRelation::AdminInterject,
             body: clean_body,
             attachments: Vec::new(),
+            card: None,
             created_at: now,
         };
         Ok((msg, name_a, name_b))
@@ -8508,6 +8702,7 @@ impl CaptainStore {
         for msg in &mut out {
             self.hydrate_chat_attachments(msg);
         }
+        self.hydrate_chat_cards(&principal.workspace_id, &mut out);
         out.reverse();
         Ok((out, has_more))
     }
@@ -9695,6 +9890,7 @@ pub(crate) fn map_mission_row(
     let sandbox_s: Option<String> = r.get(31)?;
     let policy_json: String = r.get(32)?;
     let is_local: bool = r.get(33)?;
+    let hillclimb_i: i64 = r.get(34).unwrap_or(0);
     Ok((|| {
         let captain_provider = ProviderPlan::parse(&prov_s)?;
         let captain_model = if raw_model.trim().is_empty() {
@@ -9743,6 +9939,7 @@ pub(crate) fn map_mission_row(
                 sandbox_s.as_deref(),
                 is_local,
             )?,
+            hillclimb_enabled: hillclimb_i != 0,
             status: MissionStatus::parse(&status_s)?,
             created_at: Timestamp::from_unix_secs(created),
             updated_at: Timestamp::from_unix_secs(updated),
@@ -9817,6 +10014,7 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Capt
     let context_tokens: i64 = r.get(32).unwrap_or(0);
     let cache = read_cache_telemetry(r, 33)?;
     let sandbox_s: Option<String> = r.get(38).unwrap_or(None);
+    let role_s: String = r.get(39).unwrap_or_else(|_| "general".to_string());
     Ok((|| {
         let touched_files: Vec<String> = serde_json::from_str(&touched_json).unwrap_or_default();
         let overlap_with: Vec<WorkerId> = serde_json::from_str(&overlap_json).unwrap_or_default();
@@ -9844,6 +10042,7 @@ fn map_worker_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Worker, Capt
             name,
             avatar,
             title,
+            role: WorkerRole::parse(&role_s).unwrap_or_default(),
             prompt,
             provider,
             model,
@@ -9917,6 +10116,7 @@ pub(crate) fn map_chat_row(
             relation: ChatRelation::parse(&rel_s)?,
             body,
             attachments,
+            card: None,
             created_at: Timestamp::from_unix_secs(created),
         })
     })())
@@ -10226,7 +10426,7 @@ fn set_file_mode_0600(_path: &Path) -> Result<(), CaptainError> {
     Ok(())
 }
 
-fn resolve_principal_display_name(
+pub(crate) fn resolve_principal_display_name(
     conn: &Connection,
     principal: &Principal,
     mission_id: &MissionId,

@@ -360,7 +360,40 @@ export const CaptainRow = memo(function CaptainRow({
       >
         <AvatarPortrait avatarId={m.captain_avatar} name={m.captain_name} size={28} isCaptain />
         <span className="captain-row-meta">
-          <span className="captain-name">{m.captain_name}</span>
+          <span className="captain-name-row">
+            <span className="captain-name">{m.captain_name}</span>
+            {m.hillclimb_enabled && (
+              <span
+                className="captain-hc-badge"
+                data-hillclimb-sidebar-badge="1"
+                title="Hillclimb mode enabled"
+                aria-label="Hillclimb mode"
+              >
+                <svg
+                  width="10"
+                  height="10"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M2.2 12.2L6.2 8.2L9.1 10.6L13.8 4.6"
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                  <path
+                    d="M10.4 4.6H13.8V8"
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </span>
+            )}
+          </span>
           <span className={`captain-status captain-status-${status.tone}`}>
             <span className="captain-status-dot" aria-hidden="true" />
             <span className="captain-status-text">{status.label}</span>

@@ -11,6 +11,7 @@ import type {
   BroadcastChatRequest,
   BroadcastChatResponse,
   ChatAttachment,
+  ChatCard,
   ChatMessage,
   CreateMissionRequest,
   CreatePinPayload,
@@ -39,6 +40,9 @@ import type {
   LocalProfileCandidate,
   Mission,
   MissionDetail,
+  MissionProgress,
+  MissionProgressResponse,
+  MissionRoleRoutingResponse,
   OverlapPolicy,
   PinItem,
   PinScope,
@@ -52,7 +56,11 @@ import type {
   ReasoningEffort,
   ReorderMissionsResponse,
   ReorderProjectsResponse,
+  RespondChatCardRequest,
+  RespondChatCardResponse,
   RestartDaemonResponse,
+  RoleProfileOverride,
+  RoleRoutingConfig,
   RunNowScheduleResponse,
   SandboxDetectResponse,
   SandboxExposedPortResponse,
@@ -1661,6 +1669,95 @@ export class CaptainClient {
     return this.request("PATCH", `/v1/workers/${encodeURIComponent(workerId)}/sandbox`, {
       sandbox_profile_id: sandboxProfileId,
     });
+  }
+
+  getMissionProgress(missionId: string): Promise<MissionProgressResponse> {
+    return this.request(
+      "GET",
+      `/v1/missions/${encodeURIComponent(missionId)}/progress`,
+    );
+  }
+
+  pauseMissionProgress(missionId: string, paused: boolean): Promise<MissionProgress> {
+    return this.request(
+      "POST",
+      `/v1/missions/${encodeURIComponent(missionId)}/progress/pause`,
+      { paused },
+    );
+  }
+
+  updateMissionRoleProfiles(
+    missionId: string,
+    roleProfiles: readonly RoleProfileOverride[],
+  ): Promise<MissionProgress> {
+    return this.request(
+      "PATCH",
+      `/v1/missions/${encodeURIComponent(missionId)}/progress/role-profiles`,
+      { role_profiles: roleProfiles },
+    );
+  }
+
+  getMissionRoleRouting(missionId: string): Promise<MissionRoleRoutingResponse> {
+    return this.request(
+      "GET",
+      `/v1/missions/${encodeURIComponent(missionId)}/role-routing`,
+    );
+  }
+
+  putMissionRoleRouting(
+    missionId: string,
+    config: RoleRoutingConfig,
+  ): Promise<MissionRoleRoutingResponse> {
+    return this.request(
+      "PUT",
+      `/v1/missions/${encodeURIComponent(missionId)}/role-routing`,
+      config,
+    );
+  }
+
+  enableMissionHillclimb(missionId: string): Promise<Mission> {
+    return this.request(
+      "POST",
+      `/v1/missions/${encodeURIComponent(missionId)}/hillclimb`,
+      { enabled: true },
+    );
+  }
+
+  clearMissionProgress(missionId: string): Promise<{ readonly cleared: boolean }> {
+    return this.request(
+      "DELETE",
+      `/v1/missions/${encodeURIComponent(missionId)}/progress`,
+    );
+  }
+
+  listChatCards(
+    missionId: string,
+    filter?: { readonly worker_id?: string; readonly status?: string },
+  ): Promise<{ readonly cards: readonly ChatCard[] }> {
+    const params = new URLSearchParams();
+    if (filter?.worker_id) {
+      params.set("worker_id", filter.worker_id);
+    }
+    if (filter?.status) {
+      params.set("status", filter.status);
+    }
+    const qs = params.toString();
+    return this.request(
+      "GET",
+      `/v1/missions/${encodeURIComponent(missionId)}/cards${qs ? `?${qs}` : ""}`,
+    );
+  }
+
+  respondChatCard(
+    missionId: string,
+    cardId: string,
+    payload: RespondChatCardRequest,
+  ): Promise<RespondChatCardResponse> {
+    return this.request(
+      "POST",
+      `/v1/missions/${encodeURIComponent(missionId)}/cards/${encodeURIComponent(cardId)}/respond`,
+      payload,
+    );
   }
 
   eventsUrl(): string {

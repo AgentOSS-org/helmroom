@@ -347,6 +347,9 @@ pub struct Mission {
     pub sandbox_profile_id: Option<SandboxProfileId>,
     #[serde(default)]
     pub sandbox_policy: crate::sandbox::MissionSandboxPolicy,
+    /// One-way room opt-in for hillclimbing (progress sheet, benchmarks, lineage, specialist role routing).
+    #[serde(default)]
+    pub hillclimb_enabled: bool,
     pub status: MissionStatus,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -365,6 +368,82 @@ impl Mission {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerRole {
+    #[default]
+    General,
+    Scout,
+    Researcher,
+    Implementer,
+    Reviewer,
+    Evaluator,
+}
+
+impl WorkerRole {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Scout => "scout",
+            Self::Researcher => "researcher",
+            Self::Implementer => "implementer",
+            Self::Reviewer => "reviewer",
+            Self::Evaluator => "evaluator",
+        }
+    }
+
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Scout => "Scout",
+            Self::Researcher => "Researcher",
+            Self::Implementer => "Implementer",
+            Self::Reviewer => "Reviewer",
+            Self::Evaluator => "Evaluator",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, CaptainError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "general" | "worker" | "crewmate" => Ok(Self::General),
+            "scout" | "recon" => Ok(Self::Scout),
+            "researcher" | "research" | "analyst" => Ok(Self::Researcher),
+            "implementer" | "implementor" | "builder" | "impl" => Ok(Self::Implementer),
+            "reviewer" | "review" | "auditor" | "skeptic" => Ok(Self::Reviewer),
+            "evaluator" | "eval" | "bench" | "scorer" => Ok(Self::Evaluator),
+            other => Err(CaptainError::new(
+                ErrorCode::InvalidInput,
+                format!("Unknown specialist role: '{other}'"),
+                "Use one of: general, scout, researcher, implementer, reviewer, evaluator.",
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn briefing_guidance(self) -> Option<&'static str> {
+        match self {
+            Self::General => None,
+            Self::Scout => Some(
+                "Specialist role: Scout — focus on external reconnaissance (repos, papers, rivals, datasets, failure cases). Report verified primary sources and concrete receipts without editing mainline code unless explicitly instructed.",
+            ),
+            Self::Researcher => Some(
+                "Specialist role: Researcher — mine patterns from open/discovery splits, formulate falsifiable hypotheses with pre-registered kill bars, and update plans without peeking at blind or sealed holdouts.",
+            ),
+            Self::Implementer => Some(
+                "Specialist role: Implementer — build clean, generalizable candidate implementations or drafts from the approved plan. Avoid dataset-specific shortcuts or hardcoded test-set cues.",
+            ),
+            Self::Reviewer => Some(
+                "Specialist role: Reviewer — perform blind adversarial review looking for overfitting, shortcuts, data leakage, metric confusion, or AI slop. Flag concrete file:line defects before any candidate is adopted.",
+            ),
+            Self::Evaluator => Some(
+                "Specialist role: Evaluator — run reproducible benchmark suites, separate metrics cleanly by exact metric type and split (open vs blind vs sealed), and record paired deltas with exact denominators.",
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Worker {
     pub id: WorkerId,
@@ -376,6 +455,8 @@ pub struct Worker {
     pub name: String,
     pub avatar: String,
     pub title: String,
+    #[serde(default)]
+    pub role: WorkerRole,
     pub prompt: String,
     pub provider: ProviderPlan,
     pub model: String,
@@ -612,6 +693,8 @@ pub struct ChatMessage {
     pub body: String,
     #[serde(default)]
     pub attachments: Vec<ChatAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<crate::progress::ChatCard>,
     pub created_at: Timestamp,
 }
 

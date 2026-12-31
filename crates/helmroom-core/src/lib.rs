@@ -7,6 +7,7 @@ pub mod contract;
 pub mod error;
 pub mod pins;
 pub mod platform;
+pub mod progress;
 pub mod provider;
 pub mod sandbox;
 pub mod schedules;
@@ -31,10 +32,27 @@ pub use pins::{
     normalize_pin_tags, validate_pin_body, validate_pin_scope_targets, validate_pin_title,
     validate_source_message_id,
 };
+pub use progress::{
+    AbOption, BannerSlot, BenchmarkCompetitor, BenchmarkGroup, BenchmarkObservation,
+    BenchmarkOrigin, BenchmarkProvenance, BenchmarkSplit, BenchmarkSuite, BriefComponent,
+    BriefSpec, CardAction, CardActionStyle, CardBarItem, CardComparison, CardId, CardKind,
+    CardResponseRecord, CardStatus, ChartBaseline, ChartPoint, ChatCard, ChatCardPayload,
+    EnableHillclimbRequest, IdeaStage, LearningVerdict, LineageNode, ListChatCardsResponse,
+    MediaFrameSet, MediaFrameSide, MissionProgress, MissionProgressPayload,
+    MissionProgressResponse, MissionRoleRoutingResponse, ModelSelector,
+    PauseMissionProgressRequest, PostChatCardRequest, ProgressBrief, ProgressChart, ProgressGap,
+    ProgressIdea, ProgressLearning, ProgressResearch, ProgressSplit, ProgressTone, ResearchFinding,
+    ResearchSourceGroup, ResearchStat, RespondChatCardRequest, RespondChatCardResponse,
+    RoleCandidateModel, RoleEntry, RoleProfileOverride, RoleRouting, RoleRoutingConfig,
+    RoleRoutingDecision, RoleStrategy, SparklineConfig, SparklineKind, UpdateChatCardRequest,
+    UpdateRoleProfilesRequest, UpsertMissionProgressRequest, is_path_inside_vault,
+    normalize_vault_path, resolve_role_routing,
+};
 pub use provider::{
-    HarnessCommand, LiveModelInfo, ModelSpec, ProviderPlan, ProviderStatus, ReasoningEffort,
-    StreamEvent, catalog_live_models, catalog_models, default_model_for, estimate_cost_micros,
-    harness_allowed_efforts, lookup_model, supported_efforts_for,
+    CostTier, HarnessCommand, LiveModelInfo, ModelSpec, ProviderPlan, ProviderStatus,
+    ReasoningEffort, StreamEvent, catalog_live_models, catalog_models, default_model_for,
+    estimate_cost_micros, harness_allowed_efforts, lookup_model, model_cost_tier,
+    nearest_supported_effort, supported_efforts_for,
 };
 pub use sandbox::{
     CreateSandboxProfileRequest, DeleteSandboxProfileResponse, DestroySandboxResponse,
@@ -78,7 +96,7 @@ pub use types::{
     AccountId, AuditEntry, ChatMessage, ChatRelation, Event, InboxId, InboxItem, InboxKind,
     InboxStatus, MAX_PROJECT_NESTING_DEPTH, Mission, MissionId, MissionMessage, MissionStatus,
     PlanUsageSummary, Project, ProjectId, ProviderAccount, SharedFile, SharedFileMeta, TokenUsage,
-    Worker, WorkerDefaults, WorkerId, WorkspaceId,
+    Worker, WorkerDefaults, WorkerId, WorkerRole, WorkspaceId,
 };
 pub use update::{
     ApplySystemUpdateRequest, ApplySystemUpdateResponse, DEFAULT_UPDATE_BASE_URL,
