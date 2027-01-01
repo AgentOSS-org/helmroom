@@ -64,9 +64,24 @@ impl MockHealthzServer {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        // why: on Windows an accepted socket inherits the listener's non-blocking mode,
+                        // and closing it before reading request headers can RST the client probe.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut request = Vec::new();
                         let mut buf = [0u8; 1024];
-                        let _ = stream.read(&mut buf);
+                        while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                            match stream.read(&mut buf) {
+                                Ok(count) if count > 0 => {
+                                    request.extend_from_slice(&buf[..count]);
+                                    if request.len() >= 16 * 1024 {
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
                         let response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
