@@ -1,4 +1,14 @@
-import { Fragment, memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  memo,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import type {
   BenchmarkSuite,
   IdeaStage,
@@ -56,6 +66,17 @@ import {
   type ProgressTabId,
   type ResolvedBenchmarkGroup,
 } from "../lib/progress";
+import {
+  fitText,
+  labelStackHeight,
+  pickBannerLayout,
+  placeAxisLabels,
+  placeCallouts,
+  spreadLabels,
+  textWidth,
+  type BannerLayout,
+  wrapText,
+} from "../lib/textFit";
 import { BriefTabContent, IdeaWriting, RoleChip, type WritingContext } from "./ProgressBriefTab";
 
 export interface ProgressCrewRef {
@@ -134,10 +155,10 @@ const seriesColor = (idx: number): string => `var(--bench-s${(idx % SERIES_COLOR
 const rivalColor = (idx: number): string =>
   `var(--bench-s${(idx % (SERIES_COLOR_COUNT - 1)) + 2})`;
 
-/** Width of a chart in CSS pixels, so its text is drawn at the size it is set in, however wide the sheet is. */
-function useChartWidth(): [(el: HTMLElement | null) => void, number] {
+/** Width of an element in CSS pixels, kept up to date while it is on screen. */
+function useElementWidth(initial: number): [(el: HTMLElement | null) => void, number] {
   const [el, setEl] = useState<HTMLElement | null>(null);
-  const [width, setWidth] = useState(560);
+  const [width, setWidth] = useState(initial);
   useLayoutEffect(() => {
     if (!el) {
       return;
@@ -145,7 +166,7 @@ function useChartWidth(): [(el: HTMLElement | null) => void, number] {
     const measure = () => {
       const next = Math.round(el.clientWidth);
       if (next > 0) {
-        setWidth(Math.max(300, next));
+        setWidth(next);
       }
     };
     measure();
@@ -156,29 +177,158 @@ function useChartWidth(): [(el: HTMLElement | null) => void, number] {
   return [setEl, width];
 }
 
-/** Room to the left of a plot for its widest tick, so a value like "2,000 tokens" is never cut. */
-function axisGutter(ticks: readonly number[], unit: string | null | undefined): number {
-  const widest = Math.max(0, ...ticks.map((t) => formatChartValue(t, unit).length));
-  return Math.max(44, Math.ceil(widest * 6.6) + 12);
+/** Width of a chart in CSS pixels, so its text is drawn at the size it is set in, however wide the sheet is. */
+function useChartWidth(): [(el: HTMLElement | null) => void, number] {
+  const [ref, width] = useElementWidth(560);
+  return [ref, Math.max(300, width)];
 }
 
-/** Splits a title into at most `maxLines` lines for a drawing, where text cannot wrap by itself. */
-function wrapTitle(title: string, maxChars: number, maxLines = 3): readonly string[] {
-  const lines: string[] = [];
-  let line = "";
-  for (const word of title.trim().split(/\s+/)) {
-    const next = line ? `${line} ${word}` : word;
-    if (next.length <= maxChars || !line) {
-      line = next;
-      continue;
-    }
-    if (lines.length === maxLines - 1) {
-      return [...lines, `${line}…`];
-    }
-    lines.push(line);
-    line = word;
-  }
-  return line ? [...lines, line] : lines;
+/**
+ * Marks the sides on which a sideways scroller has more, so its style can fade them out instead of cutting a word.
+ *
+ * `startAtEnd` opens it at its right end, for content that has its newest part there.
+ */
+function useScrollEdges(
+  ref: RefObject<HTMLDivElement | null>,
+  contentWidth: number | string,
+  startAtEnd = false,
+) {
+  const [edges, setEdges] = useState("");
+  const update = () => {
+    const el = ref.current;
+    if (!el) return;
+    const hidden = el.scrollWidth - el.clientWidth;
+    const more = hidden > 1;
+    setEdges(
+      `${more && el.scrollLeft > 1 ? " has-more-left" : ""}${more && el.scrollLeft < hidden - 1 ? " has-more-right" : ""}`,
+    );
+  };
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (startAtEnd) el.scrollLeft = el.scrollWidth;
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [ref, contentWidth, startAtEnd]);
+  return { edges, onScroll: update };
+}
+
+/** The most a slot takes, and what stands around its words and beside its value, as progress.css sets them. */
+const SLOT_MAX = 340;
+const SLOT_AROUND = { line: 23, stacked: 19 } as const;
+const SLOT_GAP = 5;
+const TREND_GAP = 12;
+
+/** Measures the words of the banner, which are the same width in every layout, and picks the layout they fit in. */
+function useBannerLayout(ref: RefObject<HTMLDivElement | null>, slotsKey: string): BannerLayout {
+  const [layout, setLayout] = useState<BannerLayout>("line");
+  useLayoutEffect(() => {
+    const strip = ref.current;
+    if (!strip) return;
+    const slots = Array.from(strip.querySelectorAll<HTMLElement>(".progress-slot"));
+    const measure = () => {
+      // why: a room that is kept but not on screen has no width, and says nothing about the layout it needs
+      if (strip.clientWidth === 0) return;
+      const trendWidth = strip.querySelector<HTMLElement>(".progress-spark-wrap")?.offsetWidth;
+      const trend = trendWidth ? trendWidth + TREND_GAP : 0;
+      let line = 0;
+      let stacked = 0;
+      for (const slot of slots) {
+        const widthOf = (part: string) =>
+          slot.querySelector<HTMLElement>(`.progress-slot-${part}`)?.scrollWidth ?? 0;
+        const mark =
+          (slot.querySelector("svg, .progress-tone-dot")?.getBoundingClientRect().width ?? 0) +
+          SLOT_GAP;
+        const label = widthOf("label");
+        const value = widthOf("value");
+        const delta = widthOf("delta");
+        const wide = Math.max(label, mark + value + (delta ? SLOT_GAP + delta : 0));
+        const narrow = Math.max(label, mark + value, mark + delta);
+        // why: a figure cut short on one line may still be whole on two
+        line += wide > SLOT_MAX ? Number.POSITIVE_INFINITY : wide + SLOT_AROUND.line;
+        stacked += Math.min(SLOT_MAX, narrow + SLOT_AROUND.stacked);
+      }
+      setLayout(pickBannerLayout({ line, stacked, trend }, strip.clientWidth));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(strip);
+    // why: the words change width by themselves once, when the console's own font has loaded
+    for (const slot of slots) observer.observe(slot);
+    return () => observer.disconnect();
+  }, [ref, slotsKey]);
+  return layout;
+}
+
+/** Font sizes of the words in the drawings, as progress.css sets them. */
+const AXIS_PX = 11.5;
+const LABEL_PX = 12;
+const CALLOUT_PX = 13;
+/** Room for one label of a stack beside a plot. */
+const LABEL_GAP = 15;
+/** The widest name under a plot. */
+const AXIS_NAME_WIDTH = 104;
+/** From the edge of a plot to the words beside it: a gap, the dot and another gap. */
+const LABEL_LEAD = 17;
+const LABEL_TRAIL = 4;
+/** Between the value of a label and the name after it. */
+const LABEL_NAME_GAP = 6;
+
+/** Room to the left of a plot for its widest tick, so a value like "2,000 tokens" is never cut. */
+function axisGutter(ticks: readonly number[], unit: string | null | undefined): number {
+  const widest = Math.max(0, ...ticks.map((t) => textWidth(formatChartValue(t, unit), AXIS_PX)));
+  return Math.max(44, Math.ceil(widest) + 12);
+}
+
+/** Room to the right of a plot for its labels: all they need, as long as the plot keeps most of the width. */
+function labelGutter(
+  labels: readonly { readonly value: string; readonly name: string | null }[],
+  chartWidth: number,
+): number {
+  const widest = Math.max(
+    0,
+    ...labels.map(
+      (l) =>
+        textWidth(l.value, LABEL_PX) +
+        (l.name === null ? 0 : LABEL_NAME_GAP + textWidth(l.name, LABEL_PX)),
+    ),
+  );
+  return Math.min(Math.round(chartWidth * 0.4), Math.ceil(widest) + LABEL_LEAD + LABEL_TRAIL);
+}
+
+/** As much of a name as fits after its value in a gutter `gutter` wide. */
+function fitLabelName(name: string, value: string, gutter: number): string {
+  return fitText(
+    name,
+    LABEL_PX,
+    gutter - LABEL_LEAD - LABEL_TRAIL - LABEL_NAME_GAP - textWidth(value, LABEL_PX),
+  );
+}
+
+/** The names under a plot, thinned out so that they never touch. */
+function PlotAxisLabels({
+  names,
+  xs,
+  y,
+}: {
+  readonly names: readonly string[];
+  readonly xs: readonly number[];
+  readonly y: number;
+}) {
+  return placeAxisLabels(names, xs, AXIS_PX, AXIS_NAME_WIDTH).map((lbl) => (
+    <text
+      key={lbl.idx}
+      x={lbl.x}
+      y={y}
+      textAnchor={lbl.anchor}
+      className="progress-chart-axis"
+    >
+      {lbl.text}
+      {lbl.text !== names[lbl.idx] && <title>{names[lbl.idx]}</title>}
+    </text>
+  ));
 }
 
 function LockIcon({
@@ -296,6 +446,12 @@ export const MissionProgressBanner = memo(function MissionProgressBanner({
   onToggleSheet,
   onOpenRoleRouting,
 }: BannerProps) {
+  const slots = progress?.slots?.slice(0, 4) ?? [];
+  const trendKey = progress?.sparkline ? `${progress.sparkline.kind}${progress.sparkline.total ?? ""}` : "";
+  const slotsKey = [trendKey, ...slots.map((s) => `${s.label}|${s.value}|${s.delta ?? ""}`)].join("\n");
+  const stripRef = useRef<HTMLDivElement | null>(null);
+  const layout = useBannerLayout(stripRef, slotsKey);
+  const strip = useScrollEdges(stripRef, `${slotsKey}|${layout}`);
   if (!progress || !progress.slots || progress.slots.length === 0) {
     if (!hillclimbEnabled) {
       return null;
@@ -340,17 +496,34 @@ export const MissionProgressBanner = memo(function MissionProgressBanner({
       role="region"
       aria-label={progress.title || "Mission progress"}
     >
-      <div className="progress-banner-left">
+      <div
+        className={`progress-banner-left${strip.edges}`}
+        ref={stripRef}
+        // why: the strip has no scrollbar, so the keyboard and a plain mouse wheel have to be able to move it
+        tabIndex={strip.edges ? 0 : undefined}
+        onScroll={strip.onScroll}
+        onWheel={(e) => {
+          if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+            e.currentTarget.scrollLeft += e.deltaY;
+          }
+        }}
+      >
         {progress.sparkline && (
-          <div className="progress-spark-wrap">
+          <div className={`progress-spark-wrap ${layout === "tight" ? "is-out" : ""}`}>
             <BannerSparkline config={progress.sparkline} />
           </div>
         )}
-        <div className="progress-slots">
-          {progress.slots.slice(0, 4).map((slot, idx) => {
+        <div
+          className={`progress-slots ${layout === "line" ? "" : "progress-slots-stacked"}`}
+        >
+          {slots.map((slot, idx) => {
             const tone = toneClassSuffix(slot.tone);
             return (
-              <div className="progress-slot" key={`${slot.label}-${idx}`}>
+              <div
+                className="progress-slot"
+                key={`${slot.label}-${idx}`}
+                title={[slot.label, slot.value, slot.delta].filter(Boolean).join("\n")}
+              >
                 <span className="progress-slot-label">{slot.label}</span>
                 <span className="progress-slot-value-row">
                   {slot.locked ? (
@@ -436,10 +609,11 @@ function MultiBenchmarkOverlayView({
   const [chartRef, width] = useChartWidth();
   // why: on a narrow chart the list beside it names the lines, and the plot keeps the room
   const namesFit = width >= 600;
-  const height = 236;
   const padT = 14;
   const padB = 26;
-  const plotH = height - padT - padB;
+  // why: a chart with more labels than its height has rows for grows, instead of pushing them out of the picture
+  const plotH = Math.max(196, labelStackHeight(activeSuites.length, LABEL_GAP));
+  const height = padT + plotH + padB;
 
   const xLabels = useMemo(() => buildUnifiedOverlayXAxis(activeSuites), [activeSuites]);
   const bounds = useMemo(
@@ -449,15 +623,14 @@ function MultiBenchmarkOverlayView({
   const sharesUnit = (list: readonly BenchmarkSuite[]) =>
     list.every((s) => (s.unit ?? "") === (list[0]?.unit ?? ""));
   const commonUnit = sharesUnit(activeSuites) ? (activeSuites[0]?.unit ?? "") : "";
-  const valueWidth = Math.max(
-    0,
-    ...activeSuites.map((s) => {
-      const score = benchmarkLatestOurScore(s);
-      return score === null ? 0 : formatChartValue(score, s.unit).length;
-    }),
-  );
   const padL = axisGutter(bounds.ticks, commonUnit);
-  const padR = namesFit ? 176 : Math.max(56, Math.ceil(valueWidth * 7) + 22);
+  const padR = labelGutter(
+    activeSuites.map((s) => ({
+      value: formatChartValue(benchmarkLatestOurScore(s) ?? 0, s.unit),
+      name: namesFit ? shortBenchmarkLabel(s.name, 200) : null,
+    })),
+    width,
+  );
   const plotW = width - padL - padR;
 
   const yFor = (val: number) =>
@@ -508,27 +681,8 @@ function MultiBenchmarkOverlayView({
       .filter((x): x is NonNullable<typeof x> => x !== null)
       .sort((a, b) => a.rawY - b.rawY);
 
-    const placed: Array<(typeof raw)[number] & { readonly y: number }> = [];
-    let lastY = -999;
-    for (const item of raw) {
-      let y = item.rawY;
-      if (y - lastY < 15) {
-        y = lastY + 15;
-      }
-      y = Math.max(padT + 5, Math.min(padT + plotH - 2, y));
-      placed.push({ ...item, y });
-      lastY = y;
-    }
-    // why: labels pushed past the bottom edge are walked back up, so the last lines do not pile up on one spot
-    let limit = padT + plotH;
-    return placed
-      .reverse()
-      .map((item) => {
-        const y = Math.min(item.y, limit);
-        limit = y - 15;
-        return { ...item, y };
-      })
-      .reverse();
+    const ys = spreadLabels(raw.map((l) => l.rawY), LABEL_GAP, padT, padT + plotH);
+    return raw.map((item, idx) => ({ ...item, y: ys[idx]! }));
   }, [activeSuites, bounds, colorById, freshestTs, lastAxisLabel, xLabels.length, padT, plotH]);
 
   const hoveredSuite = hoveredId ? openSuites.find((s) => s.id === hoveredId) ?? null : null;
@@ -676,53 +830,30 @@ function MultiBenchmarkOverlayView({
                     onMouseLeave={() => setHoveredId(null)}
                     onClick={() => onSoloSuite(lbl.id)}
                   >
-                    <circle cx={width - padR + 10} cy={lbl.y - 1} r="3" fill={lbl.color} />
+                    <circle cx={width - padR + LABEL_LEAD - 7} cy={lbl.y - 1} r="3" fill={lbl.color} />
                     <text
-                      x={width - padR + 17}
+                      x={width - padR + LABEL_LEAD}
                       y={lbl.y + 3}
                       textAnchor="start"
                       className={`bench-end-text ${hoveredId === lbl.id ? "is-focused" : ""}`}
                     >
                       <tspan className="bench-end-value">{lbl.value}</tspan>
-                      {namesFit && ` ${shortBenchmarkLabel(lbl.name, 20)}`}
+                      {namesFit && (
+                        <tspan dx={LABEL_NAME_GAP}>
+                          {fitLabelName(shortBenchmarkLabel(lbl.name, 200), lbl.value, padR)}
+                        </tspan>
+                      )}
                       <title>{lbl.name}</title>
                     </text>
                   </g>
                 );
               })}
 
-              {(() => {
-                const lastIdx = xLabels.length - 1;
-                const lastX =
-                  xLabels.length <= 1 ? padL + plotW / 2 : padL + plotW;
-                let prevX = -999;
-                return xLabels.map((lbl, idx) => {
-                  const x =
-                    xLabels.length <= 1
-                      ? padL + plotW / 2
-                      : padL + (idx / (xLabels.length - 1)) * plotW;
-                  const isEdge = idx === 0 || idx === lastIdx;
-                  const minGap = prevX === padL ? 118 : 96;
-                  if (!isEdge && (x - prevX < minGap || lastX - x < 118)) {
-                    return null;
-                  }
-                  prevX = x;
-                  const anchor = idx === 0 ? "start" : idx === lastIdx ? "end" : "middle";
-                  const shortLbl = lbl.length > 15 ? `${lbl.slice(0, 14)}…` : lbl;
-                  return (
-                    <text
-                      key={`ox-${idx}`}
-                      x={x}
-                      y={height - 5}
-                      textAnchor={anchor}
-                      className="progress-chart-axis"
-                    >
-                      {shortLbl}
-                      {shortLbl !== lbl && <title>{lbl}</title>}
-                    </text>
-                  );
-                });
-              })()}
+              <PlotAxisLabels
+                names={xLabels}
+                xs={xLabels.map((lbl) => xForLabel(lbl, 0, 1))}
+                y={height - 5}
+              />
             </svg>
           </div>
         )}
@@ -854,16 +985,21 @@ function SoloBenchmarkGraphView({
   );
 
   // why: rivals with one fixed score are named beside the plot, where no line of ours can cross the words
-  const rivalValueChars = Math.max(
-    0,
-    ...fixedRivals.map((c) => formatChartValue(c.score!, suite.unit).length),
-  );
-  const rivalNameChars = Math.max(0, ...fixedRivals.map((c) => c.name.length));
+  const shownRivals = useMemo(() => fixedRivals.slice(0, 6), [fixedRivals]);
+  const lastPoint = ourPoints[ourPoints.length - 1];
+  // why: among the lines of rivals there may be no free spot above our last point, but there is always one beside it
+  const lastBeside = shownRivals.length === 0 && multiPointRivals.length > 0 && ourPoints.length > 1;
+  const besideWidth =
+    lastBeside && lastPoint
+      ? Math.ceil(textWidth(`${formatChartValue(lastPoint.value, suite.unit)} ↑`, CALLOUT_PX))
+      : 0;
   const padR =
-    fixedRivals.length > 0
-      ? Math.min(Math.round(width * 0.38), Math.ceil((rivalValueChars + rivalNameChars + 1) * 6.7) + 20)
-      : 20;
-  const rivalNameRoom = Math.max(8, Math.floor((padR - 20) / 6.7) - rivalValueChars - 1);
+    shownRivals.length > 0
+      ? labelGutter(
+          shownRivals.map((c) => ({ value: formatChartValue(c.score!, suite.unit), name: c.name })),
+          width,
+        )
+      : 20 + besideWidth;
   const plotW = width - padL - padR;
 
   const xLabels = useMemo(() => {
@@ -906,39 +1042,56 @@ function SoloBenchmarkGraphView({
       : "";
 
   const baselineLines = useMemo(() => {
-    const raw = fixedRivals
-      .slice(0, 6)
+    const raw = shownRivals
       .map((c, idx) => ({
         comp: c,
         lineY: yFor(c.score!),
         color: rivalColor(idx),
       }))
       .sort((a, b) => a.lineY - b.lineY);
-    const placed: Array<(typeof raw)[number] & { readonly labelY: number }> = [];
-    let lastLabelY = -999;
-    for (const item of raw) {
-      let labelY = Math.max(padT + 4, item.lineY);
-      if (labelY - lastLabelY < 15) {
-        labelY = lastLabelY + 15;
-      }
-      labelY = Math.min(padT + plotH, labelY);
-      placed.push({ ...item, labelY });
-      lastLabelY = labelY;
-    }
-    let limit = padT + plotH;
-    return placed
-      .reverse()
-      .map((item) => {
-        const labelY = Math.min(item.labelY, limit);
-        limit = labelY - 15;
-        return { ...item, labelY };
-      })
-      .reverse();
-  }, [fixedRivals, bounds, padT, plotH]);
+    const ys = spreadLabels(raw.map((l) => l.lineY), LABEL_GAP, padT, padT + plotH);
+    return raw.map((item, idx) => ({ ...item, labelY: ys[idx]! }));
+  }, [shownRivals, bounds, padT, plotH]);
 
   const lastActualPoint = lastActual ? ourPoints[lastActual.idx] : undefined;
   const lastProjected = projectedCoords[projectedCoords.length - 1];
   const lastProjectedPoint = lastProjected ? ourPoints[lastProjected.idx] : undefined;
+  const calloutTexts = [
+    ...(lastActual && lastActualPoint
+      ? [
+          {
+            at: lastActual,
+            text: formatChartValue(lastActualPoint.value, suite.unit),
+            className: "progress-chart-callout",
+          },
+        ]
+      : []),
+    ...(lastProjected && lastProjectedPoint
+      ? [
+          {
+            at: lastProjected,
+            text: `${formatChartValue(lastProjectedPoint.value, suite.unit)} ↑`,
+            className: "progress-chart-callout-projected",
+          },
+        ]
+      : []),
+  ];
+  const inPlot = lastBeside ? calloutTexts.slice(0, -1) : calloutTexts;
+  const callouts = [
+    ...placeCallouts(
+      inPlot.map((c) => ({
+        x: c.at.x,
+        y: Math.max(CALLOUT_PX, c.at.y - 8),
+        width: textWidth(c.text, CALLOUT_PX),
+      })),
+      padL + 2,
+      width - padR - 2,
+      CALLOUT_PX + 4,
+    ).map((placed, idx) => ({ ...inPlot[idx]!, x: placed.x, y: placed.y, anchor: "middle" as const })),
+    ...calloutTexts
+      .slice(inPlot.length)
+      .map((c) => ({ ...c, x: c.at.x + 9, y: c.at.y + 4, anchor: "start" as const })),
+  ];
   const ourStanding = standings.find((s) => s.isOurs);
   const runnerUp = standings.find((s) => !s.isOurs);
   const leadLabel =
@@ -1043,17 +1196,19 @@ function SoloBenchmarkGraphView({
                     strokeDasharray="3 3"
                     opacity="0.75"
                   />
-                  <circle cx={width - padR + 9} cy={b.labelY - 1} r="3" fill={b.color} />
+                  <circle cx={width - padR + LABEL_LEAD - 7} cy={b.labelY - 1} r="3" fill={b.color} />
                   <text
-                    x={width - padR + 16}
+                    x={width - padR + LABEL_LEAD}
                     y={b.labelY + 3}
                     textAnchor="start"
                     className="bench-end-text"
                   >
                     <tspan className="bench-end-value">
                       {formatChartValue(b.comp.score!, suite.unit)}
-                    </tspan>{" "}
-                    {shortBenchmarkLabel(b.comp.name, rivalNameRoom)}
+                    </tspan>
+                    <tspan dx={LABEL_NAME_GAP}>
+                      {fitLabelName(b.comp.name, formatChartValue(b.comp.score!, suite.unit), padR)}
+                    </tspan>
                     <title>{b.comp.name}</title>
                   </text>
                 </g>
@@ -1136,56 +1291,23 @@ function SoloBenchmarkGraphView({
                 );
               })}
 
-              {lastActual && lastActualPoint && (
+              {callouts.map((c) => (
                 <text
-                  x={Math.min(lastActual.x, width - padR - 2)}
-                  y={Math.max(12, lastActual.y - 8)}
-                  textAnchor={lastActual.x > width - 80 ? "end" : "middle"}
-                  className="progress-chart-callout bench-svg-halo"
+                  key={c.className}
+                  x={c.x}
+                  y={c.y}
+                  textAnchor={c.anchor}
+                  className={`${c.className} bench-svg-halo`}
                 >
-                  {formatChartValue(lastActualPoint.value, suite.unit)}
+                  {c.text}
                 </text>
-              )}
+              ))}
 
-              {lastProjected && lastProjectedPoint && (
-                <text
-                  x={Math.min(lastProjected.x, width - padR - 2)}
-                  y={Math.max(12, lastProjected.y - 8)}
-                  textAnchor="end"
-                  className="progress-chart-callout-projected bench-svg-halo"
-                >
-                  {formatChartValue(lastProjectedPoint.value, suite.unit)} ↑
-                </text>
-              )}
-
-              {(() => {
-                const lastIdx = xLabels.length - 1;
-                const lastX = xForIdx(lastIdx, xLabels.length);
-                let prevX = -999;
-                return xLabels.map((lbl, idx) => {
-                  const x = xForIdx(idx, xLabels.length);
-                  const isEdge = idx === 0 || idx === lastIdx;
-                  const minGap = prevX === padL ? 118 : 96;
-                  if (!isEdge && (x - prevX < minGap || lastX - x < 118)) {
-                    return null;
-                  }
-                  prevX = x;
-                  const anchor = idx === 0 ? "start" : idx === lastIdx ? "end" : "middle";
-                  const shortLbl = lbl.length > 15 ? `${lbl.slice(0, 14)}…` : lbl;
-                  return (
-                    <text
-                      key={`x-${idx}`}
-                      x={x}
-                      y={height - 5}
-                      textAnchor={anchor}
-                      className="progress-chart-axis"
-                    >
-                      {shortLbl}
-                      {shortLbl !== lbl && <title>{lbl}</title>}
-                    </text>
-                  );
-                });
-              })()}
+              <PlotAxisLabels
+                names={xLabels}
+                xs={xLabels.map((_, idx) => xForIdx(idx, xLabels.length))}
+                y={height - 5}
+              />
             </svg>
           </div>
         )}
@@ -1388,6 +1510,8 @@ function BenchmarkTableView({
   const visibleRivals = showAllRivals ? allRivals : allRivals.slice(0, 2);
   const hasMoreRivals = allRivals.length > 2;
   const colSpan = 8 + visibleRivals.length;
+  const stripRef = useRef<HTMLDivElement | null>(null);
+  const strip = useScrollEdges(stripRef, `${groupBy}|${visibleRivals.length}|${allSuites.length}`);
 
   const crewById = useMemo(() => {
     const m = new Map<string, ProgressCrewRef>();
@@ -1419,7 +1543,11 @@ function BenchmarkTableView({
         )}
       </div>
 
-      <div className="bench-table-scroll">
+      <div
+        className={`bench-table-scroll bench-table-wide${strip.edges}`}
+        ref={stripRef}
+        onScroll={strip.onScroll}
+      >
         <table className="bench-table">
           <thead>
             <tr>
@@ -1515,11 +1643,13 @@ function GroupTableSection({
       {showGroupHeader && (
         <tr className="bench-group-divider-row">
           <td colSpan={colSpan}>
-            <span className="bench-group-divider-name">{group.name}</span>
-            <span className="bench-group-divider-count">{group.suites.length}</span>
-            {group.metricNote && (
-              <span className="bench-group-divider-note">{group.metricNote}</span>
-            )}
+            <div className="bench-group-divider-text">
+              <span className="bench-group-divider-name">{group.name}</span>
+              <span className="bench-group-divider-count">{group.suites.length}</span>
+              {group.metricNote && (
+                <span className="bench-group-divider-note">{group.metricNote}</span>
+              )}
+            </div>
           </td>
         </tr>
       )}
@@ -2316,6 +2446,13 @@ export function BenchmarksTabContent({
  * Ideas Tab — Compact Collapsible Convergence Strip + High-Density Assignment Table
  * ------------------------------------------------------------------------- */
 
+/** The widest name or score written under a step. */
+const STEP_LABEL_WIDTH = 180;
+/** The way a branch takes up from its step, room for its title, and the way back down for one that comes back. */
+const BRANCH_RISE = 32;
+const BRANCH_TITLE_WIDTH = 148;
+const BRANCH_FALL = 24;
+
 function CompactConvergenceStrip({
   nodes,
   ideas,
@@ -2339,131 +2476,131 @@ function CompactConvergenceStrip({
     ];
   }, [nodes]);
 
-  const [stripRef, stripWidth] = useChartWidth();
-  const labelW =
-    6.6 * Math.max(...effectiveNodes.map((n) => Math.max(n.label.length, n.score_label?.length ?? 0)));
-  const padX = Math.max(44, Math.ceil(labelW / 2) + 6);
-  // why: the steps share the width there is, and only a build with many of them scrolls sideways
-  const stepW = Math.max(
-    118,
-    Math.ceil(labelW) + 18,
-    Math.min(235, Math.floor((stripWidth - padX * 2) / Math.max(1, effectiveNodes.length - 1))),
-  );
-  const svgW = Math.max(stripWidth, padX * 2 + (effectiveNodes.length - 1) * stepW);
-
-  const nodeX = new Map<string, number>();
-  effectiveNodes.forEach((n, idx) => nodeX.set(n.id, padX + idx * stepW));
-
   const lastSolidIdx = (() => {
     let idx = effectiveNodes.length - 1;
     while (idx > 0 && effectiveNodes[idx]?.projected) idx -= 1;
     return idx;
   })();
-  const solidEndX = padX + lastSolidIdx * stepW;
-  const finalEndX = padX + (effectiveNodes.length - 1) * stepW;
 
-  const { branches, spineY, svgH, hiddenRetiredCount } = useMemo(() => {
-    /** The x each lane is taken up to, above and below the line. */
-    const upperLanes: number[] = [];
-    const lowerLanes: number[] = [];
-    const nonQueued = ideas.filter((idea) => normalizeIdeaStage(idea) !== "queued").slice(0, 14);
-    const lowerCandidates = nonQueued.filter((i) => {
-      const st = normalizeIdeaStage(i);
-      return st === "retired" || st === "reviewing";
-    });
-    const maxVisibleLower = showAllRetired ? lowerCandidates.length : 2;
-    let shownLower = 0;
-    let hiddenRetired = 0;
-
-    const keptIdeas: ProgressIdea[] = [];
-    for (const idea of nonQueued) {
-      const st = normalizeIdeaStage(idea);
-      const isLower = st === "retired" || st === "reviewing";
-      if (isLower) {
-        if (shownLower < maxVisibleLower) {
-          keptIdeas.push(idea);
-          shownLower += 1;
-        } else {
-          hiddenRetired += 1;
-        }
-      } else {
-        keptIdeas.push(idea);
-      }
-    }
-
-    const raw = keptIdeas.map((idea, idx) => {
+  /** The ideas that are drawn, and the steps each one leaves from and comes back to. */
+  const { links, hiddenRetiredCount } = useMemo(() => {
+    const isBelow = (idea: ProgressIdea) => {
       const stage = normalizeIdeaStage(idea);
-      const isLower = stage === "retired" || stage === "reviewing";
-      const defaultFrom =
-        stage === "adopted"
-          ? effectiveNodes[Math.min(idx, Math.max(0, lastSolidIdx - 1))]?.id
-          : effectiveNodes[lastSolidIdx]?.id;
-      const fromId =
-        idea.from_node_id && nodeX.has(idea.from_node_id)
-          ? idea.from_node_id
-          : defaultFrom ?? effectiveNodes[0]!.id;
-      const fromX = nodeX.get(fromId) ?? padX;
-
-      const targetId =
-        idea.merged_into_node_id && nodeX.has(idea.merged_into_node_id)
-          ? idea.merged_into_node_id
-          : stage === "adopted"
-            ? effectiveNodes[
-                Math.min(effectiveNodes.findIndex((n) => n.id === fromId) + 1, lastSolidIdx)
-              ]?.id
-            : stage === "ready"
-              ? effectiveNodes[effectiveNodes.length - 1]?.id
-              : null;
-      const targetX = targetId ? nodeX.get(targetId) ?? null : null;
-
-      const endX =
-        targetX != null && targetX > fromX + 30
-          ? targetX
-          : Math.min(svgW - 14, fromX + Math.max(labelW / 2 + 78, stepW - 10));
-
-      return {
-        idea,
-        stage,
-        isLower,
-        fromX,
-        endX,
-        mergesBack:
-          (stage === "adopted" || stage === "ready") && targetX != null && targetX > fromX + 30,
-        midX: (fromX + endX) / 2,
-      };
-    });
-
-    // why: a branch takes the first lane that is free where it starts, so no two titles are drawn over each other
-    const placed = raw
-      .slice()
-      .sort((a, b) => a.fromX - b.fromX)
-      .map((item) => {
-        const lanes = item.isLower ? lowerLanes : upperLanes;
-        const free = lanes.findIndex((takenTo) => takenTo <= item.fromX + 1);
-        const laneIdx = free >= 0 ? free : lanes.length;
-        lanes[laneIdx] = item.endX;
-        return { ...item, laneIdx };
-      });
-    const laneStep = 60;
-    const computedSpineY = 73 + Math.max(0, upperLanes.length - 1) * laneStep;
-    const lowerStartOffset = 58;
-    const computedSvgH =
-      lowerLanes.length > 0
-        ? computedSpineY + lowerStartOffset + (lowerLanes.length - 1) * laneStep + 52
-        : computedSpineY + 42;
+      return stage === "retired" || stage === "reviewing";
+    };
+    const started = ideas.filter((idea) => normalizeIdeaStage(idea) !== "queued").slice(0, 14);
+    const below = started.filter(isBelow);
+    const shownBelow = new Set(showAllRetired ? below : below.slice(0, 2));
+    const indexOfNode = (id: string | null | undefined) =>
+      id ? effectiveNodes.findIndex((n) => n.id === id) : -1;
 
     return {
-      branches: placed.map((item) => ({
-        ...item,
-        branchY: item.isLower
-          ? computedSpineY + lowerStartOffset + item.laneIdx * laneStep
-          : computedSpineY - 24 - item.laneIdx * laneStep,
-      })),
-      spineY: computedSpineY,
-      svgH: computedSvgH,
-      hiddenRetiredCount: hiddenRetired,
+      hiddenRetiredCount: below.length - shownBelow.size,
+      links: started
+        .filter((idea) => !isBelow(idea) || shownBelow.has(idea))
+        .map((idea, idx) => {
+          const stage = normalizeIdeaStage(idea);
+          const named = indexOfNode(idea.from_node_id);
+          const fromIdx =
+            named >= 0
+              ? named
+              : stage === "adopted"
+                ? Math.min(idx, Math.max(0, lastSolidIdx - 1))
+                : lastSolidIdx;
+          const merged = indexOfNode(idea.merged_into_node_id);
+          const intoIdx =
+            merged >= 0
+              ? merged
+              : stage === "adopted"
+                ? Math.min(fromIdx + 1, lastSolidIdx)
+                : stage === "ready"
+                  ? effectiveNodes.length - 1
+                  : -1;
+          const mergesBack = (stage === "adopted" || stage === "ready") && intoIdx > fromIdx;
+          return { idea, stage, isLower: isBelow(idea), fromIdx, intoIdx: mergesBack ? intoIdx : null };
+        }),
     };
-  }, [ideas, effectiveNodes, lastSolidIdx, nodeX, padX, svgW, stepW, labelW, showAllRetired]);
+  }, [ideas, effectiveNodes, lastSolidIdx, showAllRetired]);
+
+  const [widthRef, stripWidth] = useChartWidth();
+  const nodeTexts = effectiveNodes.map((n) => ({
+    label: fitText(n.label, LABEL_PX, STEP_LABEL_WIDTH),
+    score: n.score_label ? fitText(n.score_label, LABEL_PX, STEP_LABEL_WIDTH) : null,
+  }));
+  const labelW = Math.max(
+    ...nodeTexts.map((t) => Math.max(textWidth(t.label, LABEL_PX), textWidth(t.score ?? "", LABEL_PX))),
+  );
+  /** From its step to where a branch runs level; one below the line leaves beside the name of its step. */
+  const riseOf = (isLower: boolean) => (isLower ? labelW / 2 : 9) + BRANCH_RISE;
+  const openRunOf = (isLower: boolean) => riseOf(isLower) + BRANCH_TITLE_WIDTH + 4;
+
+  const lastNodeIdx = effectiveNodes.length - 1;
+  const padX = Math.max(44, Math.ceil(labelW / 2) + 6);
+  const minStepW = Math.max(
+    118,
+    Math.ceil(labelW) + 18,
+    links.some((l) => l.intoIdx !== null) ? riseOf(false) + BRANCH_TITLE_WIDTH + BRANCH_FALL : 0,
+  );
+  // why: a branch that has not come back yet needs room of its own after the step it left, or its title is cut off
+  const padEnd = Math.max(
+    padX,
+    ...links
+      .filter((l) => l.intoIdx === null)
+      .map((l) => Math.ceil(openRunOf(l.isLower)) + 16 - (lastNodeIdx - l.fromIdx) * minStepW),
+  );
+  // why: the steps share the width there is, and only a build with many of them scrolls sideways
+  const stepW = Math.max(
+    minStepW,
+    Math.min(235, Math.floor((stripWidth - padX - padEnd) / Math.max(1, lastNodeIdx))),
+  );
+  const svgW = Math.max(stripWidth, padX + lastNodeIdx * stepW + padEnd);
+  const nodeXAt = (idx: number) => padX + idx * stepW;
+  const stripRef = useRef<HTMLDivElement | null>(null);
+  const strip = useScrollEdges(stripRef, svgW, true);
+
+  // why: a branch takes the first lane that is free where it starts, so no two titles are drawn over each other
+  const upperLanes: number[] = [];
+  const lowerLanes: number[] = [];
+  const placed = links
+    .map((link) => {
+      const fromX = nodeXAt(link.fromIdx);
+      const endX =
+        link.intoIdx !== null ? nodeXAt(link.intoIdx) : fromX + openRunOf(link.isLower);
+      const titleFrom = fromX + riseOf(link.isLower);
+      const titleTo = endX - (link.intoIdx !== null ? BRANCH_FALL : 4);
+      return {
+        ...link,
+        fromX,
+        startX: fromX + riseOf(link.isLower) - BRANCH_RISE,
+        endX,
+        titleX: (titleFrom + titleTo) / 2,
+        titleLines: wrapText(link.idea.title, LABEL_PX, titleTo - titleFrom, 3),
+      };
+    })
+    .sort((a, b) => a.fromX - b.fromX)
+    .map((item) => {
+      const lanes = item.isLower ? lowerLanes : upperLanes;
+      const free = lanes.findIndex((takenTo) => takenTo <= item.startX);
+      const laneIdx = free >= 0 ? free : lanes.length;
+      // why: the mark at the end of a branch reaches a little past it
+      lanes[laneIdx] = item.endX + (item.intoIdx === null ? 14 : 0);
+      return { ...item, laneIdx };
+    });
+  const laneStep = 60;
+  const spineY = 73 + Math.max(0, upperLanes.length - 1) * laneStep;
+  const firstLowerY = spineY + 58;
+  const svgH =
+    lowerLanes.length > 0
+      ? firstLowerY + (lowerLanes.length - 1) * laneStep + 54
+      : spineY + 42;
+  const branches = placed.map((item) => ({
+    ...item,
+    branchY: item.isLower
+      ? firstLowerY + item.laneIdx * laneStep
+      : spineY - 24 - item.laneIdx * laneStep,
+  }));
+  const solidEndX = nodeXAt(lastSolidIdx);
+  const finalEndX = nodeXAt(lastNodeIdx);
 
   const stageColor = (stage: IdeaStage): string => {
     switch (stage) {
@@ -2481,7 +2618,14 @@ function CompactConvergenceStrip({
 
   return (
     <div className="lineage-svg-wrap">
-      <div className="lineage-svg-scroll" ref={stripRef}>
+      <div
+        className={`lineage-svg-scroll${strip.edges}`}
+        ref={(el) => {
+          stripRef.current = el;
+          widthRef(el);
+        }}
+        onScroll={strip.onScroll}
+      >
         <svg
           className="lineage-svg"
           width={svgW}
@@ -2514,22 +2658,20 @@ function CompactConvergenceStrip({
           {branches.map((b) => {
             const color = stageColor(b.stage);
             const selected = selectedIdeaId === b.idea.id;
+            const mergesBack = b.intoIdx !== null;
             // why: a branch below leaves beside its step's name, not through it
-            const startX = b.isLower ? b.fromX + labelW / 2 : b.fromX + 9;
+            const { startX } = b;
             const bend1X = startX + 18;
             const bend2X = b.endX - 18;
-            const pathD = b.mergesBack
-              ? `M ${startX} ${spineY} C ${bend1X} ${spineY}, ${bend1X} ${b.branchY}, ${bend1X + 14} ${b.branchY} L ${Math.max(bend1X + 14, bend2X)} ${b.branchY} C ${b.endX - 6} ${b.branchY}, ${b.endX - 6} ${spineY}, ${b.endX} ${spineY}`
-              : `M ${startX} ${spineY} C ${bend1X} ${spineY}, ${bend1X} ${b.branchY}, ${bend1X + 14} ${b.branchY} L ${b.endX} ${b.branchY}`;
-            const nodeCx = b.mergesBack ? b.midX : b.endX;
-            const titleX = b.isLower ? (startX + 30 + b.endX) / 2 : b.midX;
-            const titleLines = wrapTitle(
-              b.idea.title,
-              Math.max(14, Math.floor((b.endX - b.fromX - 6) / 6.1)),
-            );
+            // why: after the last step there is no line to leave from, so the branch brings its own
+            const lead = startX > finalEndX ? `M ${b.fromX} ${spineY} L` : "M";
+            const pathD = mergesBack
+              ? `${lead} ${startX} ${spineY} C ${bend1X} ${spineY}, ${bend1X} ${b.branchY}, ${bend1X + 14} ${b.branchY} L ${Math.max(bend1X + 14, bend2X)} ${b.branchY} C ${b.endX - 6} ${b.branchY}, ${b.endX - 6} ${spineY}, ${b.endX} ${spineY}`
+              : `${lead} ${startX} ${spineY} C ${bend1X} ${spineY}, ${bend1X} ${b.branchY}, ${bend1X + 14} ${b.branchY} L ${b.endX} ${b.branchY}`;
+            const nodeCx = mergesBack ? b.titleX : b.endX;
             const titleY = b.isLower
-              ? b.branchY + 16
-              : b.branchY - 8 - (titleLines.length - 1) * 14;
+              ? b.branchY + 20
+              : b.branchY - 8 - (b.titleLines.length - 1) * 14;
             return (
               <g
                 key={b.idea.id}
@@ -2577,8 +2719,8 @@ function CompactConvergenceStrip({
                   className={`lineage-branch-title bench-svg-halo ${selected ? "is-selected" : ""}`}
                 >
                   <title>{b.idea.title}</title>
-                  {titleLines.map((line, i) => (
-                    <tspan key={i} x={titleX} y={titleY + i * 14}>
+                  {b.titleLines.map((line, i) => (
+                    <tspan key={i} x={b.titleX} y={titleY + i * 14}>
                       {line}
                     </tspan>
                   ))}
@@ -2588,7 +2730,8 @@ function CompactConvergenceStrip({
           })}
 
           {effectiveNodes.map((n, idx) => {
-            const cx = nodeX.get(n.id) ?? padX;
+            const cx = nodeXAt(idx);
+            const words = nodeTexts[idx]!;
             const isCurrent = idx === lastSolidIdx;
             return (
               <g key={n.id}>
@@ -2604,12 +2747,13 @@ function CompactConvergenceStrip({
                   textAnchor="middle"
                   className={`lineage-node-label ${isCurrent ? "is-current" : ""} ${n.projected ? "is-projected" : ""}`}
                 >
+                  <title>{[n.label, n.score_label, n.summary].filter(Boolean).join("\n")}</title>
                   <tspan x={cx} y={spineY + 19}>
-                    {n.label}
+                    {words.label}
                   </tspan>
-                  {n.score_label && (
+                  {words.score && (
                     <tspan x={cx} y={spineY + 34} className="lineage-node-score">
-                      {n.score_label}
+                      {words.score}
                     </tspan>
                   )}
                 </text>

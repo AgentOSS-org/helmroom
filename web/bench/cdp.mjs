@@ -117,10 +117,11 @@ export async function launchChrome({ width = 1440, height = 900 } = {}) {
   const proc = spawn(chromePath, args, { stdio: ["ignore", "ignore", "pipe"] });
   const wsUrl = await new Promise((resolve, reject) => {
     let buf = "";
-    const timer = setTimeout(
-      () => reject(new Error(`Chrome did not report a DevTools address. Output: ${buf}`)),
-      20_000,
-    );
+    const timer = setTimeout(() => {
+      // why: nobody holds a handle to a browser that never answered, so it would run on by itself
+      proc.kill("SIGKILL");
+      reject(new Error(`Chrome did not report a DevTools address. Output: ${buf}`));
+    }, 60_000);
     proc.stderr.on("data", (chunk) => {
       buf += String(chunk);
       const m = /DevTools listening on (ws:\/\/\S+)/.exec(buf);

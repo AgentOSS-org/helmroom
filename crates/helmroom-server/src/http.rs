@@ -4259,7 +4259,10 @@ fn browse_root_stamp(root: &Path) -> [u8; 32] {
             if name.starts_with('.') || entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
                 continue;
             }
-            if let Ok(meta) = entry.metadata()
+            // why: on Windows, DirEntry::metadata() reads cached parent-directory WIN32_FIND_DATA
+            // whose timestamps lag behind child MFT updates until a walk flushes them, causing spurious ETag misses.
+            if let Ok(meta) = std::fs::symlink_metadata(entry.path())
+                && !meta.file_type().is_symlink()
                 && (meta.is_dir() || meta.is_file())
             {
                 children.push((name, meta.is_dir(), meta.len(), modified(&meta)));

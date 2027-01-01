@@ -3,7 +3,7 @@
  */
 
 /* -------------------------------------------------------------------------
- * 1. Top 46px Progress Banner (sits directly under .chat-header)
+ * 1. Top progress banner (sits directly under .chat-header)
  * ------------------------------------------------------------------------- */
 
 .progress-banner {
@@ -24,8 +24,10 @@
   display: flex;
   align-items: center;
   gap: 12px;
+  flex: 1 1 0;
   min-width: 0;
   overflow-x: auto;
+  overflow-y: hidden;
   scrollbar-width: none;
 }
 
@@ -33,11 +35,43 @@
   display: none;
 }
 
+.progress-banner-left:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 4px;
+}
+
+/* A strip that scrolls sideways fades out where it goes on, instead of cutting a word in half. */
+.has-more-left {
+  --fade-from: 28px;
+}
+
+.has-more-right {
+  --fade-to: 28px;
+}
+
+.has-more-left,
+.has-more-right {
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 var(--fade-from, 0px),
+    #000 calc(100% - var(--fade-to, 0px)),
+    transparent
+  );
+}
+
 .progress-spark-wrap {
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
   padding-right: 4px;
+}
+
+/* why: out of sight but still laid out, so its width is known when there may be room for it again */
+.progress-spark-wrap.is-out {
+  position: absolute;
+  visibility: hidden;
 }
 
 .progress-spark-svg {
@@ -67,22 +101,33 @@
 .progress-slots {
   display: flex;
   align-items: center;
-  min-width: 0;
+  flex: 1 1 auto;
 }
 
+/* why: a slot is never narrower than its words, so no figure can be pushed under the next one. When they do not all
+ * fit, the strip around them scrolls. */
 .progress-slot {
   display: flex;
   flex-direction: column;
-  gap: 0;
+  flex: 0 0 auto;
+  max-width: max(340px, 25%);
   padding: 0 11px;
   border-left: 1px solid var(--line);
-  min-width: 0;
+  overflow: hidden;
   white-space: nowrap;
 }
 
 .progress-slot:first-child {
   border-left: none;
   padding-left: 0;
+}
+
+.progress-slot-label,
+.progress-slot-value,
+.progress-slot-delta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .progress-slot-label {
@@ -92,11 +137,30 @@
 }
 
 .progress-slot-value-row {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 0 5px;
   font-size: 12.5px;
   line-height: 1.3;
+}
+
+/* Too much for one line: every delta goes under its value, and both start on one edge. */
+.progress-slots-stacked .progress-slot-value-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.progress-slots-stacked .progress-slot-delta {
+  grid-column: 2;
+}
+
+.progress-slots-stacked .progress-slot {
+  align-self: flex-start;
+  padding-inline: 9px;
+}
+
+.progress-slots-stacked .progress-slot:first-child {
+  padding-left: 0;
 }
 
 .progress-slot-value {
@@ -1106,6 +1170,20 @@
   border-radius: 8px;
 }
 
+/* why: the first column stays in place at the left, so only the other side fades. The words that span the whole table
+ * are as wide as what is on screen of it, and stay there while the columns scroll. */
+.bench-table-wide {
+  --fade-from: 0px;
+  container-type: inline-size;
+}
+
+.bench-table-wide .bench-prov-card,
+.bench-group-divider-text {
+  position: sticky;
+  left: 8px;
+  width: calc(100cqw - 16px);
+}
+
 .bench-table,
 .ideas-table {
   width: 100%;
@@ -1116,7 +1194,7 @@
 
 .bench-table th,
 .bench-table td {
-  padding: 8px 9px;
+  padding: 8px;
   text-align: left;
   border-bottom: 1px solid var(--line);
   white-space: nowrap;
@@ -1159,12 +1237,12 @@
 }
 
 .bench-table td.bench-sticky-col {
-  min-width: 220px;
+  min-width: 208px;
   white-space: normal;
 }
 
 .bench-table .bench-group-divider-row td {
-  padding: 14px 9px 7px;
+  padding: 14px 8px 7px;
   white-space: normal;
 }
 
@@ -1243,7 +1321,10 @@
   font-weight: 650;
 }
 
-.bench-tested-cell {
+.bench-table .bench-tested-cell {
+  max-width: 96px;
+  white-space: normal;
+  overflow-wrap: break-word;
   font-size: 12px;
   color: var(--ink-secondary);
 }
@@ -1260,7 +1341,7 @@
 
 .bench-table .bench-prov-tr td {
   background: var(--surface);
-  padding: 0 9px 12px;
+  padding: 0 8px 12px;
   white-space: normal;
 }
 
@@ -1400,6 +1481,11 @@ button.bench-prov-xref:hover {
   align-items: center;
   justify-content: center;
   padding: 24px;
+}
+
+/* why: the popup lives inside the sheet, and the sheet is drawn under the banner */
+.progress-sheet:has(.bench-graph-modal-backdrop) {
+  z-index: 130;
 }
 
 .bench-graph-modal-card {
@@ -1631,6 +1717,68 @@ button.bench-prov-xref:hover {
 
 .idea-op-row {
   cursor: pointer;
+}
+
+/* why: four columns leave the idea itself no room in a narrow pane, so there each row becomes a small card */
+@container chat-pane (max-width: 760px) {
+  .ideas-table thead {
+    display: none;
+  }
+
+  .ideas-table,
+  .ideas-table tbody,
+  .ideas-table .idea-detail-tr,
+  .ideas-table .idea-detail-tr td,
+  .ideas-table td.ideas-empty-cell {
+    display: block;
+  }
+
+  .ideas-table .idea-op-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas: "stage owner" "idea idea" "result result";
+    gap: 6px 10px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .ideas-table tbody tr:last-child,
+  .ideas-table .idea-op-row.is-expanded {
+    border-bottom: none;
+  }
+
+  .ideas-table .idea-op-row td {
+    width: auto;
+    padding: 0;
+    border: none;
+    text-align: left;
+  }
+
+  .ideas-table .idea-op-row .col-stage {
+    grid-area: stage;
+  }
+
+  .ideas-table .idea-op-row .col-idea {
+    grid-area: idea;
+  }
+
+  .ideas-table .idea-op-row .col-owner {
+    grid-area: owner;
+    align-self: center;
+  }
+
+  .ideas-table .idea-op-row .col-result {
+    grid-area: result;
+  }
+
+  .ideas-table .idea-op-row:hover,
+  .ideas-table .idea-op-row.is-expanded {
+    background: var(--surface-hover);
+  }
+
+  .ideas-table .idea-op-row.is-expanded {
+    background: var(--surface);
+  }
 }
 
 .idea-op-row:hover td {
